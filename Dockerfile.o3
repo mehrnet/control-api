@@ -20,6 +20,7 @@ ENV PYTHONUNBUFFERED=1
 
 FROM base AS test
 RUN pip install --no-cache-dir pytest
+COPY o3-agent /app/o3-agent
 COPY tests /app/tests
 RUN pytest -q
 

@@ -95,6 +95,17 @@ def deploy_lock() -> Iterator[None]:
 
 
 def ensure_repository() -> None:
+    if Path(REMOTE).is_absolute():
+        trusted = run(
+            "git", "config", "--global", "--get-all", "safe.directory",
+            capture=True, check=False,
+        ).stdout.splitlines()
+        exact = str(Path(REMOTE).resolve())
+        if exact not in trusted:
+            # Git's local transport starts git-upload-pack as a child process;
+            # command-scoped -c/env settings are not inherited by that child.
+            # Persist only this exact inbox path for the root deployment user.
+            run("git", "config", "--global", "--add", "safe.directory", exact)
     if (REPOSITORY / ".git").is_dir():
         configured = run("git", "remote", "get-url", "origin", cwd=REPOSITORY,
                          capture=True).stdout.strip()

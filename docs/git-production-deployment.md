@@ -50,6 +50,7 @@ key used only by the protected production GitHub environment:
 useradd --create-home --shell /usr/bin/git-shell o3deploy
 install -d -o o3deploy -g o3deploy /opt/o3-deploy/incoming.git
 sudo -u o3deploy git init --bare /opt/o3-deploy/incoming.git
+git config --global --add safe.directory /opt/o3-deploy/incoming.git
 ```
 
 Store the restricted key, verified SSH host key, and host address as the
