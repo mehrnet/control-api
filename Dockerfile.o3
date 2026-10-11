@@ -1,7 +1,7 @@
 FROM python:3.12-slim AS base
 
-WORKDIR /app/source
-COPY pyproject.toml /app/source/pyproject.toml
+WORKDIR /app
+COPY pyproject.toml /app/pyproject.toml
 RUN pip install --no-cache-dir \
     "fastapi>=0.115" \
     "uvicorn[standard]>=0.30" \
@@ -13,6 +13,7 @@ RUN pip install --no-cache-dir \
 ENV PYTHONUNBUFFERED=1
 
 FROM base AS source
+WORKDIR /app/source
 COPY . /app/source
 ENV O3_AGENT_DIST=/app/source/o3-agent/dist \
     O3_AGENT_INSTALL=/app/source/o3-agent/install \
