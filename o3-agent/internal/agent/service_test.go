@@ -246,6 +246,7 @@ func TestPlanAndApplyRelay(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	waitForJobs(t, s)
 	if w := request(t, s.Handler(), "PUT", "/v1/state", "secret", relayState()); w.Code != http.StatusOK {
 		t.Fatalf("idempotent apply=%d", w.Code)
 	}
