@@ -187,6 +187,18 @@ func (f *fakeNFT) hasScript() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.
 func relayState() model.DesiredState {
 	return model.DesiredState{Version: 1, Generation: 1, NodeID: "relay-1", Role: "relay", Routes: []model.RouteSpec{{PublicPort: 31583, Protocol: "both", DestinationIP: "192.0.2.5", DestinationPort: 83, Mode: "relay", Scope: "edge", EdgeAccounted: true}}}
 }
+
+func waitForJobs(t *testing.T, s *Service) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { s.jobWG.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("asynchronous reconciliation did not drain")
+	}
+}
+
 func request(t *testing.T, h http.Handler, method, path, token string, body any) *httptest.ResponseRecorder {
 	t.Helper()
 	var b bytes.Buffer
@@ -257,6 +269,7 @@ func TestInstalledPhysicalAgentAcceptsRelayDesiredState(t *testing.T) {
 	if !fake.hasScript() {
 		t.Fatal("relay rules were not applied during role transition")
 	}
+	waitForJobs(t, s)
 }
 
 func TestNewGenerationWithIdenticalTopologyOnlyAcknowledges(t *testing.T) {
@@ -320,13 +333,7 @@ func TestIdenticalStateRepairsMissingRuntime(t *testing.T) {
 	// nftables is applied before meter/edge state and the durable applied-state
 	// acknowledgement. Wait for the whole asynchronous reconciliation rather
 	// than racing TempDir cleanup against its atomic state writes.
-	done := make(chan struct{})
-	go func() { s.jobWG.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("runtime repair did not drain")
-	}
+	waitForJobs(t, s)
 }
 
 func TestVerifiedStatusReportsRuntimeHealth(t *testing.T) {
