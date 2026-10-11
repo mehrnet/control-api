@@ -3518,4 +3518,5 @@ def main() -> None:
     )
 
 
-app = create_app() if Path("config/o3.yaml").exists() else None
+_config_path = Path(os.getenv("O3_CONFIG", "config/o3.yaml"))
+app = create_app() if _config_path.exists() else None

@@ -36,6 +36,7 @@ def test_candidate_failure_never_switches_live_slot(monkeypatch):
         blue_green.deploy("new-build")
 
     assert not [call for call in calls if call[0] == "switch"]
+    assert ("compose", "o3-web-green", ("stop",)) in calls
 
 
 def test_worker_failure_restores_web_and_old_worker(monkeypatch):

@@ -233,7 +233,13 @@ def deploy(build_id: str, *, no_build: bool = False, dry_run: bool = False) -> d
     if not no_build:
         compose(f"o3-web-{candidate}", "build", build_id=build_id)
     compose(f"o3-web-{candidate}", "up", "-d", "--no-deps", build_id=build_id)
-    smoke_test(candidate, build_id)
+    try:
+        smoke_test(candidate, build_id)
+    except Exception:
+        # A broken inactive candidate must not keep consuming resources or
+        # repeatedly serving failing health checks after a rejected release.
+        compose(f"o3-web-{candidate}", "stop", build_id=build_id)
+        raise
     switched = False
     try:
         switch(candidate)

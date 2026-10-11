@@ -17,7 +17,8 @@ WORKDIR /app/source
 COPY . /app/source
 ENV O3_AGENT_DIST=/app/source/o3-agent/dist \
     O3_AGENT_INSTALL=/app/source/o3-agent/install \
-    O3_AGENT_TOOLS=/app/source/o3-agent/tools
+    O3_AGENT_TOOLS=/app/source/o3-agent/tools \
+    O3_CONFIG=/app/config/o3.yaml
 
 FROM source AS test
 RUN pip install --no-cache-dir pytest && pytest -q
