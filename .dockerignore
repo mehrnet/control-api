@@ -1,0 +1,17 @@
+.git
+.github
+__pycache__
+*.pyc
+.pytest_cache
+.venv
+*.egg-info
+data
+backups
+artifacts
+legacy-merge-*
+staging
+staged-auto-enrollment
+config/o3.yaml
+config/o3.deploy.yaml
+.env*
+*.sqlite3*

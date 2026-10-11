@@ -2,6 +2,7 @@
 import concurrent.futures
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -54,7 +55,8 @@ def main():
             backup = output / ('desired.before-ingress-recovery-' + str(time.time_ns()) + '.json')
             backup.write_bytes(before)
             backup.chmod(0o600)
-        subprocess.run([sys.executable, '/app/agent_tools/build_relay_state.py',
+        agent_tools = os.getenv('O3_AGENT_TOOLS', '/app/agent_tools')
+        subprocess.run([sys.executable, str(Path(agent_tools) / 'build_relay_state.py'),
             '--db','/app/data/o3.sqlite3','--output',str(output),'--node-id',zid],check=True,capture_output=True)
         desired = json.loads(path.read_text())
         assert not desired.get('containers'), 'relay should not provision containers'

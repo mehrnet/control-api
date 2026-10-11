@@ -1,7 +1,7 @@
 FROM python:3.12-slim AS base
 
-WORKDIR /app
-COPY pyproject.toml /app/pyproject.toml
+WORKDIR /app/source
+COPY pyproject.toml /app/source/pyproject.toml
 RUN pip install --no-cache-dir \
     "fastapi>=0.115" \
     "uvicorn[standard]>=0.30" \
@@ -9,21 +9,18 @@ RUN pip install --no-cache-dir \
     "cryptography>=44.0" \
     "certbot>=3.1" \
     "certbot-dns-cloudflare>=3.1"
-COPY o3_controller /app/o3_controller
-COPY web /app/web
-COPY scripts /app/scripts
-COPY o3-agent/dist /app/agent_dist
-COPY o3-agent/install /app/agent_install
-COPY o3-agent/tools /app/agent_tools
 
 ENV PYTHONUNBUFFERED=1
 
-FROM base AS test
-RUN pip install --no-cache-dir pytest
-COPY o3-agent /app/o3-agent
-COPY tests /app/tests
-RUN pytest -q
+FROM base AS source
+COPY . /app/source
+ENV O3_AGENT_DIST=/app/source/o3-agent/dist \
+    O3_AGENT_INSTALL=/app/source/o3-agent/install \
+    O3_AGENT_TOOLS=/app/source/o3-agent/tools
 
-FROM base AS runtime
+FROM source AS test
+RUN pip install --no-cache-dir pytest && pytest -q
+
+FROM source AS runtime
 EXPOSE 30000
 CMD ["uvicorn", "o3_controller.app:app", "--host", "0.0.0.0", "--port", "30000", "--timeout-graceful-shutdown", "15"]

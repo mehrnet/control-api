@@ -8,6 +8,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import os
 import secrets
 import shlex
 import sqlite3
@@ -57,6 +58,8 @@ logger = logging.getLogger("o3.controller")
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or load_settings()
+    agent_dist_root = Path(os.getenv("O3_AGENT_DIST", "/app/agent_dist"))
+    agent_install_root = Path(os.getenv("O3_AGENT_INSTALL", "/app/agent_install"))
     store = Store(
         settings.database_path,
         expected_traffic_interval_ms=settings.telemetry_interval_seconds * 1000,
@@ -2682,15 +2685,15 @@ exec sudo "$tmp"
     @app.get(prefix + "/agent/assets/{asset}")
     def agent_asset(asset: str):
         allowed = {
-            "o3-agent-linux-amd64": "/app/agent_dist/o3-agent-linux-amd64",
-            "o3-agent-linux-arm64": "/app/agent_dist/o3-agent-linux-arm64",
-            "install.sh": "/app/agent_install/install.sh",
-            "upgrade.sh": "/app/agent_install/upgrade.sh",
-            "99-o3-network.conf": "/app/agent_install/99-o3-network.conf",
-            "o3-agent.service": "/app/agent_install/o3-agent.service",
-            "o3-zram": "/app/agent_install/o3-zram",
-            "o3-zram.service": "/app/agent_install/o3-zram.service",
-            "docker-o3.conf": "/app/agent_install/docker-o3.conf",
+            "o3-agent-linux-amd64": agent_dist_root / "o3-agent-linux-amd64",
+            "o3-agent-linux-arm64": agent_dist_root / "o3-agent-linux-arm64",
+            "install.sh": agent_install_root / "install.sh",
+            "upgrade.sh": agent_install_root / "upgrade.sh",
+            "99-o3-network.conf": agent_install_root / "99-o3-network.conf",
+            "o3-agent.service": agent_install_root / "o3-agent.service",
+            "o3-zram": agent_install_root / "o3-zram",
+            "o3-zram.service": agent_install_root / "o3-zram.service",
+            "docker-o3.conf": agent_install_root / "docker-o3.conf",
         }
         path = allowed.get(asset)
         if path is None or not Path(path).is_file():
@@ -2703,11 +2706,11 @@ exec sudo "$tmp"
             raise HTTPException(status_code=404, detail="zone not found")
         base = f"{settings.public_url}{prefix}/agent/assets"
         binaries = {
-            "amd64": Path("/app/agent_dist/o3-agent-linux-amd64"),
-            "arm64": Path("/app/agent_dist/o3-agent-linux-arm64"),
+            "amd64": agent_dist_root / "o3-agent-linux-amd64",
+            "arm64": agent_dist_root / "o3-agent-linux-arm64",
         }
         missing = [str(path) for path in binaries.values() if not path.is_file()]
-        upgrade_script = Path("/app/agent_install/upgrade.sh")
+        upgrade_script = agent_install_root / "upgrade.sh"
         if missing or not upgrade_script.is_file():
             raise HTTPException(status_code=503, detail="agent upgrade assets are unavailable")
         checksums = {

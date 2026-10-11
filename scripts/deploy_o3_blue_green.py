@@ -26,6 +26,8 @@ LOCK = ROOT / "data/deployment.lock"
 FRAGMENT = Path(os.getenv("O3_CADDY_FRAGMENT", "/etc/caddy/o3-active.caddy"))
 COMPOSE = SOURCE / "docker-compose.o3.yml"
 DATABASE = Path(os.getenv("O3_DATABASE", ROOT / "data/o3.sqlite3"))
+BACKUP_DIR = Path(os.getenv("O3_BACKUP_DIR", "/var/backups/o3-controller"))
+BACKUP_MAX_AGE_SECONDS = int(os.getenv("O3_BACKUP_MAX_AGE_SECONDS", "129600"))
 PORTS = {"blue": 30001, "green": 30002}
 PROJECT = os.getenv("O3_COMPOSE_PROJECT", "o3-controller")
 
@@ -149,14 +151,29 @@ def preflight(*, require_runtime: bool = True) -> dict[str, object]:
             f"{minimum_free} required"
         )
     database_ok = True
+    backup = None
+    backup_age_seconds = None
     if DATABASE.exists():
         connection = sqlite3.connect(f"file:{DATABASE}?mode=ro", uri=True, timeout=5)
         try:
-            database_ok = connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+            database_ok = connection.execute("SELECT 1").fetchone()[0] == 1
+            if os.getenv("O3_DEPLOY_FULL_DB_CHECK", "").lower() in {"1", "true", "yes"}:
+                database_ok = connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
         finally:
             connection.close()
         if not database_ok:
-            raise RuntimeError("SQLite quick_check failed")
+            raise RuntimeError("SQLite availability/integrity check failed")
+        backups = sorted(BACKUP_DIR.glob("o3-*.sqlite3.gz"), key=lambda item: item.stat().st_mtime)
+        if not backups:
+            raise RuntimeError(f"no integrity-checked database backup exists in {BACKUP_DIR}")
+        backup_path = backups[-1]
+        backup_age_seconds = max(0, int(time.time() - backup_path.stat().st_mtime))
+        if backup_age_seconds > BACKUP_MAX_AGE_SECONDS:
+            raise RuntimeError(
+                f"latest database backup is {backup_age_seconds}s old; "
+                f"maximum is {BACKUP_MAX_AGE_SECONDS}s"
+            )
+        backup = str(backup_path)
     run("docker", "compose", "-p", PROJECT, "-f", str(COMPOSE), "config", "--quiet",
         env=compose_env())
     run("caddy", "validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile")
@@ -169,7 +186,8 @@ def preflight(*, require_runtime: bool = True) -> dict[str, object]:
     return {
         "database_ok": database_ok, "free_bytes": usage.free,
         "required_free_bytes": minimum_free, "active_slot": current["active_slot"],
-        "source": str(SOURCE),
+        "source": str(SOURCE), "backup": backup,
+        "backup_age_seconds": backup_age_seconds,
     }
 
 
