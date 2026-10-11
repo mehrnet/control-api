@@ -40,3 +40,30 @@ jobs:
           go-version-file: o3-agent/go.mod
           cache-dependency-path: o3-agent/go.mod
       - run: go test ./...
+
+  publish-production:
+    if: github.ref == 'refs/heads/production' && github.event_name == 'push'
+    needs: [controller, agent]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Configure restricted production Git transport
+        env:
+          DEPLOY_KEY: ${{ secrets.O3_PRODUCTION_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.O3_PRODUCTION_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          install -m 600 /dev/null ~/.ssh/o3-production
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/o3-production
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+      - name: Publish tested commit to production inbox
+        env:
+          PRODUCTION_HOST: ${{ secrets.O3_PRODUCTION_HOST }}
+          GIT_SSH_COMMAND: ssh -i ~/.ssh/o3-production -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes
+        run: |
+          git remote add production "ssh://o3deploy@${PRODUCTION_HOST}/opt/o3-deploy/incoming.git"
+          git push production HEAD:refs/heads/production

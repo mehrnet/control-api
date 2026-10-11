@@ -9,15 +9,18 @@ the build, tests, health checks, Caddy promotion, and rollback.
 1. Merge reviewed work into `main`.
 2. Fast-forward the protected `production` branch to the approved commit and
    push it.
-3. `o3-git-deploy.timer` fetches `production` with a read-only GitHub deploy
-   key within about one minute.
-4. The host checks the commit out into an immutable worktree under
+3. After both test jobs pass, GitHub Actions pushes that exact commit to a
+   bare repository owned by a non-shell `git-shell` account on production.
+4. `o3-git-deploy.timer` fetches the local production inbox within about one
+   minute. Actions has no root shell and cannot operate Docker or Caddy.
+5. The host checks the commit out into an immutable worktree under
    `/opt/o3-deploy/releases/<full-sha>`.
-5. Docker builds the `test` target and runs the complete committed test suite.
-6. The existing blue/green deployer validates production, builds the inactive
+6. Docker independently rebuilds the `test` target and runs the complete
+   committed test suite on production.
+7. The existing blue/green deployer validates production, builds the inactive
    web slot, performs direct smoke tests, atomically reloads Caddy, and then
    promotes the worker.
-7. The prior web slot and image stay warm for rollback. The three newest
+8. The prior web slot and image stay warm for rollback. The three newest
    release worktrees are retained.
 
 The mutable database, configuration, environment file, and deployment state
@@ -39,16 +42,20 @@ remain under `/opt/o3-controller`; no Git operation can overwrite them.
 
 ## Initial host setup
 
-Create a read-only key and add its public half as a GitHub deploy key for the
-private repository:
+The Mehrnet organization currently disables repository deploy keys. Create a
+dedicated account with `git-shell`, a bare receive-only repository, and an SSH
+key used only by the protected production GitHub environment:
 
 ```bash
-ssh-keygen -t ed25519 -N '' -C o3-production \
-  -f /root/.ssh/o3-controller-deploy
-cat /root/.ssh/o3-controller-deploy.pub
+useradd --create-home --shell /usr/bin/git-shell o3deploy
+install -d -o o3deploy -g o3deploy /opt/o3-deploy/incoming.git
+sudo -u o3deploy git init --bare /opt/o3-deploy/incoming.git
 ```
 
-Install `scripts/deploy_o3_from_git.py` at
+Store the restricted key, verified SSH host key, and host address as the
+`O3_PRODUCTION_SSH_KEY`, `O3_PRODUCTION_KNOWN_HOSTS`, and
+`O3_PRODUCTION_HOST` secrets on the protected GitHub `production`
+environment. Install `scripts/deploy_o3_from_git.py` at
 `/opt/o3-git-runner/deploy_o3_from_git.py`, install the service/timer from
 `deploy/`, copy `deploy/o3-git-deploy.env.example` to
 `/etc/o3-git-deploy.env`, and enable the timer:
@@ -68,7 +75,7 @@ python3 /opt/o3-deploy/current/scripts/deploy_o3_blue_green.py status
 python3 /opt/o3-deploy/current/scripts/deploy_o3_blue_green.py rollback
 ```
 
-The `production` branch should disallow force pushes and require the repository
-test workflow before merge. The server-side test gate remains mandatory even
-when GitHub checks have passed.
-
+The `production` branch should disallow force pushes. The server-side test gate
+remains mandatory even when GitHub checks have passed. A compromised Actions
+job can publish a commit to the inbox, but it cannot bypass the host's tests,
+health gates, Caddy validation, deployment locks, or automatic rollback.
