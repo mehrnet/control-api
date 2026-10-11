@@ -33,18 +33,35 @@ def test_collects_in_parallel_and_keeps_partial_failure(tmp_path: Path) -> None:
     add_zone(store, "sv1")
     add_zone(store, "sv2")
 
+    concurrency_lock = threading.Lock()
+    both_running = threading.Event()
+    active = 0
+    peak = 0
+
     def probe(zone: dict) -> dict:
-        time.sleep(.08)
-        if zone["zone_id"] == "sv2":
-            return {**{k: v for k, v in zone.items() if k != "api_token"},
-                    "status": "offline", "last_error": "unreachable"}
-        return observed(zone)
+        nonlocal active, peak
+        with concurrency_lock:
+            active += 1
+            peak = max(peak, active)
+            if active >= 2:
+                both_running.set()
+        try:
+            # Directly prove overlap instead of imposing a wall-clock deadline;
+            # production-shaped CI may be CPU/I/O pressured while still
+            # executing probes correctly in parallel.
+            both_running.wait(2)
+            if zone["zone_id"] == "sv2":
+                return {**{k: v for k, v in zone.items() if k != "api_token"},
+                        "status": "offline", "last_error": "unreachable"}
+            return observed(zone)
+        finally:
+            with concurrency_lock:
+                active -= 1
 
     collector = TelemetryCollector(store, probe=probe)
-    started = time.monotonic()
     zones = collector.collect_once(now_ms=1_000_000)
 
-    assert time.monotonic() - started < .14
+    assert peak == 2
     assert [zone["status"] for zone in zones] == ["connected", "offline"]
     assert store.telemetry_sample_count() == 2
     assert collector.latest_zones() == zones
