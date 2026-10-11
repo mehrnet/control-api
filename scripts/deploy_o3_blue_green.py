@@ -34,7 +34,11 @@ PROJECT = os.getenv("O3_COMPOSE_PROJECT", "o3-controller")
 
 def run(*args: str, check: bool = True,
         env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, check=check, text=True, capture_output=True, env=env)
+    result = subprocess.run(args, check=False, text=True, capture_output=True, env=env)
+    if check and result.returncode:
+        details = (result.stderr or result.stdout or "no command output").strip()
+        raise RuntimeError(f"command failed ({' '.join(args)}): {details}")
+    return result
 
 
 def state() -> dict[str, object]:

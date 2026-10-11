@@ -8,7 +8,8 @@ x-o3-common: &o3-common
   init: true
   stop_grace_period: 45s
   network_mode: host
-  env_file: [${O3_ENV_FILE:-.env.o3}]
+  env_file:
+    - ${O3_ENV_FILE:-.env.o3}
   volumes:
     - ${O3_CONFIG_FILE:-./config/o3.yaml}:/app/config/o3.yaml:ro
     - ${O3_DATA_DIR:-./data}:/app/data
