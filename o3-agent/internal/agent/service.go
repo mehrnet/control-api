@@ -1,0 +1,1162 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mehrnet/o3-agent/internal/accesslog"
+	"github.com/mehrnet/o3-agent/internal/hostmetrics"
+	"github.com/mehrnet/o3-agent/internal/model"
+	"github.com/mehrnet/o3-agent/internal/nft"
+	dockerruntime "github.com/mehrnet/o3-agent/internal/runtime"
+)
+
+type Config struct {
+	NodeID           string
+	Role             string
+	Listen           string
+	Token            string
+	StateDir         string
+	ApplyEnabled     bool
+	Concurrency      int
+	ContainerStagger time.Duration
+	Version          string
+	AllowedCIDRs     []netip.Prefix
+	ControllerURL    string
+	DrainTimeout     time.Duration
+	RepairInterval   time.Duration
+}
+
+type Service struct {
+	cfg               Config
+	store             Store
+	docker            dockerruntime.Docker
+	nft               nft.Runner
+	host              *hostmetrics.Sampler
+	mu                sync.Mutex
+	started           time.Time
+	statusMu          sync.RWMutex
+	lastError         string
+	meterError        string
+	heartbeatError    string
+	lastHeartbeatAt   time.Time
+	reconciling       bool
+	pendingGeneration uint64
+	identity          AgentIdentity
+	observationMu     sync.Mutex
+	observation       observabilityResponse
+	observationAt     time.Time
+	observationError  string
+	jobWG             sync.WaitGroup
+	runCtx            context.Context
+	runCancel         context.CancelFunc
+	shuttingDown      bool
+	access            *accesslog.Collector
+}
+
+type Plan struct {
+	Generation    uint64                 `json:"generation"`
+	Hash          string                 `json:"hash"`
+	Stale         bool                   `json:"stale"`
+	Noop          bool                   `json:"noop"`
+	Repair        bool                   `json:"repair,omitempty"`
+	RepairReasons []string               `json:"repair_reasons,omitempty"`
+	Containers    []dockerruntime.Action `json:"containers"`
+	RouteCount    int                    `json:"route_count"`
+	NFTScript     string                 `json:"nft_script"`
+}
+
+type observabilityIdentity struct {
+	Version    int       `json:"version"`
+	Generation uint64    `json:"generation"`
+	NodeID     string    `json:"node_id"`
+	Role       string    `json:"role"`
+	Hash       string    `json:"hash"`
+	AppliedAt  time.Time `json:"applied_at"`
+}
+
+type observabilityRoute struct {
+	PublicPort           uint16 `json:"public_port"`
+	Protocol             string `json:"protocol"`
+	DestinationIP        string `json:"destination_ip"`
+	DestinationPort      uint16 `json:"destination_port"`
+	DestinationContainer string `json:"destination_container,omitempty"`
+	Mode                 string `json:"mode"`
+	PanelID              string `json:"panel_id,omitempty"`
+	InboundID            string `json:"inbound_id,omitempty"`
+}
+
+type observabilityCounts struct {
+	DesiredContainers   int `json:"desired_containers"`
+	RunningContainers   int `json:"running_containers"`
+	HealthyContainers   int `json:"healthy_containers"`
+	UnhealthyContainers int `json:"unhealthy_containers"`
+	MissingContainers   int `json:"missing_containers"`
+	Routes              int `json:"routes"`
+}
+
+type observabilityResponse struct {
+	Identity   observabilityIdentity                `json:"identity"`
+	Host       hostmetrics.Snapshot                 `json:"host"`
+	Counts     observabilityCounts                  `json:"counts"`
+	Containers []dockerruntime.ContainerObservation `json:"containers"`
+	Routes     []observabilityRoute                 `json:"routes"`
+}
+
+type panelResourceSummary struct {
+	PanelID          string  `json:"panel_id"`
+	Containers       int     `json:"containers"`
+	Running          int     `json:"running"`
+	Healthy          int     `json:"healthy"`
+	Missing          int     `json:"missing"`
+	CPUPercent       float64 `json:"cpu_percent"`
+	MemoryUsageBytes uint64  `json:"memory_usage_bytes"`
+	MemoryLimitBytes uint64  `json:"memory_limit_bytes"`
+}
+
+func New(cfg Config) (*Service, error) {
+	if cfg.NodeID == "" || cfg.Token == "" {
+		return nil, errors.New("node ID and API token are required")
+	}
+	if cfg.Role != "physical" && cfg.Role != "relay" && cfg.Role != "auto" {
+		return nil, fmt.Errorf("invalid role %q", cfg.Role)
+	}
+	if cfg.StateDir == "" {
+		cfg.StateDir = "/var/lib/o3-agent"
+	}
+	if cfg.Listen == "" {
+		cfg.Listen = "0.0.0.0:30000"
+	}
+	if cfg.DrainTimeout <= 0 {
+		cfg.DrainTimeout = 75 * time.Second
+	}
+	if cfg.RepairInterval <= 0 {
+		cfg.RepairInterval = 60 * time.Second
+	}
+	host := hostmetrics.New()
+	host.Sample()
+	store := Store{Dir: cfg.StateDir}
+	identity, err := loadAgentIdentity(store, cfg.NodeID)
+	if err != nil {
+		return nil, fmt.Errorf("load agent identity: %w", err)
+	}
+	service := &Service{cfg: cfg, store: store, identity: identity, docker: dockerruntime.Docker{Concurrency: cfg.Concurrency, Timeout: 45 * time.Second, Stagger: cfg.ContainerStagger}, nft: nft.CommandRunner{}, host: host, started: time.Now()}
+	service.access = accesslog.New(
+		cfg.NodeID, identity.InstanceID, identity.BootID, cfg.Token, cfg.StateDir,
+		service.accessSources,
+	)
+	service.access.SetEdgeProvider(service.edgeSamples)
+	return service, nil
+}
+
+func (s *Service) edgeSamples(ctx context.Context) ([]accesslog.EdgeSample, error) {
+	applied, err := s.store.Applied()
+	if err != nil || applied.Generation == 0 {
+		return nil, err
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	counters, err := s.nft.EdgeCounters(readCtx)
+	if err != nil {
+		return nil, err
+	}
+	type routeKey struct {
+		protocol string
+		port     uint16
+	}
+	routes := map[routeKey]model.RouteSpec{}
+	for _, route := range applied.Routes {
+		if !route.EdgeAccounted {
+			continue
+		}
+		for _, protocol := range []string{"tcp", "udp"} {
+			if route.Protocol == protocol || route.Protocol == "both" {
+				routes[routeKey{protocol, route.PublicPort}] = route
+			}
+		}
+	}
+	now := time.Now().UnixMilli()
+	result := make([]accesslog.EdgeSample, 0, len(counters))
+	for _, counter := range counters {
+		route, ok := routes[routeKey{counter.Protocol, counter.PublicPort}]
+		if !ok || counter.Packets == 0 {
+			continue
+		}
+		tag := route.InboundTag
+		if tag == "" {
+			tag = route.InboundID
+		}
+		result = append(result, accesslog.EdgeSample{Event: accesslog.Event{
+			ObservedAtMS: now, PanelID: route.PanelID, ContainerName: "edge-ingress",
+			InboundTag: tag, SourceIP: counter.SourceIP, SourcePort: counter.SourcePort,
+			PublicPort: counter.PublicPort, Destination: route.DestinationIP,
+			TranslatedSourcePort: counter.TranslatedSourcePort,
+			DestinationPort:      route.DestinationPort, Network: counter.Protocol,
+			Outcome: counter.Kind,
+		}, Cumulative: counter.Packets, PublicPort: counter.PublicPort})
+	}
+	return result, nil
+}
+
+func (s *Service) accessSources(ctx context.Context) ([]accesslog.Source, error) {
+	applied, err := s.store.Applied()
+	if err != nil || applied.Generation == 0 || applied.Role == "relay" {
+		return nil, err
+	}
+	paths, err := s.docker.LogPaths(ctx, applied.Containers)
+	if err != nil {
+		return nil, err
+	}
+	sources := make([]accesslog.Source, 0, len(paths))
+	for _, container := range applied.Containers {
+		if path := paths[container.Name]; path != "" {
+			sources = append(sources, accesslog.Source{
+				ContainerName: container.Name, PanelID: container.PanelID, Path: path,
+			})
+		}
+	}
+	return sources, nil
+}
+
+func (s *Service) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.health)
+	mux.HandleFunc("GET /v1/status", s.auth(s.status))
+	mux.HandleFunc("GET /v1/observability", s.auth(s.observability))
+	mux.HandleFunc("GET /v1/metering", s.auth(s.metering))
+	mux.HandleFunc("GET /v1/metering/metadata", s.auth(s.meteringMetadata))
+	mux.HandleFunc("GET /v1/snapshot", s.auth(s.snapshot))
+	mux.HandleFunc("POST /v1/probes", s.auth(s.probes))
+	mux.HandleFunc("POST /v1/plan", s.auth(s.plan))
+	mux.HandleFunc("PUT /v1/state", s.auth(s.apply))
+	return s.allowController(http.MaxBytesHandler(mux, 4<<20))
+}
+
+func (s *Service) observability(w http.ResponseWriter, r *http.Request) {
+	response, _, err := s.cachedObservability(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (s *Service) cachedObservability(ctx context.Context) (observabilityResponse, time.Duration, error) {
+	applied, err := s.store.Applied()
+	if err != nil {
+		return observabilityResponse{}, 0, err
+	}
+	s.observationMu.Lock()
+	defer s.observationMu.Unlock()
+	if !s.observationAt.IsZero() && s.observation.Identity.Generation == applied.Generation && time.Since(s.observationAt) < 25*time.Second {
+		return s.observation, time.Since(s.observationAt), nil
+	}
+	observeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	containers := []dockerruntime.ContainerObservation{}
+	if len(applied.Containers) > 0 {
+		containers = s.docker.Observe(observeCtx, applied.Containers)
+	}
+
+	containerByIP := make(map[string]string, len(applied.Containers))
+	for _, container := range applied.Containers {
+		containerByIP[container.IPv4] = container.Name
+	}
+	routes := make([]observabilityRoute, 0, len(applied.Routes))
+	for _, route := range applied.Routes {
+		routes = append(routes, observabilityRoute{
+			PublicPort: route.PublicPort, Protocol: route.Protocol,
+			DestinationIP: route.DestinationIP, DestinationPort: route.DestinationPort,
+			DestinationContainer: containerByIP[route.DestinationIP], Mode: route.Mode,
+			PanelID: route.PanelID, InboundID: route.InboundID,
+		})
+	}
+
+	counts := observabilityCounts{DesiredContainers: len(applied.Containers), Routes: len(routes)}
+	for _, container := range containers {
+		if container.Missing {
+			counts.MissingContainers++
+			continue
+		}
+		if container.Running {
+			counts.RunningContainers++
+		}
+		if container.Running && (container.Health == "healthy" || container.Health == "none") {
+			counts.HealthyContainers++
+		} else {
+			counts.UnhealthyContainers++
+		}
+	}
+
+	response := observabilityResponse{
+		Identity: observabilityIdentity{
+			Version: applied.Version, Generation: applied.Generation, NodeID: applied.NodeID,
+			Role: applied.Role, Hash: applied.Hash, AppliedAt: applied.AppliedAt,
+		},
+		Host: s.host.Snapshot(), Counts: counts, Containers: containers, Routes: routes,
+	}
+	s.observation = response
+	s.observationAt = time.Now()
+	s.observationError = ""
+	return response, 0, nil
+}
+
+func (s *Service) allowController(next http.Handler) http.Handler {
+	if len(s.cfg.AllowedCIDRs) == 0 {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			writeError(w, http.StatusForbidden, "source address is not allowed")
+			return
+		}
+		addr, err := netip.ParseAddr(host)
+		if err != nil {
+			writeError(w, http.StatusForbidden, "source address is not allowed")
+			return
+		}
+		// Local health and upgrade verification must remain available even when
+		// the management API is restricted to controller CIDRs.
+		if addr.IsLoopback() {
+			next.ServeHTTP(w, r)
+			return
+		}
+		for _, prefix := range s.cfg.AllowedCIDRs {
+			if prefix.Contains(addr) {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		writeError(w, http.StatusForbidden, "source address is not allowed")
+	})
+}
+
+func (s *Service) Run(ctx context.Context) error {
+	s.runCtx, s.runCancel = context.WithCancel(context.Background())
+	go s.host.Run(ctx)
+	go s.access.Run(ctx)
+	if s.cfg.ControllerURL != "" {
+		go s.heartbeat(ctx)
+	}
+	server := &http.Server{Addr: s.cfg.Listen, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	errCh := make(chan error, 1)
+	go func() {
+		slog.Info("o3-agent listening", "address", s.cfg.Listen, "node", s.cfg.NodeID, "role", s.cfg.Role)
+		errCh <- server.ListenAndServe()
+	}()
+	if s.cfg.ApplyEnabled {
+		go s.restoreLoop(s.runCtx)
+		go s.repairLoop(s.runCtx)
+	}
+	select {
+	case <-ctx.Done():
+		s.statusMu.Lock()
+		s.shuttingDown = true
+		s.statusMu.Unlock()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownErr := server.Shutdown(shutdownCtx)
+		cancel()
+		drained := make(chan struct{})
+		go func() { s.jobWG.Wait(); close(drained) }()
+		select {
+		case <-drained:
+		case <-time.After(s.cfg.DrainTimeout):
+			slog.Warn("reconciliation drain deadline reached; cancelling active jobs")
+		}
+		s.runCancel()
+		return shutdownErr
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
+func (s *Service) restoreLoop(ctx context.Context) {
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if !s.mu.TryLock() {
+			if !waitContext(ctx, backoff) {
+				return
+			}
+			continue
+		}
+		err := s.restore(ctx)
+		s.mu.Unlock()
+		if err == nil {
+			s.setError(nil)
+			s.recoverPending(ctx)
+			return
+		}
+		s.setError(err)
+		slog.Error("restore applied state failed; retrying", "err", err, "backoff", backoff)
+		if !waitContext(ctx, backoff) {
+			return
+		}
+		if backoff < time.Minute {
+			backoff *= 2
+		}
+	}
+}
+
+func (s *Service) recoverPending(ctx context.Context) {
+	desired, desiredErr := s.store.Desired()
+	applied, appliedErr := s.store.Applied()
+	if desiredErr != nil || appliedErr != nil || desired.Generation <= applied.Generation {
+		return
+	}
+	if !s.mu.TryLock() {
+		return
+	}
+	plan, err := s.buildPlan(ctx, desired)
+	if err != nil {
+		s.mu.Unlock()
+		s.setError(fmt.Errorf("recover pending generation: %w", err))
+		return
+	}
+	if plan.Noop {
+		s.mu.Unlock()
+		return
+	}
+	s.setJob(true, desired.Generation)
+	s.jobWG.Add(1)
+	go s.reconcile(desired, plan)
+}
+
+func waitContext(ctx context.Context, duration time.Duration) bool {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (s *Service) repairLoop(ctx context.Context) {
+	ticker := time.NewTicker(s.cfg.RepairInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if !s.mu.TryLock() {
+			continue
+		}
+		applied, err := s.store.Applied()
+		if err != nil || applied.Generation == 0 {
+			s.mu.Unlock()
+			continue
+		}
+		plan, err := s.buildPlan(ctx, applied.DesiredState)
+		if err != nil || plan.Noop {
+			s.mu.Unlock()
+			continue
+		}
+		s.setJob(true, applied.Generation)
+		s.jobWG.Add(1)
+		go s.reconcile(applied.DesiredState, plan)
+	}
+}
+
+func (s *Service) heartbeat(ctx context.Context) {
+	client := &http.Client{Timeout: 15 * time.Second}
+	report := func() {
+		encoded, _ := json.Marshal(map[string]any{
+			"node_id": s.cfg.NodeID, "role": s.currentRole(), "version": s.cfg.Version,
+			"instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash,
+			"boot_id": s.identity.BootID,
+		})
+		body := bytes.NewReader(encoded)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.ControllerURL, body)
+		if err != nil {
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+s.cfg.Token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		s.statusMu.Lock()
+		if err != nil {
+			s.heartbeatError = err.Error()
+			s.statusMu.Unlock()
+			return
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			s.heartbeatError = fmt.Sprintf("controller heartbeat returned HTTP %d", resp.StatusCode)
+			s.statusMu.Unlock()
+			resp.Body.Close()
+			return
+		}
+		s.heartbeatError = ""
+		s.lastHeartbeatAt = time.Now().UTC()
+		s.statusMu.Unlock()
+		var response struct {
+			AccessLogs accesslog.Config `json:"access_logs"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&response) == nil {
+			s.access.UpdateConfig(response.AccessLogs)
+		}
+		resp.Body.Close()
+	}
+	report()
+	for {
+		jitter := time.Duration(25+time.Now().UnixNano()%11) * time.Second
+		timer := time.NewTimer(jitter)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			report()
+		}
+	}
+}
+
+func (s *Service) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		got := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		if len(got) != len(s.cfg.Token) || subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) != 1 {
+			writeError(w, http.StatusUnauthorized, "invalid bearer token")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Service) health(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "node_id": s.cfg.NodeID, "role": s.currentRole(), "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID})
+}
+
+func (s *Service) currentRole() string {
+	applied, err := s.store.Applied()
+	if err == nil && applied.Generation > 0 && (applied.Role == "physical" || applied.Role == "relay") {
+		return applied.Role
+	}
+	return s.cfg.Role
+}
+
+func (s *Service) status(w http.ResponseWriter, r *http.Request) {
+	applied, err := s.store.Applied()
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	nftAvailable := exec.Command("nft", "--version").Run() == nil
+	checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	role := s.currentRole()
+	dockerAvailable := role == "relay" || s.docker.Check(checkCtx) == nil
+	s.statusMu.RLock()
+	lastError := s.lastError
+	meterError := s.meterError
+	heartbeatError := s.heartbeatError
+	lastHeartbeatAt := s.lastHeartbeatAt
+	reconciling := s.reconciling
+	pendingGeneration := s.pendingGeneration
+	s.statusMu.RUnlock()
+	s.statusMu.RLock()
+	shuttingDown := s.shuttingDown
+	s.statusMu.RUnlock()
+	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1"}}
+	response["configuration_match"] = applied.Generation > 0 && !reconciling && lastError == ""
+	response["service_health"] = dockerAvailable
+	response["routing_map_health"] = nftAvailable && s.nft.TableExists()
+	if r.URL.Query().Get("verify_runtime") == "1" && applied.Generation > 0 {
+		plan, verifyErr := s.buildPlan(r.Context(), applied.DesiredState)
+		response["runtime_verified"] = verifyErr == nil
+		response["runtime_healthy"] = verifyErr == nil && plan.Noop
+		response["repair_reasons"] = plan.RepairReasons
+		containerHealthy, routingHealthy := verifyErr == nil, verifyErr == nil
+		for _, reason := range plan.RepairReasons {
+			if strings.HasPrefix(reason, "routing-") {
+				routingHealthy = false
+			}
+			if strings.Contains(reason, "container") {
+				containerHealthy = false
+			}
+		}
+		response["service_health"] = dockerAvailable && containerHealthy
+		response["routing_map_health"] = nftAvailable && routingHealthy
+		if verifyErr != nil {
+			response["runtime_error"] = verifyErr.Error()
+		}
+	}
+	writeJSON(w, 200, response)
+}
+
+func (s *Service) setError(err error) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	if err == nil {
+		s.lastError = ""
+	} else {
+		s.lastError = err.Error()
+	}
+}
+
+func (s *Service) setJob(active bool, generation uint64) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	s.reconciling = active
+	if active {
+		s.pendingGeneration = generation
+	} else {
+		s.pendingGeneration = 0
+	}
+}
+
+func (s *Service) restore(ctx context.Context) error {
+	applied, err := s.store.Applied()
+	if err != nil || applied.Generation == 0 {
+		return err
+	}
+	if err := applied.DesiredState.ValidateDynamic(s.cfg.NodeID); err != nil {
+		return fmt.Errorf("validate persisted state: %w", err)
+	}
+	// Restore routing first. Existing containers can continue serving while a
+	// temporarily unavailable Docker daemon recovers in the background.
+	if err := s.nft.Apply(nft.Render(applied.Routes, s.nft.TableExists())); err != nil {
+		return err
+	}
+	if err := s.ensureMeter(applied.Routes, applied.Role); err != nil {
+		s.setMeterError(err)
+		slog.Error("meter restore failed", "err", err)
+	}
+	if err := s.ensureEdge(applied.Routes); err != nil {
+		return fmt.Errorf("restore edge accounting: %w", err)
+	}
+	if applied.Role != "relay" {
+		if err := applyMaterials(applied.DesiredState); err != nil {
+			return err
+		}
+		if _, err := s.docker.Apply(ctx, applied.DesiredState); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type meterCounter struct {
+	MeterID                string `json:"meter_id"`
+	PanelID                string `json:"panel_id"`
+	BackendID              string `json:"backend_id"`
+	BackendIP              string `json:"backend_ip"`
+	Scope                  string `json:"scope"`
+	EdgeAccounted          bool   `json:"edge_accounted"`
+	PublicPort             uint16 `json:"public_port"`
+	InboundID              string `json:"inbound_id"`
+	Protocol               string `json:"protocol"`
+	CoreID                 string `json:"core_id"`
+	InboundTag             string `json:"inbound_tag"`
+	ClientToBackendBytes   uint64 `json:"client_to_backend_bytes"`
+	BackendToClientBytes   uint64 `json:"backend_to_client_bytes"`
+	ClientToBackendPackets uint64 `json:"client_to_backend_packets"`
+	BackendToClientPackets uint64 `json:"backend_to_client_packets"`
+}
+
+func (s *Service) metering(w http.ResponseWriter, _ *http.Request) {
+	payload, err := s.meteringPayload()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Service) meteringPayload() (map[string]any, error) {
+	applied, err := s.store.Applied()
+	if err != nil {
+		return nil, err
+	}
+	meterState, err := s.store.Meter()
+	if err != nil {
+		return nil, err
+	}
+	kernel, err := s.nft.MeterCounters()
+	if err != nil {
+		return nil, err
+	}
+	values := make(map[string]nft.KernelCounter, len(kernel))
+	for _, counter := range kernel {
+		values[counter.Name] = counter
+	}
+	groups := nft.MeterGroupsForRole(applied.Routes, applied.Role)
+	counters := make([]meterCounter, 0, len(groups))
+	for _, group := range groups {
+		counter := meterCounter{MeterID: group.MeterID, PanelID: group.PanelID, BackendID: group.BackendID, BackendIP: group.BackendIP, Scope: group.Scope, EdgeAccounted: group.EdgeAccounted, PublicPort: group.PublicPort, InboundID: group.InboundID, Protocol: group.Protocol, CoreID: group.CoreID, InboundTag: group.InboundTag}
+		if offset, ok := meterState.Offsets[group.MeterID]; ok {
+			counter.ClientToBackendBytes = offset.ClientToBackendBytes
+			counter.BackendToClientBytes = offset.BackendToClientBytes
+			counter.ClientToBackendPackets = offset.ClientToBackendPackets
+			counter.BackendToClientPackets = offset.BackendToClientPackets
+		}
+		for _, suffix := range []string{"tu", "uu"} {
+			value := values["m_"+group.MeterID+"_"+suffix]
+			counter.ClientToBackendBytes += value.Bytes
+			counter.ClientToBackendPackets += value.Packets
+		}
+		for _, suffix := range []string{"td", "ud"} {
+			value := values["m_"+group.MeterID+"_"+suffix]
+			counter.BackendToClientBytes += value.Bytes
+			counter.BackendToClientPackets += value.Packets
+		}
+		counters = append(counters, counter)
+	}
+	return map[string]any{"node_id": s.cfg.NodeID, "role": applied.Role, "sampled_at": time.Now().UTC(), "counter_epoch": meterState.Epoch, "policy_hash": meterState.PolicyHash, "counters": counters}, nil
+}
+
+func (s *Service) meteringMetadata(w http.ResponseWriter, _ *http.Request) {
+	applied, err := s.store.Applied()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	meterState, err := s.store.Meter()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id": s.cfg.NodeID, "role": applied.Role,
+		"policy_hash": meterState.PolicyHash,
+		"meters":      nft.MeterGroupsForRole(applied.Routes, applied.Role),
+	})
+}
+
+func summarizePanels(containers []dockerruntime.ContainerObservation) []panelResourceSummary {
+	byPanel := make(map[string]*panelResourceSummary)
+	for _, container := range containers {
+		panelID := container.PanelID
+		if panelID == "" {
+			panelID = "unassigned"
+		}
+		item := byPanel[panelID]
+		if item == nil {
+			item = &panelResourceSummary{PanelID: panelID}
+			byPanel[panelID] = item
+		}
+		item.Containers++
+		if container.Running {
+			item.Running++
+		}
+		if container.Running && (container.Health == "healthy" || container.Health == "none") {
+			item.Healthy++
+		}
+		if container.Missing {
+			item.Missing++
+		}
+		if container.CPUPercent != nil {
+			item.CPUPercent += *container.CPUPercent
+		}
+		if container.MemoryUsageBytes != nil {
+			item.MemoryUsageBytes += *container.MemoryUsageBytes
+		}
+		if container.MemoryLimitBytes != nil {
+			item.MemoryLimitBytes += *container.MemoryLimitBytes
+		}
+	}
+	result := make([]panelResourceSummary, 0, len(byPanel))
+	for _, item := range byPanel {
+		result = append(result, *item)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].PanelID < result[j].PanelID })
+	return result
+}
+
+func (s *Service) snapshot(w http.ResponseWriter, r *http.Request) {
+	observation, age, err := s.cachedObservability(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	metering, meterErr := s.meteringPayload()
+	if meterErr != nil {
+		s.setMeterError(meterErr)
+		metering = map[string]any{"error": meterErr.Error(), "counters": []any{}}
+	} else {
+		s.setMeterError(nil)
+		full, _ := metering["counters"].([]meterCounter)
+		compact := make([][5]any, 0, len(full))
+		for _, counter := range full {
+			compact = append(compact, [5]any{
+				counter.MeterID, counter.ClientToBackendBytes, counter.BackendToClientBytes,
+				counter.ClientToBackendPackets, counter.BackendToClientPackets,
+			})
+		}
+		metering["counters"] = compact
+	}
+	s.statusMu.RLock()
+	control := map[string]any{
+		"node_id": s.cfg.NodeID, "role": observation.Identity.Role,
+		"version": s.cfg.Version, "generation": observation.Identity.Generation,
+		"state_hash": observation.Identity.Hash, "reconciling": s.reconciling,
+		"pending_generation": s.pendingGeneration, "last_error": s.lastError,
+		"configuration_match": !s.reconciling && s.lastError == "",
+		"service_health": observation.Counts.MissingContainers == 0 &&
+			observation.Counts.UnhealthyContainers == 0 &&
+			observation.Counts.RunningContainers == observation.Counts.DesiredContainers,
+		"routing_map_health": s.nft.TableExists(),
+	}
+	s.statusMu.RUnlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"schema": "compact-snapshot-v1", "sampled_at": time.Now().UTC(),
+		"observation_age_ms": age.Milliseconds(), "control": control,
+		"observability": map[string]any{
+			"identity": observation.Identity, "host": observation.Host,
+			"counts": observation.Counts, "panels": summarizePanels(observation.Containers),
+		},
+		"metering": metering,
+	})
+}
+
+func (s *Service) setMeterError(err error) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	if err == nil {
+		s.meterError = ""
+	} else {
+		s.meterError = err.Error()
+	}
+}
+
+func (s *Service) ensureMeter(routes []model.RouteSpec, role string) error {
+	policyHash := nft.MeterPolicyHashForRole(routes, role)
+	state, err := s.store.Meter()
+	if err != nil {
+		return err
+	}
+	if state.PolicyHash == policyHash && state.Epoch != "" && s.nft.MeterTableExists() {
+		return nil
+	}
+	// Preserve monotonic values for meters that survive a policy rewrite. This
+	// prevents routine desired-state changes from creating an unmetered gap.
+	offsets := make(map[string]MeterOffset)
+	for id, value := range state.Offsets {
+		offsets[id] = value
+	}
+	if state.Epoch != "" && s.nft.MeterTableExists() {
+		if counters, counterErr := s.nft.MeterCounters(); counterErr == nil {
+			for _, counter := range counters {
+				parts := strings.Split(strings.TrimPrefix(counter.Name, "m_"), "_")
+				if len(parts) != 2 {
+					continue
+				}
+				value := offsets[parts[0]]
+				switch parts[1] {
+				case "tu", "uu":
+					value.ClientToBackendBytes += counter.Bytes
+					value.ClientToBackendPackets += counter.Packets
+				case "td", "ud":
+					value.BackendToClientBytes += counter.Bytes
+					value.BackendToClientPackets += counter.Packets
+				}
+				offsets[parts[0]] = value
+			}
+		}
+	}
+	wanted := make(map[string]bool)
+	for _, group := range nft.MeterGroupsForRole(routes, role) {
+		wanted[group.MeterID] = true
+	}
+	for id := range offsets {
+		if !wanted[id] {
+			delete(offsets, id)
+		}
+	}
+	if err := s.nft.Apply(nft.RenderMeterForRole(routes, s.nft.MeterTableExists(), role)); err != nil {
+		return err
+	}
+	epoch := state.Epoch
+	if epoch == "" {
+		epochBytes := make([]byte, 16)
+		if _, err := rand.Read(epochBytes); err != nil {
+			return fmt.Errorf("create meter epoch: %w", err)
+		}
+		epoch = hex.EncodeToString(epochBytes)
+	}
+	return s.store.SaveMeter(MeterState{PolicyHash: policyHash, Epoch: epoch, Offsets: offsets})
+}
+
+func (s *Service) ensureEdge(routes []model.RouteSpec) error {
+	policyHash := nft.EdgePolicyHash(routes)
+	state, err := s.store.Edge()
+	if err != nil {
+		return err
+	}
+	exists := s.nft.EdgeTableExists()
+	currentSchema := exists && s.nft.EdgeSchemaCurrent()
+	if state.PolicyHash == policyHash && currentSchema {
+		return nil
+	}
+	script := nft.RenderEdge(routes, currentSchema)
+	if exists && !currentSchema {
+		script = nft.RenderEdgeMigration(routes)
+	}
+	if err := s.nft.Apply(script); err != nil {
+		return err
+	}
+	return s.store.SaveEdge(EdgeState{PolicyHash: policyHash})
+}
+
+func decodeState(r *http.Request) (model.DesiredState, error) {
+	var state model.DesiredState
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if err := d.Decode(&state); err != nil {
+		return state, err
+	}
+	if err := d.Decode(&struct{}{}); err != io.EOF {
+		return state, errors.New("request must contain one JSON object")
+	}
+	return state, nil
+}
+
+func (s *Service) buildPlan(ctx context.Context, state model.DesiredState) (Plan, error) {
+	if err := state.ValidateDynamic(s.cfg.NodeID); err != nil {
+		return Plan{}, err
+	}
+	state = state.Sorted()
+	hash, err := state.ContentHash()
+	if err != nil {
+		return Plan{}, err
+	}
+	applied, err := s.store.Applied()
+	if err != nil {
+		return Plan{}, err
+	}
+	appliedHash := applied.Hash
+	if applied.Generation > 0 {
+		// Recompute so states written by older agents (whose hash included the
+		// generation) migrate without requiring a disruptive data-plane apply.
+		if value, hashErr := applied.DesiredState.ContentHash(); hashErr == nil {
+			appliedHash = value
+		}
+	}
+	hashMatches := applied.Generation > 0 && hash == appliedHash
+	plan := Plan{Generation: state.Generation, Hash: hash, Stale: applied.Generation > 0 && state.Generation <= applied.Generation && !hashMatches, RouteCount: len(state.Routes)}
+	if plan.Stale {
+		return plan, fmt.Errorf("generation %d is not newer than applied generation %d", state.Generation, applied.Generation)
+	}
+	if state.Role != "relay" {
+		plan.Containers, err = s.docker.Plan(ctx, state)
+		if err != nil {
+			return Plan{}, err
+		}
+	}
+	if hashMatches {
+		for _, action := range plan.Containers {
+			plan.RepairReasons = append(plan.RepairReasons, action.Kind+":"+action.Target)
+		}
+		if err := s.nft.RoutingMatches(state.Routes); err != nil {
+			plan.RepairReasons = append(plan.RepairReasons, "routing-map-drift:"+err.Error())
+		}
+		meter, meterErr := s.store.Meter()
+		expectedMeterHash := nft.MeterPolicyHashForRole(state.Routes, state.Role)
+		if meterErr != nil || meter.PolicyHash != expectedMeterHash || meter.Epoch == "" || !s.nft.MeterTableExists() {
+			plan.RepairReasons = append(plan.RepairReasons, "metering-state-missing-or-stale")
+		}
+		edge, edgeErr := s.store.Edge()
+		if edgeErr != nil || edge.PolicyHash != nft.EdgePolicyHash(state.Routes) || !s.nft.EdgeTableExists() || !s.nft.EdgeSchemaCurrent() {
+			plan.RepairReasons = append(plan.RepairReasons, "edge-accounting-state-missing-or-stale")
+		}
+		plan.RepairReasons = append(plan.RepairReasons, verifyMaterials(state)...)
+		s.statusMu.RLock()
+		latchedError := s.lastError
+		s.statusMu.RUnlock()
+		if latchedError != "" {
+			plan.RepairReasons = append(plan.RepairReasons, "previous-reconciliation-error")
+		}
+		plan.Noop = len(plan.RepairReasons) == 0
+		plan.Repair = !plan.Noop
+	}
+	plan.NFTScript = nft.Render(state.Routes, s.nft.TableExists())
+	return plan, nil
+}
+
+func (s *Service) plan(w http.ResponseWriter, r *http.Request) {
+	state, err := decodeState(r)
+	if err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	plan, err := s.buildPlan(r.Context(), state)
+	if err != nil {
+		writeError(w, 409, err.Error())
+		return
+	}
+	writeJSON(w, 200, plan)
+}
+
+func (s *Service) apply(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.ApplyEnabled {
+		writeError(w, http.StatusForbidden, "apply is disabled on this agent")
+		return
+	}
+	s.statusMu.RLock()
+	shuttingDown := s.shuttingDown
+	s.statusMu.RUnlock()
+	if shuttingDown {
+		writeError(w, http.StatusServiceUnavailable, "agent is draining for shutdown")
+		return
+	}
+	if _, err := os.Stat(filepath.Join(s.cfg.StateDir, "upgrade.lock")); err == nil {
+		writeError(w, http.StatusConflict, "agent upgrade is in progress")
+		return
+	} else if !errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusInternalServerError, "cannot inspect agent upgrade lock")
+		return
+	}
+	state, err := decodeState(r)
+	if err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	if !s.mu.TryLock() {
+		writeError(w, http.StatusConflict, "a reconciliation is already running")
+		return
+	}
+	plan, err := s.buildPlan(r.Context(), state)
+	if err != nil {
+		s.mu.Unlock()
+		writeError(w, 409, err.Error())
+		return
+	}
+	if plan.Noop {
+		defer s.mu.Unlock()
+		applied, loadErr := s.store.Applied()
+		if loadErr != nil {
+			writeError(w, 500, loadErr.Error())
+			return
+		}
+		if state.Generation > applied.Generation {
+			if err := s.store.SaveDesired(state); err != nil {
+				writeError(w, 500, err.Error())
+				return
+			}
+			ack := model.AppliedState{DesiredState: state.Sorted(), Hash: plan.Hash, AppliedAt: applied.AppliedAt}
+			if ack.AppliedAt.IsZero() {
+				ack.AppliedAt = time.Now().UTC()
+			}
+			if err := s.store.SaveApplied(ack); err != nil {
+				writeError(w, 500, err.Error())
+				return
+			}
+		}
+		writeJSON(w, 200, map[string]any{"status": "unchanged", "plan": plan})
+		return
+	}
+	if err := s.store.SaveDesired(state); err != nil {
+		s.mu.Unlock()
+		writeError(w, 500, err.Error())
+		return
+	}
+	s.setJob(true, state.Generation)
+	s.jobWG.Add(1)
+	go s.reconcile(state, plan)
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "accepted", "generation": state.Generation, "hash": plan.Hash, "routes": len(state.Routes)})
+}
+
+func (s *Service) reconcile(state model.DesiredState, plan Plan) {
+	defer s.jobWG.Done()
+	defer s.mu.Unlock()
+	defer s.setJob(false, 0)
+	parent := s.runCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 30*time.Minute)
+	defer cancel()
+	previous, previousErr := s.store.Applied()
+	if state.Role != "relay" {
+		if err := applyMaterials(state); err != nil {
+			s.setError(err)
+			slog.Error("material reconciliation failed", "generation", state.Generation, "err", err)
+			return
+		}
+		if _, err := s.docker.Apply(ctx, state); err != nil {
+			s.setError(err)
+			slog.Error("container reconciliation failed", "generation", state.Generation, "err", err)
+			return
+		}
+	}
+	if err := s.nft.Apply(plan.NFTScript); err != nil {
+		s.setError(err)
+		slog.Error("route reconciliation failed", "generation", state.Generation, "err", err)
+		return
+	}
+	// Cut ingress over first, then release backend resources. Stopping keeps
+	// durable volumes and credentials intact for a fast future promotion.
+	if previousErr == nil && previous.Role == "physical" && state.Role == "relay" {
+		names := make([]string, 0, len(previous.Containers))
+		for _, container := range previous.Containers {
+			names = append(names, container.Name)
+		}
+		if err := s.docker.StopContainers(ctx, names); err != nil {
+			s.setError(err)
+			slog.Error("container suspension failed", "generation", state.Generation, "err", err)
+			return
+		}
+	}
+	if state.Role != "relay" && len(state.RetireContainers) > 0 {
+		if _, err := s.docker.ApplyRetirements(ctx, state.RetireContainers); err != nil {
+			s.setError(err)
+			slog.Error("container retirement failed", "generation", state.Generation, "err", err)
+			return
+		}
+	}
+	if err := s.ensureMeter(state.Routes, state.Role); err != nil {
+		s.setMeterError(err)
+		slog.Error("meter reconciliation failed", "generation", state.Generation, "err", err)
+	} else {
+		s.setMeterError(nil)
+	}
+	if err := s.ensureEdge(state.Routes); err != nil {
+		s.setError(err)
+		slog.Error("edge accounting reconciliation failed", "generation", state.Generation, "err", err)
+		return
+	}
+	applied := model.AppliedState{DesiredState: state.Sorted(), Hash: plan.Hash, AppliedAt: time.Now().UTC()}
+	if err := s.store.SaveApplied(applied); err != nil {
+		s.setError(err)
+		slog.Error("persist applied state failed", "generation", state.Generation, "err", err)
+		return
+	}
+	s.setError(nil)
+	slog.Info("desired state applied", "generation", state.Generation, "routes", len(state.Routes), "containers", len(state.Containers))
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]any{"error": message})
+}

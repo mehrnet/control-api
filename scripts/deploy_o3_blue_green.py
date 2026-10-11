@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+from typing import Iterator
+
+
+# Runtime state is deliberately separate from source code. Git deployments run
+# this script from an immutable release worktree while every release mounts the
+# same production config and data directories.
+SOURCE = Path(os.getenv("O3_SOURCE_ROOT", Path(__file__).resolve().parents[1]))
+ROOT = Path(os.getenv("O3_DEPLOY_ROOT", "/opt/o3-controller"))
+STATE = ROOT / "data/deployment-state.json"
+LOCK = ROOT / "data/deployment.lock"
+FRAGMENT = Path(os.getenv("O3_CADDY_FRAGMENT", "/etc/caddy/o3-active.caddy"))
+COMPOSE = SOURCE / "docker-compose.o3.yml"
+DATABASE = Path(os.getenv("O3_DATABASE", ROOT / "data/o3.sqlite3"))
+PORTS = {"blue": 30001, "green": 30002}
+PROJECT = os.getenv("O3_COMPOSE_PROJECT", "o3-controller")
+
+
+def run(*args: str, check: bool = True,
+        env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, check=check, text=True, capture_output=True, env=env)
+
+
+def state() -> dict[str, object]:
+    try:
+        value = json.loads(STATE.read_text())
+        if value.get("active_slot") in PORTS:
+            return value
+    except (OSError, ValueError):
+        pass
+    return {
+        "active_slot": "blue", "previous_slot": "green",
+        "build_id": "unknown", "previous_build_id": "unknown",
+    }
+
+
+def atomic_write(path: Path, value: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(value)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+
+
+@contextlib.contextmanager
+def deployment_lock(*, blocking: bool = False) -> Iterator[None]:
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    handle = LOCK.open("a+")
+    flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+    try:
+        try:
+            fcntl.flock(handle.fileno(), flags)
+        except BlockingIOError as exc:
+            raise RuntimeError("another O3 deployment is already running") from exc
+        handle.seek(0)
+        handle.truncate()
+        handle.write(json.dumps({"pid": os.getpid(), "started_at": int(time.time())}) + "\n")
+        handle.flush()
+        yield
+    finally:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+
+def probe(slot: str, path: str = "/readyz", attempts: int = 30) -> dict:
+    return probe_url(f"http://127.0.0.1:{PORTS[slot]}{path}", path, attempts)
+
+
+def probe_url(url: str, path: str, attempts: int = 30) -> dict:
+    error: Exception | None = None
+    for _ in range(attempts):
+        try:
+            with urllib.request.urlopen(url, timeout=3) as response:
+                value = json.load(response)
+                if response.status == 200 and (path != "/readyz" or value.get("ready")):
+                    return value
+        except Exception as exc:  # expected while a candidate starts
+            error = exc
+        time.sleep(1)
+    raise RuntimeError(f"health probe failed for {url}: {error}")
+
+
+def switch(slot: str) -> None:
+    previous = FRAGMENT.read_text() if FRAGMENT.exists() else ""
+    atomic_write(FRAGMENT, f"reverse_proxy http://127.0.0.1:{PORTS[slot]}\n")
+    try:
+        run("caddy", "validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile")
+        run("systemctl", "reload", "caddy")
+        probe(slot, attempts=5)
+    except Exception:
+        atomic_write(FRAGMENT, previous)
+        run("systemctl", "reload", "caddy", check=False)
+        raise
+
+
+def compose_env(build_id: str | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    if build_id:
+        env["O3_BUILD_ID"] = build_id
+    env.update({
+        "O3_ENV_FILE": str(ROOT / ".env.o3"),
+        "O3_CONFIG_FILE": str(ROOT / "config/o3.yaml"),
+        "O3_DATA_DIR": str(ROOT / "data"),
+    })
+    return env
+
+
+def compose(service: str, *extra: str, build_id: str | None = None) -> None:
+    subprocess.run(
+        ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE), *extra, service],
+        cwd=SOURCE, env=compose_env(build_id), check=True,
+    )
+
+
+def preflight(*, require_runtime: bool = True) -> dict[str, object]:
+    missing = [str(item) for item in (
+        COMPOSE, SOURCE / "Dockerfile.o3", ROOT / ".env.o3",
+        ROOT / "config/o3.yaml", ROOT / "data",
+    ) if not item.exists()]
+    if missing:
+        raise RuntimeError("deployment files are missing: " + ", ".join(missing))
+    usage = shutil.disk_usage(ROOT)
+    database_bytes = DATABASE.stat().st_size if DATABASE.exists() else 0
+    minimum_free = max(2 * 1024 ** 3, min(8 * 1024 ** 3, database_bytes * 2))
+    if usage.free < minimum_free:
+        raise RuntimeError(
+            f"insufficient deployment headroom: {usage.free} bytes free; "
+            f"{minimum_free} required"
+        )
+    database_ok = True
+    if DATABASE.exists():
+        connection = sqlite3.connect(f"file:{DATABASE}?mode=ro", uri=True, timeout=5)
+        try:
+            database_ok = connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        finally:
+            connection.close()
+        if not database_ok:
+            raise RuntimeError("SQLite quick_check failed")
+    run("docker", "compose", "-p", PROJECT, "-f", str(COMPOSE), "config", "--quiet",
+        env=compose_env())
+    run("caddy", "validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile")
+    current = state()
+    if require_runtime:
+        probe(str(current["active_slot"]), attempts=2)
+        worker = probe_url("http://127.0.0.1:30003/readyz", "/readyz", attempts=2)
+        if not worker.get("leader"):
+            raise RuntimeError("the current worker is not leader-ready")
+    return {
+        "database_ok": database_ok, "free_bytes": usage.free,
+        "required_free_bytes": minimum_free, "active_slot": current["active_slot"],
+        "source": str(SOURCE),
+    }
+
+
+def smoke_test(slot: str, build_id: str) -> dict[str, object]:
+    ready = probe(slot)
+    if ready.get("build_id") != build_id:
+        raise RuntimeError("candidate reports the wrong build id")
+    live = probe(slot, "/livez", attempts=3)
+    # The account root may return the login page, but it must return promptly.
+    with urllib.request.urlopen(f"http://127.0.0.1:{PORTS[slot]}/", timeout=5) as response:
+        if response.status != 200 or not response.read(512):
+            raise RuntimeError("candidate static application smoke test failed")
+    return {"ready": ready, "live": live}
+
+
+def promote_worker(build_id: str) -> dict:
+    compose("o3-worker", "up", "-d", "--no-deps", build_id=build_id)
+    value = probe_url("http://127.0.0.1:30003/readyz", "/readyz", attempts=60)
+    if value.get("build_id") != build_id:
+        raise RuntimeError("worker reports the wrong build id")
+    if not value.get("leader"):
+        raise RuntimeError("worker did not acquire leadership")
+    return value
+
+
+def deploy(build_id: str, *, no_build: bool = False, dry_run: bool = False) -> dict[str, object]:
+    check = preflight()
+    current = state()
+    active = str(current["active_slot"])
+    candidate = "green" if active == "blue" else "blue"
+    plan = {
+        "active_slot": active, "candidate_slot": candidate,
+        "current_build_id": current.get("build_id"), "build_id": build_id,
+        "preflight": check, "dry_run": dry_run,
+    }
+    if dry_run:
+        print(json.dumps(plan))
+        return plan
+    if not no_build:
+        compose(f"o3-web-{candidate}", "build", build_id=build_id)
+    compose(f"o3-web-{candidate}", "up", "-d", "--no-deps", build_id=build_id)
+    smoke_test(candidate, build_id)
+    switched = False
+    try:
+        switch(candidate)
+        switched = True
+        promote_worker(build_id)
+    except Exception:
+        if switched:
+            switch(active)
+            old_build = str(current.get("build_id") or "")
+            if old_build and old_build != "unknown":
+                with contextlib.suppress(Exception):
+                    promote_worker(old_build)
+        raise
+    value = {
+        "active_slot": candidate, "previous_slot": active,
+        "build_id": build_id, "previous_build_id": current.get("build_id", "unknown"),
+        "deployed_at": int(time.time()), "source": str(SOURCE),
+    }
+    atomic_write(STATE, json.dumps(value, separators=(",", ":")) + "\n")
+    print(json.dumps(value))
+    return value
+
+
+def rollback(*, dry_run: bool = False) -> dict[str, object]:
+    preflight()
+    current = state()
+    active = str(current["active_slot"])
+    target = str(current.get("previous_slot") or ("green" if active == "blue" else "blue"))
+    target_health = probe(target)
+    target_build = str(target_health.get("build_id") or current.get("previous_build_id") or "unknown")
+    value = {
+        "active_slot": target, "previous_slot": active,
+        "build_id": target_build, "previous_build_id": current.get("build_id", "unknown"),
+        "deployed_at": int(time.time()), "rollback": True,
+    }
+    if dry_run:
+        value["dry_run"] = True
+        print(json.dumps(value))
+        return value
+    switch(target)
+    try:
+        promote_worker(target_build)
+    except Exception:
+        switch(active)
+        raise
+    atomic_write(STATE, json.dumps(value, separators=(",", ":")) + "\n")
+    print(json.dumps(value))
+    return value
+
+
+def status() -> dict[str, object]:
+    value = state()
+    value["source"] = str(SOURCE)
+    value["health"] = {}
+    for slot in PORTS:
+        try:
+            value["health"][slot] = probe(slot, attempts=1)
+        except Exception as exc:
+            value["health"][slot] = {"ready": False, "error": str(exc)}
+    try:
+        value["worker"] = probe_url(
+            "http://127.0.0.1:30003/readyz", "/readyz", attempts=1
+        )
+    except Exception as exc:
+        value["worker"] = {"ready": False, "error": str(exc)}
+    return value
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Deploy O3 without restarting Caddy")
+    sub = parser.add_subparsers(dest="command", required=True)
+    deploy_parser = sub.add_parser("deploy")
+    deploy_parser.add_argument("--build-id", required=True)
+    deploy_parser.add_argument("--no-build", action="store_true")
+    deploy_parser.add_argument("--dry-run", action="store_true")
+    rollback_parser = sub.add_parser("rollback")
+    rollback_parser.add_argument("--dry-run", action="store_true")
+    sub.add_parser("preflight")
+    sub.add_parser("status")
+    args = parser.parse_args()
+    if args.command == "status":
+        print(json.dumps(status()))
+        return
+    with deployment_lock():
+        if args.command == "deploy":
+            deploy(args.build_id, no_build=args.no_build, dry_run=args.dry_run)
+        elif args.command == "rollback":
+            rollback(dry_run=args.dry_run)
+        else:
+            print(json.dumps(preflight()))
+
+
+if __name__ == "__main__":
+    main()

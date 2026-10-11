@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from scripts import deploy_o3_blue_green as blue_green
+from scripts import deploy_o3_from_git as git_deploy
+
+
+def _blue_green_state():
+    return {
+        "active_slot": "blue", "previous_slot": "green",
+        "build_id": "old-build", "previous_build_id": "older-build",
+    }
+
+
+def test_candidate_failure_never_switches_live_slot(monkeypatch):
+    calls = []
+    monkeypatch.setattr(blue_green, "preflight", lambda: {"database_ok": True})
+    monkeypatch.setattr(blue_green, "state", _blue_green_state)
+    monkeypatch.setattr(
+        blue_green, "compose",
+        lambda service, *args, **kwargs: calls.append(("compose", service, args)),
+    )
+    monkeypatch.setattr(
+        blue_green, "smoke_test",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("bad candidate")),
+    )
+    monkeypatch.setattr(
+        blue_green, "switch", lambda slot: calls.append(("switch", slot))
+    )
+
+    with pytest.raises(RuntimeError, match="bad candidate"):
+        blue_green.deploy("new-build")
+
+    assert not [call for call in calls if call[0] == "switch"]
+
+
+def test_worker_failure_restores_web_and_old_worker(monkeypatch):
+    calls = []
+    monkeypatch.setattr(blue_green, "preflight", lambda: {"database_ok": True})
+    monkeypatch.setattr(blue_green, "state", _blue_green_state)
+    monkeypatch.setattr(blue_green, "compose", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(blue_green, "smoke_test", lambda *_args: {})
+    monkeypatch.setattr(
+        blue_green, "switch", lambda slot: calls.append(("switch", slot))
+    )
+
+    def promote(build_id):
+        calls.append(("worker", build_id))
+        if build_id == "new-build":
+            raise RuntimeError("worker failed")
+        return {"ready": True}
+
+    monkeypatch.setattr(blue_green, "promote_worker", promote)
+
+    with pytest.raises(RuntimeError, match="worker failed"):
+        blue_green.deploy("new-build")
+
+    assert calls == [
+        ("switch", "green"), ("worker", "new-build"),
+        ("switch", "blue"), ("worker", "old-build"),
+    ]
+
+
+def test_switch_validation_failure_restores_fragment(tmp_path, monkeypatch):
+    fragment = tmp_path / "active.caddy"
+    fragment.write_text("reverse_proxy http://127.0.0.1:30001\n")
+    monkeypatch.setattr(blue_green, "FRAGMENT", fragment)
+    calls = []
+
+    def fail_validate(*args, **kwargs):
+        calls.append(args)
+        if args[:2] == ("caddy", "validate"):
+            raise RuntimeError("invalid caddy")
+
+    monkeypatch.setattr(blue_green, "run", fail_validate)
+
+    with pytest.raises(RuntimeError, match="invalid caddy"):
+        blue_green.switch("green")
+
+    assert fragment.read_text() == "reverse_proxy http://127.0.0.1:30001\n"
+    assert any(args[:3] == ("systemctl", "reload", "caddy") for args in calls)
+
+
+def test_git_validation_failure_is_quarantined(tmp_path, monkeypatch):
+    state_file = tmp_path / "state.json"
+    release = tmp_path / "release"
+    release.mkdir()
+    revision = "a" * 40
+    deployed = []
+    monkeypatch.setattr(git_deploy, "STATE", state_file)
+    monkeypatch.setattr(git_deploy, "checkout_release", lambda _revision: release)
+    monkeypatch.setattr(
+        git_deploy, "validate_release",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError("tests failed")),
+    )
+    monkeypatch.setattr(
+        git_deploy, "deploy_release",
+        lambda *_args, **_kwargs: deployed.append(True),
+    )
+
+    with pytest.raises(RuntimeError, match="tests failed"):
+        git_deploy.sync(revision=revision)
+
+    value = json.loads(state_file.read_text())
+    assert value["status"] == "failed"
+    assert value["failed_revision"] == revision
+    assert deployed == []
+
+
+def test_known_failed_git_revision_is_not_retried(tmp_path, monkeypatch):
+    revision = "b" * 40
+    state_file = tmp_path / "state.json"
+    state_file.write_text(json.dumps({"failed_revision": revision}))
+    monkeypatch.setattr(git_deploy, "STATE", state_file)
+    monkeypatch.setattr(
+        git_deploy, "checkout_release",
+        lambda _revision: (_ for _ in ()).throw(AssertionError("must not retry")),
+    )
+
+    assert git_deploy.sync(revision=revision) == {
+        "status": "known-failed", "revision": revision,
+    }
+
+
+def test_successful_git_deploy_records_exact_revision(tmp_path, monkeypatch):
+    revision = "c" * 40
+    previous = "d" * 40
+    state_file = tmp_path / "state.json"
+    state_file.write_text(json.dumps({"deployed_revision": previous}))
+    release = tmp_path / "release"
+    release.mkdir()
+    current = []
+    monkeypatch.setattr(git_deploy, "STATE", state_file)
+    monkeypatch.setattr(git_deploy, "checkout_release", lambda _revision: release)
+    monkeypatch.setattr(git_deploy, "validate_release", lambda *_args: None)
+    monkeypatch.setattr(git_deploy, "deploy_release", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(git_deploy, "point_current", lambda path: current.append(path))
+    monkeypatch.setattr(git_deploy, "prune_releases", lambda *_args: None)
+
+    result = git_deploy.sync(revision=revision)
+
+    assert result["status"] == "deployed"
+    assert result["deployed_revision"] == revision
+    assert result["previous_revision"] == previous
+    assert current == [release]
+

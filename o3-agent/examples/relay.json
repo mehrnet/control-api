@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "generation": 1,
+  "node_id": "o3-relay-fra-1",
+  "role": "relay",
+  "network": {"name": "", "subnet": ""},
+  "routes": [
+    {
+      "public_port": 31583,
+      "protocol": "both",
+      "destination_ip": "203.0.113.11",
+      "destination_port": 31583,
+      "mode": "relay",
+      "panel_id": "panel-5",
+      "inbound_id": "83"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+[Unit]
+Description=O3 cellular ingress reachability probe
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/mahdi/sanly/scripts/o3_cellular_probe.py
+TimeoutStartSec=25
+

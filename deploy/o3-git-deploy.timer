@@ -1,0 +1,14 @@
+[Unit]
+Description=Check the O3 production branch for a new release
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+RandomizedDelaySec=10
+AccuracySec=5s
+Persistent=true
+Unit=o3-git-deploy.service
+
+[Install]
+WantedBy=timers.target
+

@@ -1,0 +1,6346 @@
+from __future__ import annotations
+
+import json
+import hashlib
+import ipaddress
+import re
+import secrets
+import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from .config import PanelConfig
+from .egress import normalize_egress, resolve_bindings
+
+
+SECRET_FIELDS = {
+    "apikey",
+    "api_key",
+    "api_token",
+    "bot_token",
+    "password",
+    "pass",
+    "privatekey",
+    "private_key",
+    "secret",
+    "serverca",
+    "server_ca",
+    "token",
+    "access_token",
+}
+
+
+_MANAGED_IDENTITY_PREFIX = re.compile(r"^\d+\.(.+)$")
+
+
+def display_user_key(value: str) -> str:
+    """Return the panel-actionable username while retaining raw identity elsewhere.
+
+    Marzban and PasarGuard node logs prefix the configured username with the
+    internal numeric user id (``1234.alice``). Numeric-only usernames are
+    valid and must remain unchanged.
+    """
+    raw = str(value or "").strip()
+    match = _MANAGED_IDENTITY_PREFIX.match(raw)
+    return match.group(1) if match else raw
+
+
+def redact(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: "<redacted>" if key.lower() in SECRET_FIELDS else redact(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact(item) for item in value]
+    return value
+
+
+def compact_panel_snapshot(result: dict[str, Any], panel_number: int) -> dict[str, Any]:
+    """Keep scan metadata once; resources live in their normalized tables."""
+    return {
+        "panel_number": panel_number,
+        "panel": redact(result.get("panel") or {}),
+        "panel_probe": redact(result.get("panel_probe") or {}),
+        "errors": list(result.get("errors") or []),
+        "counts": {
+            "nodes": len(result.get("nodes") or []),
+            "cores": len(result.get("cores") or []),
+            "hosts": len(result.get("hosts") or []),
+        },
+    }
+
+
+def compact_inbound(inbound: dict[str, Any], panel_number: int, inbound_number: int) -> dict[str, Any]:
+    """Persist only routing topology; never retain users/clients or credentials."""
+    stream = inbound.get("streamSettings")
+    if not isinstance(stream, dict):
+        stream = {}
+    result = {
+        "client_fields_version": 1,
+        "panel_number": panel_number,
+        "inbound_number": f"{inbound_number:02d}",
+        "tag": inbound.get("tag"),
+        "listen": inbound.get("listen"),
+        "port": inbound.get("port"),
+        "protocol": inbound.get("protocol"),
+        "streamSettings": {
+            "network": stream.get("network"),
+            "security": stream.get("security"),
+        },
+    }
+    if inbound.get("_xui_inbound_id") is not None:
+        result["source_inbound_id"] = inbound.get("_xui_inbound_id")
+        # 3x-ui uses the inbound remark as user-facing subscription text.
+        # Keep it for target selection, but inbound_client_fingerprint()
+        # intentionally excludes it so a version bump cannot trigger itself.
+        result["source_remark"] = inbound.get("remark") or ""
+    # Retain only fields that can alter a generated client configuration. Full
+    # core payloads, clients, certificates and credentials never enter O3.
+    selected_stream_fields = {
+        "tlsSettings": ("serverName", "alpn", "allowInsecure", "fingerprint"),
+        "realitySettings": (
+            "dest", "serverNames", "shortIds", "publicKey", "fingerprint", "spiderX",
+        ),
+        "wsSettings": ("path", "headers"),
+        "grpcSettings": ("serviceName", "multiMode", "authority"),
+        "xhttpSettings": ("path", "host", "mode"),
+        "httpSettings": ("path", "host"),
+        "tcpSettings": ("header",),
+    }
+    for section, fields in selected_stream_fields.items():
+        source = stream.get(section)
+        if not isinstance(source, dict):
+            continue
+        selected = {field: source[field] for field in fields if field in source}
+        if section == "realitySettings" and source.get("privateKey"):
+            # A one-way revision detects key rotation without retaining the
+            # transport credential or placing it under streamSettings.
+            result["transport_revision"] = hashlib.sha256(
+                str(source["privateKey"]).encode()
+            ).hexdigest()[:16]
+        if selected:
+            result["streamSettings"][section] = selected
+    # Shadowsocks selects its L4 transports in settings.network rather than
+    # streamSettings.network.  Keep this one non-secret topology field while
+    # continuing to discard clients, passwords and every other setting.
+    settings = inbound.get("settings")
+    if str(inbound.get("protocol") or "").lower() == "shadowsocks" and isinstance(settings, dict):
+        network = settings.get("network")
+        if isinstance(network, str) and network.strip():
+            result["settings"] = {"network": network.strip().lower()}
+    return result
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+VOLATILE_FIELDS = {
+    "uplink", "downlink", "lifetime_uplink", "lifetime_downlink",
+    "used_traffic", "lifetime_used_traffic", "total_users", "usage",
+}
+
+
+def comparable_payload(raw: str | None) -> str:
+    if not raw:
+        return ""
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+    def clean(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {key: clean(value) for key, value in sorted(item.items()) if key not in VOLATILE_FIELDS}
+        if isinstance(item, list):
+            return [clean(value) for value in item]
+        return item
+    return json.dumps(clean(value), sort_keys=True, separators=(",", ":"))
+
+
+HOST_CLIENT_FIELDS = {
+    "address", "port", "sni", "host", "path", "security", "alpn", "fingerprint",
+    "allowinsecure", "allow_insecure", "mux_enable", "fragment_setting", "noise_setting",
+    "random_user_agent", "use_sni_as_host", "is_disabled", "isDisabled", "inbound_tag",
+}
+
+
+def _decoded_payload(raw: str | None) -> dict[str, Any]:
+    try:
+        value = json.loads(raw or "{}")
+        return value if isinstance(value, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def host_client_fingerprint(row: sqlite3.Row) -> str:
+    payload = _decoded_payload(row["payload"])
+    value = {
+        "address": row["address"], "port": row["port"],
+        "inbound_tag": row["inbound_tag"],
+    }
+    for key in HOST_CLIENT_FIELDS:
+        if key in payload and key not in value:
+            value[key] = payload[key]
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def inbound_client_fingerprint(row: sqlite3.Row) -> str:
+    payload = _decoded_payload(row["payload"])
+    # Tag/core names and listen address are controller/backend metadata. Port,
+    # protocol and transport/security settings affect generated subscriptions.
+    value = {
+        "port": row["port"], "protocol": row["protocol"],
+        "network": row["network"], "security": row["security"],
+        "streamSettings": payload.get("streamSettings") or {},
+        "settings": payload.get("settings") or {},
+        "transport_revision": payload.get("transport_revision"),
+    }
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+class Store:
+    def __init__(self, path: Path, *, expected_traffic_interval_ms: int = 30_000,
+                 traffic_max_bytes_per_second: int = 12_500_000_000,
+                 traffic_max_packets_per_second: int = 20_000_000):
+        self.path = path
+        self.hop_path = path.with_name(f"{path.stem}-hop{path.suffix}")
+        self.expected_traffic_interval_ms = max(1, int(expected_traffic_interval_ms))
+        self.traffic_max_bytes_per_second = max(1, int(traffic_max_bytes_per_second))
+        self.traffic_max_packets_per_second = max(1, int(traffic_max_packets_per_second))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.init()
+        self.init_hop()
+
+    def connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path)
+        connection.row_factory = sqlite3.Row
+        # Agents retry durable uploads. A short wait preserves API/event-loop
+        # capacity when a maintenance writer is busy; a 30s wait allowed a
+        # burst of heartbeats to exhaust every request worker.
+        connection.execute("PRAGMA busy_timeout=5000")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.execute("PRAGMA wal_autocheckpoint=2000")
+        return connection
+
+    def connect_hop(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.hop_path)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout=5000")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.execute("PRAGMA wal_autocheckpoint=1000")
+        return connection
+
+    def init_hop(self) -> None:
+        """Initialize the disposable hop-correlation database.
+
+        Keeping this high-churn, ten-minute buffer outside the controller
+        database prevents tuple ingestion and retention from owning the main
+        SQLite writer used by heartbeats, inventory, and panel APIs.
+        """
+        with self.connect_hop() as db:
+            db.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+                PRAGMA synchronous=NORMAL;
+                PRAGMA journal_size_limit=33554432;
+                PRAGMA wal_autocheckpoint=1000;
+                CREATE TABLE IF NOT EXISTS access_log_hop_5s (
+                    bucket_ms INTEGER NOT NULL, zone_id TEXT NOT NULL,
+                    panel_id TEXT NOT NULL, container_name TEXT NOT NULL,
+                    user_key TEXT NOT NULL, inbound_tag TEXT NOT NULL,
+                    source_ip TEXT NOT NULL, source_port INTEGER NOT NULL,
+                    public_port INTEGER NOT NULL,
+                    translated_source_port INTEGER NOT NULL,
+                    destination TEXT NOT NULL, destination_port INTEGER NOT NULL,
+                    network TEXT NOT NULL, outcome TEXT NOT NULL,
+                    connection_count INTEGER NOT NULL, first_seen_ms INTEGER NOT NULL,
+                    last_seen_ms INTEGER NOT NULL,
+                    PRIMARY KEY (
+                        bucket_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                        source_ip,source_port,public_port,translated_source_port,
+                        destination,destination_port,network,outcome
+                    )
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS access_log_hop_5s_by_time
+                    ON access_log_hop_5s(bucket_ms);
+                CREATE INDEX IF NOT EXISTS access_log_hop_5s_by_panel_time
+                    ON access_log_hop_5s(panel_id,bucket_ms);
+                CREATE INDEX IF NOT EXISTS access_log_hop_5s_by_translation
+                    ON access_log_hop_5s(
+                        zone_id,panel_id,inbound_tag,network,
+                        translated_source_port,bucket_ms
+                    ) WHERE outcome='nat_mapping';
+                CREATE INDEX IF NOT EXISTS access_log_hop_5s_by_backend_zone_tuple
+                    ON access_log_hop_5s(
+                        zone_id,panel_id,source_ip,source_port,inbound_tag,network,bucket_ms
+                    ) WHERE outcome='accepted' AND user_key<>'';
+                """
+            )
+            db.execute("DROP INDEX IF EXISTS access_log_hop_5s_by_backend_tuple")
+
+    def init(self) -> None:
+        with self.connect() as db:
+            db.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+                PRAGMA journal_size_limit=67108864;
+                PRAGMA wal_autocheckpoint=2000;
+                CREATE TABLE IF NOT EXISTS scans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    status TEXT NOT NULL,
+                    error TEXT
+                );
+                CREATE TABLE IF NOT EXISTS panel_snapshots (
+                    scan_id INTEGER NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    error TEXT,
+                    PRIMARY KEY (scan_id, panel_id)
+                );
+                CREATE TABLE IF NOT EXISTS nodes (
+                    scan_id INTEGER NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    name TEXT,
+                    address TEXT,
+                    port INTEGER,
+                    status TEXT,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (scan_id, panel_id, node_id)
+                );
+                CREATE TABLE IF NOT EXISTS inbounds (
+                    scan_id INTEGER NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    core_id TEXT NOT NULL,
+                    core_name TEXT,
+                    tag TEXT NOT NULL,
+                    listen TEXT,
+                    port INTEGER,
+                    protocol TEXT,
+                    network TEXT,
+                    security TEXT,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (scan_id, panel_id, core_id, tag)
+                );
+                CREATE TABLE IF NOT EXISTS egress_outbounds (
+                    scan_id INTEGER NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    core_id TEXT NOT NULL,
+                    outbound_tag TEXT NOT NULL,
+                    protocol TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    PRIMARY KEY (scan_id,panel_id,core_id,outbound_tag)
+                );
+                CREATE TABLE IF NOT EXISTS egress_targets (
+                    scan_id INTEGER NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    core_id TEXT NOT NULL,
+                    outbound_tag TEXT NOT NULL,
+                    target_index INTEGER NOT NULL,
+                    address TEXT NOT NULL,
+                    port INTEGER NOT NULL,
+                    network TEXT NOT NULL,
+                    PRIMARY KEY (scan_id,panel_id,core_id,outbound_tag,target_index)
+                );
+                CREATE TABLE IF NOT EXISTS inbound_egress_bindings (
+                    scan_id INTEGER NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    core_id TEXT NOT NULL,
+                    inbound_tag TEXT NOT NULL,
+                    resolution TEXT NOT NULL,
+                    primary_outbound_tag TEXT,
+                    candidate_outbound_tags TEXT NOT NULL,
+                    reason TEXT,
+                    PRIMARY KEY (scan_id,panel_id,core_id,inbound_tag)
+                );
+                CREATE INDEX IF NOT EXISTS egress_outbounds_by_scan
+                    ON egress_outbounds(scan_id,panel_id,core_id);
+                CREATE INDEX IF NOT EXISTS egress_bindings_by_scan
+                    ON inbound_egress_bindings(scan_id,panel_id,core_id,inbound_tag);
+                CREATE TABLE IF NOT EXISTS hosts (
+                    scan_id INTEGER NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    host_id TEXT NOT NULL,
+                    remark TEXT,
+                    address TEXT,
+                    port INTEGER,
+                    inbound_tag TEXT,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (scan_id, panel_id, host_id)
+                );
+                CREATE TABLE IF NOT EXISTS panel_registry (
+                    panel_id TEXT PRIMARY KEY,
+                    panel_number INTEGER NOT NULL UNIQUE,
+                    o3_slot INTEGER UNIQUE,
+                    o3_enabled INTEGER NOT NULL DEFAULT 1,
+                    o3_state TEXT NOT NULL DEFAULT 'enabled',
+                    name TEXT NOT NULL,
+                    base_url TEXT NOT NULL,
+                    username TEXT,
+                    password TEXT,
+                    api_token TEXT,
+                    dns_provider TEXT,
+                    dns_account_id TEXT,
+                    dns_api_token TEXT,
+                    verify_tls INTEGER NOT NULL DEFAULT 1,
+                    timeout_seconds REAL NOT NULL DEFAULT 15,
+                    panel_type TEXT NOT NULL DEFAULT 'managed',
+                    external_target TEXT,
+                    external_slot INTEGER,
+                    managed_core_ids TEXT,
+                    version_host_id TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS inbound_registry (
+                    panel_id TEXT NOT NULL,
+                    core_id TEXT NOT NULL,
+                    tag TEXT NOT NULL,
+                    inbound_number INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (panel_id, core_id, tag),
+                    UNIQUE (panel_id, inbound_number)
+                );
+                CREATE TABLE IF NOT EXISTS o3_core_settings (
+                    panel_id TEXT NOT NULL,
+                    core_id TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    state TEXT NOT NULL DEFAULT 'enabled',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (panel_id, core_id)
+                );
+                CREATE TABLE IF NOT EXISTS o3_inbound_settings (
+                    panel_id TEXT NOT NULL,
+                    core_id TEXT NOT NULL,
+                    tag TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    state TEXT NOT NULL DEFAULT 'enabled',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (panel_id, core_id, tag)
+                );
+                CREATE TABLE IF NOT EXISTS o3_panel_node_registrations (
+                    zone_id TEXT NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    container_name TEXT NOT NULL,
+                    remote_node_id TEXT NOT NULL,
+                    remote_name TEXT NOT NULL,
+                    management_port INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (zone_id, panel_id, container_name)
+                );
+                CREATE TABLE IF NOT EXISTS changes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scan_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    before_payload TEXT,
+                    after_payload TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS panel_version_state (
+                    panel_id TEXT PRIMARY KEY,
+                    pending_since_ms INTEGER,
+                    last_change_at_ms INTEGER,
+                    due_at_ms INTEGER,
+                    status TEXT NOT NULL DEFAULT 'idle',
+                    reason TEXT,
+                    trigger_scan_id INTEGER,
+                    last_acknowledged_scan_id INTEGER,
+                    last_bumped_at_ms INTEGER,
+                    last_version TEXT,
+                    last_error TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS panel_backend_version_state (
+                    panel_id TEXT PRIMARY KEY,
+                    observed_fingerprint TEXT,
+                    applied_fingerprint TEXT,
+                    observed_snapshot TEXT NOT NULL DEFAULT '{}',
+                    applied_snapshot TEXT NOT NULL DEFAULT '{}',
+                    pending_since_ms INTEGER,
+                    last_change_at_ms INTEGER,
+                    due_at_ms INTEGER,
+                    status TEXT NOT NULL DEFAULT 'idle',
+                    last_bumped_at_ms INTEGER,
+                    last_version TEXT,
+                    last_error TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS notification_destinations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    panel_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    recipient TEXT NOT NULL,
+                    secret TEXT NOT NULL,
+                    template TEXT NOT NULL,
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_test_status TEXT,
+                    last_test_at TEXT,
+                    last_delivery_status TEXT,
+                    last_delivery_at TEXT,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS notification_destinations_by_event
+                    ON notification_destinations(panel_id,event_type,enabled);
+                CREATE TABLE IF NOT EXISTS notification_delivery_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    destination_id INTEGER,
+                    panel_id TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    recipient TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    error TEXT,
+                    provider_message_id TEXT,
+                    message_deleted INTEGER,
+                    event_payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS notification_logs_by_panel
+                    ON notification_delivery_logs(panel_id,id DESC);
+                CREATE TABLE IF NOT EXISTS reconciliation_jobs (
+                    work_key TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    scope_type TEXT NOT NULL,
+                    scope_id TEXT NOT NULL,
+                    trigger TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    reasons_json TEXT NOT NULL DEFAULT '[]',
+                    depends_on_json TEXT NOT NULL DEFAULT '[]',
+                    checkpoint_json TEXT NOT NULL DEFAULT '{}',
+                    phase TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    generation INTEGER NOT NULL DEFAULT 1,
+                    claimed_generation INTEGER,
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 5,
+                    available_at_ms INTEGER NOT NULL,
+                    operation_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    claimed_at TEXT,
+                    lease_expires_at_ms INTEGER,
+                    cancelled_at TEXT,
+                    finished_at TEXT,
+                    error TEXT
+                );
+                CREATE INDEX IF NOT EXISTS reconciliation_jobs_ready
+                    ON reconciliation_jobs(status,available_at_ms,priority DESC,updated_at);
+                CREATE INDEX IF NOT EXISTS reconciliation_jobs_scope
+                    ON reconciliation_jobs(scope_type,scope_id,updated_at DESC);
+                CREATE TABLE IF NOT EXISTS controller_operations (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    trigger TEXT NOT NULL,
+                    panel_id TEXT,
+                    resource_id TEXT,
+                    correlation_id TEXT NOT NULL,
+                    parent_id TEXT,
+                    status TEXT NOT NULL,
+                    current_stage TEXT,
+                    requested_at TEXT NOT NULL,
+                    started_at TEXT,
+                    finished_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    duration_ms INTEGER,
+                    error TEXT,
+                    result_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE INDEX IF NOT EXISTS controller_operations_recent
+                    ON controller_operations(updated_at DESC);
+                CREATE INDEX IF NOT EXISTS controller_operations_panel
+                    ON controller_operations(panel_id,updated_at DESC);
+                CREATE TABLE IF NOT EXISTS controller_operation_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    operation_id TEXT NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    level TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    details_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    UNIQUE(operation_id,sequence),
+                    FOREIGN KEY(operation_id) REFERENCES controller_operations(id)
+                        ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS controller_operation_events_recent
+                    ON controller_operation_events(operation_id,id);
+                CREATE TABLE IF NOT EXISTS managed_certificates (
+                    panel_id TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    managed INTEGER NOT NULL DEFAULT 0,
+                    include_apex INTEGER NOT NULL DEFAULT 1,
+                    include_wildcard INTEGER NOT NULL DEFAULT 1,
+                    cert_name TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'disabled',
+                    generation INTEGER NOT NULL DEFAULT 0,
+                    fullchain_path TEXT,
+                    privkey_path TEXT,
+                    fingerprint TEXT,
+                    serial_number TEXT,
+                    not_before TEXT,
+                    not_after TEXT,
+                    next_renewal_at TEXT,
+                    last_attempt_at TEXT,
+                    last_success_at TEXT,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (panel_id,domain),
+                    UNIQUE (cert_name)
+                );
+                CREATE INDEX IF NOT EXISTS managed_certificates_due
+                    ON managed_certificates(managed,status,next_renewal_at);
+                CREATE TABLE IF NOT EXISTS certificate_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    panel_id TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    generation INTEGER,
+                    action TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    detail TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS certificate_events_by_domain
+                    ON certificate_events(panel_id,domain,id DESC);
+                CREATE TABLE IF NOT EXISTS o3_zones (
+                    zone_id TEXT PRIMARY KEY,
+                    node_number INTEGER UNIQUE,
+                    node_alias TEXT UNIQUE,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    role_mode TEXT NOT NULL DEFAULT 'fixed',
+                    provision_state TEXT NOT NULL DEFAULT 'ready',
+                    classification_reason TEXT,
+                    address TEXT NOT NULL,
+                    api_url TEXT NOT NULL,
+                    api_token TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    machine_id_hash TEXT,
+                    instance_id TEXT,
+                    boot_id TEXT,
+                    identity_state TEXT NOT NULL DEFAULT 'unseen',
+                    observed_ipv4 TEXT,
+                    last_heartbeat_at TEXT,
+                    last_identity_change_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS o3_zone_identity_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    zone_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    old_machine_id_hash TEXT,
+                    new_machine_id_hash TEXT,
+                    old_instance_id TEXT,
+                    new_instance_id TEXT,
+                    old_ipv4 TEXT,
+                    new_ipv4 TEXT,
+                    detail TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS o3_enrollment_grants (
+                    token_hash TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    consumed_at_ms INTEGER,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS o3_zone_identity_events_by_zone
+                    ON o3_zone_identity_events(zone_id,id DESC);
+                CREATE TABLE IF NOT EXISTS o3_dns_config (
+                    singleton_id INTEGER PRIMARY KEY CHECK(singleton_id=1),
+                    provider TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    api_token TEXT NOT NULL,
+                    source_panel_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS o3_zone_dns_records (
+                    zone_id TEXT NOT NULL,
+                    fqdn TEXT NOT NULL,
+                    cloudflare_zone_id TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    record_type TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(zone_id,fqdn)
+                );
+                CREATE TABLE IF NOT EXISTS o3_route_bindings (
+                    route_number INTEGER PRIMARY KEY CHECK(route_number BETWEEN 0 AND 9),
+                    target_zone TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS probe_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    status TEXT NOT NULL,
+                    samples INTEGER NOT NULL,
+                    timeout_ms INTEGER NOT NULL,
+                    error TEXT
+                );
+                CREATE TABLE IF NOT EXISTS probe_results (
+                    run_id INTEGER NOT NULL,
+                    source_zone TEXT NOT NULL,
+                    target_zone TEXT NOT NULL,
+                    sent INTEGER NOT NULL,
+                    received INTEGER NOT NULL,
+                    loss_pct REAL NOT NULL,
+                    min_ms REAL,
+                    average_ms REAL,
+                    median_ms REAL,
+                    p95_ms REAL,
+                    max_ms REAL,
+                    error TEXT,
+                    PRIMARY KEY (run_id, source_zone, target_zone)
+                );
+                CREATE TABLE IF NOT EXISTS route_plans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    probe_run_id INTEGER NOT NULL,
+                    scan_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    assignment_hash TEXT,
+                    last_evaluated_scan_id INTEGER,
+                    last_evaluated_probe_run_id INTEGER,
+                    last_evaluated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS route_assignments (
+                    plan_id INTEGER NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    host_id TEXT NOT NULL,
+                    remark TEXT,
+                    addresses TEXT NOT NULL,
+                    inbound_tag TEXT NOT NULL,
+                    core_id TEXT NOT NULL,
+                    inbound_number INTEGER NOT NULL,
+                    relay_zone TEXT NOT NULL,
+                    route_host TEXT NOT NULL,
+                    physical_zone TEXT NOT NULL,
+                    public_port INTEGER NOT NULL,
+                    destination_type TEXT NOT NULL DEFAULT 'physical',
+                    destination_address TEXT,
+                    destination_port INTEGER,
+                    destination_slot INTEGER,
+                    path_mode TEXT NOT NULL DEFAULT 'relay',
+                    latency_ms REAL,
+                    loss_pct REAL,
+                    score REAL NOT NULL,
+                    PRIMARY KEY (plan_id, panel_id, host_id)
+                );
+                CREATE TABLE IF NOT EXISTS managed_hosts (
+                    panel_id TEXT NOT NULL,
+                    host_id TEXT NOT NULL,
+                    plan_id INTEGER NOT NULL,
+                    original_payload TEXT NOT NULL,
+                    managed_payload TEXT NOT NULL,
+                    dns_snapshots TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (panel_id, host_id)
+                );
+                CREATE TABLE IF NOT EXISTS panel_node_profiles (
+                    panel_id TEXT NOT NULL,
+                    profile_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    usage_coefficient REAL NOT NULL,
+                    inbound_tags TEXT NOT NULL,
+                    is_default INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (panel_id, profile_id),
+                    FOREIGN KEY (panel_id) REFERENCES panel_registry(panel_id)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS one_default_node_profile_per_panel
+                    ON panel_node_profiles(panel_id) WHERE is_default=1 AND enabled=1;
+                CREATE TABLE IF NOT EXISTS zone_plan_state (
+                    zone_id TEXT PRIMARY KEY,
+                    plan_id INTEGER NOT NULL,
+                    generation INTEGER,
+                    desired_hash TEXT,
+                    agent_hash TEXT,
+                    registration_hash TEXT,
+                    source_scan_id INTEGER,
+                    last_verified_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS zone_telemetry_samples (
+                    zone_id TEXT NOT NULL,
+                    collected_at_ms INTEGER NOT NULL,
+                    sampled_at_ms INTEGER,
+                    online INTEGER NOT NULL,
+                    cpu_percent REAL,
+                    memory_used_bytes INTEGER,
+                    memory_total_bytes INTEGER,
+                    rx_bytes_total INTEGER,
+                    tx_bytes_total INTEGER,
+                    rx_bytes_per_second REAL,
+                    tx_bytes_per_second REAL,
+                    interface TEXT,
+                    cpu_pressure_avg10 REAL,
+                    load_per_cpu REAL,
+                    retransmits_per_second REAL,
+                    network_drops_per_second REAL,
+                    softnet_drops_per_second REAL,
+                    softnet_squeezed_per_second REAL,
+                    listen_drops_per_second REAL,
+                    conntrack_percent REAL,
+                    warning_score INTEGER,
+                    PRIMARY KEY (zone_id, collected_at_ms)
+                );
+                CREATE INDEX IF NOT EXISTS zone_telemetry_by_time
+                    ON zone_telemetry_samples(collected_at_ms);
+                CREATE TABLE IF NOT EXISTS zone_reachability (
+                    vantage_id TEXT NOT NULL,
+                    zone_id TEXT NOT NULL,
+                    checked_at_ms INTEGER NOT NULL,
+                    ssh_ok INTEGER NOT NULL,
+                    agent_ok INTEGER NOT NULL,
+                    latency_ms REAL,
+                    error TEXT,
+                    consecutive_successes INTEGER NOT NULL DEFAULT 0,
+                    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    icmp_ok INTEGER,
+                    icmp_authoritative INTEGER NOT NULL DEFAULT 0,
+                    packet_loss_pct REAL,
+                    icmp_latency_ms REAL,
+                    icmp_consecutive_successes INTEGER NOT NULL DEFAULT 0,
+                    icmp_consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(vantage_id,zone_id)
+                );
+                CREATE TABLE IF NOT EXISTS traffic_meter_state (
+                    zone_id TEXT NOT NULL,
+                    meter_id TEXT NOT NULL,
+                    counter_epoch TEXT NOT NULL,
+                    rx_bytes INTEGER NOT NULL,
+                    tx_bytes INTEGER NOT NULL,
+                    rx_packets INTEGER NOT NULL,
+                    tx_packets INTEGER NOT NULL,
+                    last_seen_ms INTEGER NOT NULL,
+                    PRIMARY KEY (zone_id, meter_id)
+                );
+                CREATE TABLE IF NOT EXISTS controller_zone_current (
+                    zone_id TEXT PRIMARY KEY,
+                    collected_at_ms INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    observability_sampled_at_ms INTEGER,
+                    observability_present INTEGER NOT NULL,
+                    metering_present INTEGER NOT NULL,
+                    metering_error TEXT,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS traffic_meter_catalog (
+                    zone_id TEXT NOT NULL,
+                    policy_hash TEXT NOT NULL,
+                    meter_id TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (zone_id, policy_hash, meter_id)
+                );
+                CREATE INDEX IF NOT EXISTS traffic_meter_catalog_by_policy
+                    ON traffic_meter_catalog(zone_id, policy_hash);
+                CREATE TABLE IF NOT EXISTS traffic_meter_raw (
+                    zone_id TEXT NOT NULL,
+                    meter_id TEXT NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    backend_id TEXT NOT NULL,
+                    backend_ip TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    edge_accounted INTEGER NOT NULL,
+                    public_port INTEGER,
+                    inbound_id TEXT,
+                    protocol TEXT,
+                    core_id TEXT,
+                    inbound_tag TEXT,
+                    collected_at_ms INTEGER NOT NULL,
+                    sample_interval_ms INTEGER NOT NULL,
+                    rx_bytes INTEGER NOT NULL,
+                    tx_bytes INTEGER NOT NULL,
+                    rx_packets INTEGER NOT NULL,
+                    tx_packets INTEGER NOT NULL,
+                    PRIMARY KEY (zone_id, meter_id, collected_at_ms)
+                );
+                CREATE INDEX IF NOT EXISTS traffic_meter_raw_by_time
+                    ON traffic_meter_raw(collected_at_ms);
+                CREATE INDEX IF NOT EXISTS traffic_meter_raw_by_panel_time
+                    ON traffic_meter_raw(panel_id,collected_at_ms);
+                CREATE TABLE IF NOT EXISTS traffic_meter_anomalies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    zone_id TEXT NOT NULL,
+                    meter_id TEXT NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    collected_at_ms INTEGER NOT NULL,
+                    sample_interval_ms INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    rx_bytes INTEGER NOT NULL,
+                    tx_bytes INTEGER NOT NULL,
+                    rx_packets INTEGER NOT NULL,
+                    tx_packets INTEGER NOT NULL,
+                    rx_bytes_per_second REAL NOT NULL,
+                    tx_bytes_per_second REAL NOT NULL,
+                    rx_packets_per_second REAL NOT NULL,
+                    tx_packets_per_second REAL NOT NULL,
+                    metadata_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS traffic_meter_anomalies_by_time
+                    ON traffic_meter_anomalies(collected_at_ms);
+                CREATE INDEX IF NOT EXISTS traffic_meter_anomalies_by_meter
+                    ON traffic_meter_anomalies(zone_id,meter_id,collected_at_ms);
+                CREATE TABLE IF NOT EXISTS traffic_meter_5m (
+                    zone_id TEXT NOT NULL,
+                    meter_id TEXT NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    backend_id TEXT NOT NULL,
+                    backend_ip TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    edge_accounted INTEGER NOT NULL,
+                    public_port INTEGER,
+                    inbound_id TEXT,
+                    protocol TEXT,
+                    core_id TEXT,
+                    inbound_tag TEXT,
+                    bucket_ms INTEGER NOT NULL,
+                    sample_interval_ms INTEGER NOT NULL,
+                    rx_bytes INTEGER NOT NULL,
+                    tx_bytes INTEGER NOT NULL,
+                    rx_packets INTEGER NOT NULL,
+                    tx_packets INTEGER NOT NULL,
+                    sample_count INTEGER NOT NULL,
+                    PRIMARY KEY (zone_id, meter_id, bucket_ms)
+                );
+                CREATE INDEX IF NOT EXISTS traffic_meter_5m_by_time
+                    ON traffic_meter_5m(bucket_ms);
+                CREATE INDEX IF NOT EXISTS traffic_meter_5m_by_panel_time
+                    ON traffic_meter_5m(panel_id,bucket_ms);
+                CREATE TABLE IF NOT EXISTS traffic_meter_totals (
+                    zone_id TEXT NOT NULL,
+                    meter_id TEXT NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    backend_id TEXT NOT NULL,
+                    backend_ip TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    edge_accounted INTEGER NOT NULL,
+                    public_port INTEGER,
+                    inbound_id TEXT,
+                    protocol TEXT,
+                    core_id TEXT,
+                    inbound_tag TEXT,
+                    first_seen_ms INTEGER NOT NULL,
+                    last_seen_ms INTEGER NOT NULL,
+                    rx_bytes INTEGER NOT NULL,
+                    tx_bytes INTEGER NOT NULL,
+                    rx_packets INTEGER NOT NULL,
+                    tx_packets INTEGER NOT NULL,
+                    PRIMARY KEY (zone_id, meter_id)
+                );
+                CREATE TABLE IF NOT EXISTS panel_traffic_totals (
+                    panel_id TEXT PRIMARY KEY,
+                    first_seen_ms INTEGER NOT NULL,
+                    last_seen_ms INTEGER NOT NULL,
+                    rx_bytes INTEGER NOT NULL,
+                    tx_bytes INTEGER NOT NULL,
+                    rx_packets INTEGER NOT NULL,
+                    tx_packets INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS panel_traffic_history (
+                    panel_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    first_seen_ms INTEGER,
+                    last_seen_ms INTEGER,
+                    cutoff_ms INTEGER NOT NULL,
+                    rx_bytes INTEGER NOT NULL,
+                    tx_bytes INTEGER NOT NULL,
+                    sample_count INTEGER NOT NULL,
+                    imported_at TEXT NOT NULL,
+                    metadata TEXT NOT NULL DEFAULT '{}',
+                    PRIMARY KEY (panel_id, source)
+                );
+                CREATE TABLE IF NOT EXISTS worker_health (
+                    worker TEXT PRIMARY KEY,
+                    last_started_at TEXT,
+                    last_success_at TEXT,
+                    last_error_at TEXT,
+                    last_error TEXT,
+                    last_duration_ms INTEGER,
+                    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    details TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE IF NOT EXISTS controller_settings (
+                    setting_key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS access_log_ingest_cursors (
+                    zone_id TEXT NOT NULL,
+                    instance_id TEXT NOT NULL,
+                    boot_id TEXT NOT NULL,
+                    last_sequence INTEGER NOT NULL,
+                    last_received_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (zone_id,instance_id,boot_id)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS access_log_gaps (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    zone_id TEXT NOT NULL,
+                    instance_id TEXT NOT NULL,
+                    boot_id TEXT NOT NULL,
+                    first_missing_sequence INTEGER NOT NULL,
+                    last_missing_sequence INTEGER NOT NULL,
+                    observed_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS access_log_minute (
+                    minute_ms INTEGER NOT NULL,
+                    zone_id TEXT NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    container_name TEXT NOT NULL,
+                    user_key TEXT NOT NULL,
+                    inbound_tag TEXT NOT NULL,
+                    source_ip TEXT NOT NULL,
+                    destination TEXT NOT NULL,
+                    destination_network TEXT NOT NULL,
+                    destination_port INTEGER NOT NULL,
+                    network TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    connection_count INTEGER NOT NULL,
+                    first_seen_ms INTEGER NOT NULL,
+                    last_seen_ms INTEGER NOT NULL,
+                    PRIMARY KEY (
+                        minute_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                        source_ip,destination,destination_network,destination_port,network,outcome
+                    )
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS access_log_minute_by_time
+                    ON access_log_minute(minute_ms);
+                CREATE INDEX IF NOT EXISTS access_log_minute_by_user
+                    ON access_log_minute(panel_id,user_key,minute_ms);
+                CREATE INDEX IF NOT EXISTS access_log_minute_by_panel_time
+                    ON access_log_minute(panel_id,minute_ms);
+                CREATE TABLE IF NOT EXISTS access_log_hourly (
+                    hour_ms INTEGER NOT NULL,
+                    zone_id TEXT NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    user_key TEXT NOT NULL,
+                    inbound_tag TEXT NOT NULL,
+                    connection_count INTEGER NOT NULL,
+                    unique_client_ips INTEGER NOT NULL,
+                    unique_destinations INTEGER NOT NULL,
+                    unique_destination_networks INTEGER NOT NULL,
+                    accepted_count INTEGER NOT NULL,
+                    rejected_count INTEGER NOT NULL,
+                    first_seen_ms INTEGER NOT NULL,
+                    last_seen_ms INTEGER NOT NULL,
+                    PRIMARY KEY (hour_ms,zone_id,panel_id,user_key,inbound_tag)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS access_log_hourly_by_time
+                    ON access_log_hourly(hour_ms);
+                CREATE INDEX IF NOT EXISTS access_log_hourly_by_user
+                    ON access_log_hourly(panel_id,user_key,hour_ms);
+                CREATE TABLE IF NOT EXISTS access_log_hourly_dest (
+                    hour_ms INTEGER NOT NULL,
+                    zone_id TEXT NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    container_name TEXT NOT NULL,
+                    user_key TEXT NOT NULL,
+                    inbound_tag TEXT NOT NULL,
+                    source_ip TEXT NOT NULL,
+                    destination TEXT NOT NULL,
+                    destination_network TEXT NOT NULL,
+                    destination_port INTEGER NOT NULL,
+                    network TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    connection_count INTEGER NOT NULL,
+                    first_seen_ms INTEGER NOT NULL,
+                    last_seen_ms INTEGER NOT NULL,
+                    PRIMARY KEY (
+                        hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                        source_ip,destination,destination_network,destination_port,network,outcome
+                    )
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS access_log_hourly_dest_by_time
+                    ON access_log_hourly_dest(hour_ms);
+                CREATE INDEX IF NOT EXISTS access_log_hourly_dest_by_panel_user
+                    ON access_log_hourly_dest(panel_id,user_key,hour_ms);
+                CREATE INDEX IF NOT EXISTS access_log_hourly_dest_by_panel_time
+                    ON access_log_hourly_dest(panel_id,hour_ms,first_seen_ms);
+                CREATE TABLE IF NOT EXISTS access_log_panel_hourly (
+                    hour_ms INTEGER NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    connection_count INTEGER NOT NULL,
+                    unknown_connections INTEGER NOT NULL,
+                    edge_attempts INTEGER NOT NULL,
+                    first_seen_ms INTEGER NOT NULL,
+                    last_seen_ms INTEGER NOT NULL,
+                    PRIMARY KEY (hour_ms,panel_id)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS access_log_panel_hourly_by_panel
+                    ON access_log_panel_hourly(panel_id,hour_ms);
+                CREATE TABLE IF NOT EXISTS access_log_panel_user_hourly (
+                    hour_ms INTEGER NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    user_key TEXT NOT NULL,
+                    PRIMARY KEY (hour_ms,panel_id,user_key)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS access_log_panel_user_hourly_by_panel
+                    ON access_log_panel_user_hourly(panel_id,hour_ms);
+                CREATE TABLE IF NOT EXISTS access_log_panel_source_hourly (
+                    hour_ms INTEGER NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    source_ip TEXT NOT NULL,
+                    PRIMARY KEY (hour_ms,panel_id,source_ip)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS access_log_panel_source_hourly_by_panel
+                    ON access_log_panel_source_hourly(panel_id,hour_ms);
+                CREATE TABLE IF NOT EXISTS access_log_daily (
+                    day_ms INTEGER NOT NULL,
+                    zone_id TEXT NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    user_key TEXT NOT NULL,
+                    inbound_tag TEXT NOT NULL,
+                    connection_count INTEGER NOT NULL,
+                    accepted_count INTEGER NOT NULL,
+                    rejected_count INTEGER NOT NULL,
+                    peak_hour_client_ips INTEGER NOT NULL,
+                    peak_hour_destinations INTEGER NOT NULL,
+                    peak_hour_destination_networks INTEGER NOT NULL,
+                    first_seen_ms INTEGER NOT NULL,
+                    last_seen_ms INTEGER NOT NULL,
+                    PRIMARY KEY (day_ms,zone_id,panel_id,user_key,inbound_tag)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS access_log_daily_by_time
+                    ON access_log_daily(day_ms);
+                CREATE INDEX IF NOT EXISTS changes_by_scan_kind
+                    ON changes(scan_id,kind);
+                CREATE INDEX IF NOT EXISTS changes_by_panel_scan_kind
+                    ON changes(panel_id,scan_id,kind,id);
+                CREATE INDEX IF NOT EXISTS hosts_by_panel_scan
+                    ON hosts(panel_id,scan_id DESC);
+                CREATE INDEX IF NOT EXISTS inbounds_by_panel_scan
+                    ON inbounds(panel_id,scan_id DESC);
+                CREATE INDEX IF NOT EXISTS traffic_meter_totals_by_panel_zone
+                    ON traffic_meter_totals(panel_id,zone_id,backend_id);
+                """
+            )
+            zone_columns = {row[1]: row for row in db.execute("PRAGMA table_info(o3_zones)")}
+            if zone_columns.get("node_number") and zone_columns["node_number"][3]:
+                # Physical server nodes consume one of the ten routing digits.
+                # Relays are intentionally unlimited and therefore store NULL.
+                db.executescript(
+                    """
+                    ALTER TABLE o3_zones RENAME TO o3_zones_legacy;
+                    CREATE TABLE o3_zones (
+                        zone_id TEXT PRIMARY KEY,
+                        node_number INTEGER UNIQUE,
+                        node_alias TEXT UNIQUE,
+                        name TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        address TEXT NOT NULL,
+                        api_url TEXT NOT NULL,
+                        api_token TEXT NOT NULL,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        machine_id_hash TEXT,
+                        instance_id TEXT,
+                        boot_id TEXT,
+                        identity_state TEXT NOT NULL DEFAULT 'unseen',
+                        observed_ipv4 TEXT,
+                        last_heartbeat_at TEXT,
+                        last_identity_change_at TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    INSERT INTO o3_zones
+                        (zone_id,node_number,name,role,address,api_url,api_token,enabled,created_at,updated_at)
+                    SELECT zone_id,node_number,name,role,address,api_url,api_token,enabled,created_at,updated_at
+                    FROM o3_zones_legacy;
+                    DROP TABLE o3_zones_legacy;
+                    """
+                )
+            zone_columns = {row[1]: row for row in db.execute("PRAGMA table_info(o3_zones)")}
+            for column, declaration in {
+                "node_alias": "TEXT", "machine_id_hash": "TEXT", "instance_id": "TEXT",
+                "boot_id": "TEXT", "identity_state": "TEXT NOT NULL DEFAULT 'unseen'",
+                "observed_ipv4": "TEXT", "last_heartbeat_at": "TEXT",
+                "last_identity_change_at": "TEXT",
+                "role_mode": "TEXT NOT NULL DEFAULT 'fixed'",
+                "provision_state": "TEXT NOT NULL DEFAULT 'ready'",
+                "classification_reason": "TEXT",
+            }.items():
+                if column not in zone_columns:
+                    db.execute(f"ALTER TABLE o3_zones ADD COLUMN {column} {declaration}")
+            zone_plan_columns = {
+                row[1] for row in db.execute("PRAGMA table_info(zone_plan_state)")
+            }
+            for column, declaration in {
+                "desired_hash": "TEXT", "agent_hash": "TEXT",
+                "registration_hash": "TEXT", "source_scan_id": "INTEGER",
+                "last_verified_at": "TEXT",
+            }.items():
+                if column not in zone_plan_columns:
+                    db.execute(f"ALTER TABLE zone_plan_state ADD COLUMN {column} {declaration}")
+            route_plan_columns = {
+                row[1] for row in db.execute("PRAGMA table_info(route_plans)")
+            }
+            for column, declaration in {
+                "assignment_hash": "TEXT",
+                "last_evaluated_scan_id": "INTEGER",
+                "last_evaluated_probe_run_id": "INTEGER",
+                "last_evaluated_at": "TEXT",
+            }.items():
+                if column not in route_plan_columns:
+                    db.execute(f"ALTER TABLE route_plans ADD COLUMN {column} {declaration}")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_o3_node_alias ON o3_zones(node_alias)")
+            reachability_columns = {
+                row[1] for row in db.execute("PRAGMA table_info(zone_reachability)")
+            }
+            for column, declaration in {
+                "icmp_ok": "INTEGER",
+                "icmp_authoritative": "INTEGER NOT NULL DEFAULT 0",
+                "packet_loss_pct": "REAL",
+                "icmp_latency_ms": "REAL",
+                "icmp_consecutive_successes": "INTEGER NOT NULL DEFAULT 0",
+                "icmp_consecutive_failures": "INTEGER NOT NULL DEFAULT 0",
+            }.items():
+                if column not in reachability_columns:
+                    db.execute(f"ALTER TABLE zone_reachability ADD COLUMN {column} {declaration}")
+            alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+            for row in db.execute("SELECT zone_id FROM o3_zones WHERE node_alias IS NULL").fetchall():
+                while True:
+                    alias = "".join(secrets.choice(alphabet) for _ in range(4))
+                    if not db.execute("SELECT 1 FROM o3_zones WHERE node_alias=?", (alias,)).fetchone():
+                        db.execute("UPDATE o3_zones SET node_alias=? WHERE zone_id=?", (alias, row[0]))
+                        break
+            panel_columns = {row[1] for row in db.execute("PRAGMA table_info(panel_registry)")}
+
+            # Route-aware traffic metering was added after the initial aggregate
+            # counters. Old totals remain valid; these nullable columns are
+            # populated by upgraded agents for new per-route deltas.
+            for table in ("traffic_meter_raw", "traffic_meter_5m", "traffic_meter_totals"):
+                columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+                for column, declaration in {
+                    "public_port": "INTEGER", "inbound_id": "TEXT", "protocol": "TEXT",
+                    "core_id": "TEXT", "inbound_tag": "TEXT",
+                }.items():
+                    if column not in columns:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+            for table in ("traffic_meter_raw", "traffic_meter_5m"):
+                columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+                if "sample_interval_ms" not in columns:
+                    db.execute(
+                        f"ALTER TABLE {table} ADD COLUMN sample_interval_ms INTEGER"
+                    )
+            db.execute(
+                "UPDATE traffic_meter_raw SET sample_interval_ms=? "
+                "WHERE sample_interval_ms IS NULL OR sample_interval_ms<=0",
+                (self.expected_traffic_interval_ms,),
+            )
+            db.execute(
+                "UPDATE traffic_meter_5m SET sample_interval_ms="
+                "max(1,coalesce(sample_count,1))*? "
+                "WHERE sample_interval_ms IS NULL OR sample_interval_ms<=0",
+                (self.expected_traffic_interval_ms,),
+            )
+            telemetry_columns = {row[1] for row in db.execute(
+                "PRAGMA table_info(zone_telemetry_samples)"
+            )}
+            for column, declaration in {
+                "cpu_pressure_avg10": "REAL", "load_per_cpu": "REAL",
+                "retransmits_per_second": "REAL", "network_drops_per_second": "REAL",
+                "softnet_drops_per_second": "REAL", "softnet_squeezed_per_second": "REAL",
+                "listen_drops_per_second": "REAL", "conntrack_percent": "REAL",
+                "warning_score": "INTEGER",
+            }.items():
+                if column not in telemetry_columns:
+                    db.execute(
+                        f"ALTER TABLE zone_telemetry_samples ADD COLUMN {column} {declaration}"
+                    )
+            for column in ("dns_provider", "dns_account_id", "dns_api_token"):
+                if column not in panel_columns:
+                    db.execute(f"ALTER TABLE panel_registry ADD COLUMN {column} TEXT")
+            panel_migrations = {
+                "panel_type": "TEXT NOT NULL DEFAULT 'managed'",
+                "external_target": "TEXT",
+                "external_slot": "INTEGER",
+                "managed_core_ids": "TEXT",
+                "o3_slot": "INTEGER",
+                "o3_enabled": "INTEGER NOT NULL DEFAULT 1",
+                "o3_state": "TEXT NOT NULL DEFAULT 'enabled'",
+                "version_host_id": "TEXT",
+            }
+            for column, declaration in panel_migrations.items():
+                if column not in panel_columns:
+                    db.execute(f"ALTER TABLE panel_registry ADD COLUMN {column} {declaration}")
+            version_columns = {row[1] for row in db.execute(
+                "PRAGMA table_info(panel_version_state)"
+            )}
+            if "last_acknowledged_scan_id" not in version_columns:
+                db.execute(
+                    "ALTER TABLE panel_version_state "
+                    "ADD COLUMN last_acknowledged_scan_id INTEGER"
+                )
+            # Existing synchronized targets predate acknowledgement tracking.
+            # Establish an inventory baseline only for idle targets so old
+            # historical changes do not appear in their first announcement.
+            db.execute(
+                """UPDATE panel_version_state SET last_acknowledged_scan_id=(
+                       SELECT max(id) FROM scans WHERE status IN ('ok','degraded')
+                   ) WHERE last_acknowledged_scan_id IS NULL
+                     AND last_version IS NOT NULL AND status='idle'"""
+            )
+            # Existing installations used panel_number as both the permanent
+            # inventory identity and the routable O3 slot. Split those concepts
+            # without changing a single live port during migration.
+            db.execute(
+                "UPDATE panel_registry SET o3_slot=panel_number "
+                "WHERE o3_enabled=1 AND deleted=0 AND o3_slot IS NULL AND panel_number BETWEEN 0 AND 9"
+            )
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS one_active_o3_panel_per_slot "
+                "ON panel_registry(o3_slot) WHERE o3_slot IS NOT NULL"
+            )
+            # A controller restart can interrupt an ACME subprocess. Returning
+            # durable in-flight rows to the queue is safe because issuance is
+            # serialized and Certbot reuses the same lineage/certificate name.
+            db.execute(
+                """UPDATE managed_certificates SET status='pending',
+                   last_error=coalesce(last_error,'controller restarted during issuance'),
+                   updated_at=? WHERE managed=1 AND status IN ('issuing','renewing')""",
+                (utc_now(),),
+            )
+            for table in ("o3_core_settings", "o3_inbound_settings"):
+                columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+                if "state" not in columns:
+                    db.execute(
+                        f"ALTER TABLE {table} ADD COLUMN state TEXT NOT NULL DEFAULT 'enabled'"
+                    )
+            # Scope reconciliation is durable but not resumable inside a dead
+            # process. Expose interrupted transitions as retryable errors
+            # instead of leaving the UI permanently stuck on "disabling".
+            db.execute(
+                """UPDATE panel_registry SET o3_state='error',updated_at=?
+                   WHERE o3_state IN ('enabling','disabling')""",
+                (utc_now(),),
+            )
+            for table in ("o3_core_settings", "o3_inbound_settings"):
+                db.execute(
+                    f"UPDATE {table} SET state='error',updated_at=? "
+                    "WHERE state IN ('enabling','disabling')",
+                    (utc_now(),),
+                )
+            assignment_columns = {row[1] for row in db.execute("PRAGMA table_info(route_assignments)")}
+            assignment_migrations = {
+                "destination_type": "TEXT NOT NULL DEFAULT 'physical'",
+                "destination_address": "TEXT",
+                "destination_port": "INTEGER",
+                "destination_slot": "INTEGER",
+                "path_mode": "TEXT NOT NULL DEFAULT 'relay'",
+            }
+            for column, declaration in assignment_migrations.items():
+                if column not in assignment_columns:
+                    db.execute(f"ALTER TABLE route_assignments ADD COLUMN {column} {declaration}")
+            reconciliation_columns = {
+                row[1] for row in db.execute("PRAGMA table_info(reconciliation_jobs)")
+            }
+            for column, declaration in {
+                "depends_on_json": "TEXT NOT NULL DEFAULT '[]'",
+                "checkpoint_json": "TEXT NOT NULL DEFAULT '{}'",
+                "phase": "TEXT",
+                "lease_expires_at_ms": "INTEGER",
+                "cancelled_at": "TEXT",
+            }.items():
+                if column not in reconciliation_columns:
+                    db.execute(
+                        f"ALTER TABLE reconciliation_jobs ADD COLUMN {column} {declaration}"
+                    )
+            # Route entry points are independent from node ownership. Adopt the
+            # historical routeN -> relayN records without changing DNS, then
+            # track them under a dedicated owner so relay CRUD cannot remove or
+            # overwrite a route binding.
+            now = utc_now()
+            for row in db.execute(
+                "SELECT zone_id FROM o3_zones WHERE enabled=1 AND role='relay'"
+            ).fetchall():
+                zone_id = str(row[0])
+                if not (zone_id.startswith("relay") and zone_id[5:].isdigit()):
+                    continue
+                number = int(zone_id[5:])
+                if not 0 <= number <= 9:
+                    continue
+                db.execute(
+                    """INSERT OR IGNORE INTO o3_route_bindings
+                       (route_number,target_zone,created_at,updated_at) VALUES (?,?,?,?)""",
+                    (number, zone_id, now, now),
+                )
+                db.execute(
+                    """UPDATE o3_zone_dns_records SET zone_id=?
+                       WHERE zone_id=? AND fqdn=?""",
+                    (f"route:{number}", zone_id, f"route{number}.o3.w4r.app"),
+                )
+
+    def save_zone_telemetry(self, samples: list[dict[str, Any]]) -> None:
+        if not samples:
+            return
+        columns = (
+            "zone_id", "collected_at_ms", "sampled_at_ms", "online", "cpu_percent",
+            "memory_used_bytes", "memory_total_bytes", "rx_bytes_total", "tx_bytes_total",
+            "rx_bytes_per_second", "tx_bytes_per_second", "interface",
+            "cpu_pressure_avg10", "load_per_cpu", "retransmits_per_second",
+            "network_drops_per_second", "softnet_drops_per_second",
+            "softnet_squeezed_per_second", "listen_drops_per_second",
+            "conntrack_percent", "warning_score",
+        )
+        with self.connect() as db:
+            db.executemany(
+                f"INSERT OR REPLACE INTO zone_telemetry_samples ({','.join(columns)}) "
+                f"VALUES ({','.join('?' for _ in columns)})",
+                [tuple(sample.get(column) for column in columns) for sample in samples],
+            )
+
+    def prune_zone_telemetry(self, before_ms: int, batch_size: int = 5000) -> int:
+        with self.connect() as db:
+            cursor = db.execute(
+                """DELETE FROM zone_telemetry_samples WHERE rowid IN
+                   (SELECT rowid FROM zone_telemetry_samples
+                    WHERE collected_at_ms < ? ORDER BY collected_at_ms LIMIT ?)""",
+                (before_ms, max(1, int(batch_size))),
+            )
+            return int(cursor.rowcount)
+
+    def telemetry_sample_count(self) -> int:
+        with self.connect() as db:
+            return int(db.execute("SELECT count(*) FROM zone_telemetry_samples").fetchone()[0])
+
+    def zone_telemetry(self, start_ms: int, bucket_seconds: int) -> list[dict[str, Any]]:
+        bucket_ms = int(bucket_seconds * 1000)
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT zone_id,
+                          (collected_at_ms / ?) * ? AS bucket_ms,
+                          count(*) AS sample_count,
+                          sum(online) AS online_count,
+                          avg(cpu_percent) AS cpu_percent,
+                          max(cpu_percent) AS cpu_max,
+                          avg(CASE WHEN memory_total_bytes > 0
+                              THEN memory_used_bytes * 100.0 / memory_total_bytes END) AS memory_percent,
+                          max(CASE WHEN memory_total_bytes > 0
+                              THEN memory_used_bytes * 100.0 / memory_total_bytes END) AS memory_max,
+                          avg(rx_bytes_per_second) AS rx_bytes_per_second,
+                          max(rx_bytes_per_second) AS rx_max,
+                          avg(tx_bytes_per_second) AS tx_bytes_per_second,
+                          max(tx_bytes_per_second) AS tx_max
+                          ,avg(cpu_pressure_avg10) AS cpu_pressure_avg10
+                          ,max(cpu_pressure_avg10) AS cpu_pressure_max
+                          ,avg(load_per_cpu) AS load_per_cpu
+                          ,max(load_per_cpu) AS load_per_cpu_max
+                          ,avg(retransmits_per_second) AS retransmits_per_second
+                          ,max(retransmits_per_second) AS retransmits_max
+                          ,avg(network_drops_per_second) AS network_drops_per_second
+                          ,max(network_drops_per_second) AS network_drops_max
+                          ,avg(softnet_drops_per_second) AS softnet_drops_per_second
+                          ,max(softnet_drops_per_second) AS softnet_drops_max
+                          ,avg(softnet_squeezed_per_second) AS softnet_squeezed_per_second
+                          ,max(softnet_squeezed_per_second) AS softnet_squeezed_max
+                          ,avg(listen_drops_per_second) AS listen_drops_per_second
+                          ,max(listen_drops_per_second) AS listen_drops_max
+                          ,avg(conntrack_percent) AS conntrack_percent
+                          ,max(conntrack_percent) AS conntrack_max_percent
+                          ,avg(warning_score) AS warning_score
+                          ,max(warning_score) AS warning_max
+                   FROM zone_telemetry_samples
+                   WHERE collected_at_ms >= ?
+                   GROUP BY zone_id, bucket_ms
+                   ORDER BY zone_id, bucket_ms""",
+                (bucket_ms, bucket_ms, int(start_ms)),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def zone_telemetry_bounds(self) -> dict[str, int | None]:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT min(collected_at_ms) AS oldest, max(collected_at_ms) AS newest "
+                "FROM zone_telemetry_samples"
+            ).fetchone()
+        return {"oldest": row["oldest"], "newest": row["newest"]}
+
+    def ingest_traffic(self, zone_id: str, payload: dict[str, Any], collected_at_ms: int,
+                       connection: sqlite3.Connection | None = None,
+                       stats: dict[str, int] | None = None) -> int:
+        """Persist monotonic counter deltas atomically across raw, 5m, and lifetime layers."""
+        epoch = str(payload.get("counter_epoch") or "")
+        if not epoch:
+            return 0
+        if connection is None:
+            with self.connect() as db:
+                return self.ingest_traffic(
+                    zone_id, payload, collected_at_ms, db, stats
+                )
+        accepted = 0
+        db = connection
+        if db is not None:
+            for item in payload.get("counters") or []:
+                meter_id = str(item.get("meter_id") or "")
+                panel_id = str(item.get("panel_id") or "")
+                if not meter_id or not panel_id:
+                    continue
+                values = tuple(max(0, int(item.get(key) or 0)) for key in (
+                    "client_to_backend_bytes", "backend_to_client_bytes",
+                    "client_to_backend_packets", "backend_to_client_packets",
+                ))
+                previous = db.execute(
+                    "SELECT * FROM traffic_meter_state WHERE zone_id=? AND meter_id=?",
+                    (zone_id, meter_id),
+                ).fetchone()
+                delta = (0, 0, 0, 0)
+                sample_interval_ms = 0
+                if previous and previous["counter_epoch"] == epoch:
+                    old = (previous["rx_bytes"], previous["tx_bytes"],
+                           previous["rx_packets"], previous["tx_packets"])
+                    if all(value >= prior for value, prior in zip(values, old)):
+                        delta = tuple(value - prior for value, prior in zip(values, old))
+                        sample_interval_ms = max(
+                            1, collected_at_ms - int(previous["last_seen_ms"])
+                        )
+                db.execute(
+                    """INSERT INTO traffic_meter_state
+                       (zone_id,meter_id,counter_epoch,rx_bytes,tx_bytes,rx_packets,tx_packets,last_seen_ms)
+                       VALUES (?,?,?,?,?,?,?,?)
+                       ON CONFLICT(zone_id,meter_id) DO UPDATE SET
+                         counter_epoch=excluded.counter_epoch,rx_bytes=excluded.rx_bytes,
+                         tx_bytes=excluded.tx_bytes,rx_packets=excluded.rx_packets,
+                         tx_packets=excluded.tx_packets,last_seen_ms=excluded.last_seen_ms""",
+                    (zone_id, meter_id, epoch, *values, collected_at_ms),
+                )
+                if not any(delta):
+                    continue
+                metadata = (
+                    panel_id, str(item.get("backend_id") or item.get("backend_ip") or "unknown"),
+                    str(item.get("backend_ip") or "unknown"), str(item.get("scope") or "hop"),
+                    int(bool(item.get("edge_accounted"))),
+                    int(item["public_port"]) if item.get("public_port") is not None else None,
+                    str(item.get("inbound_id") or ""), str(item.get("protocol") or ""),
+                    str(item.get("core_id") or ""), str(item.get("inbound_tag") or ""),
+                )
+                seconds = max(0.001, sample_interval_ms / 1000)
+                rates = tuple(value / seconds for value in delta)
+                reasons = []
+                if max(rates[:2]) > self.traffic_max_bytes_per_second:
+                    reasons.append("byte_rate_exceeded")
+                if max(rates[2:]) > self.traffic_max_packets_per_second:
+                    reasons.append("packet_rate_exceeded")
+                if reasons:
+                    db.execute(
+                        """INSERT INTO traffic_meter_anomalies
+                           (zone_id,meter_id,panel_id,collected_at_ms,sample_interval_ms,
+                            reason,rx_bytes,tx_bytes,rx_packets,tx_packets,
+                            rx_bytes_per_second,tx_bytes_per_second,
+                            rx_packets_per_second,tx_packets_per_second,metadata_json)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (zone_id, meter_id, panel_id, collected_at_ms,
+                         sample_interval_ms, ",".join(reasons), *delta, *rates,
+                         json.dumps({
+                             "backend_id": metadata[1], "backend_ip": metadata[2],
+                             "scope": metadata[3], "edge_accounted": bool(metadata[4]),
+                             "public_port": metadata[5], "inbound_id": metadata[6],
+                             "protocol": metadata[7], "core_id": metadata[8],
+                             "inbound_tag": metadata[9],
+                         }, separators=(",", ":"))),
+                    )
+                    if stats is not None:
+                        stats["quarantined"] = stats.get("quarantined", 0) + 1
+                    continue
+                cursor = db.execute(
+                    """INSERT OR IGNORE INTO traffic_meter_raw
+                       (zone_id,meter_id,panel_id,backend_id,backend_ip,scope,edge_accounted,
+                        public_port,inbound_id,protocol,
+                        core_id,inbound_tag,
+                        collected_at_ms,sample_interval_ms,
+                        rx_bytes,tx_bytes,rx_packets,tx_packets)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (zone_id, meter_id, *metadata, collected_at_ms,
+                     sample_interval_ms, *delta),
+                )
+                if cursor.rowcount != 1:
+                    continue
+                accepted += 1
+                bucket_ms = (collected_at_ms // 300_000) * 300_000
+                db.execute(
+                    """INSERT INTO traffic_meter_5m
+                       (zone_id,meter_id,panel_id,backend_id,backend_ip,scope,edge_accounted,
+                        public_port,inbound_id,protocol,
+                        core_id,inbound_tag,
+                        bucket_ms,sample_interval_ms,
+                        rx_bytes,tx_bytes,rx_packets,tx_packets,sample_count)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
+                       ON CONFLICT(zone_id,meter_id,bucket_ms) DO UPDATE SET
+                         sample_interval_ms=coalesce(sample_interval_ms,0)+excluded.sample_interval_ms,
+                         rx_bytes=rx_bytes+excluded.rx_bytes,tx_bytes=tx_bytes+excluded.tx_bytes,
+                         rx_packets=rx_packets+excluded.rx_packets,tx_packets=tx_packets+excluded.tx_packets,
+                         sample_count=sample_count+1""",
+                    (zone_id, meter_id, *metadata, bucket_ms,
+                     sample_interval_ms, *delta),
+                )
+                db.execute(
+                    """INSERT INTO traffic_meter_totals
+                       (zone_id,meter_id,panel_id,backend_id,backend_ip,scope,edge_accounted,
+                        public_port,inbound_id,protocol,
+                        core_id,inbound_tag,
+                        first_seen_ms,last_seen_ms,rx_bytes,tx_bytes,rx_packets,tx_packets)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(zone_id,meter_id) DO UPDATE SET
+                         panel_id=excluded.panel_id,backend_id=excluded.backend_id,
+                         backend_ip=excluded.backend_ip,scope=excluded.scope,
+                         edge_accounted=excluded.edge_accounted,public_port=excluded.public_port,
+                         inbound_id=excluded.inbound_id,protocol=excluded.protocol,
+                         core_id=excluded.core_id,inbound_tag=excluded.inbound_tag,
+                         last_seen_ms=excluded.last_seen_ms,
+                         rx_bytes=rx_bytes+excluded.rx_bytes,tx_bytes=tx_bytes+excluded.tx_bytes,
+                         rx_packets=rx_packets+excluded.rx_packets,tx_packets=tx_packets+excluded.tx_packets""",
+                    (zone_id, meter_id, *metadata, collected_at_ms, collected_at_ms, *delta),
+                )
+                if metadata[4]:
+                    db.execute(
+                        """INSERT INTO panel_traffic_totals
+                           (panel_id,first_seen_ms,last_seen_ms,rx_bytes,tx_bytes,rx_packets,tx_packets)
+                           VALUES (?,?,?,?,?,?,?)
+                           ON CONFLICT(panel_id) DO UPDATE SET
+                             last_seen_ms=excluded.last_seen_ms,
+                             rx_bytes=rx_bytes+excluded.rx_bytes,tx_bytes=tx_bytes+excluded.tx_bytes,
+                             rx_packets=rx_packets+excluded.rx_packets,tx_packets=tx_packets+excluded.tx_packets""",
+                        (panel_id, collected_at_ms, collected_at_ms, *delta),
+                    )
+        return accepted
+
+    def ingest_traffic_batch(self, payloads: list[tuple[str, dict[str, Any]]],
+                             collected_at_ms: int) -> dict[str, Any]:
+        """Ingest one fleet sample in one SQLite writer transaction.
+
+        A malformed zone is isolated with a savepoint so healthy siblings are
+        committed without opening one transaction per agent.
+        """
+        accepted = 0
+        stats = {"quarantined": 0}
+        failures: list[dict[str, str]] = []
+        with self.connect() as db:
+            for index, (zone_id, payload) in enumerate(payloads):
+                savepoint = f"meter_zone_{index}"
+                db.execute(f"SAVEPOINT {savepoint}")
+                try:
+                    accepted += self.ingest_traffic(
+                        str(zone_id), payload, int(collected_at_ms), db, stats
+                    )
+                    db.execute(f"RELEASE SAVEPOINT {savepoint}")
+                except Exception as exc:
+                    db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                    db.execute(f"RELEASE SAVEPOINT {savepoint}")
+                    failures.append({"zone_id": str(zone_id), "error": str(exc)})
+        return {
+            "accepted": accepted,
+            "quarantined": stats["quarantined"],
+            "failures": failures,
+        }
+
+    def record_worker_health(self, worker: str, *, started_at: str | None = None,
+                             success: bool | None = None, duration_ms: int | None = None,
+                             error: str | None = None,
+                             details: dict[str, Any] | None = None) -> None:
+        now = utc_now()
+        try:
+            with self.connect() as db:
+                db.execute(
+                    """INSERT INTO worker_health
+                       (worker,last_started_at,last_success_at,last_error_at,last_error,
+                        last_duration_ms,consecutive_failures,details)
+                       VALUES (?,?,?,?,?,?,?,?)
+                       ON CONFLICT(worker) DO UPDATE SET
+                         last_started_at=coalesce(excluded.last_started_at,worker_health.last_started_at),
+                         last_success_at=CASE WHEN ? THEN excluded.last_success_at ELSE worker_health.last_success_at END,
+                         last_error_at=CASE WHEN ? THEN excluded.last_error_at ELSE worker_health.last_error_at END,
+                         last_error=CASE WHEN ? THEN NULL WHEN ? THEN excluded.last_error ELSE worker_health.last_error END,
+                         last_duration_ms=coalesce(excluded.last_duration_ms,worker_health.last_duration_ms),
+                         consecutive_failures=CASE WHEN ? THEN 0 WHEN ? THEN worker_health.consecutive_failures+1 ELSE worker_health.consecutive_failures END,
+                         details=CASE WHEN excluded.details<>'{}' THEN excluded.details ELSE worker_health.details END""",
+                    (worker, started_at, now if success else None, now if success is False else None,
+                     error, duration_ms, 0 if success else int(success is False),
+                     json.dumps(details or {}, separators=(",", ":")),
+                     success is True, success is False, success is True, success is False,
+                     success is True, success is False),
+                )
+        except sqlite3.OperationalError as exc:
+            # Health reporting is diagnostic and must never terminate the
+            # worker it observes. A large rollup can temporarily own SQLite's
+            # single writer slot even after busy_timeout; the next cycle will
+            # refresh this row.
+            if "locked" not in str(exc).lower():
+                raise
+
+    def worker_health(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute("SELECT * FROM worker_health ORDER BY worker").fetchall()
+        result = []
+        for row in rows:
+            value = dict(row)
+            value["details"] = json.loads(value.get("details") or "{}")
+            result.append(value)
+        return result
+
+    def save_current_zones(self, zones: list[dict[str, Any]], collected_at_ms: int) -> None:
+        """Publish a compact token-free snapshot for HTTP-only replicas."""
+        seen = []
+        with self.connect() as db:
+            for zone in zones:
+                zone_id = str(zone.get("zone_id") or zone.get("id") or "")
+                if not zone_id:
+                    continue
+                public = {
+                    key: value for key, value in zone.items()
+                    if key not in {"api_token", "metering"}
+                }
+                observability = public.get("observability") or {}
+                host = observability.get("host") or {}
+                sampled = host.get("sampled_at") or observability.get("sampled_at")
+                sampled_ms = None
+                if sampled:
+                    try:
+                        sampled_ms = int(datetime.fromisoformat(
+                            str(sampled).replace("Z", "+00:00")
+                        ).timestamp() * 1000)
+                    except (TypeError, ValueError):
+                        sampled_ms = None
+                db.execute(
+                    """INSERT INTO controller_zone_current
+                       (zone_id,collected_at_ms,status,observability_sampled_at_ms,
+                        observability_present,metering_present,metering_error,payload_json)
+                       VALUES (?,?,?,?,?,?,?,?)
+                       ON CONFLICT(zone_id) DO UPDATE SET
+                         collected_at_ms=excluded.collected_at_ms,status=excluded.status,
+                         observability_sampled_at_ms=excluded.observability_sampled_at_ms,
+                         observability_present=excluded.observability_present,
+                         metering_present=excluded.metering_present,
+                         metering_error=excluded.metering_error,
+                         payload_json=excluded.payload_json""",
+                    (zone_id, int(collected_at_ms), str(zone.get("status") or "unknown"),
+                     sampled_ms, int(bool(observability)),
+                     int(isinstance(zone.get("metering"), dict)),
+                     zone.get("metering_error"),
+                     json.dumps(public, separators=(",", ":"))),
+                )
+                seen.append(zone_id)
+            if seen:
+                placeholders = ",".join("?" for _ in seen)
+                db.execute(
+                    f"DELETE FROM controller_zone_current WHERE zone_id NOT IN ({placeholders})",
+                    tuple(seen),
+                )
+
+    def current_zones(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM controller_zone_current ORDER BY zone_id"
+            ).fetchall()
+        result = []
+        for row in rows:
+            value = json.loads(row["payload_json"])
+            value["_collected_at_ms"] = row["collected_at_ms"]
+            value["_metering_present"] = bool(row["metering_present"])
+            value["_observability_sampled_at_ms"] = row["observability_sampled_at_ms"]
+            result.append(value)
+        return result
+
+    def telemetry_coverage(self, now_ms: int, stale_after_ms: int) -> dict[str, Any]:
+        zones = self.zone_connections()
+        current = {str(row.get("zone_id") or row.get("id")): row
+                   for row in self.current_zones()}
+        groups = {key: [] for key in ("fresh", "stale", "missing", "metering_fresh",
+                                      "metering_stale", "metering_missing")}
+        for zone in zones:
+            zone_id = str(zone.get("zone_id") or zone.get("id"))
+            row = current.get(zone_id)
+            if not row:
+                groups["missing"].append(zone_id)
+                groups["metering_missing"].append(zone_id)
+                continue
+            sampled = int(row.get("_observability_sampled_at_ms") or 0)
+            fresh = sampled > 0 and now_ms - sampled <= stale_after_ms
+            groups["fresh" if fresh else "stale"].append(zone_id)
+            metering = bool(row.get("_metering_present"))
+            groups["metering_fresh" if metering and fresh else
+                   "metering_stale" if metering else "metering_missing"].append(zone_id)
+        return {
+            "expected": len(zones),
+            **{key: len(value) for key, value in groups.items()},
+            "zone_ids": groups,
+            "online": len(groups["fresh"]), "total": len(zones),
+        }
+
+    def controller_setting(self, key: str, default: Any = None) -> Any:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT value_json FROM controller_settings WHERE setting_key=?",
+                (str(key),),
+            ).fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(row["value_json"])
+        except json.JSONDecodeError:
+            return default
+
+    def save_controller_setting(self, key: str, value: Any) -> None:
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO controller_settings(setting_key,value_json,updated_at)
+                   VALUES (?,?,?) ON CONFLICT(setting_key) DO UPDATE SET
+                   value_json=excluded.value_json,updated_at=excluded.updated_at""",
+                (str(key), json.dumps(value, separators=(",", ":")), utc_now()),
+            )
+
+    def prune_inventory(self, *, detailed_hours: int = 72, archive_days: int = 30,
+                        batch_size: int = 50) -> dict[str, int]:
+        """Bound full inventory history while retaining daily and recent change points."""
+        detailed_cutoff = datetime.now(timezone.utc) - timedelta(hours=max(24, detailed_hours))
+        archive_cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, archive_days))
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT s.id FROM scans s
+                   WHERE s.finished_at IS NOT NULL AND s.started_at < ?
+                     AND s.id NOT IN (
+                       SELECT max(id) FROM scans WHERE started_at >= ?
+                       GROUP BY substr(started_at,1,10)
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM changes c
+                       WHERE c.scan_id=s.id AND c.created_at >= ?
+                     )
+                     AND s.id NOT IN (SELECT scan_id FROM route_plans)
+                     AND s.id NOT IN (SELECT coalesce(source_scan_id,-1) FROM zone_plan_state)
+                     AND s.id NOT IN (SELECT coalesce(trigger_scan_id,-1) FROM panel_version_state)
+                     AND s.id NOT IN (SELECT coalesce(last_acknowledged_scan_id,-1) FROM panel_version_state)
+                   ORDER BY s.id LIMIT ?""",
+                (detailed_cutoff.isoformat(), archive_cutoff.isoformat(),
+                 archive_cutoff.isoformat(), max(1, int(batch_size))),
+            ).fetchall()
+            ids = [int(row[0]) for row in rows]
+            if not ids:
+                return {"scans": 0, "inventory_rows": 0}
+            placeholders = ",".join("?" for _ in ids)
+            removed = 0
+            for table in (
+                "panel_snapshots", "nodes", "inbounds", "hosts", "egress_outbounds",
+                "egress_targets", "inbound_egress_bindings",
+            ):
+                removed += db.execute(
+                    f"DELETE FROM {table} WHERE scan_id IN ({placeholders})", ids
+                ).rowcount
+            db.execute(f"DELETE FROM scans WHERE id IN ({placeholders})", ids)
+        return {"scans": len(ids), "inventory_rows": int(removed)}
+
+    def replace_traffic_meter_catalog(self, zone_id: str, policy_hash: str,
+                                      meters: list[dict[str, Any]],
+                                      updated_at_ms: int | None = None) -> None:
+        """Atomically replace static meter metadata for one policy revision."""
+        if not zone_id or not policy_hash:
+            raise ValueError("zone_id and policy_hash are required")
+        timestamp = int(updated_at_ms if updated_at_ms is not None else time.time() * 1000)
+        clean = []
+        for meter in meters:
+            meter_id = str(meter.get("meter_id") or "")
+            if meter_id:
+                clean.append((zone_id, policy_hash, meter_id,
+                              json.dumps(meter, separators=(",", ":"), sort_keys=True), timestamp))
+        with self.connect() as db:
+            db.execute(
+                "DELETE FROM traffic_meter_catalog WHERE zone_id=? AND policy_hash=?",
+                (zone_id, policy_hash),
+            )
+            db.executemany(
+                """INSERT INTO traffic_meter_catalog
+                   (zone_id,policy_hash,meter_id,metadata_json,updated_at_ms)
+                   VALUES (?,?,?,?,?)""",
+                clean,
+            )
+            db.execute(
+                "DELETE FROM traffic_meter_catalog WHERE zone_id=? AND policy_hash<>?",
+                (zone_id, policy_hash),
+            )
+
+    def traffic_meter_catalog(self, zone_id: str, policy_hash: str) -> dict[str, dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT meter_id,metadata_json FROM traffic_meter_catalog
+                   WHERE zone_id=? AND policy_hash=?""",
+                (zone_id, policy_hash),
+            ).fetchall()
+        return {str(row["meter_id"]): json.loads(row["metadata_json"]) for row in rows}
+
+    def prune_traffic(self, raw_before_ms: int, rollup_before_ms: int,
+                      batch_size: int = 5000) -> tuple[int, int]:
+        limit = max(1, int(batch_size))
+        with self.connect() as db:
+            raw = db.execute(
+                """DELETE FROM traffic_meter_raw WHERE rowid IN
+                   (SELECT rowid FROM traffic_meter_raw WHERE collected_at_ms < ?
+                    ORDER BY collected_at_ms LIMIT ?)""", (raw_before_ms, limit)
+            ).rowcount
+            rollup = db.execute(
+                """DELETE FROM traffic_meter_5m WHERE rowid IN
+                   (SELECT rowid FROM traffic_meter_5m WHERE bucket_ms < ?
+                    ORDER BY bucket_ms LIMIT ?)""", (rollup_before_ms, limit)
+            ).rowcount
+            db.execute(
+                """DELETE FROM traffic_meter_anomalies WHERE rowid IN
+                   (SELECT rowid FROM traffic_meter_anomalies WHERE collected_at_ms < ?
+                    ORDER BY collected_at_ms LIMIT ?)""",
+                (int(time.time() * 1000) - 30 * 86_400_000, limit),
+            )
+        return int(raw), int(rollup)
+
+    @staticmethod
+    def _default_access_log_settings() -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "retention_hours": 24,
+            "controller_quota_bytes": 768 * 1024 * 1024,
+            "agent_spool_bytes": 128 * 1024 * 1024,
+            "batch_events": 500,
+            # Exact per-connection NAT tuples are a transient correlation
+            # buffer, not historical telemetry.  Aggregated access records
+            # continue to follow retention_hours.
+            "hop_raw_minutes": 10,
+        }
+
+    def access_log_settings(self) -> dict[str, Any]:
+        value = self._default_access_log_settings()
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT value_json,updated_at FROM controller_settings WHERE setting_key=?",
+                ("access_logs",),
+            ).fetchone()
+        if row:
+            try:
+                saved = json.loads(row["value_json"])
+                if isinstance(saved, dict):
+                    value.update(saved)
+            except (TypeError, json.JSONDecodeError):
+                pass
+            value["updated_at"] = row["updated_at"]
+        else:
+            value["updated_at"] = None
+        return value
+
+    def save_access_log_settings(self, data: dict[str, Any]) -> dict[str, Any]:
+        current = self.access_log_settings()
+        value = {
+            "enabled": bool(data.get("enabled", current["enabled"])),
+            "retention_hours": int(data.get("retention_hours", current["retention_hours"])),
+            "controller_quota_bytes": int(data.get(
+                "controller_quota_bytes", current["controller_quota_bytes"]
+            )),
+            "agent_spool_bytes": int(data.get(
+                "agent_spool_bytes", current["agent_spool_bytes"]
+            )),
+            "batch_events": int(data.get("batch_events", current["batch_events"])),
+            "hop_raw_minutes": int(data.get(
+                "hop_raw_minutes", current["hop_raw_minutes"]
+            )),
+        }
+        if not 1 <= value["retention_hours"] <= 168:
+            raise ValueError("retention_hours must be between 1 and 168")
+        if not 64 * 1024**2 <= value["controller_quota_bytes"] <= 4 * 1024**3:
+            raise ValueError("controller_quota_bytes must be between 64 MiB and 4 GiB")
+        if not 16 * 1024**2 <= value["agent_spool_bytes"] <= 512 * 1024**2:
+            raise ValueError("agent_spool_bytes must be between 16 MiB and 512 MiB")
+        if not 50 <= value["batch_events"] <= 2000:
+            raise ValueError("batch_events must be between 50 and 2000")
+        if not 5 <= value["hop_raw_minutes"] <= 120:
+            raise ValueError("hop_raw_minutes must be between 5 and 120")
+        now = utc_now()
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO controller_settings(setting_key,value_json,updated_at)
+                   VALUES (?,?,?) ON CONFLICT(setting_key) DO UPDATE SET
+                   value_json=excluded.value_json,updated_at=excluded.updated_at""",
+                ("access_logs", json.dumps(value, separators=(",", ":"), sort_keys=True), now),
+            )
+        return {**value, "updated_at": now}
+
+    @staticmethod
+    def _access_destination_network(destination: str) -> str:
+        value = destination.strip().strip("[]").lower()
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            return "dns:" + value[:253]
+        prefix = 24 if address.version == 4 else 48
+        return str(ipaddress.ip_network(f"{address}/{prefix}", strict=False))
+
+    def ingest_access_log_batch(self, zone_id: str, instance_id: str, boot_id: str,
+                                events: list[dict[str, Any]], first_sequence: int,
+                                last_sequence: int, received_at_ms: int) -> dict[str, Any]:
+        """Deduplicate one ordered agent batch and atomically add minute counters."""
+        if not events or first_sequence <= 0 or last_sequence < first_sequence:
+            raise ValueError("invalid or empty access-log batch")
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT last_sequence FROM access_log_ingest_cursors
+                   WHERE zone_id=? AND instance_id=? AND boot_id=?""",
+                (zone_id, instance_id, boot_id),
+            ).fetchone()
+            previous = int(row[0]) if row else 0
+            if last_sequence <= previous:
+                return {"accepted": 0, "duplicate": True, "ack_sequence": previous, "gap": None}
+            gap = None
+            if first_sequence > previous + 1:
+                gap = {"first": previous + 1, "last": first_sequence - 1}
+                db.execute(
+                    """INSERT INTO access_log_gaps
+                       (zone_id,instance_id,boot_id,first_missing_sequence,
+                        last_missing_sequence,observed_at_ms) VALUES (?,?,?,?,?,?)""",
+                    (zone_id, instance_id, boot_id, gap["first"], gap["last"], received_at_ms),
+                )
+            counters: dict[tuple[Any, ...], list[int]] = {}
+            hop_counters: dict[tuple[Any, ...], list[int]] = {}
+            known_zone_ips = {
+                str(value).strip().lower()
+                for zone in db.execute(
+                    "SELECT address,observed_ipv4 FROM o3_zones WHERE enabled=1"
+                ).fetchall()
+                for value in zone
+                if value and not str(value).startswith(("http://", "https://"))
+            }
+            accepted = 0
+            for event in events:
+                sequence = int(event.get("sequence") or 0)
+                if sequence <= previous or sequence > last_sequence:
+                    continue
+                accepted += 1
+                source_port = int(event.get("source_port") or 0)
+                outcome = str(event.get("outcome") or "accepted")[:16].lower()
+                # Schema-2 agents emitted one edge_attempt per ephemeral
+                # client source port.  Those events duplicate the richer NAT
+                # tuple and can make a single upload contain hundreds of
+                # thousands of rows.  Schema-4 agents emit compact pre-auth
+                # counters with source_port=0, which remain useful.
+                if outcome == "edge_attempt" and source_port:
+                    continue
+                observed = int(event["observed_at_ms"])
+                hour = observed - observed % 3_600_000
+                destination = str(event.get("destination") or "")[:253].lower()
+                key = (
+                    hour, zone_id, str(event.get("panel_id") or "")[:63],
+                    str(event.get("container_name") or "")[:63],
+                    str(event.get("user_key") or "")[:255],
+                    str(event.get("inbound_tag") or "")[:255],
+                    str(event.get("source_ip") or "")[:64], destination,
+                    self._access_destination_network(destination),
+                    int(event.get("destination_port") or 0),
+                    str(event.get("network") or "tcp")[:8].lower(),
+                    outcome,
+                )
+                value = counters.setdefault(key, [0, observed, observed])
+                value[0] += max(1, int(event.get("count") or 1))
+                value[1] = min(value[1], observed)
+                value[2] = max(value[2], observed)
+                source_ip = str(event.get("source_ip") or "")[:64].lower()
+                public_port = int(event.get("public_port") or 0)
+                translated_source_port = int(event.get("translated_source_port") or 0)
+                # Preserve high-cardinality tuples only when they can explain
+                # an O3 hop.  A nat_mapping already contains the original
+                # client tuple, public ingress port, translated source port,
+                # and backend destination, so retaining the separate
+                # edge_attempt tuple would duplicate every new connection.
+                # The low-cardinality minute table above still accounts for
+                # edge_attempt totals.
+                if (source_port or public_port) and (
+                    outcome == "nat_mapping"
+                    or (source_ip in known_zone_ips and source_port % 64 == 0)
+                ):
+                    hop_key = (
+                        observed - observed % 5_000, zone_id,
+                        str(event.get("panel_id") or "")[:63],
+                        str(event.get("container_name") or "")[:63],
+                        str(event.get("user_key") or "")[:255],
+                        str(event.get("inbound_tag") or "")[:255],
+                        source_ip, source_port, public_port, translated_source_port, destination,
+                        int(event.get("destination_port") or 0),
+                        str(event.get("network") or "tcp")[:8].lower(), outcome,
+                    )
+                    hop_value = hop_counters.setdefault(hop_key, [0, observed, observed])
+                    hop_value[0] += max(1, int(event.get("count") or 1))
+                    hop_value[1] = min(hop_value[1], observed)
+                    hop_value[2] = max(hop_value[2], observed)
+            db.executemany(
+                """INSERT INTO access_log_hourly_dest
+                   (hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                    source_ip,destination,destination_network,destination_port,network,outcome,
+                    connection_count,first_seen_ms,last_seen_ms)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT DO UPDATE SET
+                     connection_count=access_log_hourly_dest.connection_count+excluded.connection_count,
+                     first_seen_ms=min(first_seen_ms,excluded.first_seen_ms),
+                     last_seen_ms=max(last_seen_ms,excluded.last_seen_ms)""",
+                [key + tuple(value) for key, value in counters.items()],
+            )
+            panel_counters: dict[tuple[int, str], list[int]] = {}
+            panel_users: set[tuple[int, str, str]] = set()
+            panel_sources: set[tuple[int, str, str]] = set()
+            for key, value in counters.items():
+                hour, panel_id = int(key[0]), str(key[2])
+                user_key, source_ip, outcome = str(key[4]), str(key[6]), str(key[11])
+                count, first_seen, last_seen = map(int, value)
+                aggregate = panel_counters.setdefault(
+                    (hour, panel_id), [0, 0, 0, first_seen, last_seen]
+                )
+                aggregate[0] += count
+                aggregate[1] += count if not user_key else 0
+                aggregate[2] += count if outcome == "edge_attempt" else 0
+                aggregate[3] = min(aggregate[3], first_seen)
+                aggregate[4] = max(aggregate[4], last_seen)
+                if user_key:
+                    panel_users.add((hour, panel_id, user_key))
+                if source_ip:
+                    panel_sources.add((hour, panel_id, source_ip))
+            db.executemany(
+                """INSERT INTO access_log_panel_hourly
+                   (hour_ms,panel_id,connection_count,unknown_connections,
+                    edge_attempts,first_seen_ms,last_seen_ms)
+                   VALUES (?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
+                     connection_count=connection_count+excluded.connection_count,
+                     unknown_connections=unknown_connections+excluded.unknown_connections,
+                     edge_attempts=edge_attempts+excluded.edge_attempts,
+                     first_seen_ms=min(first_seen_ms,excluded.first_seen_ms),
+                     last_seen_ms=max(last_seen_ms,excluded.last_seen_ms)""",
+                [key + tuple(value) for key, value in panel_counters.items()],
+            )
+            db.executemany(
+                """INSERT OR IGNORE INTO access_log_panel_user_hourly
+                   (hour_ms,panel_id,user_key) VALUES (?,?,?)""",
+                panel_users,
+            )
+            db.executemany(
+                """INSERT OR IGNORE INTO access_log_panel_source_hourly
+                   (hour_ms,panel_id,source_ip) VALUES (?,?,?)""",
+                panel_sources,
+            )
+            db.execute(
+                """INSERT INTO access_log_ingest_cursors
+                   (zone_id,instance_id,boot_id,last_sequence,last_received_at_ms)
+                   VALUES (?,?,?,?,?) ON CONFLICT(zone_id,instance_id,boot_id) DO UPDATE SET
+                   last_sequence=max(last_sequence,excluded.last_sequence),
+                   last_received_at_ms=excluded.last_received_at_ms""",
+                (zone_id, instance_id, boot_id, last_sequence, received_at_ms),
+            )
+        # Correlation samples are explicitly best-effort and short-lived. They
+        # use a separate writer so a slow tuple index can never delay the
+        # durable aggregate/cursor transaction above or cause agent retries.
+        if hop_counters:
+            try:
+                with self.connect_hop() as hop:
+                    hop.executemany(
+                        """INSERT INTO access_log_hop_5s
+                           (bucket_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                            source_ip,source_port,public_port,translated_source_port,
+                            destination,destination_port,network,outcome,
+                            connection_count,first_seen_ms,last_seen_ms)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                           ON CONFLICT DO UPDATE SET
+                             connection_count=connection_count+excluded.connection_count,
+                             first_seen_ms=min(first_seen_ms,excluded.first_seen_ms),
+                             last_seen_ms=max(last_seen_ms,excluded.last_seen_ms)""",
+                        [key + tuple(value) for key, value in hop_counters.items()],
+                    )
+            except sqlite3.Error:
+                pass
+        return {"accepted": accepted, "duplicate": False,
+                "ack_sequence": last_sequence, "gap": gap}
+
+    def compile_access_logs(self, now_ms: int | None = None,
+                            retention_hours: int | None = None,
+                            check_quota: bool = True) -> dict[str, int | bool]:
+        """Fold closed minute buckets into hourly/daily rows and enforce retention."""
+        now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        settings = self.access_log_settings()
+        retention_hours = int(retention_hours or settings["retention_hours"])
+        minute_ms, hour_ms, day_ms = 60_000, 3_600_000, 86_400_000
+        closed_minute = ((now_ms - 5 * minute_ms) // minute_ms) * minute_ms
+        closed_hour = ((now_ms - 5 * 60_000) // hour_ms) * hour_ms
+        closed_day = ((now_ms - 15 * 60_000) // day_ms) * day_ms
+        cutoff = now_ms - retention_hours * hour_ms
+        hop_cutoff = now_ms - int(settings["hop_raw_minutes"]) * minute_ms
+        compiled_minutes = compiled_hours = compiled_days = removed = quota_removed = 0
+        processed_rows = 0
+
+        # Fold a small number of closed minute buckets at a time. At steady
+        # state this is one bucket per pass, avoiding the former top-of-hour
+        # transaction that grouped and deleted more than a million rows while
+        # holding SQLite's only writer slot.
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT min(minute_ms) FROM access_log_minute
+                   WHERE minute_ms < ?""",
+                (closed_minute,),
+            ).fetchone()
+            minutes = [int(row[0])] if row and row[0] is not None else []
+        for bucket in minutes:
+            hour = (bucket // hour_ms) * hour_ms
+            with self.connect() as db:
+                db.execute(
+                    """INSERT INTO access_log_hourly_dest
+                       (hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                        source_ip,destination,destination_network,destination_port,network,outcome,
+                        connection_count,first_seen_ms,last_seen_ms)
+                       SELECT ?,zone_id,panel_id,container_name,user_key,inbound_tag,
+                              source_ip,destination,destination_network,destination_port,network,outcome,
+                              connection_count,first_seen_ms,last_seen_ms
+                       FROM access_log_minute WHERE minute_ms=?
+                       ORDER BY zone_id,panel_id,container_name,user_key,inbound_tag,
+                                source_ip,destination,destination_network,destination_port,
+                                network,outcome
+                       LIMIT 100
+                       ON CONFLICT DO UPDATE SET
+                         connection_count=access_log_hourly_dest.connection_count+excluded.connection_count,
+                         first_seen_ms=min(access_log_hourly_dest.first_seen_ms,excluded.first_seen_ms),
+                         last_seen_ms=max(access_log_hourly_dest.last_seen_ms,excluded.last_seen_ms)""",
+                    (hour, bucket),
+                )
+                chunk_removed = db.execute(
+                    """DELETE FROM access_log_minute WHERE
+                       (minute_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                        source_ip,destination,destination_network,destination_port,network,outcome)
+                       IN (SELECT minute_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                                  source_ip,destination,destination_network,destination_port,network,outcome
+                           FROM access_log_minute WHERE minute_ms=?
+                           ORDER BY zone_id,panel_id,container_name,user_key,inbound_tag,
+                                    source_ip,destination,destination_network,destination_port,
+                                    network,outcome LIMIT 100)""",
+                    (bucket,),
+                ).rowcount
+                remaining = db.execute(
+                    "SELECT 1 FROM access_log_minute WHERE minute_ms=? LIMIT 1", (bucket,)
+                ).fetchone()
+            removed += chunk_removed
+            processed_rows += chunk_removed
+            if remaining is None:
+                compiled_minutes += 1
+
+        # Finalize user-level summaries only after every minute in that hour
+        # has moved to the compact destination table.
+        # DISTINCT/NOT EXISTS over this table scanned every destination row on
+        # every pass (nearly two million in production), even when every hour
+        # was already finalized. Walk the small, retention-bounded set of hour
+        # keys through indexed MAX lookups instead. Each step jumps directly to
+        # the preceding key without visiting the rows within an hour.
+        with self.connect() as db:
+            hours: list[int] = []
+            cursor = int(closed_hour)
+            max_hour_keys = max(48, retention_hours + 4)
+            for _ in range(max_hour_keys):
+                row = db.execute(
+                    "SELECT max(hour_ms) FROM access_log_hourly_dest WHERE hour_ms<?",
+                    (cursor,),
+                ).fetchone()
+                if not row or row[0] is None:
+                    break
+                bucket = int(row[0])
+                cursor = bucket
+                summarized = db.execute(
+                    "SELECT 1 FROM access_log_hourly WHERE hour_ms=? LIMIT 1", (bucket,)
+                ).fetchone()
+                pending_minute = db.execute(
+                    """SELECT 1 FROM access_log_minute
+                       WHERE minute_ms>=? AND minute_ms<? LIMIT 1""",
+                    (bucket, bucket + hour_ms),
+                ).fetchone()
+                if summarized is None and pending_minute is None:
+                    hours.append(bucket)
+                    if len(hours) >= 4:
+                        break
+            hours.sort()
+        for bucket in hours:
+            with self.connect() as db:
+                db.execute(
+                    """INSERT INTO access_log_hourly
+                       (hour_ms,zone_id,panel_id,user_key,inbound_tag,connection_count,
+                        unique_client_ips,unique_destinations,unique_destination_networks,
+                        accepted_count,rejected_count,first_seen_ms,last_seen_ms)
+                       SELECT ?,zone_id,panel_id,user_key,inbound_tag,sum(connection_count),
+                              count(DISTINCT source_ip),count(DISTINCT destination),
+                              count(DISTINCT destination_network),
+                              sum(CASE WHEN outcome='accepted' THEN connection_count ELSE 0 END),
+                              sum(CASE WHEN outcome='rejected' THEN connection_count ELSE 0 END),
+                              min(first_seen_ms),max(last_seen_ms)
+                       FROM access_log_hourly_dest
+                       WHERE hour_ms=?
+                       GROUP BY zone_id,panel_id,user_key,inbound_tag""",
+                    (bucket, bucket),
+                )
+            compiled_hours += 1
+
+        with self.connect() as db:
+            days = [int(row[0]) for row in db.execute(
+                """SELECT DISTINCT (h.hour_ms / ?) * ? AS day_ms
+                   FROM access_log_hourly h WHERE h.hour_ms < ?
+                     AND NOT EXISTS (SELECT 1 FROM access_log_daily d
+                                     WHERE d.day_ms=(h.hour_ms / ?) * ?)
+                   ORDER BY day_ms LIMIT 7""",
+                (day_ms, day_ms, closed_day, day_ms, day_ms),
+            ).fetchall()]
+        for bucket in days:
+            with self.connect() as db:
+                db.execute(
+                    """INSERT INTO access_log_daily
+                       (day_ms,zone_id,panel_id,user_key,inbound_tag,connection_count,
+                        accepted_count,rejected_count,peak_hour_client_ips,
+                        peak_hour_destinations,peak_hour_destination_networks,
+                        first_seen_ms,last_seen_ms)
+                       SELECT ?,zone_id,panel_id,user_key,inbound_tag,sum(connection_count),
+                              sum(accepted_count),sum(rejected_count),max(unique_client_ips),
+                              max(unique_destinations),max(unique_destination_networks),
+                              min(first_seen_ms),max(last_seen_ms)
+                       FROM access_log_hourly WHERE hour_ms>=? AND hour_ms<?
+                       GROUP BY zone_id,panel_id,user_key,inbound_tag""",
+                    (bucket, bucket, bucket + day_ms),
+                )
+            compiled_days += 1
+
+        # Retention writes commit before the optional full logical-size scan;
+        # the latter is read-only and must not monopolize SQLite's writer slot.
+        # Tuple retention has its own WAL/writer and therefore cannot block
+        # control-plane writes even on slow disks.
+        with self.connect_hop() as hop:
+            removed += hop.execute(
+                """DELETE FROM access_log_hop_5s WHERE
+                   (bucket_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                    source_ip,source_port,public_port,translated_source_port,
+                    destination,destination_port,network,outcome)
+                   IN (SELECT bucket_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                              source_ip,source_port,public_port,translated_source_port,
+                              destination,destination_port,network,outcome
+                       FROM access_log_hop_5s WHERE bucket_ms<?
+                       ORDER BY bucket_ms LIMIT 1000)""", (hop_cutoff,)
+            ).rowcount
+        with self.connect() as db:
+            # Retention is intentionally incremental. Large, unbounded DELETEs
+            # monopolize SQLite's only writer and used to make unrelated API
+            # requests appear hung under a busy access-log workload.
+            retention = (
+                ("access_log_minute", "minute_ms", "minute_ms,zone_id,panel_id,container_name,user_key,inbound_tag,source_ip,destination,destination_network,destination_port,network,outcome"),
+                ("access_log_hourly_dest", "hour_ms", "hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,source_ip,destination,destination_network,destination_port,network,outcome"),
+                ("access_log_hourly", "hour_ms", "hour_ms,zone_id,panel_id,user_key,inbound_tag"),
+                ("access_log_panel_hourly", "hour_ms", "hour_ms,panel_id"),
+                ("access_log_panel_user_hourly", "hour_ms", "hour_ms,panel_id,user_key"),
+                ("access_log_panel_source_hourly", "hour_ms", "hour_ms,panel_id,source_ip"),
+                ("access_log_daily", "day_ms", "day_ms,zone_id,panel_id,user_key,inbound_tag"),
+            )
+            for table, timestamp, keys in retention:
+                removed += db.execute(
+                    f"DELETE FROM {table} WHERE ({keys}) IN "
+                    f"(SELECT {keys} FROM {table} WHERE {timestamp}<? "
+                    f"ORDER BY {timestamp} LIMIT 5000)", (cutoff,),
+                ).rowcount
+            removed += db.execute(
+                """DELETE FROM access_log_gaps WHERE id IN
+                   (SELECT id FROM access_log_gaps WHERE observed_at_ms<?
+                    ORDER BY observed_at_ms LIMIT 5000)""", (cutoff,),
+            ).rowcount
+
+        if check_quota:
+            with self.connect() as db:
+                storage_bytes = self._access_log_storage_bytes(db)
+            if storage_bytes > int(settings["controller_quota_bytes"]):
+                with self.connect() as db:
+                    quota_removed, storage_bytes = self._enforce_access_log_quota(
+                        db, int(settings["controller_quota_bytes"]), storage_bytes
+                    )
+        else:
+            with self.connect() as db:
+                # Reuse the last full estimate. Walking every high-cardinality
+                # access row merely to recompute size made an otherwise empty
+                # minute pass expensive under production traffic.
+                row = db.execute(
+                    "SELECT details FROM worker_health WHERE worker='access-log-compiler'"
+                ).fetchone()
+            try:
+                storage_bytes = int(json.loads(row[0]).get("storage_bytes", 0)) if row else 0
+            except (TypeError, ValueError, json.JSONDecodeError):
+                storage_bytes = 0
+        return {"processed_rows": processed_rows, "compiled_minutes": compiled_minutes,
+                "compiled_hours": compiled_hours, "compiled_days": compiled_days,
+                "removed_rows": int(removed), "quota_removed_rows": int(quota_removed),
+                "storage_bytes": int(storage_bytes), "quota_checked": bool(check_quota)}
+
+    @staticmethod
+    def _access_log_storage_bytes(db: sqlite3.Connection) -> int:
+        # dbstat traverses every b-tree in the shared controller database even
+        # when filtered by name. On a multi-gigabyte inventory DB that made an
+        # empty access-log maintenance pass take seconds. These deliberately
+        # conservative row estimates cover table and index key overhead while
+        # touching only the bounded access tables themselves.
+        queries = (
+            """SELECT coalesce(sum(256 + length(zone_id)+length(panel_id)+
+                       length(container_name)+length(user_key)+length(inbound_tag)+
+                       length(source_ip)+length(destination)+length(destination_network)+
+                       length(network)+length(outcome)),0) FROM access_log_minute""",
+            """SELECT coalesce(sum(192 + length(zone_id)+length(panel_id)+
+                       length(user_key)+length(inbound_tag)),0) FROM access_log_hourly""",
+            """SELECT coalesce(sum(256 + length(zone_id)+length(panel_id)+
+                       length(container_name)+length(user_key)+length(inbound_tag)+
+                       length(source_ip)+length(destination)+length(destination_network)+
+                       length(network)+length(outcome)),0) FROM access_log_hourly_dest""",
+            """SELECT coalesce(sum(160 + length(zone_id)+length(panel_id)+
+                       length(user_key)+length(inbound_tag)),0) FROM access_log_daily""",
+            "SELECT count(*) * 128 FROM access_log_ingest_cursors",
+            "SELECT count(*) * 96 FROM access_log_gaps",
+            "SELECT count(*) * 96 FROM access_log_panel_hourly",
+            "SELECT count(*) * 96 FROM access_log_panel_user_hourly",
+            "SELECT count(*) * 96 FROM access_log_panel_source_hourly",
+        )
+        return sum(int(db.execute(query).fetchone()[0] or 0) for query in queries)
+
+    @classmethod
+    def _enforce_access_log_quota(cls, db: sqlite3.Connection, quota_bytes: int,
+                                  storage_bytes: int | None = None) -> tuple[int, int]:
+        """Bound access-log b-trees without vacuuming the shared controller DB.
+
+        Freed pages remain reusable by SQLite, avoiding disruptive VACUUM runs.
+        Minute detail is discarded first, followed by hourly and daily summaries.
+        """
+        current = (cls._access_log_storage_bytes(db)
+                   if storage_bytes is None else int(storage_bytes))
+        if quota_bytes <= 0 or current <= quota_bytes:
+            return 0, current
+        target = int(quota_bytes * 0.9)
+        keys = {
+            "access_log_minute": (
+                "minute_ms,zone_id,panel_id,container_name,user_key,inbound_tag,"
+                "source_ip,destination,destination_network,destination_port,network,outcome"
+            ),
+            "access_log_hourly_dest": (
+                "hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,"
+                "source_ip,destination,destination_network,destination_port,network,outcome"
+            ),
+            "access_log_hourly": "hour_ms,zone_id,panel_id,user_key,inbound_tag",
+            "access_log_panel_hourly": "hour_ms,panel_id",
+            "access_log_panel_user_hourly": "hour_ms,panel_id,user_key",
+            "access_log_panel_source_hourly": "hour_ms,panel_id,source_ip",
+            "access_log_daily": "day_ms,zone_id,panel_id,user_key,inbound_tag",
+        }
+        removed = 0
+        for table, columns in keys.items():
+            order = columns.split(",", 1)[0]
+            cursor = db.execute(
+                f"DELETE FROM {table} WHERE ({columns}) IN "
+                f"(SELECT {columns} FROM {table} ORDER BY {order} LIMIT 1000)"
+            )
+            count = int(cursor.rowcount)
+            if count:
+                # One small transaction per compiler cycle. The returned
+                # pre-delete estimate deliberately remains above quota so the
+                # worker schedules another bounded pass instead of trying to
+                # reclaim hundreds of thousands of rows while holding the
+                # controller's only SQLite writer slot.
+                return count, current
+        return removed, current
+
+    def access_log_status(self) -> dict[str, Any]:
+        settings = self.access_log_settings()
+        with self.connect() as db:
+            # The destination table is intentionally high-cardinality and
+            # WITHOUT ROWID; COUNT(*) walks its entire b-tree (tens of seconds
+            # at production scale). Status must remain an O(1)/small-table
+            # operation, so expose that count as unavailable until incremental
+            # cardinality counters are introduced.
+            counts = {
+                table: int(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+                for table in ("access_log_minute", "access_log_hourly",
+                              "access_log_daily", "access_log_gaps")
+            }
+            counts["access_log_hourly_dest"] = None
+            latest = db.execute(
+                "SELECT max(last_received_at_ms) FROM access_log_ingest_cursors"
+            ).fetchone()[0]
+            worker = db.execute(
+                "SELECT details FROM worker_health WHERE worker='access-log-compiler'"
+            ).fetchone()
+            try:
+                storage_bytes = int(json.loads(worker[0]).get("storage_bytes", 0)) if worker else 0
+            except (TypeError, ValueError, json.JSONDecodeError):
+                storage_bytes = 0
+        with self.connect_hop() as hop:
+            counts["access_log_hop_5s"] = int(
+                hop.execute("SELECT count(*) FROM access_log_hop_5s").fetchone()[0]
+            )
+        hop_storage_bytes = sum(
+            path.stat().st_size for path in (
+                self.hop_path, Path(str(self.hop_path) + "-wal"),
+                Path(str(self.hop_path) + "-shm"),
+            ) if path.exists()
+        )
+        return {"settings": settings, "rows": counts,
+                "row_counts_exact": False,
+                "storage_bytes": storage_bytes + hop_storage_bytes,
+                "hop_storage_bytes": hop_storage_bytes,
+                "last_received_at_ms": int(latest) if latest is not None else None}
+
+    def panel_access_activity(self, panel_id: str, *, since_ms: int,
+                              limit: int = 200) -> dict[str, Any]:
+        """Return compact destination counters for one panel without raw events."""
+        limit = max(1, min(int(limit), 500))
+        hour_ms = 3_600_000
+        hourly_since = (int(since_ms) // hour_ms) * hour_ms
+        fetch_limit = min(2000, max(400, limit * 4))
+        with self.connect() as db:
+            zone_rows = [dict(row) for row in db.execute(
+                """SELECT zone_id,address,observed_ipv4 FROM o3_zones
+                   WHERE enabled=1"""
+            ).fetchall()]
+            panel_summary = db.execute(
+                """SELECT coalesce(sum(connection_count),0) AS connections,
+                          coalesce(sum(unknown_connections),0) AS unknown_connections,
+                          coalesce(sum(edge_attempts),0) AS edge_attempts,
+                          min(first_seen_ms) AS first_seen_ms,
+                          max(last_seen_ms) AS last_seen_ms
+                   FROM access_log_panel_hourly
+                   WHERE panel_id=? AND hour_ms>=? AND last_seen_ms>=?""",
+                (panel_id, hourly_since, int(since_ms)),
+            ).fetchone()
+            users = db.execute(
+                """SELECT count(DISTINCT user_key) FROM access_log_panel_user_hourly
+                   WHERE panel_id=? AND hour_ms>=?""",
+                (panel_id, hourly_since),
+            ).fetchone()[0]
+            sources = db.execute(
+                """SELECT count(DISTINCT source_ip) FROM access_log_panel_source_hourly
+                   WHERE panel_id=? AND hour_ms>=?""",
+                (panel_id, hourly_since),
+            ).fetchone()[0]
+            recent_rows = [dict(row) for row in db.execute(
+                """SELECT user_key AS identity_key,user_key='' AS is_unknown,
+                          inbound_tag,source_ip,destination,destination_network,
+                          destination_port,network,outcome,connection_count,
+                          first_seen_ms,last_seen_ms,zone_id
+                   FROM access_log_hourly_dest
+                   WHERE panel_id=? AND hour_ms>=? AND first_seen_ms>=?
+                     AND (user_key<>'' OR outcome NOT IN ('edge_attempt','nat_mapping'))
+                   ORDER BY hour_ms DESC,first_seen_ms DESC LIMIT ?""",
+                (panel_id, hourly_since, int(since_ms), fetch_limit),
+            ).fetchall()]
+        grouped_rows: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for row in recent_rows:
+            key = (row["identity_key"], row["inbound_tag"], row["source_ip"],
+                   row["destination"], row["destination_network"],
+                   row["destination_port"], row["network"], row["outcome"])
+            value = grouped_rows.setdefault(key, {
+                **row, "connection_count": 0, "zone_ids": set(),
+            })
+            value["connection_count"] += int(row["connection_count"] or 0)
+            value["first_seen_ms"] = min(int(value["first_seen_ms"]),
+                                         int(row["first_seen_ms"]))
+            value["last_seen_ms"] = max(int(value["last_seen_ms"]),
+                                        int(row["last_seen_ms"]))
+            value["zone_ids"].add(str(row["zone_id"]))
+        rows = sorted(grouped_rows.values(),
+                      key=lambda row: (int(row["connection_count"]),
+                                       int(row["last_seen_ms"])), reverse=True)[:limit]
+        destination_count = len({(row["destination"], row["destination_port"])
+                                 for row in recent_rows})
+        summary = {
+            **dict(panel_summary), "users": int(users or 0),
+            "source_ips": int(sources or 0), "destinations": destination_count,
+        }
+        with self.connect_hop() as db:
+            # The raw tuple buffer is bounded by both retention and this query.
+            # Correlation happens in memory: an SQL self-join/window over even
+            # 8k tuples produced millions of candidates and blocked the panel
+            # modal for 10–25 seconds.
+            hop_rows = [dict(row) for row in db.execute(
+                """SELECT bucket_ms,zone_id,user_key,inbound_tag,source_ip,
+                          source_port,public_port,translated_source_port,
+                          destination,destination_port,network,outcome,
+                          connection_count,first_seen_ms,last_seen_ms
+                   FROM access_log_hop_5s
+                   WHERE panel_id=? AND bucket_ms>=?
+                   ORDER BY bucket_ms DESC LIMIT 30000""",
+                (panel_id, int(since_ms)),
+            ).fetchall()]
+        observations = sum(int(row["connection_count"] or 0) for row in hop_rows)
+        edge_tuples = sum(int(row["connection_count"] or 0) for row in hop_rows
+                          if row["outcome"] == "nat_mapping")
+        backend_tuples = sum(int(row["connection_count"] or 0) for row in hop_rows
+                             if row["outcome"] == "accepted" and row["user_key"])
+        hop_summary = {
+            "observations": observations, "edge_tuples": edge_tuples,
+            "backend_tuples": backend_tuples,
+            "zones": len({row["zone_id"] for row in hop_rows}),
+            "source_tuples": len({(row["source_ip"], row["source_port"])
+                                  for row in hop_rows}),
+            "first_seen_ms": min((row["first_seen_ms"] for row in hop_rows), default=None),
+            "last_seen_ms": max((row["last_seen_ms"] for row in hop_rows), default=None),
+        }
+        correlations = self._correlate_hop_paths(
+            hop_rows, zone_rows, limit=min(limit, 100), tolerance_ms=30_000,
+        )
+        display_rows = []
+        for row in rows:
+            value = dict(row)
+            raw_identity = str(value.get("identity_key") or "")
+            value["user_key"] = ("unknown" if value.get("is_unknown")
+                                 else display_user_key(raw_identity))
+            value["identity_key"] = raw_identity
+            zones = value.get("zone_ids")
+            value["zone_ids"] = (sorted(zones) if isinstance(zones, set)
+                                 else str(zones or "").split(","))
+            value.pop("zone_id", None)
+            value["path_kind"] = "xray-final"
+            display_rows.append(value)
+        # Exact sampled paths carry the real customer source instead of the
+        # SNAT address. Put them first and label every traversed O3 zone.
+        correlated_rows = [{
+            "user_key": display_user_key(str(row["identity_key"])),
+            "identity_key": row["identity_key"], "is_unknown": False,
+            "inbound_tag": row["inbound_tag"], "source_ip": row["client_ip"],
+            "destination": row["destination"],
+            "destination_network": self._access_destination_network(row["destination"]),
+            "destination_port": row["destination_port"], "network": row["network"],
+            "outcome": "accepted", "connection_count": row["connection_count"],
+            "first_seen_ms": row["first_seen_ms"], "last_seen_ms": row["last_seen_ms"],
+            "zone_ids": row["path_zones"], "path_kind": "correlated",
+            "hop_count": row["hop_count"],
+        } for row in correlations]
+        display_rows = (correlated_rows + display_rows)[:limit]
+        correlated_connections = sum(
+            int(row["connection_count"] or 0) for row in correlations
+        )
+        backend_connections = int(hop_summary["backend_tuples"] or 0)
+        return {
+            "panel_id": panel_id, "since_ms": int(since_ms), "summary": dict(summary),
+            "rows": display_rows,
+            "hop_summary": hop_summary,
+            "hop_rows": hop_rows[:min(limit, 100)],
+            "correlation_summary": {
+                "matched_connections_shown": correlated_connections,
+                "backend_connections_observed": backend_connections,
+                "exact_paths_shown": len(correlations),
+                "nat_sample_modulus": 64,
+                "sampled": True,
+                "limited": len(correlations) >= min(limit, 100),
+            },
+            "correlations": correlations,
+        }
+
+    @staticmethod
+    def _correlate_hop_paths(hops: list[dict[str, Any]],
+                             zones: list[dict[str, Any]], *, limit: int,
+                             tolerance_ms: int) -> list[dict[str, Any]]:
+        """Stitch sampled NAT tuples through any number of O3 hops to Xray.
+
+        Matching uses the translated source tuple plus bounded timestamps. It
+        deliberately starts only from non-O3 source addresses, preventing an
+        intermediate relay from being presented as a customer destination.
+        """
+        ip_to_zone: dict[str, str] = {}
+        zone_ips: dict[str, set[str]] = {}
+        for zone in zones:
+            zone_id = str(zone.get("zone_id") or "")
+            values = set()
+            for field in ("address", "observed_ipv4"):
+                value = str(zone.get(field) or "").strip().lower()
+                try:
+                    ipaddress.ip_address(value)
+                except ValueError:
+                    continue
+                values.add(value)
+                ip_to_zone[value] = zone_id
+            zone_ips[zone_id] = values
+        all_zone_ips = set(ip_to_zone)
+        by_source: dict[tuple[str, str, int, str, str], list[dict[str, Any]]] = {}
+        nat_rows = []
+        for row in hops:
+            outcome = str(row.get("outcome") or "")
+            if outcome == "nat_mapping":
+                nat_rows.append(row)
+            if outcome == "nat_mapping" or (outcome == "accepted" and row.get("user_key")):
+                key = (str(row.get("zone_id") or ""), str(row.get("source_ip") or "").lower(),
+                       int(row.get("source_port") or 0), str(row.get("inbound_tag") or ""),
+                       str(row.get("network") or ""))
+                by_source.setdefault(key, []).append(row)
+        for values in by_source.values():
+            values.sort(key=lambda row: int(row.get("first_seen_ms") or 0))
+
+        results = []
+        roots = [row for row in nat_rows
+                 if str(row.get("source_ip") or "").lower() not in all_zone_ips]
+        roots.sort(key=lambda row: int(row.get("last_seen_ms") or 0), reverse=True)
+        for root in roots:
+            current = root
+            path = [str(root.get("zone_id") or "")]
+            visited = set()
+            final = None
+            for _ in range(8):
+                marker = (current.get("zone_id"), current.get("bucket_ms"),
+                          current.get("source_ip"), current.get("source_port"),
+                          current.get("translated_source_port"))
+                if marker in visited:
+                    break
+                visited.add(marker)
+                next_zone = ip_to_zone.get(str(current.get("destination") or "").lower())
+                if not next_zone:
+                    break
+                if next_zone not in path:
+                    path.append(next_zone)
+                expected_sources = zone_ips.get(str(current.get("zone_id") or ""), set())
+                candidates = []
+                for source in expected_sources:
+                    key = (next_zone, source,
+                           int(current.get("translated_source_port") or 0),
+                           str(current.get("inbound_tag") or ""),
+                           str(current.get("network") or ""))
+                    candidates.extend(by_source.get(key, ()))
+                timestamp = int(current.get("first_seen_ms") or 0)
+                candidates = [row for row in candidates
+                              if abs(int(row.get("first_seen_ms") or 0) - timestamp)
+                              <= tolerance_ms]
+                if not candidates:
+                    break
+                candidate = min(
+                    candidates,
+                    key=lambda row: (abs(int(row.get("first_seen_ms") or 0) - timestamp),
+                                     0 if row.get("outcome") == "accepted" else 1),
+                )
+                if candidate.get("outcome") == "accepted" and candidate.get("user_key"):
+                    final = candidate
+                    break
+                current = candidate
+            if final is None:
+                continue
+            results.append({
+                "identity_key": str(final.get("user_key") or ""),
+                "user_key": display_user_key(str(final.get("user_key") or "")),
+                "inbound_tag": str(final.get("inbound_tag") or ""),
+                "client_ip": str(root.get("source_ip") or ""),
+                "client_port": int(root.get("source_port") or 0),
+                "public_port": int(root.get("public_port") or 0),
+                "translated_source_port": int(root.get("translated_source_port") or 0),
+                "edge_zone": str(root.get("zone_id") or ""),
+                "backend_zone": str(final.get("zone_id") or ""),
+                "path_zones": path, "hop_count": max(0, len(path) - 1),
+                "destination": str(final.get("destination") or ""),
+                "destination_port": int(final.get("destination_port") or 0),
+                "network": str(final.get("network") or ""),
+                "connection_count": int(final.get("connection_count") or 0),
+                "first_seen_ms": min(int(root.get("first_seen_ms") or 0),
+                                     int(final.get("first_seen_ms") or 0)),
+                "last_seen_ms": max(int(root.get("last_seen_ms") or 0),
+                                    int(final.get("last_seen_ms") or 0)),
+                "confidence": "exact-nat", "sampled": True,
+            })
+            if len(results) >= limit:
+                break
+        return results
+
+    def upsert_panel_traffic_history(self, panel_id: str, source: str, *,
+                                     first_seen_ms: int | None, last_seen_ms: int | None,
+                                     cutoff_ms: int, rx_bytes: int, tx_bytes: int,
+                                     sample_count: int, metadata: dict[str, Any] | None = None) -> None:
+        """Store an audited pre-metering aggregate without modifying live counters."""
+        if min(int(rx_bytes), int(tx_bytes), int(sample_count)) < 0:
+            raise ValueError("historical traffic values cannot be negative")
+        with self.connect() as db:
+            if not db.execute("SELECT 1 FROM panel_registry WHERE panel_id=?", (panel_id,)).fetchone():
+                raise KeyError(panel_id)
+            db.execute(
+                """INSERT INTO panel_traffic_history
+                   (panel_id,source,first_seen_ms,last_seen_ms,cutoff_ms,rx_bytes,tx_bytes,
+                    sample_count,imported_at,metadata)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(panel_id,source) DO UPDATE SET
+                     first_seen_ms=excluded.first_seen_ms,last_seen_ms=excluded.last_seen_ms,
+                     cutoff_ms=excluded.cutoff_ms,rx_bytes=excluded.rx_bytes,
+                     tx_bytes=excluded.tx_bytes,sample_count=excluded.sample_count,
+                     imported_at=excluded.imported_at,metadata=excluded.metadata""",
+                (panel_id, source, first_seen_ms, last_seen_ms, int(cutoff_ms),
+                 int(rx_bytes), int(tx_bytes), int(sample_count), utc_now(),
+                 json.dumps(metadata or {}, sort_keys=True)),
+            )
+
+    def traffic(self, view: str, panel_id: str | None, now_ms: int) -> dict[str, Any]:
+        if view not in {"raw", "5m", "total"}:
+            raise ValueError("range must be one of: total, 5m, raw")
+        with self.connect() as db:
+            panel_where = " WHERE p.panel_id=?" if panel_id else ""
+            panel_args: tuple[Any, ...] = (panel_id,) if panel_id else ()
+            if view == "total":
+                panels = [dict(row) for row in db.execute(
+                    """WITH live AS (
+                           SELECT panel_id,first_seen_ms,last_seen_ms,rx_bytes,tx_bytes,
+                                  rx_packets,tx_packets FROM panel_traffic_totals
+                       ), historic AS (
+                           SELECT panel_id,min(first_seen_ms) AS first_seen_ms,
+                                  max(last_seen_ms) AS last_seen_ms,sum(rx_bytes) AS rx_bytes,
+                                  sum(tx_bytes) AS tx_bytes,sum(sample_count) AS sample_count
+                           FROM panel_traffic_history GROUP BY panel_id
+                       ), ids AS (
+                           SELECT panel_id FROM live UNION SELECT panel_id FROM historic
+                       )
+                       SELECT ids.panel_id,coalesce(r.name,ids.panel_id) AS name,
+                              CASE WHEN h.first_seen_ms IS NULL THEN l.first_seen_ms
+                                   WHEN l.first_seen_ms IS NULL THEN h.first_seen_ms
+                                   ELSE min(h.first_seen_ms,l.first_seen_ms) END AS first_seen_ms,
+                              coalesce(l.last_seen_ms,h.last_seen_ms) AS last_seen_ms,
+                              coalesce(l.rx_bytes,0)+coalesce(h.rx_bytes,0) AS rx_bytes,
+                              coalesce(l.tx_bytes,0)+coalesce(h.tx_bytes,0) AS tx_bytes,
+                              coalesce(l.rx_packets,0) AS rx_packets,
+                              coalesce(l.tx_packets,0) AS tx_packets,
+                              coalesce(h.rx_bytes,0) AS historical_rx_bytes,
+                              coalesce(h.tx_bytes,0) AS historical_tx_bytes,
+                              coalesce(l.rx_bytes,0) AS metered_rx_bytes,
+                              coalesce(l.tx_bytes,0) AS metered_tx_bytes,
+                              coalesce(h.sample_count,0) AS historical_samples,
+                              h.last_seen_ms AS historical_cutoff_ms
+                       FROM ids LEFT JOIN live l ON l.panel_id=ids.panel_id
+                       LEFT JOIN historic h ON h.panel_id=ids.panel_id
+                       LEFT JOIN panel_registry r ON r.panel_id=ids.panel_id"""
+                    + (" WHERE ids.panel_id=?" if panel_id else "")
+                    + " ORDER BY ids.panel_id", panel_args
+                )]
+                where = " WHERE t.panel_id=?" if panel_id else ""
+                totals = [dict(row) for row in db.execute(
+                    """SELECT t.*,coalesce(z.name,t.zone_id) AS zone_name,z.role
+                       FROM traffic_meter_totals t LEFT JOIN o3_zones z ON z.zone_id=t.zone_id"""
+                    + where + " ORDER BY t.zone_id,t.panel_id,t.backend_id", panel_args
+                )]
+                assignments: dict[tuple[str, int], list[dict[str, Any]]] = {}
+                latest_plan = db.execute("SELECT max(id) FROM route_plans").fetchone()[0]
+                if latest_plan is not None:
+                    for row in db.execute(
+                        """SELECT panel_id,host_id,public_port,inbound_number,inbound_tag,remark,
+                                  route_host,relay_zone,physical_zone,core_id
+                           FROM route_assignments WHERE plan_id=?""", (latest_plan,),
+                    ):
+                        assignments.setdefault(
+                            (str(row["panel_id"]), int(row["public_port"])), []
+                        ).append(dict(row))
+                grouped: dict[tuple[str, int, str, str], dict[str, Any]] = {}
+                for row in totals:
+                    if not row["edge_accounted"] or row.get("public_port") is None:
+                        continue
+                    key = (str(row["panel_id"]), int(row["public_port"]),
+                           str(row.get("inbound_id") or ""), str(row.get("protocol") or ""))
+                    route = grouped.setdefault(key, {
+                        "panel_id": key[0], "public_port": key[1], "inbound_id": key[2],
+                        "protocol": key[3], "rx_bytes": 0, "tx_bytes": 0,
+                        "rx_packets": 0, "tx_packets": 0, "first_seen_ms": None,
+                        "last_seen_ms": None, "zones": [], "backends": [],
+                    })
+                    route["core_id"] = route.get("core_id") or row.get("core_id")
+                    route["inbound_tag"] = route.get("inbound_tag") or row.get("inbound_tag")
+                    for metric in ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets"):
+                        route[metric] += int(row[metric])
+                    first, last = row["first_seen_ms"], row["last_seen_ms"]
+                    route["first_seen_ms"] = first if route["first_seen_ms"] is None else min(route["first_seen_ms"], first)
+                    route["last_seen_ms"] = last if route["last_seen_ms"] is None else max(route["last_seen_ms"], last)
+                    if row["zone_id"] not in route["zones"]:
+                        route["zones"].append(row["zone_id"])
+                    if row["backend_id"] not in route["backends"]:
+                        route["backends"].append(row["backend_id"])
+                routes = []
+                for route in grouped.values():
+                    matched = assignments.get((route["panel_id"], route["public_port"]), [])
+                    route["hosts"] = [{key: item.get(key) for key in (
+                        "host_id", "remark", "route_host",
+                    )} for item in matched]
+                    route["shared_host_group"] = len(matched) > 1
+                    if matched:
+                        assignment = matched[0]
+                        for key in ("inbound_number", "inbound_tag", "core_id",
+                                    "relay_zone", "physical_zone"):
+                            route[key] = route.get(key) or assignment.get(key)
+                    routes.append(route)
+                routes.sort(key=lambda row: (row["panel_id"], row["public_port"]))
+                return {"panels": panels, "totals": totals, "routes": routes, "series": []}
+
+            table = "traffic_meter_raw" if view == "raw" else "traffic_meter_5m"
+            time_column = "collected_at_ms" if view == "raw" else "bucket_ms"
+            start_ms = now_ms - (60 * 60 * 1000 if view == "raw" else 24 * 60 * 60 * 1000)
+            conditions = [f"t.{time_column}>=?"]
+            args: list[Any] = [start_ms]
+            if panel_id:
+                conditions.append("t.panel_id=?")
+                args.append(panel_id)
+            rows = [dict(row) for row in db.execute(
+                f"""SELECT t.*,t.{time_column} AS timestamp_ms,
+                           coalesce(z.name,t.zone_id) AS zone_name,z.role
+                    FROM {table} t LEFT JOIN o3_zones z ON z.zone_id=t.zone_id
+                    WHERE {' AND '.join(conditions)}
+                    ORDER BY t.zone_id,t.panel_id,t.backend_id,t.{time_column}""", tuple(args)
+            )]
+            series_map: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+            panel_map: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                key = (row["zone_id"], row["panel_id"], row["backend_id"],
+                       str(row.get("public_port") or ""))
+                series = series_map.setdefault(key, {
+                    "key": "|".join(key), "zone_id": row["zone_id"],
+                    "zone_name": row["zone_name"], "role": row["role"],
+                    "panel_id": row["panel_id"], "backend_id": row["backend_id"],
+                    "backend_ip": row["backend_ip"], "public_port": row.get("public_port"),
+                    "inbound_id": row.get("inbound_id"), "protocol": row.get("protocol"), "points": [],
+                })
+                series["points"].append({
+                    "timestamp_ms": row["timestamp_ms"], "rx_bytes": row["rx_bytes"],
+                    "tx_bytes": row["tx_bytes"], "rx_packets": row["rx_packets"],
+                    "tx_packets": row["tx_packets"],
+                    "sample_interval_ms": max(1, int(
+                        row.get("sample_interval_ms") or self.expected_traffic_interval_ms
+                    )),
+                    "sample_seconds": max(1, int(
+                        row.get("sample_interval_ms") or self.expected_traffic_interval_ms
+                    )) / 1000,
+                    "sample_count": int(row.get("sample_count") or 1),
+                })
+                point = series["points"][-1]
+                seconds = point["sample_seconds"]
+                point.update({
+                    "rx_bytes_per_second": point["rx_bytes"] / seconds,
+                    "tx_bytes_per_second": point["tx_bytes"] / seconds,
+                    "rx_packets_per_second": point["rx_packets"] / seconds,
+                    "tx_packets_per_second": point["tx_packets"] / seconds,
+                    "coverage_ratio": min(1.0, seconds / 300) if view == "5m" else 1.0,
+                })
+                if row["edge_accounted"]:
+                    panel = panel_map.setdefault(row["panel_id"], {
+                        "panel_id": row["panel_id"], "name": row["panel_id"],
+                        "rx_bytes": 0, "tx_bytes": 0, "rx_packets": 0, "tx_packets": 0,
+                    })
+                    for metric in ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets"):
+                        panel[metric] += int(row[metric])
+            names = {row["panel_id"]: row["name"] for row in db.execute(
+                "SELECT panel_id,name FROM panel_registry"
+            )}
+            for item in panel_map.values():
+                item["name"] = names.get(item["panel_id"], item["panel_id"])
+            return {
+                "panels": sorted(panel_map.values(), key=lambda x: x["panel_id"]),
+                "totals": [], "series": list(series_map.values()),
+                "expected_interval_ms": self.expected_traffic_interval_ms,
+                "bucket_ms": None if view == "raw" else 300_000,
+                "generated_at_ms": now_ms,
+            }
+
+    def live_traffic(self, now_ms: int, window_ms: int = 120_000,
+                     expected_interval_ms: int = 30_000) -> dict[str, Any]:
+        """Return only the newest raw counter delta for each metered path.
+
+        The topology polls this read model every telemetry interval.  Keeping the
+        query bounded and returning one row per meter avoids shipping the full
+        one-hour raw history just to paint current flow rates.
+        """
+        expected_interval_ms = max(1, int(expected_interval_ms))
+        stale_after_ms = max(90_000, expected_interval_ms * 3)
+        with self.connect() as db:
+            rows = [dict(row) for row in db.execute(
+                """WITH ranked AS (
+                       SELECT t.*,row_number() OVER (
+                           PARTITION BY t.zone_id,t.meter_id
+                           ORDER BY t.collected_at_ms DESC
+                       ) AS rank
+                       FROM traffic_meter_raw t
+                       WHERE t.collected_at_ms>=?
+                   )
+                   SELECT r.*,coalesce(z.name,r.zone_id) AS zone_name,z.role
+                   FROM ranked r LEFT JOIN o3_zones z ON z.zone_id=r.zone_id
+                   WHERE r.rank=1
+                   ORDER BY r.zone_id,r.panel_id,r.backend_id,r.public_port""",
+                (now_ms - max(1, int(window_ms)),),
+            )]
+        stale_count = 0
+        for row in rows:
+            interval_ms = int(row.get("sample_interval_ms") or expected_interval_ms)
+            interval_ms = max(1, interval_ms)
+            row["sample_interval_ms"] = interval_ms
+            row["sample_seconds"] = interval_ms / 1000
+            row["rx_bytes_per_second"] = int(row.get("rx_bytes") or 0) * 1000 / interval_ms
+            row["tx_bytes_per_second"] = int(row.get("tx_bytes") or 0) * 1000 / interval_ms
+            age_ms = max(0, now_ms - int(row.get("collected_at_ms") or 0))
+            reasons = []
+            if interval_ms > stale_after_ms:
+                reasons.append("delayed_interval")
+            if age_ms > stale_after_ms:
+                reasons.append("sample_age")
+            row["sample_age_ms"] = age_ms
+            row["stale_reasons"] = reasons
+            row["fresh_until_ms"] = int(row.get("collected_at_ms") or 0) + stale_after_ms
+            row["stale"] = bool(reasons)
+            if row["stale"]:
+                stale_count += 1
+        with self.connect() as db:
+            anomaly = db.execute(
+                """SELECT count(*) AS count,max(collected_at_ms) AS latest_at_ms
+                   FROM traffic_meter_anomalies WHERE collected_at_ms>=?""",
+                (now_ms - 24 * 60 * 60 * 1000,),
+            ).fetchone()
+        return {
+            "samples": rows,
+            "stale_sample_count": stale_count,
+            "stale_after_ms": stale_after_ms,
+            "anomalies": {
+                "last_24h": int(anomaly["count"] or 0),
+                "latest_at_ms": anomaly["latest_at_ms"],
+            },
+        }
+
+    def begin_probe_run(self, samples: int, timeout_ms: int) -> int:
+        with self.connect() as db:
+            cursor = db.execute(
+                "INSERT INTO probe_runs(started_at,status,samples,timeout_ms) VALUES (?,?,?,?)",
+                (utc_now(), "running", samples, timeout_ms),
+            )
+            return int(cursor.lastrowid)
+
+    def save_probe_result(self, run_id: int, source_zone: str, target_zone: str,
+                          result: dict[str, Any]) -> None:
+        with self.connect() as db:
+            db.execute(
+                """INSERT OR REPLACE INTO probe_results
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (run_id, source_zone, target_zone, int(result.get("sent", 0)),
+                 int(result.get("received", 0)), float(result.get("loss_pct", 100)),
+                 result.get("min_ms"), result.get("average_ms"), result.get("median_ms"),
+                 result.get("p95_ms"), result.get("max_ms"), result.get("error")),
+            )
+
+    def finish_probe_run(self, run_id: int, status: str, error: str | None = None) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE probe_runs SET finished_at=?,status=?,error=? WHERE id=?",
+                (utc_now(), status, error, run_id),
+            )
+
+    def latest_probe_run(self) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM probe_runs WHERE status IN ('ok','degraded') ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
+
+    def probe_results(self, run_id: int) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM probe_results WHERE run_id=? ORDER BY source_zone,target_zone",
+                (run_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def routing_inventory(self) -> dict[str, Any]:
+        with self.connect() as db:
+            scan = db.execute(
+                "SELECT id FROM scans WHERE status IN ('ok','degraded') ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if not scan:
+                raise ValueError("no completed inventory scan")
+            scan_id = int(scan[0])
+            hosts = [dict(row) for row in db.execute(
+                "SELECT * FROM hosts WHERE scan_id=? ORDER BY panel_id,host_id", (scan_id,)
+            )]
+            inbounds = [dict(row) for row in db.execute(
+                """SELECT i.*,r.inbound_number,p.panel_number,
+                          coalesce(p.o3_slot,p.panel_number) AS o3_slot,p.panel_type,
+                          p.external_target,p.external_slot
+                   FROM inbounds i
+                   JOIN inbound_registry r ON r.panel_id=i.panel_id AND r.core_id=i.core_id AND r.tag=i.tag
+                   JOIN panel_registry p ON p.panel_id=i.panel_id
+                   LEFT JOIN o3_core_settings cs
+                     ON cs.panel_id=i.panel_id AND cs.core_id=i.core_id
+                   LEFT JOIN o3_inbound_settings ins
+                     ON ins.panel_id=i.panel_id AND ins.core_id=i.core_id AND ins.tag=i.tag
+                   WHERE i.scan_id=? AND p.enabled=1 AND p.deleted=0 AND p.o3_enabled=1
+                     AND coalesce(cs.enabled,1)=1 AND coalesce(ins.enabled,1)=1
+                   ORDER BY i.panel_id,r.inbound_number""", (scan_id,)
+            )]
+        return {"scan_id": scan_id, "hosts": hosts, "inbounds": inbounds}
+
+    @staticmethod
+    def route_assignment_hash(assignments: list[dict[str, Any]]) -> str:
+        fields = (
+            "panel_id", "host_id", "inbound_tag", "core_id", "inbound_number",
+            "relay_zone", "route_host", "physical_zone", "public_port",
+            "destination_type", "destination_address", "destination_port",
+            "destination_slot", "path_mode",
+        )
+        normalized = []
+        for item in assignments:
+            addresses = item.get("addresses") or []
+            if isinstance(addresses, str):
+                try:
+                    addresses = json.loads(addresses)
+                except json.JSONDecodeError:
+                    addresses = [addresses]
+            normalized.append({
+                **{field: item.get(field) for field in fields},
+                "addresses": sorted(str(value) for value in addresses),
+            })
+            normalized[-1]["destination_type"] = (
+                item.get("destination_type") or "physical"
+            )
+            normalized[-1]["path_mode"] = item.get("path_mode") or "relay"
+        normalized.sort(key=lambda row: (
+            str(row.get("panel_id") or ""), str(row.get("host_id") or "")
+        ))
+        encoded = json.dumps(
+            normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        ).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
+    def save_route_plan(self, probe_run_id: int, scan_id: int,
+                        assignments: list[dict[str, Any]], summary: dict[str, Any]) -> int:
+        assignment_hash = self.route_assignment_hash(assignments)
+        evaluated_at = utc_now()
+        with self.connect() as db:
+            latest = db.execute(
+                "SELECT * FROM route_plans ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if latest:
+                previous_hash = latest["assignment_hash"]
+                if not previous_hash:
+                    previous = [dict(row) for row in db.execute(
+                        "SELECT * FROM route_assignments WHERE plan_id=?",
+                        (int(latest["id"]),),
+                    )]
+                    previous_hash = self.route_assignment_hash(previous)
+                if previous_hash == assignment_hash:
+                    db.execute(
+                        """UPDATE route_plans SET assignment_hash=?,
+                           last_evaluated_scan_id=?,last_evaluated_probe_run_id=?,
+                           last_evaluated_at=? WHERE id=?""",
+                        (assignment_hash, int(scan_id), int(probe_run_id), evaluated_at,
+                         int(latest["id"])),
+                    )
+                    return int(latest["id"])
+            cursor = db.execute(
+                """INSERT INTO route_plans
+                   (probe_run_id,scan_id,created_at,status,summary,assignment_hash,
+                    last_evaluated_scan_id,last_evaluated_probe_run_id,last_evaluated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (probe_run_id, scan_id, evaluated_at, "preview", json.dumps(summary),
+                 assignment_hash, scan_id, probe_run_id, evaluated_at),
+            )
+            plan_id = int(cursor.lastrowid)
+            for item in assignments:
+                db.execute(
+                    """INSERT INTO route_assignments
+                       (plan_id,panel_id,host_id,remark,addresses,inbound_tag,core_id,
+                        inbound_number,relay_zone,route_host,physical_zone,public_port,
+                        destination_type,destination_address,destination_port,destination_slot,
+                        path_mode,latency_ms,loss_pct,score)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (plan_id, item["panel_id"], item["host_id"], item.get("remark"),
+                     json.dumps(item["addresses"]), item["inbound_tag"], item["core_id"],
+                     item["inbound_number"], item["relay_zone"], item["route_host"],
+                     item["physical_zone"], item["public_port"],
+                     item.get("destination_type", "physical"), item.get("destination_address"),
+                     item.get("destination_port"), item.get("destination_slot"),
+                     item.get("path_mode", "relay"), item.get("latency_ms"),
+                     item.get("loss_pct"), item["score"]),
+                )
+        return plan_id
+
+    def routing_overview(self, plan_id: int | None = None) -> dict[str, Any]:
+        with self.connect() as db:
+            if plan_id is None:
+                plan = db.execute("SELECT * FROM route_plans ORDER BY id DESC LIMIT 1").fetchone()
+            else:
+                plan = db.execute("SELECT * FROM route_plans WHERE id=?", (plan_id,)).fetchone()
+            runs = [dict(row) for row in db.execute(
+                "SELECT * FROM probe_runs ORDER BY id DESC LIMIT 20"
+            )]
+            if not plan:
+                return {"plan": None, "assignments": [], "probe_runs": runs, "probe_results": []}
+            assignments = []
+            for row in db.execute(
+                "SELECT * FROM route_assignments WHERE plan_id=? ORDER BY panel_id,CAST(host_id AS INTEGER),host_id",
+                (plan["id"],),
+            ):
+                item = dict(row)
+                item["addresses"] = json.loads(item["addresses"])
+                assignments.append(item)
+            probes = [dict(row) for row in db.execute(
+                "SELECT * FROM probe_results WHERE run_id=? ORDER BY source_zone,target_zone",
+                (plan["probe_run_id"],),
+            )]
+            result_plan = dict(plan)
+            result_plan["summary"] = json.loads(result_plan["summary"])
+        return {"plan": result_plan, "assignments": assignments,
+                "probe_runs": runs, "probe_results": probes}
+
+    def relay_route_dependencies(self, plan_id: int | None = None) -> dict[str, set[str]]:
+        """Physical zones that must be acknowledged before each relay is staged."""
+        with self.connect() as db:
+            if plan_id is None:
+                row = db.execute("SELECT id FROM route_plans ORDER BY id DESC LIMIT 1").fetchone()
+                if not row:
+                    return {}
+                plan_id = int(row[0])
+            rows = db.execute(
+                """SELECT DISTINCT relay_zone,physical_zone FROM route_assignments
+                   WHERE plan_id=? AND coalesce(destination_type,'physical')!='external'
+                     AND physical_zone NOT LIKE 'external:%'""",
+                (int(plan_id),),
+            ).fetchall()
+        dependencies: dict[str, set[str]] = {}
+        for row in rows:
+            dependencies.setdefault(str(row["relay_zone"]), set()).add(
+                str(row["physical_zone"])
+            )
+        return dependencies
+
+    def configured_egress(self) -> dict[str, Any]:
+        """Configured destinations aligned to the inventory scan of the active plan."""
+        with self.connect() as db:
+            plan = db.execute("SELECT * FROM route_plans ORDER BY id DESC LIMIT 1").fetchone()
+            if not plan:
+                return {"plan_id": None, "scan_id": None,
+                        "coverage": {"routes": 0, "resolved_routes": 0, "unknown_routes": 0,
+                                     "inventory_available": False},
+                        "endpoints": [], "route_destinations": []}
+            plan_id, scan_id = int(plan["id"]), int(plan["scan_id"])
+            assignments = [dict(row) for row in db.execute(
+                "SELECT * FROM route_assignments WHERE plan_id=? ORDER BY panel_id,public_port",
+                (plan_id,),
+            )]
+            bindings = {
+                (row["panel_id"], row["core_id"], row["inbound_tag"]): dict(row)
+                for row in db.execute("SELECT * FROM inbound_egress_bindings WHERE scan_id=?", (scan_id,))
+            }
+            outbounds = {
+                (row["panel_id"], row["core_id"], row["outbound_tag"]): dict(row)
+                for row in db.execute("SELECT * FROM egress_outbounds WHERE scan_id=?", (scan_id,))
+            }
+            targets: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+            for row in db.execute(
+                "SELECT * FROM egress_targets WHERE scan_id=? ORDER BY target_index", (scan_id,)
+            ):
+                key = (row["panel_id"], row["core_id"], row["outbound_tag"])
+                targets.setdefault(key, []).append(dict(row))
+            panel_names = {row["panel_id"]: row["name"] for row in db.execute(
+                "SELECT panel_id,name FROM panel_registry"
+            )}
+            core_names = {(row["panel_id"], row["core_id"]): row["core_name"] for row in db.execute(
+                "SELECT DISTINCT panel_id,core_id,core_name FROM inbounds WHERE scan_id=?", (scan_id,)
+            )}
+
+        endpoints: dict[str, dict[str, Any]] = {}
+        destinations = []
+        resolved = 0
+        for assignment in assignments:
+            panel_id, core_id = str(assignment["panel_id"]), str(assignment["core_id"])
+            tag, zone = str(assignment["inbound_tag"]), str(assignment["physical_zone"])
+            route_key = f"{panel_id}|{assignment['public_port']}"
+            outbound_tag = None
+            protocol = "unknown"
+            reason = ""
+            if assignment.get("destination_type") == "external":
+                address = str(assignment.get("destination_address") or zone)
+                port = assignment.get("destination_port")
+                endpoint_id = f"external:{panel_id}:{address}:{port or 0}"
+                kind, resolution = "external", "deterministic"
+                title = f"{address}:{port}" if port else address
+            else:
+                binding = bindings.get((panel_id, core_id, tag))
+                resolution = str(binding["resolution"]) if binding else "unknown"
+                outbound_tag = binding.get("primary_outbound_tag") if binding else None
+                outbound = outbounds.get((panel_id, core_id, str(outbound_tag))) if outbound_tag else None
+                protocol = str(outbound["protocol"]) if outbound else "unknown"
+                outbound_targets = targets.get((panel_id, core_id, str(outbound_tag)), []) if outbound else []
+                reason = str(binding.get("reason") or "") if binding else "egress inventory unavailable for plan scan"
+                if outbound and outbound["kind"] == "freedom":
+                    endpoint_id, kind, title = f"freedom:{zone}", "freedom", f"Freedom · {zone}"
+                elif resolution in {"deterministic", "default"} and len(outbound_targets) == 1:
+                    target = outbound_targets[0]
+                    endpoint_id = f"network:{target['address']}:{target['port']}"
+                    kind, title = "network", f"{target['address']}:{target['port']}"
+                elif resolution == "blocked":
+                    endpoint_id, kind, title = "blocked:configured", "blocked", "Blocked"
+                elif resolution == "policy":
+                    endpoint_id, kind, title = "policy:configured", "policy", "Policy-routed"
+                elif resolution == "balanced":
+                    endpoint_id, kind, title = "balanced:configured", "balanced", "Balanced"
+                elif resolution == "multi_target":
+                    endpoint_id, kind, title = "multi:configured", "multi_target", "Multiple targets"
+                else:
+                    endpoint_id, kind, title = f"unknown:{zone}", "unknown", "Unresolved egress"
+            if resolution != "unknown":
+                resolved += 1
+            endpoint = endpoints.setdefault(endpoint_id, {
+                "endpoint_id": endpoint_id, "kind": kind, "title": title,
+                "address": title.rsplit(":", 1)[0] if kind == "network" else None,
+                "port": int(title.rsplit(":", 1)[1]) if kind == "network" else None,
+                "references": [], "route_keys": [],
+            })
+            ref_key = (panel_id, core_id, outbound_tag or resolution)
+            reference = next((item for item in endpoint["references"] if item["reference_key"] == "|".join(ref_key)), None)
+            if reference is None:
+                reference = {
+                    "reference_key": "|".join(ref_key), "panel_id": panel_id,
+                    "panel_name": panel_names.get(panel_id, panel_id), "core_id": core_id,
+                    "core_name": core_names.get((panel_id, core_id)),
+                    "outbound_tag": outbound_tag or ("Freedom" if kind == "freedom" else title),
+                    "protocol": protocol, "resolution": resolution, "reason": reason,
+                    "route_keys": [],
+                }
+                endpoint["references"].append(reference)
+            reference["route_keys"].append(route_key)
+            endpoint["route_keys"].append(route_key)
+            destinations.append({"route_key": route_key, "endpoint_id": endpoint_id,
+                                 "panel_id": panel_id, "core_id": core_id,
+                                 "inbound_tag": tag, "physical_zone": zone,
+                                 "resolution": resolution})
+        for endpoint in endpoints.values():
+            endpoint["route_keys"] = sorted(set(endpoint["route_keys"]))
+            endpoint["references"].sort(key=lambda item: (item["panel_name"], item["core_id"], item["outbound_tag"]))
+        return {
+            "plan_id": plan_id, "scan_id": scan_id,
+            "coverage": {"routes": len(assignments), "resolved_routes": resolved,
+                         "unknown_routes": len(assignments) - resolved,
+                         "inventory_available": bool(bindings)},
+            "endpoints": sorted(endpoints.values(), key=lambda item: (item["kind"], item["title"], item["endpoint_id"])),
+            "route_destinations": destinations,
+            "attribution": "configured_route",
+        }
+
+    def zones(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT zone_id,node_number,node_alias,name,role,role_mode,provision_state,"
+                "classification_reason,address,api_url,enabled,"
+                "identity_state,observed_ipv4,last_heartbeat_at,created_at,updated_at "
+                "FROM o3_zones WHERE enabled=1 ORDER BY node_number IS NULL,node_number,zone_id"
+            ).fetchall()
+        return [{**dict(row), "node_fqdn": f"n-{row['node_alias']}.o3.w4r.app"} for row in rows]
+
+    def zone_connections(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT * FROM o3_zones WHERE enabled=1 ORDER BY node_number IS NULL,node_number,zone_id"
+            )]
+
+    def zone_connection(self, zone_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM o3_zones WHERE zone_id=? AND enabled=1", (zone_id,)).fetchone()
+        return dict(row) if row else None
+
+    def reusable_enrollment(self, *, address: str, name: str,
+                            role: str) -> dict[str, Any] | None:
+        """Return an enrollment which never reached its first heartbeat.
+
+        The bootstrap is intentionally retryable: package/network failures must
+        not register a new logical zone every time an operator reruns the same
+        auto-provision command on the same machine.
+        """
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT * FROM o3_zones
+                   WHERE enabled=1 AND identity_state='unseen'
+                     AND address=? AND name=? AND role=?
+                   ORDER BY created_at DESC LIMIT 1""",
+                (address, name, role),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def save_reachability(self, vantage_id: str, checked_at_ms: int,
+                          results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        transitions: list[dict[str, Any]] = []
+        with self.connect() as db:
+            for item in results:
+                zone_id = str(item["zone_id"])
+                ssh_ok = int(bool(item.get("ssh_ok")))
+                agent_ok = int(bool(item.get("agent_ok")))
+                old = db.execute(
+                    """SELECT ssh_ok,agent_ok,consecutive_successes,consecutive_failures,
+                              icmp_ok,icmp_authoritative,icmp_consecutive_successes,
+                              icmp_consecutive_failures
+                       FROM zone_reachability WHERE vantage_id=? AND zone_id=?""",
+                    (vantage_id, zone_id),
+                ).fetchone()
+                successes = (int(old[2]) + 1) if old and ssh_ok else int(ssh_ok)
+                failures = (int(old[3]) + 1) if old and not ssh_ok else int(not ssh_ok)
+                icmp_ok_raw = item.get("icmp_ok")
+                icmp_ok = None if icmp_ok_raw is None else int(bool(icmp_ok_raw))
+                icmp_authoritative = int(bool(item.get("icmp_authoritative")))
+                old_icmp_successes = int(old[6] or 0) if old else 0
+                old_icmp_failures = int(old[7] or 0) if old else 0
+                if icmp_authoritative and icmp_ok is not None:
+                    icmp_successes = old_icmp_successes + 1 if icmp_ok else 0
+                    icmp_failures = old_icmp_failures + 1 if not icmp_ok else 0
+                else:
+                    icmp_successes, icmp_failures = old_icmp_successes, old_icmp_failures
+                stored_icmp_ok = icmp_ok if icmp_authoritative else (old[4] if old else None)
+                stored_icmp_authoritative = (
+                    icmp_authoritative if icmp_authoritative else int(old[5] or 0) if old else 0
+                )
+                was_ssh_blocked = bool(old and not int(old[0]) and int(old[3]) >= 3)
+                was_icmp_blocked = bool(
+                    old and int(old[5] or 0) and old[4] is not None
+                    and not int(old[4]) and int(old[7] or 0) >= 3
+                )
+                ssh_blocked = bool(not ssh_ok and failures >= 3)
+                icmp_blocked = (
+                    bool(icmp_ok == 0 and icmp_failures >= 3)
+                    if icmp_authoritative else was_icmp_blocked
+                )
+                was_blocked = was_ssh_blocked or was_icmp_blocked
+                is_blocked = ssh_blocked or icmp_blocked
+                db.execute(
+                    """INSERT INTO zone_reachability
+                       (vantage_id,zone_id,checked_at_ms,ssh_ok,agent_ok,latency_ms,error,
+                        consecutive_successes,consecutive_failures,icmp_ok,
+                        icmp_authoritative,packet_loss_pct,icmp_latency_ms,
+                        icmp_consecutive_successes,icmp_consecutive_failures)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(vantage_id,zone_id) DO UPDATE SET
+                         checked_at_ms=excluded.checked_at_ms,ssh_ok=excluded.ssh_ok,
+                         agent_ok=excluded.agent_ok,latency_ms=excluded.latency_ms,
+                         error=excluded.error,
+                         consecutive_successes=excluded.consecutive_successes,
+                         consecutive_failures=excluded.consecutive_failures,
+                         icmp_ok=excluded.icmp_ok,
+                         icmp_authoritative=excluded.icmp_authoritative,
+                         packet_loss_pct=excluded.packet_loss_pct,
+                         icmp_latency_ms=excluded.icmp_latency_ms,
+                         icmp_consecutive_successes=excluded.icmp_consecutive_successes,
+                         icmp_consecutive_failures=excluded.icmp_consecutive_failures""",
+                    (vantage_id, zone_id, int(checked_at_ms), ssh_ok, agent_ok,
+                     item.get("latency_ms"), item.get("error"), successes, failures,
+                     stored_icmp_ok, stored_icmp_authoritative, item.get("packet_loss_pct"),
+                     item.get("icmp_latency_ms"), icmp_successes, icmp_failures),
+                )
+                if old and was_blocked != is_blocked:
+                    transitions.append({
+                        "zone_id": zone_id,
+                        "state": "blocked" if is_blocked else "recovered",
+                        "ssh_ok": bool(ssh_ok), "agent_ok": bool(agent_ok),
+                        "consecutive_failures": failures,
+                        "consecutive_successes": successes,
+                        "icmp_ok": None if icmp_ok is None else bool(icmp_ok),
+                        "icmp_authoritative": bool(icmp_authoritative),
+                        "packet_loss_pct": item.get("packet_loss_pct"),
+                        "icmp_latency_ms": item.get("icmp_latency_ms"),
+                        "icmp_consecutive_failures": icmp_failures,
+                        "signal": (
+                            "ssh+icmp" if ssh_blocked and icmp_blocked
+                            else "icmp" if icmp_blocked else "ssh" if ssh_blocked
+                            else "recovered"
+                        ),
+                        "latency_ms": item.get("latency_ms"),
+                        "error": item.get("error"),
+                    })
+        return transitions
+
+    def reachability(self, vantage_id: str = "cellular-primary") -> dict[str, dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM zone_reachability WHERE vantage_id=?", (vantage_id,)
+            ).fetchall()
+        return {str(row["zone_id"]): dict(row) for row in rows}
+
+    def zone_record(self, zone_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM o3_zones WHERE zone_id=?", (zone_id,)).fetchone()
+        return dict(row) if row else None
+
+    def upsert_zone(self, data: dict[str, Any], zone_id: str | None = None) -> dict[str, Any]:
+        zid = zone_id or str(data["id"])
+        requested_number = data.get("node_number")
+        node_number = int(requested_number) if requested_number is not None else None
+        with self.connect() as db:
+            old = db.execute("SELECT * FROM o3_zones WHERE zone_id=?", (zid,)).fetchone()
+            now = utc_now()
+            if old:
+                db.execute(
+                    "UPDATE o3_zones SET node_number=?,name=?,role=?,role_mode=?,provision_state=?,classification_reason=?,address=?,api_url=?,api_token=?,enabled=1,updated_at=? WHERE zone_id=?",
+                    (node_number, data.get("name", old["name"]),
+                     data.get("role", old["role"]), data.get("role_mode", old["role_mode"]),
+                     data.get("provision_state", old["provision_state"]),
+                     data.get("classification_reason", old["classification_reason"]),
+                     data.get("address", old["address"]),
+                     data.get("api_url", old["api_url"]).rstrip("/"), data.get("api_token", old["api_token"]), now, zid),
+                )
+            else:
+                alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+                while True:
+                    node_alias = "".join(secrets.choice(alphabet) for _ in range(4))
+                    if not db.execute("SELECT 1 FROM o3_zones WHERE node_alias=?", (node_alias,)).fetchone():
+                        break
+                db.execute(
+                    """INSERT INTO o3_zones
+                       (zone_id,node_number,node_alias,name,role,role_mode,provision_state,
+                        classification_reason,address,api_url,api_token,
+                        enabled,identity_state,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,1,'unseen',?,?)""",
+                    (zid, node_number, node_alias, data["name"], data["role"],
+                     data.get("role_mode", "fixed"), data.get("provision_state", "ready"),
+                     data.get("classification_reason"), data["address"],
+                     data["api_url"].rstrip("/"), data["api_token"], now, now),
+                )
+            row = db.execute(
+                "SELECT * FROM o3_zones WHERE zone_id=?",
+                (zid,),
+            ).fetchone()
+        result = dict(row)
+        result["node_fqdn"] = f"n-{result['node_alias']}.o3.w4r.app"
+        return result
+
+    def issue_enrollment_grant(self, account_id: str, ttl_seconds: int = 600) -> str:
+        token = secrets.token_urlsafe(32)
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        now_ms = int(time.time() * 1000)
+        with self.connect() as db:
+            db.execute("DELETE FROM o3_enrollment_grants WHERE expires_at_ms<? OR consumed_at_ms IS NOT NULL", (now_ms,))
+            db.execute(
+                "INSERT INTO o3_enrollment_grants(token_hash,account_id,expires_at_ms,created_at) VALUES(?,?,?,?)",
+                (digest, account_id, now_ms + ttl_seconds * 1000, utc_now()),
+            )
+        return token
+
+    def consume_enrollment_grant(self, token: str, account_id: str) -> bool:
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        now_ms = int(time.time() * 1000)
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT expires_at_ms,consumed_at_ms,account_id FROM o3_enrollment_grants WHERE token_hash=?",
+                (digest,),
+            ).fetchone()
+            if not row or row["account_id"] != account_id or row["consumed_at_ms"] is not None or int(row["expires_at_ms"]) < now_ms:
+                return False
+            changed = db.execute(
+                "UPDATE o3_enrollment_grants SET consumed_at_ms=? WHERE token_hash=? AND consumed_at_ms IS NULL",
+                (now_ms, digest),
+            ).rowcount
+        return changed == 1
+
+    def next_free_node_number(self) -> int | None:
+        with self.connect() as db:
+            # Enrollment/classification can run concurrently when a rack is
+            # bootstrapped. Reserve one legacy digit atomically. Retired rows
+            # keep their identity and history, but no longer pin scarce active
+            # routing capacity forever.
+            db.execute("BEGIN IMMEDIATE")
+            active = {int(row[0]) for row in db.execute(
+                "SELECT node_number FROM o3_zones WHERE enabled=1 AND node_number IS NOT NULL"
+            )}
+            number = next((value for value in range(10) if value not in active), None)
+            if number is None:
+                return None
+            retired = db.execute(
+                "SELECT zone_id FROM o3_zones WHERE enabled=0 AND node_number=?",
+                (number,),
+            ).fetchone()
+            if retired:
+                db.execute(
+                    "UPDATE o3_zones SET node_number=NULL,updated_at=? WHERE zone_id=? AND enabled=0",
+                    (utc_now(), retired["zone_id"]),
+                )
+            return number
+
+    def claim_node_number(self, zone_id: str) -> int | None:
+        """Atomically reserve a reusable 0-9 slot for an enrolled zone."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute(
+                "SELECT node_number FROM o3_zones WHERE zone_id=? AND enabled=1", (zone_id,)
+            ).fetchone()
+            if not current:
+                raise KeyError("zone not found")
+            if current["node_number"] is not None:
+                return int(current["node_number"])
+            active = {int(row[0]) for row in db.execute(
+                "SELECT node_number FROM o3_zones WHERE enabled=1 AND node_number IS NOT NULL"
+            )}
+            number = next((value for value in range(10) if value not in active), None)
+            if number is None:
+                return None
+            db.execute(
+                "UPDATE o3_zones SET node_number=NULL,updated_at=? WHERE enabled=0 AND node_number=?",
+                (utc_now(), number),
+            )
+            changed = db.execute(
+                "UPDATE o3_zones SET node_number=?,updated_at=? WHERE zone_id=? AND enabled=1 AND node_number IS NULL",
+                (number, utc_now(), zone_id),
+            ).rowcount
+            if changed != 1:
+                raise RuntimeError("failed to reserve node number")
+            return number
+
+    def observe_zone_identity(self, zone_id: str, *, machine_id_hash: str,
+                              instance_id: str, boot_id: str, ipv4: str,
+                              state: str = "online", event_type: str | None = None,
+                              detail: str | None = None) -> dict[str, Any]:
+        """Persist an authenticated agent observation and its identity transition."""
+        now = utc_now()
+        with self.connect() as db:
+            old = db.execute("SELECT * FROM o3_zones WHERE zone_id=?", (zone_id,)).fetchone()
+            if not old:
+                raise KeyError(zone_id)
+            identity_changed = bool(
+                (old["machine_id_hash"] and old["machine_id_hash"] != machine_id_hash)
+                or (old["instance_id"] and old["instance_id"] != instance_id)
+            )
+            ip_changed = bool(old["observed_ipv4"] and old["observed_ipv4"] != ipv4)
+            inferred = event_type or (
+                "replacement" if identity_changed else "ip_changed" if ip_changed
+                else "first_seen" if not old["instance_id"] else "heartbeat"
+            )
+            if inferred != "heartbeat":
+                db.execute(
+                    """INSERT INTO o3_zone_identity_events
+                       (zone_id,event_type,old_machine_id_hash,new_machine_id_hash,
+                        old_instance_id,new_instance_id,old_ipv4,new_ipv4,detail,created_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (zone_id, inferred, old["machine_id_hash"], machine_id_hash,
+                     old["instance_id"], instance_id, old["observed_ipv4"], ipv4, detail, now),
+                )
+            db.execute(
+                """UPDATE o3_zones SET machine_id_hash=?,instance_id=?,boot_id=?,
+                   identity_state=?,observed_ipv4=?,last_heartbeat_at=?,
+                   last_identity_change_at=CASE WHEN ?!='heartbeat' THEN ? ELSE last_identity_change_at END,
+                   updated_at=? WHERE zone_id=?""",
+                (machine_id_hash, instance_id, boot_id, state, ipv4, now,
+                 inferred, now, now, zone_id),
+            )
+            row = db.execute("SELECT * FROM o3_zones WHERE zone_id=?", (zone_id,)).fetchone()
+        return dict(row)
+
+    def zone_identity_is_superseded(self, zone_id: str, machine_id_hash: str,
+                                    instance_id: str) -> bool:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT 1 FROM o3_zone_identity_events
+                   WHERE zone_id=? AND event_type='replacement'
+                     AND old_machine_id_hash=? AND old_instance_id=? LIMIT 1""",
+                (zone_id, machine_id_hash, instance_id),
+            ).fetchone()
+        return bool(row)
+
+    def delete_zone(self, zone_id: str) -> None:
+        with self.connect() as db:
+            # Removing a zone only unregisters it from the controller. The agent
+            # and its workloads are deliberately left alone, while deleting the
+            # registry row frees both the zone ID and its one-digit node number
+            # for a future replacement.
+            db.execute("DELETE FROM o3_zones WHERE zone_id=?", (zone_id,))
+
+    def retire_zone(self, zone_id: str) -> None:
+        """Hide an absent node while preserving its identity, history, and DNS aliases."""
+        with self.connect() as db:
+            db.execute(
+                "UPDATE o3_zones SET enabled=0,identity_state='retired',updated_at=? WHERE zone_id=?",
+                (utc_now(), zone_id),
+            )
+
+    def desired_panel_node_ids(self) -> dict[str, set[str]]:
+        """Remote node IDs that belong to currently enabled O3 zones."""
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT r.panel_id,r.remote_node_id
+                   FROM o3_panel_node_registrations r
+                   JOIN o3_zones z ON z.zone_id=r.zone_id
+                   JOIN panel_registry p ON p.panel_id=r.panel_id
+                   WHERE z.enabled=1 AND p.enabled=1 AND p.deleted=0
+                     AND p.o3_enabled=1"""
+            ).fetchall()
+        result: dict[str, set[str]] = {}
+        for row in rows:
+            result.setdefault(str(row["panel_id"]), set()).add(str(row["remote_node_id"]))
+        return result
+
+    def forget_panel_node_registration(self, panel_id: str, remote_node_id: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                "DELETE FROM o3_panel_node_registrations WHERE panel_id=? AND remote_node_id=?",
+                (panel_id, str(remote_node_id)),
+            )
+
+    def route_bindings(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT r.route_number,r.target_zone,z.role,z.node_number,z.name,z.address,
+                          r.created_at,r.updated_at
+                   FROM o3_route_bindings r
+                   LEFT JOIN o3_zones z ON z.zone_id=r.target_zone
+                   ORDER BY r.route_number"""
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def route_binding(self, route_number: int) -> dict[str, Any] | None:
+        return next(
+            (row for row in self.route_bindings() if int(row["route_number"]) == int(route_number)),
+            None,
+        )
+
+    def set_route_binding(self, route_number: int, target_zone: str) -> dict[str, Any]:
+        number = int(route_number)
+        if not 0 <= number <= 9:
+            raise ValueError("route number must be between 0 and 9")
+        with self.connect() as db:
+            zone = db.execute(
+                "SELECT 1 FROM o3_zones WHERE zone_id=? AND enabled=1", (target_zone,)
+            ).fetchone()
+            if not zone:
+                raise ValueError("route target zone does not exist")
+            now = utc_now()
+            db.execute(
+                """INSERT INTO o3_route_bindings
+                   (route_number,target_zone,created_at,updated_at) VALUES (?,?,?,?)
+                   ON CONFLICT(route_number) DO UPDATE SET
+                    target_zone=excluded.target_zone,updated_at=excluded.updated_at""",
+                (number, target_zone, now, now),
+            )
+        return self.route_binding(number) or {}
+
+    def routes_targeting_zone(self, zone_id: str) -> list[dict[str, Any]]:
+        return [row for row in self.route_bindings() if row["target_zone"] == zone_id]
+
+    def o3_dns_connection(self) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM o3_dns_config WHERE singleton_id=1").fetchone()
+        return dict(row) if row else None
+
+    def copy_o3_dns_connection(self, panel_id: str) -> dict[str, Any]:
+        source = self.panel_dns_connection(panel_id)
+        if not source or source.get("dns_provider") != "cloudflare" or not source.get("dns_api_token"):
+            raise ValueError(f"{panel_id} has no usable Cloudflare DNS credentials")
+        now = utc_now()
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO o3_dns_config
+                   (singleton_id,provider,account_id,api_token,source_panel_id,created_at,updated_at)
+                   VALUES (1,?,?,?,?,?,?)
+                   ON CONFLICT(singleton_id) DO UPDATE SET
+                    provider=excluded.provider,account_id=excluded.account_id,
+                    api_token=excluded.api_token,source_panel_id=excluded.source_panel_id,
+                    updated_at=excluded.updated_at""",
+                ("cloudflare", source["dns_account_id"], source["dns_api_token"], panel_id, now, now),
+            )
+        return self.o3_dns_connection() or {}
+
+    def zone_dns_records(self, zone_id: str) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM o3_zone_dns_records WHERE zone_id=? ORDER BY fqdn", (zone_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def replace_zone_dns_records(self, zone_id: str,
+                                 records: list[dict[str, Any]]) -> None:
+        now = utc_now()
+        with self.connect() as db:
+            db.execute("DELETE FROM o3_zone_dns_records WHERE zone_id=?", (zone_id,))
+            db.executemany(
+                """INSERT INTO o3_zone_dns_records
+                   (zone_id,fqdn,cloudflare_zone_id,record_id,record_type,content,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                [
+                    (zone_id, row["fqdn"], row["cloudflare_zone_id"], row["record_id"],
+                     row["record_type"], row["content"], now, now)
+                    for row in records
+                ],
+            )
+
+    def delete_zone_dns_records(self, zone_id: str) -> None:
+        with self.connect() as db:
+            db.execute("DELETE FROM o3_zone_dns_records WHERE zone_id=?", (zone_id,))
+
+    def sync_panels(self, panels: tuple[PanelConfig, ...]) -> None:
+        """Seed the persistent registry from YAML without overwriting UI edits."""
+        with self.connect() as db:
+            for panel in panels:
+                exists = db.execute("SELECT 1 FROM panel_registry WHERE panel_id=?", (panel.id,)).fetchone()
+                if exists:
+                    continue
+                number = int(db.execute(
+                    "SELECT coalesce(max(panel_number),-1)+1 FROM panel_registry"
+                ).fetchone()[0])
+                used_slots = {
+                    int(row[0]) for row in db.execute(
+                        "SELECT coalesce(o3_slot,panel_number) FROM panel_registry "
+                        "WHERE o3_enabled=1 AND deleted=0"
+                    ) if row[0] is not None and 0 <= int(row[0]) <= 9
+                }
+                slot = next((n for n in range(10) if n not in used_slots), None)
+                if slot is None:
+                    raise RuntimeError("no free O3 panel slots remain (0-9)")
+                now = utc_now()
+                db.execute(
+                    """INSERT INTO panel_registry
+                       (panel_id,panel_number,o3_slot,o3_enabled,o3_state,name,base_url,username,password,api_token,
+                        verify_tls,timeout_seconds,panel_type,external_target,external_slot,managed_core_ids,
+                        enabled,deleted,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (panel.id, number, slot, 1, "enabled", panel.name, panel.base_url, panel.username, panel.password,
+                     panel.api_token, int(panel.verify_tls), panel.timeout_seconds, panel.panel_type,
+                     panel.external_target, panel.external_slot,
+                     json.dumps(panel.managed_core_ids) if panel.managed_core_ids is not None else None,
+                     1, 0, now, now),
+                )
+
+    def panel_configs(self) -> tuple[PanelConfig, ...]:
+        with self.connect() as db:
+            rows = db.execute("SELECT * FROM panel_registry WHERE enabled=1 AND deleted=0 ORDER BY panel_number").fetchall()
+        return tuple(
+            PanelConfig(id=row["panel_id"], name=row["name"], base_url=row["base_url"], username=row["username"],
+                        password=row["password"], api_token=row["api_token"], verify_tls=bool(row["verify_tls"]),
+                        timeout_seconds=float(row["timeout_seconds"]), panel_type=row["panel_type"],
+                        external_target=row["external_target"], external_slot=row["external_slot"],
+                        managed_core_ids=(tuple(json.loads(row["managed_core_ids"]))
+                                          if row["managed_core_ids"] is not None else None)) for row in rows
+        )
+
+    def panel_dns_connection(self, panel_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT panel_id,dns_provider,dns_account_id,dns_api_token
+                   FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0""",
+                (panel_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def panel_config(self, panel_id: str) -> PanelConfig | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0",
+                (panel_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return PanelConfig(
+            id=row["panel_id"], name=row["name"], base_url=row["base_url"],
+            username=row["username"], password=row["password"], api_token=row["api_token"],
+            verify_tls=bool(row["verify_tls"]), timeout_seconds=float(row["timeout_seconds"]),
+            panel_type=row["panel_type"], external_target=row["external_target"],
+            external_slot=row["external_slot"],
+            managed_core_ids=(tuple(json.loads(row["managed_core_ids"]))
+                              if row["managed_core_ids"] is not None else None),
+        )
+
+    def set_version_host(self, panel_id: str, host_id: str | None) -> dict[str, Any]:
+        normalized = str(host_id or "").strip() or None
+        with self.connect() as db:
+            panel = db.execute(
+                "SELECT * FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0",
+                (panel_id,),
+            ).fetchone()
+            if not panel:
+                raise KeyError(panel_id)
+            if normalized is not None:
+                if not self._version_target_exists(db, panel_id, normalized):
+                    raise ValueError("version target is not present in the latest panel inventory")
+            changed = panel["version_host_id"] != normalized
+            db.execute(
+                "UPDATE panel_registry SET version_host_id=?,updated_at=? WHERE panel_id=?",
+                (normalized, utc_now(), panel_id),
+            )
+            if changed:
+                db.execute(
+                    """INSERT INTO panel_version_state(panel_id,status,updated_at)
+                       VALUES (?,'idle',?) ON CONFLICT(panel_id) DO UPDATE SET
+                       pending_since_ms=NULL,last_change_at_ms=NULL,due_at_ms=NULL,
+                       status='idle',reason=NULL,trigger_scan_id=NULL,last_bumped_at_ms=NULL,
+                       last_acknowledged_scan_id=NULL,last_version=NULL,last_error=NULL,
+                       updated_at=excluded.updated_at""",
+                    (panel_id, utc_now()),
+                )
+            updated = db.execute(
+                "SELECT * FROM panel_registry WHERE panel_id=?", (panel_id,)
+            ).fetchone()
+        return self._public_panel(updated)
+
+    def complete_version_sync(self, panel_id: str, version: str) -> None:
+        """Record the version observed after activating a revision target."""
+        with self.connect() as db:
+            latest_scan = db.execute(
+                "SELECT max(id) FROM scans WHERE status IN ('ok','degraded')"
+            ).fetchone()[0]
+            db.execute(
+                """INSERT INTO panel_version_state
+                   (panel_id,status,last_version,last_acknowledged_scan_id,updated_at)
+                   VALUES (?,'idle',?,?,?) ON CONFLICT(panel_id) DO UPDATE SET
+                   pending_since_ms=NULL,last_change_at_ms=NULL,due_at_ms=NULL,
+                   status='idle',reason=NULL,trigger_scan_id=NULL,
+                   last_version=excluded.last_version,last_error=NULL,
+                   last_acknowledged_scan_id=coalesce(
+                       panel_version_state.last_acknowledged_scan_id,
+                       excluded.last_acknowledged_scan_id
+                   ),
+                   updated_at=excluded.updated_at""",
+                (panel_id, version, latest_scan, utc_now()),
+            )
+
+    def fail_version_sync(self, panel_id: str, error: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO panel_version_state(panel_id,status,last_error,updated_at)
+                   VALUES (?,'error',?,?) ON CONFLICT(panel_id) DO UPDATE SET
+                   status='error',last_error=excluded.last_error,due_at_ms=NULL,
+                   updated_at=excluded.updated_at""",
+                (panel_id, str(error)[:1000], utc_now()),
+            )
+
+    @staticmethod
+    def _version_target_exists(db: sqlite3.Connection, panel_id: str,
+                               target_id: str) -> bool:
+        prefix = "xui-inbound:"
+        if target_id.startswith(prefix):
+            raw_id = target_id[len(prefix):]
+            if not raw_id.isdigit():
+                return False
+            latest_scan = db.execute(
+                "SELECT max(scan_id) FROM inbounds WHERE panel_id=?", (panel_id,)
+            ).fetchone()[0]
+            if latest_scan is None:
+                return False
+            for row in db.execute(
+                "SELECT payload FROM inbounds WHERE scan_id=? AND panel_id=?",
+                (latest_scan, panel_id),
+            ):
+                try:
+                    payload = json.loads(row["payload"])
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if str(payload.get("source_inbound_id")) == raw_id:
+                    return True
+            return False
+        latest_scan = db.execute(
+            "SELECT max(scan_id) FROM hosts WHERE panel_id=?", (panel_id,)
+        ).fetchone()[0]
+        return bool(latest_scan is not None and db.execute(
+            "SELECT 1 FROM hosts WHERE scan_id=? AND panel_id=? AND host_id=?",
+            (latest_scan, panel_id, target_id),
+        ).fetchone())
+
+    def route_assignment(self, panel_id: str, host_id: str) -> dict[str, Any] | None:
+        overview = self.routing_overview()
+        return next(
+            (row for row in overview.get("assignments") or []
+             if row["panel_id"] == panel_id and str(row["host_id"]) == str(host_id)),
+            None,
+        )
+
+    def managed_host(self, panel_id: str, host_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM managed_hosts WHERE panel_id=? AND host_id=?",
+                (panel_id, str(host_id)),
+            ).fetchone()
+        if not row:
+            return None
+        result = dict(row)
+        for key in ("original_payload", "managed_payload", "dns_snapshots"):
+            result[key] = json.loads(result[key])
+        return result
+
+    def managed_hosts(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute("SELECT * FROM managed_hosts ORDER BY panel_id,host_id").fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            for key in ("original_payload", "managed_payload", "dns_snapshots"):
+                item[key] = json.loads(item[key])
+            result.append(item)
+        return result
+
+    def save_managed_host(self, panel_id: str, host_id: str, plan_id: int,
+                          original_payload: dict[str, Any], managed_payload: dict[str, Any],
+                          dns_snapshots: list[dict[str, Any]]) -> None:
+        now = utc_now()
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO managed_hosts
+                   (panel_id,host_id,plan_id,original_payload,managed_payload,dns_snapshots,
+                    status,last_error,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,'managed',NULL,?,?)
+                   ON CONFLICT(panel_id,host_id) DO UPDATE SET
+                    plan_id=excluded.plan_id,managed_payload=excluded.managed_payload,
+                    dns_snapshots=excluded.dns_snapshots,status='managed',last_error=NULL,
+                    updated_at=excluded.updated_at""",
+                (panel_id, str(host_id), plan_id, json.dumps(original_payload),
+                 json.dumps(managed_payload), json.dumps(dns_snapshots), now, now),
+            )
+
+    def delete_managed_host(self, panel_id: str, host_id: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                "DELETE FROM managed_hosts WHERE panel_id=? AND host_id=?",
+                (panel_id, str(host_id)),
+            )
+
+    def dns_record_owners(self, zone_id: str, record_id: str,
+                          exclude: tuple[str, str] | None = None) -> list[dict[str, Any]]:
+        owners = []
+        for managed in self.managed_hosts():
+            if exclude and (managed["panel_id"], str(managed["host_id"])) == exclude:
+                continue
+            for snapshot in managed["dns_snapshots"]:
+                if (str(snapshot.get("managed_zone_id")) == str(zone_id)
+                        and str(snapshot.get("managed_record_id")) == str(record_id)):
+                    owners.append({"managed": managed, "snapshot": snapshot})
+        return owners
+
+    def latest_route_plan_id(self) -> int | None:
+        with self.connect() as db:
+            row = db.execute("SELECT id FROM route_plans ORDER BY id DESC LIMIT 1").fetchone()
+        return int(row[0]) if row else None
+
+    def zone_plan_is_current(self, zone_id: str, plan_id: int) -> bool:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT plan_id FROM zone_plan_state WHERE zone_id=?", (zone_id,)
+            ).fetchone()
+        return bool(row and int(row[0]) == int(plan_id))
+
+    def zone_reconciliation_state(self, zone_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM zone_plan_state WHERE zone_id=?", (zone_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def latest_inventory_scan_id(self) -> int | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT id FROM scans WHERE status IN ('ok','degraded','partial')
+                   ORDER BY id DESC LIMIT 1"""
+            ).fetchone()
+        return int(row[0]) if row else None
+
+    def zone_reconcile_inputs_current(self, zone_id: str, plan_id: int) -> bool:
+        """Whether controller inputs are unchanged since this zone's ack."""
+        with self.connect() as db:
+            state = db.execute(
+                "SELECT plan_id,source_scan_id FROM zone_plan_state WHERE zone_id=?",
+                (zone_id,),
+            ).fetchone()
+            latest = db.execute(
+                """SELECT id FROM scans WHERE status IN ('ok','degraded','partial')
+                   ORDER BY id DESC LIMIT 1"""
+            ).fetchone()
+            if not state or not latest or state["source_scan_id"] is None:
+                return False
+            if int(state["plan_id"]) != int(plan_id):
+                return False
+            return db.execute(
+                """SELECT 1 FROM changes
+                   WHERE scan_id > ? AND scan_id <= ?
+                     AND (
+                       kind IN ('inbound','host')
+                       OR (kind='node' AND action IN ('added','removed'))
+                       OR (kind='node' AND action='changed' AND (
+                         json_extract(before_payload,'$.core_config_id') IS NOT
+                           json_extract(after_payload,'$.core_config_id')
+                       ))
+                     ) LIMIT 1""",
+                (int(state["source_scan_id"]), int(latest["id"])),
+            ).fetchone() is None
+
+    def mark_zone_plan_current(self, zone_id: str, plan_id: int,
+                               generation: int | None, *,
+                               desired_hash: str | None = None,
+                               agent_hash: str | None = None,
+                               registration_hash: str | None = None,
+                               source_scan_id: int | None = None,
+                               verified: bool = False) -> None:
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO zone_plan_state
+                   (zone_id,plan_id,generation,desired_hash,agent_hash,
+                    registration_hash,source_scan_id,last_verified_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(zone_id) DO UPDATE SET
+                   plan_id=excluded.plan_id,generation=excluded.generation,
+                   desired_hash=coalesce(excluded.desired_hash,zone_plan_state.desired_hash),
+                   agent_hash=coalesce(excluded.agent_hash,zone_plan_state.agent_hash),
+                   registration_hash=coalesce(
+                       excluded.registration_hash,zone_plan_state.registration_hash
+                   ),
+                   source_scan_id=coalesce(
+                       excluded.source_scan_id,zone_plan_state.source_scan_id
+                   ),
+                   last_verified_at=coalesce(
+                       excluded.last_verified_at,zone_plan_state.last_verified_at
+                   ),
+                   updated_at=excluded.updated_at""",
+                (zone_id, int(plan_id), generation, desired_hash, agent_hash,
+                 registration_hash, source_scan_id,
+                 utc_now() if verified else None, utc_now()),
+            )
+
+    def panel_registry(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute("SELECT * FROM panel_registry ORDER BY panel_number").fetchall()
+            version_rows = db.execute("SELECT * FROM panel_version_state").fetchall()
+            backend_version_rows = db.execute(
+                "SELECT * FROM panel_backend_version_state"
+            ).fetchall()
+            profiles = db.execute(
+                "SELECT * FROM panel_node_profiles WHERE enabled=1 ORDER BY panel_id,is_default DESC,profile_id"
+            ).fetchall()
+        by_panel: dict[str, list[dict[str, Any]]] = {}
+        for row in profiles:
+            item = dict(row)
+            item["inbound_tags"] = json.loads(item["inbound_tags"])
+            item["is_default"] = bool(item["is_default"])
+            item["enabled"] = bool(item["enabled"])
+            by_panel.setdefault(item["panel_id"], []).append(item)
+        result = []
+        version_by_panel = {str(row["panel_id"]): dict(row) for row in version_rows}
+        backend_version_by_panel = {
+            str(row["panel_id"]): dict(row) for row in backend_version_rows
+        }
+        for row in rows:
+            item = self._public_panel(row)
+            item["node_profiles"] = by_panel.get(item["panel_id"], [])
+            item["version_state"] = version_by_panel.get(item["panel_id"])
+            item["backend_version_state"] = backend_version_by_panel.get(item["panel_id"])
+            result.append(item)
+        return result
+
+    def node_profiles(self, panel_id: str) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM panel_node_profiles
+                   WHERE panel_id=? AND enabled=1
+                   ORDER BY is_default DESC,profile_id""",
+                (panel_id,),
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["inbound_tags"] = json.loads(item["inbound_tags"])
+            item["is_default"] = bool(item["is_default"])
+            item["enabled"] = bool(item["enabled"])
+            result.append(item)
+        return result
+
+    def upsert_node_profile(self, panel_id: str, data: dict[str, Any],
+                            profile_id: str | None = None) -> dict[str, Any]:
+        import re
+
+        pid = str(profile_id or data.get("id") or "").strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,23}", pid):
+            raise ValueError("profile ID must be 1-24 lowercase letters, numbers, or hyphens")
+        name = str(data.get("name") or "").strip()
+        if not name:
+            raise ValueError("profile name is required")
+        try:
+            coefficient = float(data.get("usage_coefficient", 1))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("usage coefficient must be a number") from exc
+        if not 0 < coefficient <= 100:
+            raise ValueError("usage coefficient must be greater than 0 and at most 100")
+        tags = data.get("inbound_tags") or []
+        if not isinstance(tags, list) or any(not isinstance(tag, str) or not tag.strip() for tag in tags):
+            raise ValueError("inbound_tags must be a list of non-empty strings")
+        tags = sorted(set(tag.strip() for tag in tags))
+        is_default = bool(data.get("is_default", False))
+        now = utc_now()
+        with self.connect() as db:
+            panel = db.execute(
+                "SELECT 1 FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0",
+                (panel_id,),
+            ).fetchone()
+            if not panel:
+                raise KeyError(panel_id)
+            existing = db.execute(
+                "SELECT profile_id FROM panel_node_profiles WHERE panel_id=? AND profile_id=?",
+                (panel_id, pid),
+            ).fetchone()
+            count = db.execute(
+                "SELECT count(*) FROM panel_node_profiles WHERE panel_id=? AND enabled=1",
+                (panel_id,),
+            ).fetchone()[0]
+            if not existing and count >= 5:
+                raise ValueError("Marzban supports at most five O3 ratio-node profiles per panel")
+            placeholders = ",".join("?" for _ in tags)
+            if tags:
+                collision = db.execute(
+                    f"""SELECT profile_id FROM panel_node_profiles
+                        WHERE panel_id=? AND enabled=1 AND profile_id<>?
+                          AND EXISTS (
+                            SELECT 1 FROM json_each(inbound_tags)
+                            WHERE value IN ({placeholders})
+                          ) LIMIT 1""",
+                    (panel_id, pid, *tags),
+                ).fetchone()
+                if collision:
+                    raise ValueError(f"inbound tag is already assigned to profile {collision[0]}")
+            if is_default:
+                db.execute(
+                    "UPDATE panel_node_profiles SET is_default=0,updated_at=? WHERE panel_id=? AND profile_id<>?",
+                    (now, panel_id, pid),
+                )
+            db.execute(
+                """INSERT INTO panel_node_profiles
+                   (panel_id,profile_id,name,usage_coefficient,inbound_tags,is_default,enabled,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,1,?,?)
+                   ON CONFLICT(panel_id,profile_id) DO UPDATE SET
+                    name=excluded.name,usage_coefficient=excluded.usage_coefficient,
+                    inbound_tags=excluded.inbound_tags,is_default=excluded.is_default,
+                    enabled=1,updated_at=excluded.updated_at""",
+                (panel_id, pid, name, coefficient, json.dumps(tags), int(is_default), now, now),
+            )
+        return next(item for item in self.node_profiles(panel_id) if item["profile_id"] == pid)
+
+    def delete_node_profile(self, panel_id: str, profile_id: str) -> None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT is_default FROM panel_node_profiles WHERE panel_id=? AND profile_id=? AND enabled=1",
+                (panel_id, profile_id),
+            ).fetchone()
+            if not row:
+                raise KeyError(profile_id)
+            if row["is_default"]:
+                raise ValueError("assign another default profile before deleting this one")
+            db.execute(
+                "UPDATE panel_node_profiles SET enabled=0,updated_at=? WHERE panel_id=? AND profile_id=?",
+                (utc_now(), panel_id, profile_id),
+            )
+
+    @staticmethod
+    def _public_panel(row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        result["managed_core_ids"] = (
+            json.loads(result["managed_core_ids"])
+            if result.get("managed_core_ids") is not None else None
+        )
+        result["password"] = bool(result.get("password"))
+        result["api_token"] = bool(result.get("api_token"))
+        result["dns_token_configured"] = bool(result.pop("dns_api_token", None))
+        result["o3_enabled"] = bool(result.get("o3_enabled", 1))
+        result["o3_slot"] = result.get("o3_slot")
+        return result
+
+    @staticmethod
+    def _free_o3_slot(db: sqlite3.Connection, exclude_panel_id: str | None = None) -> int | None:
+        sql = (
+            "SELECT coalesce(o3_slot,panel_number) FROM panel_registry "
+            "WHERE o3_enabled=1 AND deleted=0"
+        )
+        args: tuple[Any, ...] = ()
+        if exclude_panel_id is not None:
+            sql += " AND panel_id<>?"
+            args = (exclude_panel_id,)
+        used = {
+            int(row[0]) for row in db.execute(sql, args)
+            if row[0] is not None and 0 <= int(row[0]) <= 9
+        }
+        return next((number for number in range(10) if number not in used), None)
+
+    def panel_o3_scope(self, panel_id: str) -> dict[str, Any]:
+        with self.connect() as db:
+            panel = db.execute(
+                "SELECT panel_id,panel_number,o3_slot,o3_enabled,o3_state FROM panel_registry "
+                "WHERE panel_id=? AND enabled=1 AND deleted=0", (panel_id,),
+            ).fetchone()
+            if not panel:
+                raise KeyError(panel_id)
+            return {
+                "scope": "panel", "panel_id": panel["panel_id"],
+                "panel_number": int(panel["panel_number"]),
+                "o3_slot": panel["o3_slot"],
+                "enabled": bool(panel["o3_enabled"]),
+                "effective_enabled": bool(panel["o3_enabled"]),
+                "state": panel["o3_state"],
+            }
+
+    def core_o3_scope(self, panel_id: str, core_id: str) -> dict[str, Any]:
+        panel = self.panel_o3_scope(panel_id)
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT enabled,state FROM o3_core_settings WHERE panel_id=? AND core_id=?",
+                (panel_id, str(core_id)),
+            ).fetchone()
+        enabled = bool(row["enabled"]) if row else True
+        return {
+            "scope": "core", "panel_id": panel_id, "core_id": str(core_id),
+            "enabled": enabled,
+            "effective_enabled": bool(panel["enabled"] and enabled),
+            "panel_o3_enabled": bool(panel["enabled"]),
+            "state": row["state"] if row else "enabled",
+        }
+
+    def inbound_o3_scope(self, panel_id: str, core_id: str, tag: str) -> dict[str, Any]:
+        core = self.core_o3_scope(panel_id, core_id)
+        with self.connect() as db:
+            exists = db.execute(
+                "SELECT 1 FROM inbound_registry WHERE panel_id=? AND core_id=? AND tag=?",
+                (panel_id, str(core_id), str(tag)),
+            ).fetchone()
+            if not exists:
+                raise KeyError(f"{panel_id}/{core_id}/{tag}")
+            row = db.execute(
+                "SELECT enabled,state FROM o3_inbound_settings WHERE panel_id=? AND core_id=? AND tag=?",
+                (panel_id, str(core_id), str(tag)),
+            ).fetchone()
+        enabled = bool(row["enabled"]) if row else True
+        return {
+            "scope": "inbound", "panel_id": panel_id, "core_id": str(core_id),
+            "tag": str(tag), "enabled": enabled,
+            "effective_enabled": bool(core["effective_enabled"] and enabled),
+            "core_o3_enabled": bool(core["enabled"]),
+            "panel_o3_enabled": bool(core["panel_o3_enabled"]),
+            "state": row["state"] if row else "enabled",
+        }
+
+    def begin_panel_o3_change(self, panel_id: str, enabled: bool) -> dict[str, Any]:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0",
+                (panel_id,),
+            ).fetchone()
+            if not row:
+                raise KeyError(panel_id)
+            if enabled:
+                slot = row["o3_slot"]
+                if slot is None:
+                    slot = self._free_o3_slot(db, panel_id)
+                if slot is None:
+                    raise ValueError("no free O3 panel slots remain (0-9)")
+                db.execute(
+                    "UPDATE panel_registry SET o3_enabled=1,o3_slot=?,o3_state='enabling',updated_at=? WHERE panel_id=?",
+                    (int(slot), utc_now(), panel_id),
+                )
+            else:
+                db.execute(
+                    "UPDATE panel_registry SET o3_enabled=0,o3_state='disabling',updated_at=? WHERE panel_id=?",
+                    (utc_now(), panel_id),
+                )
+        return self.panel_o3_scope(panel_id)
+
+    def finish_panel_o3_change(self, panel_id: str, enabled: bool, error: bool = False) -> dict[str, Any]:
+        with self.connect() as db:
+            if error:
+                db.execute(
+                    "UPDATE panel_registry SET o3_state='error',updated_at=? WHERE panel_id=?",
+                    (utc_now(), panel_id),
+                )
+            elif enabled:
+                db.execute(
+                    "UPDATE panel_registry SET o3_enabled=1,o3_state='enabled',updated_at=? WHERE panel_id=?",
+                    (utc_now(), panel_id),
+                )
+            else:
+                db.execute(
+                    "UPDATE panel_registry SET o3_enabled=0,o3_slot=NULL,o3_state='disabled',updated_at=? WHERE panel_id=?",
+                    (utc_now(), panel_id),
+                )
+        return self.panel_o3_scope(panel_id)
+
+    def set_core_o3_enabled(self, panel_id: str, core_id: str, enabled: bool) -> dict[str, Any]:
+        self.panel_o3_scope(panel_id)
+        now = utc_now()
+        with self.connect() as db:
+            if not db.execute(
+                "SELECT 1 FROM inbound_registry WHERE panel_id=? AND core_id=? LIMIT 1",
+                (panel_id, str(core_id)),
+            ).fetchone():
+                raise KeyError(f"{panel_id}/{core_id}")
+            db.execute(
+                """INSERT INTO o3_core_settings(panel_id,core_id,enabled,state,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?) ON CONFLICT(panel_id,core_id) DO UPDATE SET
+                   enabled=excluded.enabled,state=excluded.state,updated_at=excluded.updated_at""",
+                (panel_id, str(core_id), int(enabled), "enabling" if enabled else "disabling", now, now),
+            )
+        return self.core_o3_scope(panel_id, core_id)
+
+    def finish_core_o3_change(self, panel_id: str, core_id: str, enabled: bool,
+                              error: bool = False) -> dict[str, Any]:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE o3_core_settings SET state=?,updated_at=? WHERE panel_id=? AND core_id=?",
+                ("error" if error else ("enabled" if enabled else "disabled"),
+                 utc_now(), panel_id, str(core_id)),
+            )
+        return self.core_o3_scope(panel_id, core_id)
+
+    def set_inbound_o3_enabled(self, panel_id: str, core_id: str, tag: str,
+                               enabled: bool) -> dict[str, Any]:
+        self.inbound_o3_scope(panel_id, core_id, tag)
+        now = utc_now()
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO o3_inbound_settings(panel_id,core_id,tag,enabled,state,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?) ON CONFLICT(panel_id,core_id,tag) DO UPDATE SET
+                   enabled=excluded.enabled,state=excluded.state,updated_at=excluded.updated_at""",
+                (panel_id, str(core_id), str(tag), int(enabled),
+                 "enabling" if enabled else "disabling", now, now),
+            )
+        return self.inbound_o3_scope(panel_id, core_id, tag)
+
+    def finish_inbound_o3_change(self, panel_id: str, core_id: str, tag: str,
+                                 enabled: bool, error: bool = False) -> dict[str, Any]:
+        with self.connect() as db:
+            db.execute(
+                """UPDATE o3_inbound_settings SET state=?,updated_at=?
+                   WHERE panel_id=? AND core_id=? AND tag=?""",
+                ("error" if error else ("enabled" if enabled else "disabled"),
+                 utc_now(), panel_id, str(core_id), str(tag)),
+            )
+        return self.inbound_o3_scope(panel_id, core_id, tag)
+
+    def managed_hosts_in_scope(self, panel_id: str, core_id: str | None = None,
+                               tag: str | None = None) -> list[dict[str, Any]]:
+        managed = self.managed_hosts()
+        if not managed:
+            return []
+        with self.connect() as db:
+            scan = db.execute(
+                "SELECT id FROM scans WHERE status IN ('ok','degraded') ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if not scan:
+                return []
+            sql = (
+                "SELECT DISTINCT h.host_id FROM hosts h JOIN inbounds i "
+                "ON i.scan_id=h.scan_id AND i.panel_id=h.panel_id AND i.tag=h.inbound_tag "
+                "WHERE h.scan_id=? AND h.panel_id=?"
+            )
+            args: list[Any] = [int(scan[0]), panel_id]
+            if core_id is not None:
+                sql += " AND i.core_id=?"
+                args.append(str(core_id))
+            if tag is not None:
+                sql += " AND i.tag=?"
+                args.append(str(tag))
+            host_ids = {str(row[0]) for row in db.execute(sql, tuple(args))}
+        return [row for row in managed if row["panel_id"] == panel_id and str(row["host_id"]) in host_ids]
+
+    @staticmethod
+    def _dns_values(data: dict[str, Any], old: sqlite3.Row | None) -> tuple[str | None, str | None, str | None]:
+        old_provider = old["dns_provider"] if old else None
+        old_account_id = old["dns_account_id"] if old else None
+        old_token = old["dns_api_token"] if old else None
+        if data.get("clear_dns_credentials"):
+            return None, None, None
+        if "dns_provider" not in data:
+            return old_provider, old_account_id, old_token
+        provider = str(data.get("dns_provider") or "").strip().lower() or None
+        if provider is None:
+            return None, None, None
+        if provider != "cloudflare":
+            raise ValueError(f"unsupported DNS provider: {provider}")
+        account_id = str(data.get("dns_account_id", old_account_id) or "").strip()
+        token = str(data.get("dns_api_token") or old_token or "").strip()
+        if len(account_id) != 32 or any(char not in "0123456789abcdefABCDEF" for char in account_id):
+            raise ValueError("Cloudflare account ID must be 32 hexadecimal characters")
+        if not token:
+            raise ValueError("Cloudflare API token is required")
+        return provider, account_id, token
+
+    def upsert_panel(self, data: dict[str, Any], panel_id: str | None = None) -> dict[str, Any]:
+        pid = panel_id or str(data["id"])
+        with self.connect() as db:
+            old = db.execute("SELECT * FROM panel_registry WHERE panel_id=?", (pid,)).fetchone()
+            dns_provider, dns_account_id, dns_api_token = self._dns_values(data, old)
+            panel_type = str(data.get("panel_type", old["panel_type"] if old else "managed")).strip().lower()
+            if panel_type not in {"managed", "xui"}:
+                raise ValueError("panel type must be managed or xui")
+            external_target = str(data.get("external_target", old["external_target"] if old else "") or "").strip() or None
+            raw_slot = data.get("external_slot", old["external_slot"] if old else None)
+            external_slot = int(raw_slot) if raw_slot not in (None, "") else None
+            old_core_ids = old["managed_core_ids"] if old else None
+            if "managed_core_ids" in data:
+                raw_core_ids = data.get("managed_core_ids")
+                if raw_core_ids in (None, ""):
+                    managed_core_ids = None
+                else:
+                    if isinstance(raw_core_ids, str):
+                        raw_core_ids = raw_core_ids.split(",")
+                    if not isinstance(raw_core_ids, (list, tuple)):
+                        raise ValueError("managed core IDs must be a list")
+                    normalized = [str(value).strip() for value in raw_core_ids if str(value).strip()]
+                    managed_core_ids = json.dumps(list(dict.fromkeys(normalized)))
+            else:
+                managed_core_ids = old_core_ids
+            old_version_host_id = old["version_host_id"] if old else None
+            if "version_host_id" in data:
+                version_host_id = str(data.get("version_host_id") or "").strip() or None
+                if version_host_id is not None:
+                    if not self._version_target_exists(db, pid, version_host_id):
+                        raise ValueError("version target is not present in the latest panel inventory")
+            else:
+                version_host_id = old_version_host_id
+            if panel_type == "xui":
+                if not external_target:
+                    raise ValueError("external panels require a destination hostname or IPv4 address")
+                if external_slot is None or not 0 <= external_slot <= 9:
+                    raise ValueError("external panel destination slot must be between 0 and 9")
+            else:
+                external_target = None
+                external_slot = None
+            if old:
+                values = {
+                    "name": data.get("name", old["name"]), "base_url": data.get("base_url", old["base_url"]),
+                    "username": data.get("username", old["username"]), "password": data.get("password", old["password"]),
+                    "api_token": data.get("api_token", old["api_token"]), "verify_tls": int(data.get("verify_tls", old["verify_tls"])),
+                    "timeout_seconds": float(data.get("timeout_seconds", old["timeout_seconds"])),
+                }
+                db.execute("""UPDATE panel_registry SET
+                            name=?,base_url=?,username=?,password=?,api_token=?,
+                            dns_provider=?,dns_account_id=?,dns_api_token=?,
+                            verify_tls=?,timeout_seconds=?,panel_type=?,external_target=?,external_slot=?,managed_core_ids=?,version_host_id=?,
+                            enabled=1,deleted=0,updated_at=?
+                            WHERE panel_id=?""",
+                           (values["name"], values["base_url"], values["username"], values["password"],
+                            values["api_token"], dns_provider, dns_account_id, dns_api_token,
+                            values["verify_tls"], values["timeout_seconds"], panel_type,
+                            external_target, external_slot, managed_core_ids, version_host_id, utc_now(), pid))
+            else:
+                number = int(db.execute(
+                    "SELECT coalesce(max(panel_number),-1)+1 FROM panel_registry"
+                ).fetchone()[0])
+                used_slots = {
+                    int(row[0]) for row in db.execute(
+                        "SELECT coalesce(o3_slot,panel_number) FROM panel_registry "
+                        "WHERE o3_enabled=1 AND deleted=0"
+                    ) if row[0] is not None and 0 <= int(row[0]) <= 9
+                }
+                slot = next((n for n in range(10) if n not in used_slots), None)
+                if slot is None:
+                    raise ValueError("no free O3 panel slots remain (0-9)")
+                now = utc_now()
+                db.execute("""INSERT INTO panel_registry
+                           (panel_id,panel_number,o3_slot,o3_enabled,o3_state,name,base_url,username,password,api_token,
+                            dns_provider,dns_account_id,dns_api_token,verify_tls,timeout_seconds,
+                            panel_type,external_target,external_slot,managed_core_ids,version_host_id,enabled,deleted,created_at,updated_at)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           (pid, number, slot, 1, "enabled", data["name"], data["base_url"].rstrip("/"), data.get("username"), data.get("password"),
+                            data.get("api_token"), dns_provider, dns_account_id, dns_api_token,
+                            int(data.get("verify_tls", True)), float(data.get("timeout_seconds", 15)),
+                            panel_type, external_target, external_slot, managed_core_ids, version_host_id, 1, 0, now, now))
+            if old_version_host_id != version_host_id:
+                db.execute(
+                    """INSERT INTO panel_version_state(panel_id,status,updated_at)
+                       VALUES (?,'idle',?) ON CONFLICT(panel_id) DO UPDATE SET
+                       pending_since_ms=NULL,last_change_at_ms=NULL,due_at_ms=NULL,
+                       status='idle',reason=NULL,trigger_scan_id=NULL,
+                       last_acknowledged_scan_id=NULL,last_bumped_at_ms=NULL,
+                       last_version=NULL,last_error=NULL,
+                       updated_at=excluded.updated_at""",
+                    (pid, utc_now()),
+                )
+            row = db.execute("SELECT * FROM panel_registry WHERE panel_id=?", (pid,)).fetchone()
+        return self._public_panel(row)
+
+    def delete_panel(self, panel_id: str) -> None:
+        with self.connect() as db:
+            db.execute("UPDATE panel_registry SET enabled=0,deleted=1,updated_at=? WHERE panel_id=?", (utc_now(), panel_id))
+
+    def panel_number(self, panel_id: str) -> int:
+        with self.connect() as db:
+            row = db.execute("SELECT panel_number FROM panel_registry WHERE panel_id=?", (panel_id,)).fetchone()
+        if not row:
+            raise KeyError(panel_id)
+        return int(row[0])
+
+    def release_container_allocations(self, zone_id: str, names: list[str]) -> None:
+        if not names:
+            return
+        with self.connect() as db:
+            placeholders = ",".join("?" for _ in names)
+            # The table is created lazily by the physical-state compiler.
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='container_ip_allocations'"
+            ).fetchone():
+                return
+            db.execute(
+                f"DELETE FROM container_ip_allocations WHERE zone_id=? AND container_name IN ({placeholders})",
+                (zone_id, *names),
+            )
+
+    def _inbound_number(self, db: sqlite3.Connection, panel_id: str, core_id: str, tag: str) -> int:
+        row = db.execute("SELECT inbound_number FROM inbound_registry WHERE panel_id=? AND core_id=? AND tag=?", (panel_id, core_id, tag)).fetchone()
+        if row:
+            return int(row[0])
+        used = {int(r[0]) for r in db.execute("SELECT inbound_number FROM inbound_registry WHERE panel_id=?", (panel_id,))}
+        number = next((n for n in range(100) if n not in used), None)
+        if number is None:
+            raise ValueError(f"no free inbound numbers remain for {panel_id}")
+        now = utc_now()
+        db.execute("INSERT INTO inbound_registry VALUES (?,?,?,?,?,?)", (panel_id, core_id, tag, number, now, now))
+        return number
+
+    def inbound_number(self, panel_id: str, core_id: str, tag: str) -> int:
+        with self.connect() as db:
+            return self._inbound_number(db, panel_id, core_id, tag)
+
+    def begin_scan(self) -> int:
+        with self.connect() as db:
+            cursor = db.execute("INSERT INTO scans(started_at,status) VALUES (?,?)", (utc_now(), "running"))
+            return int(cursor.lastrowid)
+
+    def recover_interrupted_scans(self) -> int:
+        """Close scan rows whose owning controller process no longer exists."""
+        with self.connect() as db:
+            return int(db.execute(
+                """UPDATE scans SET finished_at=?,status='failed',
+                   error=coalesce(error,'controller restarted during inventory scan')
+                   WHERE status='running' AND finished_at IS NULL""",
+                (utc_now(),),
+            ).rowcount)
+
+    def seed_scan_from_latest(self, scan_id: int, *, exclude_panel_id: str) -> int | None:
+        """Copy unaffected inventory into a targeted scan generation.
+
+        A manual revision only needs a fresh read of its own panel.  Retaining
+        the latest completed rows for every other panel keeps the generation
+        structurally complete, so normal change detection and routing logic do
+        not mistake an intentionally narrow scan for mass inventory removal.
+        """
+        tables = (
+            "panel_snapshots", "nodes", "inbounds", "hosts",
+            "egress_outbounds", "egress_targets", "inbound_egress_bindings",
+        )
+        with self.connect() as db:
+            previous = db.execute(
+                """SELECT id FROM scans
+                   WHERE id < ? AND finished_at IS NOT NULL
+                     AND status IN ('ok','degraded','partial')
+                   ORDER BY id DESC LIMIT 1""",
+                (int(scan_id),),
+            ).fetchone()
+            if not previous:
+                return None
+            previous_id = int(previous[0])
+            for table in tables:
+                columns = [str(row["name"]) for row in db.execute(
+                    f"PRAGMA table_info({table})"
+                )]
+                if "scan_id" not in columns or "panel_id" not in columns:
+                    continue
+                projection = ",".join(
+                    "?" if column == "scan_id" else column for column in columns
+                )
+                db.execute(
+                    f"INSERT INTO {table} ({','.join(columns)}) "
+                    f"SELECT {projection} FROM {table} "
+                    "WHERE scan_id=? AND panel_id<>?",
+                    (int(scan_id), previous_id, str(exclude_panel_id)),
+                )
+            return previous_id
+
+    @staticmethod
+    def _schedule_version_bump_db(db: sqlite3.Connection, panel_id: str, reason: str,
+                                  scan_id: int | None = None,
+                                  debounce_seconds: int = 120) -> bool:
+        configured = db.execute(
+            """SELECT 1 FROM panel_registry WHERE panel_id=? AND version_host_id IS NOT NULL
+               AND enabled=1 AND deleted=0""", (panel_id,),
+        ).fetchone()
+        if not configured:
+            return False
+        now_ms = int(time.time() * 1000)
+        due_ms = now_ms + int(debounce_seconds) * 1000
+        db.execute(
+            """INSERT INTO panel_version_state
+               (panel_id,pending_since_ms,last_change_at_ms,due_at_ms,status,reason,
+                trigger_scan_id,updated_at)
+               VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(panel_id) DO UPDATE SET
+                pending_since_ms=coalesce(panel_version_state.pending_since_ms,excluded.pending_since_ms),
+                last_change_at_ms=excluded.last_change_at_ms,due_at_ms=excluded.due_at_ms,
+                status='pending',reason=excluded.reason,trigger_scan_id=excluded.trigger_scan_id,
+                last_error=NULL,updated_at=excluded.updated_at""",
+            (panel_id, now_ms, now_ms, due_ms, "pending", reason, scan_id, utc_now()),
+        )
+        return True
+
+    def schedule_version_bump(self, panel_id: str, reason: str,
+                              scan_id: int | None = None,
+                              debounce_seconds: int = 120) -> bool:
+        with self.connect() as db:
+            return self._schedule_version_bump_db(
+                db, panel_id, reason, scan_id, debounce_seconds
+            )
+
+    def claim_due_version_bumps(self, now_ms: int | None = None,
+                                limit: int = 10,
+                                panel_id: str | None = None) -> list[dict[str, Any]]:
+        current = int(now_ms if now_ms is not None else time.time() * 1000)
+        claimed: list[dict[str, Any]] = []
+        with self.connect() as db:
+            panel_filter = " AND s.panel_id=?" if panel_id is not None else ""
+            parameters: tuple[Any, ...] = (
+                (current, str(panel_id), int(limit)) if panel_id is not None
+                else (current, int(limit))
+            )
+            rows = db.execute(
+                f"""SELECT s.*,p.version_host_id FROM panel_version_state s
+                   JOIN panel_registry p ON p.panel_id=s.panel_id
+                   WHERE s.status IN ('pending','error') AND s.due_at_ms<=?
+                     AND p.version_host_id IS NOT NULL AND p.enabled=1 AND p.deleted=0
+                     {panel_filter}
+                   ORDER BY s.due_at_ms LIMIT ?""",
+                parameters,
+            ).fetchall()
+            for row in rows:
+                changed = db.execute(
+                    """UPDATE panel_version_state SET status='applying',updated_at=?
+                       WHERE panel_id=? AND last_change_at_ms=?
+                         AND status IN ('pending','error')""",
+                    (utc_now(), row["panel_id"], row["last_change_at_ms"]),
+                ).rowcount
+                if changed:
+                    claimed.append(dict(row))
+        return claimed
+
+    def complete_version_bump(self, panel_id: str, expected_change_ms: int,
+                              version: str) -> bool:
+        now_ms = int(time.time() * 1000)
+        with self.connect() as db:
+            return bool(db.execute(
+                """UPDATE panel_version_state SET pending_since_ms=NULL,due_at_ms=NULL,
+                   status='idle',reason=NULL,trigger_scan_id=NULL,last_bumped_at_ms=?,
+                   last_acknowledged_scan_id=coalesce(
+                       trigger_scan_id,last_acknowledged_scan_id
+                   ),
+                   last_version=?,last_error=NULL,updated_at=?
+                   WHERE panel_id=? AND last_change_at_ms=? AND status='applying'""",
+                (now_ms, version, utc_now(), panel_id, int(expected_change_ms)),
+            ).rowcount)
+
+    def fail_version_bump(self, panel_id: str, expected_change_ms: int,
+                          error: str, retry_seconds: int = 60) -> bool:
+        due_ms = int(time.time() * 1000) + int(retry_seconds) * 1000
+        with self.connect() as db:
+            return bool(db.execute(
+                """UPDATE panel_version_state SET status='error',due_at_ms=?,last_error=?,updated_at=?
+                   WHERE panel_id=? AND last_change_at_ms=? AND status='applying'""",
+                (due_ms, str(error)[:1000], utc_now(), panel_id, int(expected_change_ms)),
+            ).rowcount)
+
+    def version_event_changes(self, panel_id: str, through_scan_id: int | None,
+                              reason: str | None = None) -> list[str]:
+        """Describe changes not covered by the panel's previous revision."""
+        with self.connect() as db:
+            state = db.execute(
+                "SELECT last_acknowledged_scan_id FROM panel_version_state WHERE panel_id=?",
+                (panel_id,),
+            ).fetchone()
+            acknowledged = int(state[0]) if state and state[0] is not None else 0
+            if through_scan_id is None:
+                rows: list[sqlite3.Row] = []
+            else:
+                rows = db.execute(
+                    """SELECT scan_id,kind,action,resource_id FROM changes
+                       WHERE panel_id=? AND scan_id>? AND scan_id<=?
+                         AND kind IN ('host','inbound')
+                       ORDER BY scan_id,id LIMIT 100""",
+                    (panel_id, acknowledged, int(through_scan_id)),
+                ).fetchall()
+        changes = [
+            f"{row['action']} {row['kind']} {str(row['resource_id']).split(':', 1)[-1]}"
+            for row in rows
+        ]
+        clean_reason = str(reason or "").strip()
+        if clean_reason and not clean_reason.startswith("inventory scan"):
+            changes.append(clean_reason)
+        return list(dict.fromkeys(changes))
+
+    def backend_version_state(self, panel_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM panel_backend_version_state WHERE panel_id=?",
+                (panel_id,),
+            ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        for key in ("observed_snapshot", "applied_snapshot"):
+            try:
+                item[key] = json.loads(item[key] or "{}")
+            except json.JSONDecodeError:
+                item[key] = {}
+        return item
+
+    def observe_backend_version(self, panel_id: str, fingerprint: str,
+                                snapshot: dict[str, Any],
+                                debounce_seconds: int = 120) -> str:
+        """Persist an effective backend state and debounce only real changes."""
+        now_ms = int(time.time() * 1000)
+        encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+        with self.connect() as db:
+            panel = db.execute(
+                """SELECT 1 FROM panel_registry
+                   WHERE panel_id=? AND enabled=1 AND deleted=0 AND o3_enabled=1""",
+                (panel_id,),
+            ).fetchone()
+            if not panel:
+                return "disabled"
+            old = db.execute(
+                "SELECT * FROM panel_backend_version_state WHERE panel_id=?",
+                (panel_id,),
+            ).fetchone()
+            if old is None:
+                db.execute(
+                    """INSERT INTO panel_backend_version_state
+                       (panel_id,observed_fingerprint,applied_fingerprint,
+                        observed_snapshot,applied_snapshot,status,last_version,updated_at)
+                       VALUES (?,?,?,?,?,'idle','v1.0',?)""",
+                    (panel_id, fingerprint, fingerprint, encoded, encoded, utc_now()),
+                )
+                return "baseline"
+            try:
+                applied_snapshot = json.loads(old["applied_snapshot"] or "{}")
+            except json.JSONDecodeError:
+                applied_snapshot = {}
+            # Fingerprint schema changes describe controller semantics, not a
+            # live infrastructure release. Adopt the new representation as a
+            # silent baseline so deployments cannot emit mass false updates.
+            if applied_snapshot.get("schema") != snapshot.get("schema"):
+                db.execute(
+                    """UPDATE panel_backend_version_state SET
+                       observed_fingerprint=?,applied_fingerprint=?,
+                       observed_snapshot=?,applied_snapshot=?,pending_since_ms=NULL,
+                       last_change_at_ms=NULL,due_at_ms=NULL,status='idle',last_error=NULL,
+                       updated_at=? WHERE panel_id=?""",
+                    (fingerprint, fingerprint, encoded, encoded, utc_now(), panel_id),
+                )
+                return "rebaseline"
+            if str(old["observed_fingerprint"] or "") == fingerprint:
+                return str(old["status"] or "idle")
+            if str(old["applied_fingerprint"] or "") == fingerprint:
+                db.execute(
+                    """UPDATE panel_backend_version_state SET
+                       observed_fingerprint=?,observed_snapshot=?,pending_since_ms=NULL,
+                       last_change_at_ms=NULL,due_at_ms=NULL,status='idle',last_error=NULL,
+                       updated_at=? WHERE panel_id=?""",
+                    (fingerprint, encoded, utc_now(), panel_id),
+                )
+                return "reverted"
+            due_ms = now_ms + max(0, int(debounce_seconds)) * 1000
+            db.execute(
+                """UPDATE panel_backend_version_state SET
+                   observed_fingerprint=?,observed_snapshot=?,
+                   pending_since_ms=coalesce(pending_since_ms,?),last_change_at_ms=?,
+                   due_at_ms=?,status='pending',last_error=NULL,updated_at=?
+                   WHERE panel_id=?""",
+                (fingerprint, encoded, now_ms, now_ms, due_ms, utc_now(), panel_id),
+            )
+        return "pending"
+
+    def claim_due_backend_versions(self, now_ms: int | None = None,
+                                   limit: int = 20) -> list[dict[str, Any]]:
+        current = int(now_ms if now_ms is not None else time.time() * 1000)
+        claimed: list[dict[str, Any]] = []
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT s.*,p.name AS panel_name FROM panel_backend_version_state s
+                   JOIN panel_registry p ON p.panel_id=s.panel_id
+                   WHERE s.status IN ('pending','error') AND s.due_at_ms<=?
+                     AND p.enabled=1 AND p.deleted=0 AND p.o3_enabled=1
+                   ORDER BY s.due_at_ms LIMIT ?""",
+                (current, int(limit)),
+            ).fetchall()
+            for row in rows:
+                changed = db.execute(
+                    """UPDATE panel_backend_version_state SET status='applying',updated_at=?
+                       WHERE panel_id=? AND last_change_at_ms=?
+                         AND status IN ('pending','error')""",
+                    (utc_now(), row["panel_id"], row["last_change_at_ms"]),
+                ).rowcount
+                if changed:
+                    item = dict(row)
+                    for key in ("observed_snapshot", "applied_snapshot"):
+                        try:
+                            item[key] = json.loads(item[key] or "{}")
+                        except json.JSONDecodeError:
+                            item[key] = {}
+                    claimed.append(item)
+        return claimed
+
+    def complete_backend_version(self, panel_id: str, expected_change_ms: int,
+                                 version: str) -> bool:
+        now_ms = int(time.time() * 1000)
+        with self.connect() as db:
+            return bool(db.execute(
+                """UPDATE panel_backend_version_state SET
+                   applied_fingerprint=observed_fingerprint,
+                   applied_snapshot=observed_snapshot,pending_since_ms=NULL,due_at_ms=NULL,
+                   status='idle',last_bumped_at_ms=?,last_version=?,last_error=NULL,updated_at=?
+                   WHERE panel_id=? AND last_change_at_ms=? AND status='applying'""",
+                (now_ms, version, utc_now(), panel_id, int(expected_change_ms)),
+            ).rowcount)
+
+    def fail_backend_version(self, panel_id: str, expected_change_ms: int,
+                             error: str, retry_seconds: int = 60) -> bool:
+        due_ms = int(time.time() * 1000) + int(retry_seconds) * 1000
+        with self.connect() as db:
+            return bool(db.execute(
+                """UPDATE panel_backend_version_state SET status='error',due_at_ms=?,
+                   last_error=?,updated_at=? WHERE panel_id=? AND last_change_at_ms=?
+                   AND status='applying'""",
+                (due_ms, str(error)[:1000], utc_now(), panel_id, int(expected_change_ms)),
+            ).rowcount)
+
+    @staticmethod
+    def _public_notification_destination(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        item = dict(row)
+        secret = item.pop("secret", "")
+        item["token_configured"] = bool(secret)
+        item["enabled"] = bool(item.get("enabled"))
+        item["event_scope"] = {
+            "*": "all",
+            "subscription.version.updated": "subscription",
+            "backend.provision.updated": "backend",
+            "system.*": "system",
+        }.get(str(item.get("event_type") or ""), "subscription")
+        try:
+            item["config"] = json.loads(item.pop("config_json", "{}") or "{}")
+        except json.JSONDecodeError:
+            item["config"] = {}
+        item["message_thread_id"] = item["config"].get("message_thread_id")
+        return item
+
+    def enqueue_reconciliation(self, work_key: str, kind: str, *,
+                               scope_type: str, scope_id: str,
+                               trigger: str, payload: dict[str, Any] | None = None,
+                               reason: str | None = None, priority: int = 0,
+                               max_attempts: int = 5,
+                               depends_on: list[str] | None = None) -> dict[str, Any]:
+        """Persist and coalesce desired reconciliation work by stable key.
+
+        Enqueuing while a worker owns the key increments its generation. The
+        worker can finish its current snapshot, but completion atomically puts
+        the key back into pending state so the newer desired state is not lost.
+        """
+        key = str(work_key).strip()
+        if not key:
+            raise ValueError("reconciliation work_key is required")
+        now, now_ms = utc_now(), int(time.time() * 1000)
+        with self.connect() as db:
+            existing = db.execute(
+                "SELECT * FROM reconciliation_jobs WHERE work_key=?", (key,)
+            ).fetchone()
+            merged_payload = dict(payload or {})
+            reasons: list[str] = []
+            active_existing = bool(
+                existing and str(existing["status"]) in {"pending", "running"}
+            )
+            if active_existing:
+                try:
+                    previous = json.loads(existing["payload_json"] or "{}")
+                    if isinstance(previous, dict):
+                        incoming = merged_payload
+                        merged_payload = {**previous, **incoming}
+                        # Provider-scoped jobs coalesce many resource signals.
+                        # Preserve every requested owner instead of allowing
+                        # the latest heartbeat to replace the previous list.
+                        for name, value in incoming.items():
+                            if (name.endswith("_ids") or name.endswith("_numbers")) \
+                                    and isinstance(value, list):
+                                prior = previous.get(name)
+                                prior = prior if isinstance(prior, list) else []
+                                merged_payload[name] = sorted(
+                                    {*prior, *value}, key=lambda item: str(item)
+                                )
+                except json.JSONDecodeError:
+                    pass
+                try:
+                    reasons = list(json.loads(existing["reasons_json"] or "[]"))
+                except (json.JSONDecodeError, TypeError):
+                    reasons = []
+            if reason and str(reason) not in reasons:
+                reasons.append(str(reason))
+            reasons = reasons[-20:]
+            dependencies = sorted({str(value) for value in depends_on or [] if str(value)})
+            if existing:
+                running = str(existing["status"]) == "running"
+                db.execute(
+                    """UPDATE reconciliation_jobs SET kind=?,scope_type=?,scope_id=?,
+                       trigger=?,payload_json=?,reasons_json=?,depends_on_json=?,
+                       status=?,generation=generation+1,priority=max(priority,?),
+                       attempts=CASE WHEN status='running' THEN attempts ELSE 0 END,
+                       max_attempts=?,available_at_ms=?,updated_at=?,finished_at=NULL,
+                       error=NULL,cancelled_at=NULL,
+                       checkpoint_json=CASE WHEN status IN ('pending','running')
+                         THEN checkpoint_json ELSE '{}' END,
+                       phase=CASE WHEN status IN ('pending','running') THEN phase ELSE NULL END
+                       WHERE work_key=?""",
+                    (str(kind), str(scope_type), str(scope_id), str(trigger),
+                     json.dumps(redact(merged_payload), ensure_ascii=False),
+                     json.dumps(reasons, ensure_ascii=False),
+                     json.dumps(dependencies, ensure_ascii=False),
+                     "running" if running else "pending", int(priority),
+                     max(1, int(max_attempts)), now_ms, now, key),
+                )
+            else:
+                db.execute(
+                    """INSERT INTO reconciliation_jobs
+                       (work_key,kind,scope_type,scope_id,trigger,payload_json,
+                        reasons_json,depends_on_json,status,generation,priority,attempts,max_attempts,
+                        available_at_ms,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,'pending',1,?,0,?,?,?,?)""",
+                    (key, str(kind), str(scope_type), str(scope_id), str(trigger),
+                     json.dumps(redact(merged_payload), ensure_ascii=False),
+                     json.dumps(reasons, ensure_ascii=False),
+                     json.dumps(dependencies, ensure_ascii=False), int(priority),
+                     max(1, int(max_attempts)), now_ms, now, now),
+                )
+            row = db.execute(
+                "SELECT * FROM reconciliation_jobs WHERE work_key=?", (key,)
+            ).fetchone()
+        return self._reconciliation_job(row)
+
+    @staticmethod
+    def _reconciliation_job(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        for source, target, fallback in (
+            ("payload_json", "payload", {}), ("reasons_json", "reasons", []),
+            ("depends_on_json", "depends_on", []),
+            ("checkpoint_json", "checkpoint", {}),
+        ):
+            try:
+                item[target] = json.loads(item.pop(source) or json.dumps(fallback))
+            except json.JSONDecodeError:
+                item[target] = fallback
+        return item
+
+    def claim_reconciliation_job(self) -> dict[str, Any] | None:
+        now, now_ms = utc_now(), int(time.time() * 1000)
+        db = self.connect()
+        try:
+            expired = db.execute(
+                """SELECT 1 FROM reconciliation_jobs WHERE status='running'
+                   AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms<? LIMIT 1""",
+                (now_ms,),
+            ).fetchone()
+            if expired:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    """UPDATE reconciliation_jobs SET status='pending',available_at_ms=?,
+                       updated_at=?,claimed_at=NULL,error='job lease expired'
+                       WHERE status='running' AND lease_expires_at_ms IS NOT NULL
+                         AND lease_expires_at_ms<?""",
+                    (now_ms, now, now_ms),
+                )
+                db.commit()
+            # Idle polling must not take SQLite's only writer lock. Acquire an
+            # immediate transaction only after a read observes eligible work.
+            candidates = db.execute(
+                """SELECT work_key,depends_on_json FROM reconciliation_jobs
+                   WHERE status='pending' AND available_at_ms<=?
+                   ORDER BY priority DESC,available_at_ms,updated_at LIMIT 20""",
+                (now_ms,),
+            ).fetchall()
+            candidate = None
+            for value in candidates:
+                try:
+                    dependencies = json.loads(value["depends_on_json"] or "[]")
+                except json.JSONDecodeError:
+                    dependencies = []
+                states = []
+                for key in dependencies:
+                    dependency = db.execute(
+                        "SELECT status FROM reconciliation_jobs WHERE work_key=?",
+                        (str(key),),
+                    ).fetchone()
+                    states.append(str(dependency["status"]) if dependency else "missing")
+                terminal = [
+                    f"{key}:{state}" for key, state in zip(dependencies, states)
+                    if state in {"dead", "cancelled", "missing", "blocked"}
+                ]
+                if terminal:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute(
+                        """UPDATE reconciliation_jobs SET status='blocked',updated_at=?,
+                           finished_at=?,error=? WHERE work_key=? AND status='pending'""",
+                        (now, now, "dependency unavailable: " + ", ".join(terminal),
+                         str(value["work_key"])),
+                    )
+                    db.commit()
+                    continue
+                if all(state == "succeeded" for state in states):
+                    candidate = value
+                    break
+            if candidate is None:
+                return None
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT * FROM reconciliation_jobs
+                   WHERE work_key=? AND status='pending' AND available_at_ms<=?""",
+                (str(candidate["work_key"]), now_ms),
+            ).fetchone()
+            if row is None:
+                db.commit()
+                return None
+            generation = int(row["generation"])
+            db.execute(
+                """UPDATE reconciliation_jobs SET status='running',
+                   claimed_generation=?,attempts=attempts+1,claimed_at=?,
+                   updated_at=?,operation_id=NULL,error=NULL,lease_expires_at_ms=?
+                   WHERE work_key=?""",
+                (generation, now, now, now_ms + 15 * 60 * 1000, row["work_key"]),
+            )
+            claimed = db.execute(
+                "SELECT * FROM reconciliation_jobs WHERE work_key=?",
+                (row["work_key"],),
+            ).fetchone()
+            db.commit()
+            return self._reconciliation_job(claimed)
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def attach_reconciliation_operation(self, work_key: str,
+                                        operation_id: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                """UPDATE reconciliation_jobs SET operation_id=?,updated_at=?
+                   WHERE work_key=? AND status='running'""",
+                (str(operation_id), utc_now(), str(work_key)),
+            )
+
+    def finish_reconciliation_job(self, work_key: str, claimed_generation: int,
+                                  *, error: str | None = None) -> str:
+        """Finish one claim, preserving events coalesced during execution."""
+        now, now_ms = utc_now(), int(time.time() * 1000)
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM reconciliation_jobs WHERE work_key=?", (str(work_key),)
+            ).fetchone()
+            if not row:
+                return "missing"
+            if str(row["status"]) == "cancelled":
+                return "cancelled"
+            changed = int(row["generation"]) > int(claimed_generation)
+            if error is None and not changed:
+                status, available, attempts, final_error = "succeeded", now_ms, 0, None
+                finished = now
+            elif changed:
+                status, available, attempts, final_error = "pending", now_ms, 0, None
+                finished = None
+            else:
+                attempts = int(row["attempts"])
+                maximum = int(row["max_attempts"])
+                if attempts >= maximum:
+                    status, available, finished = "dead", now_ms, now
+                else:
+                    status, finished = "pending", None
+                    delay = min(300, 5 * (3 ** max(0, attempts - 1)))
+                    available = now_ms + delay * 1000
+                final_error = str(error)[:2000]
+            db.execute(
+                """UPDATE reconciliation_jobs SET status=?,available_at_ms=?,
+                   attempts=?,updated_at=?,finished_at=?,error=?,lease_expires_at_ms=NULL
+                   WHERE work_key=?""",
+                (status, available, attempts, now, finished, final_error, str(work_key)),
+            )
+        return status
+
+    def checkpoint_reconciliation_job(self, work_key: str, phase: str,
+                                      checkpoint: dict[str, Any]) -> None:
+        with self.connect() as db:
+            db.execute(
+                """UPDATE reconciliation_jobs SET phase=?,checkpoint_json=?,updated_at=?,
+                   lease_expires_at_ms=? WHERE work_key=? AND status='running'""",
+                (str(phase), json.dumps(redact(checkpoint), ensure_ascii=False), utc_now(),
+                 int(time.time() * 1000) + 15 * 60 * 1000, str(work_key)),
+            )
+
+    def cancel_reconciliation_job(self, work_key: str) -> dict[str, Any]:
+        now = utc_now()
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM reconciliation_jobs WHERE work_key=?", (str(work_key),)
+            ).fetchone()
+            if row is None:
+                raise KeyError(work_key)
+            db.execute(
+                """UPDATE reconciliation_jobs SET status='cancelled',cancelled_at=?,
+                   finished_at=?,updated_at=?,lease_expires_at_ms=NULL,
+                   error='cancelled by operator' WHERE work_key=?""",
+                (now, now, now, str(work_key)),
+            )
+            updated = db.execute(
+                "SELECT * FROM reconciliation_jobs WHERE work_key=?", (str(work_key),)
+            ).fetchone()
+        return self._reconciliation_job(updated)
+
+    def retry_reconciliation_job(self, work_key: str) -> dict[str, Any]:
+        now, now_ms = utc_now(), int(time.time() * 1000)
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM reconciliation_jobs WHERE work_key=?", (str(work_key),)
+            ).fetchone()
+            if row is None:
+                raise KeyError(work_key)
+            if str(row["status"]) == "running":
+                raise ValueError("running jobs cannot be retried")
+            db.execute(
+                """UPDATE reconciliation_jobs SET status='pending',attempts=0,
+                   available_at_ms=?,updated_at=?,finished_at=NULL,cancelled_at=NULL,
+                   error=NULL,lease_expires_at_ms=NULL WHERE work_key=?""",
+                (now_ms, now, str(work_key)),
+            )
+            # A repaired prerequisite makes directly dependent jobs eligible
+            # again without requiring the operator to discover and retry each.
+            db.execute(
+                """UPDATE reconciliation_jobs SET status='pending',available_at_ms=?,
+                   updated_at=?,finished_at=NULL,error=NULL
+                   WHERE status='blocked' AND EXISTS (
+                     SELECT 1 FROM json_each(reconciliation_jobs.depends_on_json)
+                     WHERE json_each.value=?
+                   )""",
+                (now_ms, now, str(work_key)),
+            )
+            updated = db.execute(
+                "SELECT * FROM reconciliation_jobs WHERE work_key=?", (str(work_key),)
+            ).fetchone()
+        return self._reconciliation_job(updated)
+
+    def prune_reconciliation_jobs(self, *, retention_days: int = 7,
+                                  keep_latest: int = 500) -> int:
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=max(1, retention_days))
+        ).isoformat()
+        with self.connect() as db:
+            cursor = db.execute(
+                """DELETE FROM reconciliation_jobs WHERE status IN ('succeeded','cancelled')
+                   AND updated_at<? AND work_key NOT IN (
+                     SELECT work_key FROM reconciliation_jobs ORDER BY updated_at DESC LIMIT ?
+                   )""",
+                (cutoff, max(100, int(keep_latest))),
+            )
+            return int(cursor.rowcount)
+
+    def recover_reconciliation_jobs(self) -> int:
+        now, now_ms = utc_now(), int(time.time() * 1000)
+        with self.connect() as db:
+            cursor = db.execute(
+                """UPDATE reconciliation_jobs SET status='pending',
+                   available_at_ms=?,updated_at=?,claimed_at=NULL,
+                   lease_expires_at_ms=NULL,error='controller restarted while job was running'
+                   WHERE status='running'""",
+                (now_ms, now),
+            )
+            return int(cursor.rowcount)
+
+    def reconciliation_jobs(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM reconciliation_jobs
+                   ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'pending' THEN 1
+                            WHEN 'dead' THEN 2 ELSE 3 END,
+                            priority DESC,updated_at DESC LIMIT ?""",
+                (max(1, min(int(limit), 500)),),
+            ).fetchall()
+        return [self._reconciliation_job(row) for row in rows]
+
+    def reconciliation_queue_summary(self) -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        with self.connect() as db:
+            counts = {
+                str(row["status"]): int(row["total"])
+                for row in db.execute(
+                    "SELECT status,count(*) AS total FROM reconciliation_jobs GROUP BY status"
+                )
+            }
+            oldest = db.execute(
+                """SELECT min(available_at_ms) FROM reconciliation_jobs
+                   WHERE status='pending'"""
+            ).fetchone()[0]
+        return {
+            "counts": counts,
+            "oldest_pending_age_ms": max(0, now_ms - int(oldest)) if oldest else 0,
+        }
+
+    def start_operation(self, kind: str, *, trigger: str = "internal",
+                        panel_id: str | None = None,
+                        resource_id: str | None = None,
+                        correlation_id: str | None = None,
+                        parent_id: str | None = None) -> str:
+        operation_id = "op-" + secrets.token_hex(8)
+        now = utc_now()
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO controller_operations
+                   (id,kind,trigger,panel_id,resource_id,correlation_id,parent_id,
+                    status,current_stage,requested_at,started_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,'running','requested',?,?,?)""",
+                (operation_id, str(kind), str(trigger), panel_id, resource_id,
+                 correlation_id or operation_id, parent_id, now, now, now),
+            )
+            db.execute(
+                """INSERT INTO controller_operation_events
+                   (operation_id,sequence,level,stage,message,details_json,created_at)
+                   VALUES (?,1,'info','requested','Operation accepted','{}',?)""",
+                (operation_id, now),
+            )
+        return operation_id
+
+    def record_operation_event(self, operation_id: str, stage: str, message: str,
+                               *, level: str = "info",
+                               details: dict[str, Any] | None = None) -> None:
+        now = utc_now()
+        with self.connect() as db:
+            sequence = int(db.execute(
+                """SELECT coalesce(max(sequence),0)+1
+                   FROM controller_operation_events WHERE operation_id=?""",
+                (str(operation_id),),
+            ).fetchone()[0])
+            db.execute(
+                """INSERT INTO controller_operation_events
+                   (operation_id,sequence,level,stage,message,details_json,created_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (str(operation_id), sequence, str(level), str(stage), str(message)[:1000],
+                 json.dumps(redact(details or {}), ensure_ascii=False), now),
+            )
+            db.execute(
+                """UPDATE controller_operations SET current_stage=?,updated_at=?
+                   WHERE id=?""",
+                (str(stage), now, str(operation_id)),
+            )
+
+    def finish_operation(self, operation_id: str, status: str, *,
+                         result: dict[str, Any] | None = None,
+                         error: str | None = None) -> None:
+        now = utc_now()
+        terminal = str(status)
+        level = "error" if terminal == "failed" else "warning" if "warning" in terminal else "info"
+        message = "Operation failed" if terminal == "failed" else "Operation completed"
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT started_at FROM controller_operations WHERE id=?",
+                (str(operation_id),),
+            ).fetchone()
+            if not row:
+                return
+            try:
+                started = datetime.fromisoformat(str(row["started_at"]))
+                duration_ms = max(0, round(
+                    (datetime.now(timezone.utc) - started).total_seconds() * 1000
+                ))
+            except (TypeError, ValueError):
+                duration_ms = None
+            sequence = int(db.execute(
+                """SELECT coalesce(max(sequence),0)+1
+                   FROM controller_operation_events WHERE operation_id=?""",
+                (str(operation_id),),
+            ).fetchone()[0])
+            db.execute(
+                """INSERT INTO controller_operation_events
+                   (operation_id,sequence,level,stage,message,details_json,created_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (str(operation_id), sequence, level, "complete", message,
+                 json.dumps(redact(result or {}), ensure_ascii=False), now),
+            )
+            db.execute(
+                """UPDATE controller_operations SET status=?,current_stage='complete',
+                   finished_at=?,updated_at=?,duration_ms=?,error=?,result_json=?
+                   WHERE id=?""",
+                (terminal, now, now, duration_ms, str(error)[:2000] if error else None,
+                 json.dumps(redact(result or {}), ensure_ascii=False), str(operation_id)),
+            )
+
+    def recover_interrupted_operations(self) -> int:
+        now = utc_now()
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT id FROM controller_operations WHERE status='running'"
+            ).fetchall()
+            for row in rows:
+                operation_id = str(row["id"])
+                sequence = int(db.execute(
+                    """SELECT coalesce(max(sequence),0)+1
+                       FROM controller_operation_events WHERE operation_id=?""",
+                    (operation_id,),
+                ).fetchone()[0])
+                db.execute(
+                    """INSERT INTO controller_operation_events
+                       (operation_id,sequence,level,stage,message,details_json,created_at)
+                       VALUES (?,?,'error','interrupted',
+                               'Controller restarted before completion','{}',?)""",
+                    (operation_id, sequence, now),
+                )
+            db.execute(
+                """UPDATE controller_operations SET status='interrupted',
+                   current_stage='interrupted',finished_at=?,updated_at=?,
+                   error=coalesce(error,'controller restarted before completion')
+                   WHERE status='running'""",
+                (now, now),
+            )
+        return len(rows)
+
+    def operations(self, limit: int = 100, *, include_events: bool = True) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM controller_operations
+                   ORDER BY requested_at DESC LIMIT ?""",
+                (max(1, min(int(limit), 500)),),
+            ).fetchall()
+            result = []
+            for row in rows:
+                item = dict(row)
+                try:
+                    item["result"] = json.loads(item.pop("result_json") or "{}")
+                except json.JSONDecodeError:
+                    item["result"] = {}
+                item["events"] = []
+                if include_events:
+                    for event in db.execute(
+                        """SELECT sequence,level,stage,message,details_json,created_at
+                           FROM controller_operation_events
+                           WHERE operation_id=? ORDER BY sequence""",
+                        (item["id"],),
+                    ):
+                        value = dict(event)
+                        try:
+                            value["details"] = json.loads(value.pop("details_json") or "{}")
+                        except json.JSONDecodeError:
+                            value["details"] = {}
+                        item["events"].append(value)
+                result.append(item)
+        return result
+
+    def prune_operations(self, *, retention_days: int = 30,
+                         keep_latest: int = 2000) -> int:
+        """Bound the operation journal without touching active work."""
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=max(1, retention_days))
+        ).isoformat()
+        with self.connect() as db:
+            cursor = db.execute(
+                """DELETE FROM controller_operations
+                   WHERE status!='running' AND requested_at<? AND id NOT IN (
+                       SELECT id FROM controller_operations
+                       ORDER BY requested_at DESC LIMIT ?
+                   )""",
+                (cutoff, max(100, int(keep_latest))),
+            )
+            return int(cursor.rowcount)
+
+    def notification_destinations(self, panel_id: str,
+                                  event_type: str | None = None,
+                                  include_secret: bool = False,
+                                  enabled_only: bool = False,
+                                  include_wildcard: bool = False) -> list[dict[str, Any]]:
+        clauses = ["panel_id=?"]
+        parameters: list[Any] = [panel_id]
+        if event_type is not None:
+            if include_wildcard:
+                clauses.append("event_type IN (?,'*','system.*')")
+            else:
+                clauses.append("event_type=?")
+            parameters.append(event_type)
+        if enabled_only:
+            clauses.append("enabled=1")
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM notification_destinations WHERE "
+                + " AND ".join(clauses) + " ORDER BY id",
+                tuple(parameters),
+            ).fetchall()
+        if include_secret:
+            result = []
+            for row in rows:
+                item = dict(row)
+                item["enabled"] = bool(item["enabled"])
+                item["config"] = json.loads(item.pop("config_json") or "{}")
+                item["event_scope"] = {
+                    "*": "all",
+                    "subscription.version.updated": "subscription",
+                    "backend.provision.updated": "backend",
+                    "system.*": "system",
+                }.get(str(item.get("event_type") or ""), "subscription")
+                result.append(item)
+            return result
+        return [self._public_notification_destination(row) for row in rows]
+
+    def notification_destination(self, panel_id: str, destination_id: int,
+                                 include_secret: bool = False) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM notification_destinations WHERE panel_id=? AND id=?",
+                (panel_id, int(destination_id)),
+            ).fetchone()
+        if not row:
+            return None
+        if include_secret:
+            item = dict(row)
+            item["enabled"] = bool(item["enabled"])
+            item["config"] = json.loads(item.pop("config_json") or "{}")
+            item["event_scope"] = {
+                "*": "all",
+                "subscription.version.updated": "subscription",
+                "backend.provision.updated": "backend",
+                "system.*": "system",
+            }.get(str(item.get("event_type") or ""), "subscription")
+            return item
+        return self._public_notification_destination(row)
+
+    def save_notification_destination(self, panel_id: str, data: dict[str, Any],
+                                      destination_id: int | None = None) -> dict[str, Any]:
+        now = utc_now()
+        with self.connect() as db:
+            if panel_id != "__system__":
+                panel = db.execute(
+                    "SELECT 1 FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0",
+                    (panel_id,),
+                ).fetchone()
+                if not panel:
+                    raise KeyError(panel_id)
+            old = None
+            if destination_id is not None:
+                old = db.execute(
+                    "SELECT * FROM notification_destinations WHERE panel_id=? AND id=?",
+                    (panel_id, int(destination_id)),
+                ).fetchone()
+                if not old:
+                    raise KeyError(destination_id)
+            secret = str(data.get("secret") or "").strip() or (old["secret"] if old else "")
+            if not secret:
+                raise ValueError("sender bot token is required")
+            values = (
+                str(data.get("event_type") or (old["event_type"] if old else "subscription.version.updated")),
+                str(data.get("provider") or (old["provider"] if old else "telegram")),
+                str(data.get("label") or "").strip(),
+                str(data.get("recipient") or "").strip(),
+                secret,
+                str(data.get("template") or ""),
+                json.dumps(data.get("config") or {}),
+                int(bool(data.get("enabled", True))),
+            )
+            if old:
+                db.execute(
+                    """UPDATE notification_destinations SET
+                       event_type=?,provider=?,label=?,recipient=?,secret=?,template=?,
+                       config_json=?,enabled=?,updated_at=? WHERE panel_id=? AND id=?""",
+                    (*values, now, panel_id, int(destination_id)),
+                )
+                saved_id = int(destination_id)
+            else:
+                cursor = db.execute(
+                    """INSERT INTO notification_destinations
+                       (panel_id,event_type,provider,label,recipient,secret,template,
+                        config_json,enabled,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (panel_id, *values, now, now),
+                )
+                saved_id = int(cursor.lastrowid)
+            row = db.execute(
+                "SELECT * FROM notification_destinations WHERE id=?", (saved_id,)
+            ).fetchone()
+        return self._public_notification_destination(row)
+
+    def delete_notification_destination(self, panel_id: str, destination_id: int) -> bool:
+        with self.connect() as db:
+            return bool(db.execute(
+                "DELETE FROM notification_destinations WHERE panel_id=? AND id=?",
+                (panel_id, int(destination_id)),
+            ).rowcount)
+
+    def record_notification_delivery(self, destination: dict[str, Any], event_type: str,
+                                     status: str, payload: dict[str, Any], *,
+                                     error: str | None = None,
+                                     provider_message_id: str | None = None,
+                                     message_deleted: bool | None = None,
+                                     is_test: bool = False) -> dict[str, Any]:
+        now = utc_now()
+        with self.connect() as db:
+            cursor = db.execute(
+                """INSERT INTO notification_delivery_logs
+                   (destination_id,panel_id,provider,recipient,event_type,status,error,
+                    provider_message_id,message_deleted,event_payload,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (destination["id"], destination["panel_id"], destination["provider"],
+                 destination["recipient"], event_type, status, str(error)[:1000] if error else None,
+                 provider_message_id, None if message_deleted is None else int(message_deleted),
+                 json.dumps(payload, ensure_ascii=False), now),
+            )
+            if is_test:
+                db.execute(
+                    """UPDATE notification_destinations SET last_test_status=?,last_test_at=?,
+                       last_error=?,updated_at=? WHERE id=?""",
+                    (status, now, str(error)[:1000] if error else None, now, destination["id"]),
+                )
+            else:
+                db.execute(
+                    """UPDATE notification_destinations SET last_delivery_status=?,last_delivery_at=?,
+                       last_error=?,updated_at=? WHERE id=?""",
+                    (status, now, str(error)[:1000] if error else None, now, destination["id"]),
+                )
+            row = db.execute(
+                "SELECT * FROM notification_delivery_logs WHERE id=?", (cursor.lastrowid,)
+            ).fetchone()
+        item = dict(row)
+        item["message_deleted"] = (
+            None if item["message_deleted"] is None else bool(item["message_deleted"])
+        )
+        item.pop("event_payload", None)
+        return item
+
+    def notification_delivery_logs(self, panel_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT l.*,d.label AS destination_label FROM notification_delivery_logs l
+                   LEFT JOIN notification_destinations d ON d.id=l.destination_id
+                   WHERE l.panel_id=? ORDER BY l.id DESC LIMIT ?""",
+                (panel_id, max(1, min(int(limit), 500))),
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["message_deleted"] = (
+                None if item["message_deleted"] is None else bool(item["message_deleted"])
+            )
+            item["replayable"] = bool(
+                item.get("destination_id") and item.get("destination_label")
+                and not str(item.get("event_type") or "").endswith(".test")
+            )
+            item.pop("event_payload", None)
+            result.append(item)
+        return result
+
+    def notification_delivery(self, panel_id: str, delivery_id: int, *,
+                              include_payload: bool = False) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT * FROM notification_delivery_logs
+                   WHERE panel_id=? AND id=?""",
+                (panel_id, int(delivery_id)),
+            ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["message_deleted"] = (
+            None if item["message_deleted"] is None else bool(item["message_deleted"])
+        )
+        raw_payload = item.pop("event_payload", "{}")
+        if include_payload:
+            try:
+                payload = json.loads(raw_payload or "{}")
+            except json.JSONDecodeError as exc:
+                raise ValueError("stored announcement payload is invalid") from exc
+            if not isinstance(payload, dict):
+                raise ValueError("stored announcement payload is invalid")
+            item["event_payload"] = payload
+        return item
+
+    @staticmethod
+    def _public_certificate(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        item = dict(row)
+        item["managed"] = bool(item.get("managed"))
+        item["include_apex"] = bool(item.get("include_apex"))
+        item["include_wildcard"] = bool(item.get("include_wildcard"))
+        # Filesystem locations are controller implementation details. Clients
+        # receive authenticated download routes instead.
+        item.pop("fullchain_path", None)
+        item.pop("privkey_path", None)
+        return item
+
+    def managed_certificates(self, panel_id: str | None = None,
+                             *, include_paths: bool = False) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            if panel_id is None:
+                rows = db.execute(
+                    "SELECT * FROM managed_certificates ORDER BY panel_id,domain"
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM managed_certificates WHERE panel_id=? ORDER BY domain",
+                    (panel_id,),
+                ).fetchall()
+        if include_paths:
+            return [dict(row) for row in rows]
+        return [self._public_certificate(row) for row in rows]
+
+    def managed_certificate(self, panel_id: str, domain: str,
+                            *, include_paths: bool = False) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM managed_certificates WHERE panel_id=? AND domain=?",
+                (panel_id, domain),
+            ).fetchone()
+        if row is None:
+            return None
+        return dict(row) if include_paths else self._public_certificate(row)
+
+    def set_managed_certificate(self, panel_id: str, domain: str, *, managed: bool,
+                                include_apex: bool = True,
+                                include_wildcard: bool = True,
+                                cert_name: str) -> dict[str, Any]:
+        if not include_apex and not include_wildcard:
+            raise ValueError("at least one certificate identifier must be enabled")
+        now = utc_now()
+        with self.connect() as db:
+            panel = db.execute(
+                "SELECT 1 FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0",
+                (panel_id,),
+            ).fetchone()
+            if panel is None:
+                raise KeyError(panel_id)
+            old = db.execute(
+                "SELECT * FROM managed_certificates WHERE panel_id=? AND domain=?",
+                (panel_id, domain),
+            ).fetchone()
+            if managed:
+                status = (
+                    "active" if old and old["not_after"] and old["fullchain_path"]
+                    and str(old["not_after"]) > now else "pending"
+                )
+                next_renewal = old["next_renewal_at"] if old and status == "active" else now
+            else:
+                status = "disabled"
+                next_renewal = old["next_renewal_at"] if old else None
+            db.execute(
+                """INSERT INTO managed_certificates
+                   (panel_id,domain,managed,include_apex,include_wildcard,cert_name,status,
+                    generation,next_renewal_at,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,0,?,?,?)
+                   ON CONFLICT(panel_id,domain) DO UPDATE SET
+                    managed=excluded.managed,include_apex=excluded.include_apex,
+                    include_wildcard=excluded.include_wildcard,cert_name=excluded.cert_name,
+                    status=excluded.status,next_renewal_at=excluded.next_renewal_at,
+                    last_error=NULL,updated_at=excluded.updated_at""",
+                (panel_id, domain, int(managed), int(include_apex), int(include_wildcard),
+                 cert_name, status, next_renewal, now, now),
+            )
+            db.execute(
+                """INSERT INTO certificate_events
+                   (panel_id,domain,generation,action,status,detail,created_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (panel_id, domain, int(old["generation"]) if old else 0,
+                 "enabled" if managed else "disabled", status, None, now),
+            )
+        return self.managed_certificate(panel_id, domain) or {}
+
+    def begin_certificate_issuance(self, panel_id: str, domain: str,
+                                   *, force: bool = False) -> dict[str, Any] | None:
+        now = utc_now()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT * FROM managed_certificates WHERE panel_id=? AND domain=?",
+                (panel_id, domain),
+            ).fetchone()
+            if row is None or not row["managed"] or row["status"] in {"issuing", "renewing"}:
+                return None
+            renewal = bool(row["generation"])
+            if not force and row["next_renewal_at"] and str(row["next_renewal_at"]) > now:
+                return None
+            status = "renewing" if renewal else "issuing"
+            db.execute(
+                """UPDATE managed_certificates SET status=?,last_attempt_at=?,last_error=NULL,
+                   updated_at=? WHERE panel_id=? AND domain=?""",
+                (status, now, now, panel_id, domain),
+            )
+            db.execute(
+                """INSERT INTO certificate_events
+                   (panel_id,domain,generation,action,status,detail,created_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (panel_id, domain, int(row["generation"]),
+                 "manual-renewal" if force else ("renewal" if renewal else "issuance"),
+                 status, None, now),
+            )
+            updated = db.execute(
+                "SELECT * FROM managed_certificates WHERE panel_id=? AND domain=?",
+                (panel_id, domain),
+            ).fetchone()
+        return dict(updated) if updated else None
+
+    def queue_certificate_renewal(self, panel_id: str, domain: str) -> dict[str, Any]:
+        now = utc_now()
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM managed_certificates WHERE panel_id=? AND domain=?",
+                (panel_id, domain),
+            ).fetchone()
+            if row is None:
+                raise KeyError((panel_id, domain))
+            if not row["managed"]:
+                raise ValueError("managed TLS is disabled for this domain")
+            if row["status"] in {"issuing", "renewing"}:
+                raise ValueError("certificate issuance is already running")
+            db.execute(
+                """UPDATE managed_certificates SET status='pending',next_renewal_at=?,
+                   last_error=NULL,updated_at=? WHERE panel_id=? AND domain=?""",
+                (now, now, panel_id, domain),
+            )
+            db.execute(
+                """INSERT INTO certificate_events
+                   (panel_id,domain,generation,action,status,detail,created_at)
+                   VALUES (?,?,?,'renewal-queued','pending',NULL,?)""",
+                (panel_id, domain, int(row["generation"]), now),
+            )
+        return self.managed_certificate(panel_id, domain) or {}
+
+    def complete_certificate_issuance(self, panel_id: str, domain: str, *,
+                                      fullchain_path: str, privkey_path: str,
+                                      fingerprint: str, serial_number: str,
+                                      not_before: str, not_after: str,
+                                      next_renewal_at: str) -> dict[str, Any]:
+        now = utc_now()
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT generation FROM managed_certificates WHERE panel_id=? AND domain=?",
+                (panel_id, domain),
+            ).fetchone()
+            if row is None:
+                raise KeyError((panel_id, domain))
+            generation = int(row["generation"]) + 1
+            db.execute(
+                """UPDATE managed_certificates SET status='active',generation=?,
+                   fullchain_path=?,privkey_path=?,fingerprint=?,serial_number=?,
+                   not_before=?,not_after=?,next_renewal_at=?,last_success_at=?,
+                   last_error=NULL,updated_at=? WHERE panel_id=? AND domain=?""",
+                (generation, fullchain_path, privkey_path, fingerprint, serial_number,
+                 not_before, not_after, next_renewal_at, now, now, panel_id, domain),
+            )
+            db.execute(
+                """INSERT INTO certificate_events
+                   (panel_id,domain,generation,action,status,detail,created_at)
+                   VALUES (?,?,?,'activated','active',NULL,?)""",
+                (panel_id, domain, generation, now),
+            )
+        return self.managed_certificate(panel_id, domain) or {}
+
+    def fail_certificate_issuance(self, panel_id: str, domain: str, error: str,
+                                  retry_at: str) -> dict[str, Any]:
+        now = utc_now()
+        detail = str(error)[:2000]
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT generation FROM managed_certificates WHERE panel_id=? AND domain=?",
+                (panel_id, domain),
+            ).fetchone()
+            if row is None:
+                raise KeyError((panel_id, domain))
+            db.execute(
+                """UPDATE managed_certificates SET status='error',last_error=?,
+                   next_renewal_at=?,updated_at=? WHERE panel_id=? AND domain=?""",
+                (detail, retry_at, now, panel_id, domain),
+            )
+            db.execute(
+                """INSERT INTO certificate_events
+                   (panel_id,domain,generation,action,status,detail,created_at)
+                   VALUES (?,?,?,'issuance','error',?,?)""",
+                (panel_id, domain, int(row["generation"]), detail, now),
+            )
+        return self.managed_certificate(panel_id, domain) or {}
+
+    def due_certificates(self, limit: int = 1) -> list[dict[str, Any]]:
+        now = utc_now()
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM managed_certificates
+                   WHERE managed=1 AND status NOT IN ('issuing','renewing')
+                     AND (next_renewal_at IS NULL OR next_renewal_at<=?)
+                   ORDER BY coalesce(next_renewal_at,created_at),panel_id,domain LIMIT ?""",
+                (now, max(1, min(int(limit), 10))),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def certificate_events(self, panel_id: str, domain: str,
+                           limit: int = 30) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM certificate_events WHERE panel_id=? AND domain=?
+                   ORDER BY id DESC LIMIT ?""",
+                (panel_id, domain, max(1, min(int(limit), 200))),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def panel_hostnames(self, panel_id: str) -> list[str]:
+        """Return current and preserved original DNS names for a panel."""
+        names: set[str] = set()
+        with self.connect() as db:
+            latest = db.execute(
+                "SELECT max(scan_id) FROM hosts WHERE panel_id=?", (panel_id,)
+            ).fetchone()[0]
+            if latest is not None:
+                for row in db.execute(
+                    "SELECT address,payload FROM hosts WHERE scan_id=? AND panel_id=?",
+                    (latest, panel_id),
+                ):
+                    values: list[Any] = [row["address"]]
+                    payload = _decoded_payload(row["payload"])
+                    values.append(payload.get("address"))
+                    for value in values:
+                        if isinstance(value, list):
+                            names.update(str(item).strip() for item in value if str(item).strip())
+                        elif value:
+                            names.update(item.strip() for item in str(value).split(",") if item.strip())
+            for row in db.execute(
+                "SELECT original_payload FROM managed_hosts WHERE panel_id=?", (panel_id,)
+            ):
+                value = _decoded_payload(row["original_payload"]).get("address")
+                if isinstance(value, list):
+                    names.update(str(item).strip() for item in value if str(item).strip())
+                elif value:
+                    names.update(item.strip() for item in str(value).split(",") if item.strip())
+        return sorted(names)
+
+    def save_panel(self, scan_id: int, panel: dict[str, Any], result: dict[str, Any]) -> None:
+        panel_id = panel["id"]
+        panel_number = self.panel_number(panel_id)
+        raw_panel = result.get("panel") or {}
+        errors = result.get("errors") or []
+        status = "ok" if not errors else "degraded"
+        with self.connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO panel_snapshots VALUES (?,?,?,?,?,?)",
+                (scan_id, panel_id, panel["name"], status, json.dumps(compact_panel_snapshot(result, panel_number)), "\n".join(errors) or None),
+            )
+            nodes = result.get("nodes") or []
+            # Be defensive for snapshots produced by PasarGuard clients that
+            # have not normalized its paginated /api/nodes response yet.
+            if isinstance(nodes, dict):
+                nodes = nodes.get("nodes") or []
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                node_id = str(node.get("id", node.get("name", "unknown")))
+                db.execute(
+                    "INSERT OR REPLACE INTO nodes VALUES (?,?,?,?,?,?,?,?)",
+                    (scan_id, panel_id, node_id, node.get("name"), node.get("address"), node.get("port"), node.get("status"), json.dumps(redact(node))),
+                )
+            for core in result.get("cores") or []:
+                if not isinstance(core, dict):
+                    continue
+                core_id = str(core.get("id", core.get("name", "unknown")))
+                config = core.get("config") or {}
+                egress = normalize_egress(core.get("egress"))
+                for outbound in egress["outbounds"]:
+                    protocol = outbound["protocol"]
+                    targets = outbound["targets"]
+                    kind = ("freedom" if protocol == "freedom" else
+                            "blocked" if protocol in {"blackhole", "block"} else
+                            "endpoint" if targets else "unknown")
+                    db.execute(
+                        "INSERT OR REPLACE INTO egress_outbounds VALUES (?,?,?,?,?,?)",
+                        (scan_id, panel_id, core_id, outbound["tag"], protocol, kind),
+                    )
+                    for index, target in enumerate(targets):
+                        db.execute(
+                            "INSERT OR REPLACE INTO egress_targets VALUES (?,?,?,?,?,?,?,?)",
+                            (scan_id, panel_id, core_id, outbound["tag"], index,
+                             target["address"], target["port"], target["network"]),
+                        )
+                inbound_tags = [
+                    str(inbound.get("tag")) for inbound in config.get("inbounds") or []
+                    if isinstance(inbound, dict) and inbound.get("tag") is not None
+                ]
+                for binding in resolve_bindings(inbound_tags, egress):
+                    db.execute(
+                        "INSERT OR REPLACE INTO inbound_egress_bindings VALUES (?,?,?,?,?,?,?,?)",
+                        (scan_id, panel_id, core_id, binding["inbound_tag"],
+                         binding["resolution"], binding["primary_outbound_tag"],
+                         json.dumps(binding["candidate_outbound_tags"]), binding["reason"]),
+                    )
+                for inbound in config.get("inbounds") or []:
+                    if not isinstance(inbound, dict):
+                        continue
+                    stream = inbound.get("streamSettings") or {}
+                    inbound_number = self._inbound_number(db, panel_id, core_id, str(inbound.get("tag", "unknown")))
+                    inbound = compact_inbound(inbound, panel_number, inbound_number)
+                    settings_network = (inbound.get("settings") or {}).get("network")
+                    network = settings_network or stream.get("network")
+                    db.execute(
+                        "INSERT OR REPLACE INTO inbounds VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (scan_id, panel_id, core_id, core.get("name"), inbound.get("tag"), inbound.get("listen"), inbound.get("port"), inbound.get("protocol"), network, stream.get("security"), json.dumps(redact(inbound))),
+                    )
+            for host in result.get("hosts") or []:
+                if not isinstance(host, dict):
+                    continue
+                host_id = str(host.get("id", f"{host.get('remark','unknown')}:{host.get('port','')}"))
+                address = host.get("address")
+                if isinstance(address, list):
+                    address = ",".join(map(str, address))
+                db.execute(
+                    "INSERT OR REPLACE INTO hosts VALUES (?,?,?,?,?,?,?,?)",
+                    (scan_id, panel_id, host_id, host.get("remark"), address, host.get("port"), host.get("inbound_tag"), json.dumps(redact(host))),
+                )
+
+    def finish_scan(self, scan_id: int, status: str, error: str | None = None) -> None:
+        with self.connect() as db:
+            impacted_panels: set[str] = set()
+            previous = db.execute(
+                """SELECT id FROM scans
+                   WHERE id < ? AND finished_at IS NOT NULL
+                     AND status IN ('ok','degraded','partial')
+                   ORDER BY id DESC LIMIT 1""",
+                (scan_id,),
+            ).fetchone()
+            if previous:
+                previous_id = int(previous[0])
+                current_health = {
+                    str(row["panel_id"]): str(row["status"])
+                    for row in db.execute(
+                        "SELECT panel_id,status FROM panel_snapshots WHERE scan_id=?", (scan_id,)
+                    )
+                }
+                previous_health = {
+                    str(row["panel_id"]): str(row["status"])
+                    for row in db.execute(
+                        "SELECT panel_id,status FROM panel_snapshots WHERE scan_id=?", (previous_id,)
+                    )
+                }
+                healthy_panels = {
+                    panel_id for panel_id, panel_status in current_health.items()
+                    if panel_status == "ok" and previous_health.get(panel_id) == "ok"
+                }
+                for kind, table, keys in (("panel", "panel_snapshots", ("panel_id",)), ("node", "nodes", ("panel_id", "node_id")), ("inbound", "inbounds", ("panel_id", "core_id", "tag")), ("host", "hosts", ("panel_id", "host_id"))):
+                    current_rows = db.execute(f"SELECT * FROM {table} WHERE scan_id=?", (scan_id,)).fetchall()
+                    old_rows = db.execute(f"SELECT * FROM {table} WHERE scan_id=?", (previous_id,)).fetchall()
+                    current = {tuple(row[key] for key in keys): row for row in current_rows}
+                    old = {tuple(row[key] for key in keys): row for row in old_rows}
+                    renamed_added: set[tuple[Any, ...]] = set()
+                    renamed_removed: set[tuple[Any, ...]] = set()
+                    if kind == "inbound":
+                        # A tag/display-name rename appears as remove+add due to
+                        # identity keys. Pair identical client configurations
+                        # within the same panel/core and suppress a version bump.
+                        removed_by_shape: dict[tuple[str, str, str], list[tuple[Any, ...]]] = {}
+                        for identity in old.keys() - current.keys():
+                            shape = (
+                                str(identity[0]), str(identity[1]),
+                                inbound_client_fingerprint(old[identity]),
+                            )
+                            removed_by_shape.setdefault(shape, []).append(identity)
+                        for identity in current.keys() - old.keys():
+                            shape = (
+                                str(identity[0]), str(identity[1]),
+                                inbound_client_fingerprint(current[identity]),
+                            )
+                            candidates = removed_by_shape.get(shape) or []
+                            if candidates:
+                                renamed_added.add(identity)
+                                renamed_removed.add(candidates.pop())
+                    for identity in sorted(current.keys() - old.keys(), key=str):
+                        db.execute("INSERT INTO changes(scan_id,kind,action,panel_id,resource_id,after_payload,created_at) VALUES (?,?,?,?,?,?,?)", (scan_id, kind, "added", str(identity[0]), ":".join(map(str, identity)), current[identity]["payload"], utc_now()))
+                        if (kind in {"host", "inbound"} and str(identity[0]) in healthy_panels
+                                and identity not in renamed_added):
+                            impacted_panels.add(str(identity[0]))
+                    for identity in sorted(old.keys() - current.keys(), key=str):
+                        db.execute("INSERT INTO changes(scan_id,kind,action,panel_id,resource_id,before_payload,created_at) VALUES (?,?,?,?,?,?,?)", (scan_id, kind, "removed", str(identity[0]), ":".join(map(str, identity)), old[identity]["payload"], utc_now()))
+                        if (kind in {"host", "inbound"} and str(identity[0]) in healthy_panels
+                                and identity not in renamed_removed):
+                            impacted_panels.add(str(identity[0]))
+                    for identity in sorted(current.keys() & old.keys(), key=str):
+                        # Inbound topology is fully represented by normalized
+                        # columns. Comparing historical raw payloads would turn
+                        # removed client arrays into giant false-positive
+                        # changes during the transition to compact inventory.
+                        if kind == "inbound":
+                            changed = any(
+                                current[identity][field] != old[identity][field]
+                                for field in ("core_name", "listen", "port", "protocol", "network", "security")
+                            )
+                            old_payload = _decoded_payload(old[identity]["payload"])
+                            if old_payload.get("client_fields_version") == 1:
+                                changed = changed or (
+                                    inbound_client_fingerprint(current[identity])
+                                    != inbound_client_fingerprint(old[identity])
+                                )
+                        else:
+                            changed = comparable_payload(current[identity]["payload"]) != comparable_payload(old[identity]["payload"])
+                        if changed:
+                            db.execute("INSERT INTO changes(scan_id,kind,action,panel_id,resource_id,before_payload,after_payload,created_at) VALUES (?,?,?,?,?,?,?,?)", (scan_id, kind, "changed", str(identity[0]), ":".join(map(str, identity)), old[identity]["payload"], current[identity]["payload"], utc_now()))
+                            panel_id = str(identity[0])
+                            if panel_id not in healthy_panels:
+                                continue
+                            if kind == "host" and host_client_fingerprint(current[identity]) != host_client_fingerprint(old[identity]):
+                                impacted_panels.add(panel_id)
+                            elif kind == "inbound":
+                                old_payload = _decoded_payload(old[identity]["payload"])
+                                old_columns_changed = any(
+                                    current[identity][field] != old[identity][field]
+                                    for field in ("port", "protocol", "network", "security")
+                                )
+                                fingerprint_changed = (
+                                    old_payload.get("client_fields_version") == 1
+                                    and inbound_client_fingerprint(current[identity])
+                                    != inbound_client_fingerprint(old[identity])
+                                )
+                                if old_columns_changed or fingerprint_changed:
+                                    impacted_panels.add(panel_id)
+                for panel_id in impacted_panels:
+                    self._schedule_version_bump_db(
+                        db, panel_id,
+                        f"inventory scan {scan_id}: subscription-impacting change",
+                        scan_id,
+                    )
+            db.execute("UPDATE scans SET finished_at=?,status=?,error=? WHERE id=?", (utc_now(), status, error, scan_id))
+
+    def history(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute("SELECT * FROM scans ORDER BY id DESC LIMIT ?", (limit,))]
+
+    def panel_scan_status(self, scan_id: int, panel_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT scan_id,panel_id,status,error FROM panel_snapshots
+                   WHERE scan_id=? AND panel_id=?""",
+                (int(scan_id), str(panel_id)),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def changes(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute("SELECT * FROM changes ORDER BY id DESC LIMIT ?", (limit,))]
+
+    def route_plan_needs_refresh(self, scan_id: int) -> bool:
+        """Return whether inventory topology changed since the active route plan.
+
+        Ordinary scans should not create a new plan (and make every agent look
+        stale) when only user/account data changed. Hosts and inbounds are the
+        inventory objects that affect forwarding assignments.
+        """
+        with self.connect() as db:
+            latest = db.execute(
+                """SELECT coalesce(last_evaluated_scan_id,scan_id) AS scan_id
+                   FROM route_plans ORDER BY id DESC LIMIT 1"""
+            ).fetchone()
+            if latest is None:
+                return True
+            return db.execute(
+                """SELECT 1 FROM changes
+                   WHERE scan_id > ? AND scan_id <= ?
+                     AND kind IN ('host','inbound')
+                   LIMIT 1""",
+                (int(latest["scan_id"]), int(scan_id)),
+            ).fetchone() is not None
+
+    def route_plan_changed_panels(self, scan_id: int) -> list[str]:
+        """Return panels with forwarding changes since the active plan."""
+        with self.connect() as db:
+            latest = db.execute(
+                """SELECT coalesce(last_evaluated_scan_id,scan_id) AS scan_id
+                   FROM route_plans ORDER BY id DESC LIMIT 1"""
+            ).fetchone()
+            if latest is None:
+                return [
+                    str(row["panel_id"])
+                    for row in db.execute(
+                        """SELECT panel_id FROM panel_snapshots
+                           WHERE scan_id=? AND status != 'failed'
+                           ORDER BY panel_id""",
+                        (int(scan_id),),
+                    )
+                ]
+            lower_bound = int(latest["scan_id"])
+            return [
+                str(row["panel_id"])
+                for row in db.execute(
+                    """SELECT DISTINCT panel_id FROM changes
+                       WHERE scan_id > ? AND scan_id <= ?
+                         AND kind IN ('host','inbound')
+                         AND panel_id IS NOT NULL
+                       ORDER BY panel_id""",
+                    (lower_bound, int(scan_id)),
+                )
+            ]
+
+    def overview(self) -> dict[str, Any]:
+        with self.connect() as db:
+            # Inventory rows are written panel-by-panel while a scan is running.
+            # Serving that generation makes the dashboard temporarily lose every
+            # panel that has not been visited yet.  Keep the last fully published
+            # generation visible until the next usable scan is finished.
+            scan = db.execute(
+                """SELECT * FROM scans
+                   WHERE finished_at IS NOT NULL AND status IN ('ok','degraded')
+                   ORDER BY id DESC LIMIT 1"""
+            ).fetchone()
+            if not scan:
+                return {"last_scan": None, "panels": [], "nodes": [], "inbounds": [], "hosts": []}
+            sid = scan["id"]
+            panels = [dict(row) for row in db.execute("SELECT * FROM panel_snapshots WHERE scan_id=?", (sid,))]
+            for panel in panels:
+                panel["panel_number"] = json.loads(panel["payload"]).get("panel_number")
+            inbounds = [dict(row) for row in db.execute("SELECT * FROM inbounds WHERE scan_id=?", (sid,))]
+            panel_o3 = {
+                row["panel_id"]: {
+                    "enabled": bool(row["o3_enabled"]),
+                    "slot": row["o3_slot"],
+                    "state": row["o3_state"],
+                }
+                for row in db.execute(
+                    "SELECT panel_id,o3_enabled,o3_slot,o3_state FROM panel_registry"
+                )
+            }
+            core_o3 = {
+                (row["panel_id"], row["core_id"]): {
+                    "enabled": bool(row["enabled"]), "state": row["state"],
+                }
+                for row in db.execute("SELECT panel_id,core_id,enabled,state FROM o3_core_settings")
+            }
+            inbound_o3 = {
+                (row["panel_id"], row["core_id"], row["tag"]): {
+                    "enabled": bool(row["enabled"]), "state": row["state"],
+                }
+                for row in db.execute(
+                    "SELECT panel_id,core_id,tag,enabled,state FROM o3_inbound_settings"
+                )
+            }
+            profile_rows = db.execute(
+                """SELECT panel_id,profile_id,name,usage_coefficient,inbound_tags,is_default
+                   FROM panel_node_profiles WHERE enabled=1
+                   ORDER BY panel_id,is_default DESC,profile_id"""
+            ).fetchall()
+            profiles_by_panel: dict[str, list[dict[str, Any]]] = {}
+            for row in profile_rows:
+                profile = dict(row)
+                profile["inbound_tags"] = json.loads(profile["inbound_tags"])
+                profiles_by_panel.setdefault(profile["panel_id"], []).append(profile)
+            for inbound in inbounds:
+                payload = json.loads(inbound["payload"])
+                inbound["panel_number"] = payload.get("panel_number")
+                inbound["inbound_number"] = payload.get("inbound_number")
+                inbound["source_inbound_id"] = payload.get("source_inbound_id")
+                inbound["source_remark"] = payload.get("source_remark")
+                profiles = profiles_by_panel.get(inbound["panel_id"], [])
+                explicit = next(
+                    (profile for profile in profiles if inbound["tag"] in profile["inbound_tags"]),
+                    None,
+                )
+                profile = explicit or next(
+                    (profile for profile in profiles if profile["is_default"]),
+                    None,
+                )
+                panel_scope = panel_o3.get(inbound["panel_id"], {
+                    "enabled": False, "slot": None, "state": "disabled",
+                })
+                core_scope = core_o3.get(
+                    (inbound["panel_id"], str(inbound["core_id"])),
+                    {"enabled": True, "state": "enabled"},
+                )
+                inbound_scope = inbound_o3.get(
+                    (inbound["panel_id"], str(inbound["core_id"]), str(inbound["tag"])),
+                    {"enabled": True, "state": "enabled"},
+                )
+                core_enabled = core_scope["enabled"]
+                inbound_enabled = inbound_scope["enabled"]
+                inbound.update({
+                    "profile_id": profile["profile_id"] if profile else None,
+                    "profile_name": profile["name"] if profile else None,
+                    "usage_coefficient": profile["usage_coefficient"] if profile else None,
+                    "profile_is_default": bool(profile["is_default"]) if profile else False,
+                    "profile_explicit": explicit is not None,
+                    "panel_o3_enabled": panel_scope["enabled"],
+                    "core_o3_enabled": core_enabled,
+                    "o3_enabled": inbound_enabled,
+                    "o3_effective_enabled": bool(
+                        panel_scope["enabled"] and core_enabled and inbound_enabled
+                    ),
+                    "o3_slot": panel_scope["slot"],
+                    "panel_o3_state": panel_scope["state"],
+                    "core_o3_state": core_scope["state"],
+                    "o3_state": inbound_scope["state"],
+                })
+            return {
+                "last_scan": dict(scan),
+                "panels": panels,
+                "nodes": [dict(row) for row in db.execute("SELECT * FROM nodes WHERE scan_id=?", (sid,))],
+                "inbounds": inbounds,
+                "hosts": self._hosts_with_management(db, sid),
+                "changes": self.changes(),
+                "scan_history": self.history(),
+                "zones": self.zones(),
+            }
+
+    def _hosts_with_management(self, db: sqlite3.Connection, scan_id: int) -> list[dict[str, Any]]:
+        managed = {
+            (row["panel_id"], str(row["host_id"])): row
+            for row in db.execute("SELECT * FROM managed_hosts")
+        }
+        latest_plan = db.execute("SELECT id FROM route_plans ORDER BY id DESC LIMIT 1").fetchone()
+        assigned = set()
+        if latest_plan:
+            assigned = {
+                (row["panel_id"], str(row["host_id"]))
+                for row in db.execute(
+                    "SELECT panel_id,host_id FROM route_assignments WHERE plan_id=?",
+                    (latest_plan["id"],),
+                )
+            }
+        dns_ready = {
+            row["panel_id"]: bool(row["dns_provider"] and row["dns_account_id"] and row["dns_api_token"])
+            for row in db.execute(
+                "SELECT panel_id,dns_provider,dns_account_id,dns_api_token FROM panel_registry"
+            )
+        }
+        hosts = []
+        for row in db.execute("SELECT * FROM hosts WHERE scan_id=?", (scan_id,)):
+            item = dict(row)
+            try:
+                inventory_payload = json.loads(item.get("payload") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                inventory_payload = {}
+            item["host_backend"] = inventory_payload.get("_host_backend") or "panel"
+            item["associated_inbound_ids"] = inventory_payload.get("_xui_inbound_ids") or []
+            item["associated_inbound_tags"] = inventory_payload.get("_xui_inbound_tags") or []
+            item["host_kind"] = (
+                "3x-ui custom host"
+                if item["host_backend"] == "xui"
+                else "Panel host"
+            )
+            current = managed.get((item["panel_id"], str(item["host_id"])))
+            item["o3_managed"] = bool(current and current["status"] == "managed")
+            item["o3_status"] = current["status"] if current else "unmanaged"
+            item["o3_routable"] = (item["panel_id"], str(item["host_id"])) in assigned
+            item["o3_manageable"] = item["o3_routable"] and dns_ready.get(item["panel_id"], False)
+            if not item["o3_routable"]:
+                item["o3_unavailable_reason"] = "Not routable in the latest O3 plan"
+            elif not dns_ready.get(item["panel_id"], False):
+                item["o3_unavailable_reason"] = "Panel has no DNS credentials"
+            else:
+                item["o3_unavailable_reason"] = None
+            if current:
+                original_payload = json.loads(current["original_payload"])
+                managed_payload = json.loads(current["managed_payload"])
+                original_address = original_payload.get("address")
+                managed_address = managed_payload.get("address")
+                item["original_address"] = (
+                    ",".join(map(str, original_address))
+                    if isinstance(original_address, list) else original_address
+                )
+                item["original_port"] = original_payload.get("port")
+                item["managed_address"] = (
+                    ",".join(map(str, managed_address))
+                    if isinstance(managed_address, list) else managed_address
+                )
+                item["managed_port"] = managed_payload.get("port")
+                address = managed_address
+                item["address"] = ",".join(map(str, address)) if isinstance(address, list) else address
+                item["port"] = managed_payload.get("port")
+            else:
+                item["original_address"] = item.get("address")
+                item["original_port"] = item.get("port")
+                item["managed_address"] = None
+                item["managed_port"] = None
+            hosts.append(item)
+        return hosts

@@ -1,0 +1,3 @@
+services:
+  pasarguard:
+    image: o3/pasarguard-inventory:v5.2.1

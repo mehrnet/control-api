@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+size=${O3_ZRAM_SIZE:-}
+if [ -z "$size" ]; then
+  memory_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)
+  size_kb=$((memory_kb / 2))
+  [ "$size_kb" -gt 4194304 ] && size_kb=4194304
+  [ "$size_kb" -lt 524288 ] && size_kb=524288
+  size="${size_kb}K"
+fi
+case "${1:-start}" in
+  start)
+    modprobe zram num_devices=1
+    swapon --noheadings --show=NAME | grep -qx /dev/zram0 && exit 0
+    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+    echo "$size" > /sys/block/zram0/disksize
+    mkswap /dev/zram0 >/dev/null
+    swapon -p 100 /dev/zram0
+    ;;
+  stop) swapoff /dev/zram0 2>/dev/null || true; echo 1 > /sys/block/zram0/reset 2>/dev/null || true;;
+  *) exit 2;;
+esac

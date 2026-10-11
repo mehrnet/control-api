@@ -1,0 +1,15 @@
+[Unit]
+Description=Safe host storage cleanup independent of O3
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/host-storage-cleanup
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=10
+IOWeight=10
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=multi-user.target

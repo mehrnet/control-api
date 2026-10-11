@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+import re
+from dataclasses import replace
+from typing import Any
+
+from .client import PanelClient, PanelError
+from .store import Store
+
+
+# Accept the current deterministic contract and the historical names so old
+# registrations remain safely identifiable during rolling upgrades/cleanup.
+O3_NODE_NAME = re.compile(
+    r"^(?:o3-[a-z0-9_.-]+-\d{1,3}(?:\.\d{1,3}){3}(?:\s*·.*)?|"
+    r"O3\s+o3-[a-z0-9_.-]+-\d{1,3}(?:\.\d{1,3}){3}(?:\s*·.*)?|"
+    r"O3\s+.+\ssv(?:10|[0-9])(?:\s*·.*)?)$",
+    re.IGNORECASE,
+)
+
+
+def is_o3_node(node: dict[str, Any]) -> bool:
+    """Match only node registrations owned by the O3 naming contract."""
+    return bool(O3_NODE_NAME.match(str(node.get("name") or "").strip()))
+
+
+def cleanup_orphan_panel_nodes(store: Store) -> dict[str, Any]:
+    """Remove live panel nodes that no enabled O3 zone owns anymore.
+
+    The panel is the source of truth for what still exists, while the active
+    registration ledger is the allow-list. Failures are retryable: a later
+    maintenance pass sees and removes the node again.
+    """
+    desired = store.desired_panel_node_ids()
+    removed: list[dict[str, str]] = []
+    failures: list[dict[str, str]] = []
+    for config in store.panel_configs():
+        if config.panel_type != "managed":
+            continue
+        client = PanelClient(replace(config, timeout_seconds=max(90, config.timeout_seconds)))
+        try:
+            client.authenticate()
+            payload = client.get("/api/nodes")
+            nodes = payload.get("nodes", []) if isinstance(payload, dict) else payload
+            if not isinstance(nodes, list):
+                raise PanelError(f"{config.id}: invalid node list")
+        except Exception as exc:
+            failures.append({"panel_id": config.id, "node_id": "", "error": str(exc)})
+            continue
+        keep = desired.get(config.id, set())
+        for node in nodes:
+            node_id = str(node.get("id") or "")
+            if not node_id or not is_o3_node(node) or node_id in keep:
+                continue
+            try:
+                client.delete(f"/api/node/{node_id}")
+                store.forget_panel_node_registration(config.id, node_id)
+                removed.append({
+                    "panel_id": config.id, "node_id": node_id,
+                    "name": str(node.get("name") or ""),
+                })
+            except Exception as exc:
+                failures.append({
+                    "panel_id": config.id, "node_id": node_id, "error": str(exc),
+                })
+    return {
+        "status": "ok" if not failures else "partial",
+        "removed": removed,
+        "failures": failures,
+    }

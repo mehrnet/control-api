@@ -1,0 +1,14 @@
+[Unit]
+Description=O3 compressed zram swap
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=swap.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/o3-zram start
+ExecStop=/usr/local/sbin/o3-zram stop
+
+[Install]
+WantedBy=swap.target

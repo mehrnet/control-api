@@ -1,0 +1,196 @@
+from pathlib import Path
+from types import SimpleNamespace
+
+import copy
+import json
+
+from o3_controller import reconcile
+from o3_controller.reconcile import (
+    _node_connect_ipv4, _physical_build_command, desired_state_fingerprint,
+    verify_zone_current,
+)
+
+
+def test_node_connection_uses_literal_api_ipv4():
+    assert _node_connect_ipv4({"api_url": "http://203.0.113.17:30000"}) == "203.0.113.17"
+
+
+def test_panel_node_name_contains_o3_alias_and_direct_address(tmp_path):
+    settings = SimpleNamespace(database_path=tmp_path / "o3.sqlite3")
+    command = _physical_build_command(settings, None, {
+        "zone_id": "SV10", "node_number": 0, "name": "CCX23 FSN1",
+        "address": "n-abcd.o3.w4r.app", "api_url": "http://203.0.113.17:30000",
+    }, Path(tmp_path / "desired"))
+    assert command[command.index("--node-name") + 1] == "o3-sv10-203.0.113.17"
+    assert command[command.index("--node-address") + 1] == "203.0.113.17"
+
+
+def test_desired_fingerprint_ignores_generation_and_list_order():
+    first = {
+        "version": 1, "generation": 1, "node_id": "sv1", "role": "relay",
+        "network": {"name": "", "subnet": ""},
+        "routes": [
+            {"public_port": 31002, "protocol": "tcp"},
+            {"public_port": 31001, "protocol": "udp"},
+        ],
+    }
+    second = {
+        **first, "generation": 999,
+        "routes": list(reversed(copy.deepcopy(first["routes"]))),
+    }
+    assert desired_state_fingerprint(first) == desired_state_fingerprint(second)
+    second["routes"][0]["destination_port"] = 8443
+    assert desired_state_fingerprint(first) != desired_state_fingerprint(second)
+
+
+def test_verify_zone_current_only_probes_runtime(monkeypatch):
+    class Store:
+        def latest_route_plan_id(self):
+            return 7
+
+        def zone_reconcile_inputs_current(self, zone_id, plan_id):
+            assert (zone_id, plan_id) == ("sv1", 7)
+            return True
+
+        def zone_reconciliation_state(self, zone_id):
+            return {
+                "generation": 123, "desired_hash": "desired",
+                "agent_hash": "agent-hash", "registration_hash": "registrations",
+            }
+
+        def latest_inventory_scan_id(self):
+            return 11
+
+        def mark_zone_plan_current(self, *args, **kwargs):
+            self.marked = (args, kwargs)
+
+    store = Store()
+    requests = []
+
+    def fake_request(zone, path, method="GET", value=None, **kwargs):
+        requests.append((method, path))
+        return {
+            "node_id": "sv1", "apply_enabled": True, "reconciling": False,
+            "last_error": "", "meter_error": "", "runtime_verified": True,
+            "runtime_healthy": True, "generation": 123, "state_hash": "agent-hash",
+            "routes": 9, "containers": 3,
+            "capabilities": ["runtime-aware-noop-v1"],
+        }
+
+    monkeypatch.setattr(reconcile, "_agent_request", fake_request)
+    result = verify_zone_current(store, {
+        "zone_id": "sv1", "role": "physical", "api_url": "http://192.0.2.1:30000",
+    })
+
+    assert result == {
+        "zone_id": "sv1", "role": "server", "generation": 123,
+        "routes": 9, "containers": 3, "status": "verified-clean",
+        "agent_action": "verified", "registration_action": "skipped",
+    }
+    assert requests == [("GET", "/v1/status?verify_runtime=1")]
+    assert store.marked[1]["source_scan_id"] == 11
+
+
+def test_verify_zone_current_probes_then_requires_reconcile_for_dirty_inputs(monkeypatch):
+    class Store:
+        def latest_route_plan_id(self):
+            return 7
+
+        def zone_reconcile_inputs_current(self, zone_id, plan_id):
+            return False
+
+        def zone_reconciliation_state(self, zone_id):
+            return None
+
+    calls = []
+    monkeypatch.setattr(reconcile, "_agent_request", lambda *args, **kwargs: calls.append(
+        (args, kwargs)
+    ) or {})
+    assert verify_zone_current(Store(), {"zone_id": "sv1", "role": "physical"}) is None
+    assert len(calls) == 1
+
+
+def test_verify_zone_current_reports_unreachable_without_full_reconcile(monkeypatch):
+    class Store:
+        def latest_route_plan_id(self):
+            return 7
+
+        def zone_reconcile_inputs_current(self, zone_id, plan_id):
+            return False
+
+        def zone_reconciliation_state(self, zone_id):
+            return None
+
+    def unavailable(*args, **kwargs):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(reconcile, "_agent_request", unavailable)
+    result = verify_zone_current(Store(), {"zone_id": "sv1", "role": "physical"})
+    assert result["status"] == "unreachable"
+    assert result["agent_action"] == "skipped"
+
+
+def test_verified_unchanged_zone_skips_put_poll_and_registration(tmp_path, monkeypatch):
+    desired = {
+        "version": 1, "generation": 1, "node_id": "sv1", "role": "physical",
+        "network": {"name": "o3-data", "subnet": "172.31.0.0/24"},
+        "containers": [], "materials": [], "routes": [],
+    }
+    registrations = [{"panel_id": "p", "container": "p-default", "node_name": "O3"}]
+    desired_hash = desired_state_fingerprint(desired)
+    from o3_controller.reconcile import registration_fingerprint
+    state_dir = tmp_path / "desired" / "sv1"
+    state_dir.mkdir(parents=True)
+    (state_dir / "registrations.json").write_text(json.dumps(registrations))
+    registration_hash = registration_fingerprint("physical", state_dir / "registrations.json")
+
+    class Store:
+        def zone_connection(self, zone_id):
+            return {"zone_id": "sv1", "role": "physical", "node_number": 1,
+                    "address": "n-test.o3.w4r.app", "api_url": "http://192.0.2.1:30000",
+                    "api_token": "token"}
+
+        def zone_reconciliation_state(self, zone_id):
+            return {"plan_id": 7, "generation": 123, "desired_hash": desired_hash,
+                    "agent_hash": "agent-hash", "registration_hash": registration_hash}
+
+        def latest_route_plan_id(self):
+            return 7
+
+        def latest_inventory_scan_id(self):
+            return 11
+
+        def mark_zone_plan_current(self, *args, **kwargs):
+            self.marked = (args, kwargs)
+
+        def release_container_allocations(self, *args):
+            pass
+
+    store = Store()
+    settings = SimpleNamespace(database_path=tmp_path / "o3.sqlite3")
+    calls = []
+
+    def fake_run(command, timeout=900):
+        calls.append(("run", command))
+        output = Path(command[command.index("--output") + 1])
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "desired.json").write_text(json.dumps(desired))
+        (output / "registrations.json").write_text(json.dumps(registrations))
+        return "{}"
+
+    def fake_request(zone, path, method="GET", value=None, **kwargs):
+        calls.append((method, path))
+        assert method == "GET"
+        return {"node_id": "sv1", "apply_enabled": True, "reconciling": False,
+                "last_error": "", "meter_error": "", "runtime_verified": True,
+                "runtime_healthy": True, "generation": 123, "state_hash": "agent-hash",
+                "capabilities": ["runtime-aware-noop-v1"]}
+
+    monkeypatch.setattr(reconcile, "_run", fake_run)
+    monkeypatch.setattr(reconcile, "_agent_request", fake_request)
+    result = reconcile.reconcile_zone(settings, store, "sv1")
+
+    assert result["agent_action"] == "verified"
+    assert result["registration_action"] == "skipped"
+    assert not any(method == "PUT" for method, _ in calls if method != "run")
+    assert store.marked[1]["desired_hash"] == desired_hash

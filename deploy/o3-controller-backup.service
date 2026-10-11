@@ -1,0 +1,6 @@
+[Unit]
+Description=Back up the O3 controller database
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/o3-controller/scripts/backup_o3_db.py /opt/o3-controller/data/o3.sqlite3 /var/backups/o3-controller --retain 7 --certificates /opt/o3-controller/data/certificates

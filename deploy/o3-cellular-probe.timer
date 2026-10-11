@@ -1,0 +1,11 @@
+[Unit]
+Description=Probe O3 ingress reachability every 30 seconds
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=30s
+AccuracySec=3s
+Unit=o3-cellular-probe.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,370 @@
+from __future__ import annotations
+
+import json
+import hashlib
+import ipaddress
+import os
+import socket
+import subprocess
+import sys
+import time
+import re
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from .config import Settings
+from .store import Store
+
+
+def _run(command: list[str], timeout: int = 900) -> str:
+    result = subprocess.run(command, text=True, capture_output=True, timeout=timeout)
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()[-2000:]
+        raise RuntimeError(detail or f"command failed with status {result.returncode}")
+    return result.stdout.strip()
+
+
+def _agent_request(zone: dict[str, Any], path: str, method: str = "GET", value=None, *,
+                   timeout: float = 60):
+    body = None if value is None else json.dumps(value).encode()
+    headers = {"Authorization": "Bearer " + zone["api_token"], "Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        zone["api_url"].rstrip("/") + path,
+        data=body,
+        headers=headers,
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:2000]
+        raise RuntimeError(f"agent returned HTTP {exc.code}: {detail}") from exc
+
+
+def desired_state_fingerprint(state: dict[str, Any]) -> str:
+    """Hash controller intent independently from its acknowledgement generation."""
+    normalized = json.loads(json.dumps(state))
+    normalized["generation"] = 0
+    normalized["containers"] = sorted(
+        normalized.get("containers") or [], key=lambda row: str(row.get("name") or "")
+    )
+    normalized["retire_containers"] = sorted(normalized.get("retire_containers") or [])
+    normalized["materials"] = sorted(
+        normalized.get("materials") or [],
+        key=lambda row: (str(row.get("container") or ""), str(row.get("path") or "")),
+    )
+    normalized["routes"] = sorted(
+        normalized.get("routes") or [],
+        key=lambda row: (int(row.get("public_port") or 0), str(row.get("protocol") or "")),
+    )
+    encoded = json.dumps(
+        normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def registration_fingerprint(role: str, path: Path) -> str:
+    value: dict[str, Any] = {"role": role}
+    if role == "physical":
+        registrations = json.loads(path.read_text())
+        value["registrations"] = sorted(
+            registrations, key=lambda row: (
+                str(row.get("panel_id") or ""), str(row.get("container") or ""),
+                str(row.get("node_name") or ""),
+            ),
+        )
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _node_connect_ipv4(zone: dict[str, Any]) -> str:
+    """Return the literal node address used by every panel registration."""
+    host = urlsplit(str(zone["api_url"])).hostname
+    if not host:
+        raise RuntimeError("zone API URL has no hostname")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            address = ipaddress.ip_address(socket.gethostbyname(host))
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"zone API hostname has no usable IPv4 address: {host}") from exc
+    if address.version != 4:
+        raise RuntimeError("panel node connections require a direct IPv4 address")
+    return str(address)
+
+
+def _physical_build_command(settings: Settings, store: Store, zone: dict[str, Any],
+                            state_dir: Path) -> list[str]:
+    if zone["node_number"] is None:
+        raise RuntimeError("server zone has no routing digit")
+    tools = Path(os.getenv("O3_AGENT_TOOLS", "/app/agent_tools"))
+    zone_id = str(zone["zone_id"])
+    # Panel-side names are an operator contract: the logical alias and current
+    # direct address remain visible even when a server is promoted/demoted.
+    # Keep this shell/URL safe because downstream panel APIs treat it as an
+    # opaque display name and some panels use it as an update identity.
+    alias = re.sub(r"[^a-z0-9_.-]+", "-", zone_id.lower()).strip("-_") or "node"
+    address = _node_connect_ipv4(zone)
+    node_name = f"o3-{alias}-{address}"
+    command = [
+        sys.executable, str(tools / "build_physical_state.py"),
+        "--db", str(settings.database_path), "--output", str(state_dir),
+        "--node-id", zone_id, "--node-name", node_name,
+        "--node-domain", str(zone["address"]),
+        "--node-address", address,
+        "--node-digit", str(zone["node_number"]),
+    ]
+    manifest = settings.database_path.parent / "desired" / "fleet-manifest.json"
+    if manifest.is_file():
+        command.extend(["--fleet-manifest", str(manifest)])
+    return command
+
+
+def refresh_fleet_manifest(settings: Settings) -> dict[str, Any]:
+    """Fetch shared panel material once before a physical reconciliation wave."""
+    tools = Path(os.getenv("O3_AGENT_TOOLS", "/app/agent_tools"))
+    output = settings.database_path.parent / "desired" / "fleet-manifest.json"
+    result = _run([
+        sys.executable, str(tools / "build_fleet_manifest.py"),
+        "--db", str(settings.database_path), "--output", str(output),
+    ])
+    return json.loads(result)
+
+
+def verify_zone_current(store: Store, zone: dict[str, Any]) -> dict[str, Any] | None:
+    """Return a clean-zone report, or None when a full reconcile is required."""
+    zone_id = str(zone["zone_id"])
+    plan_id = store.latest_route_plan_id()
+    inputs_current = bool(
+        plan_id is not None and store.zone_reconcile_inputs_current(zone_id, plan_id)
+    )
+    persisted = store.zone_reconciliation_state(zone_id) or {}
+    try:
+        status = _agent_request(zone, "/v1/status?verify_runtime=1", timeout=8)
+    except Exception as exc:
+        return {
+            "zone_id": zone_id,
+            "role": "server" if zone["role"] == "physical" else "relay",
+            "status": "unreachable",
+            "agent_action": "skipped",
+            "registration_action": "skipped",
+            "error": str(exc),
+        }
+    if not inputs_current:
+        return None
+    clean = bool(
+        persisted.get("desired_hash")
+        and persisted.get("agent_hash")
+        and int(persisted.get("generation") or 0) > 0
+        and "runtime-aware-noop-v1" in {str(value) for value in status.get("capabilities") or []}
+        and str(status.get("node_id") or "") == zone_id
+        and bool(status.get("apply_enabled"))
+        and not status.get("reconciling")
+        and not status.get("last_error")
+        and not status.get("meter_error")
+        and bool(status.get("runtime_verified"))
+        and bool(status.get("runtime_healthy"))
+        and int(status.get("generation") or 0) == int(persisted.get("generation") or 0)
+        and str(status.get("state_hash") or "") == str(persisted.get("agent_hash") or "")
+    )
+    if not clean:
+        return None
+    scan_id = store.latest_inventory_scan_id()
+    store.mark_zone_plan_current(
+        zone_id, plan_id, int(status.get("generation") or 0),
+        desired_hash=str(persisted.get("desired_hash") or "") or None,
+        agent_hash=str(persisted.get("agent_hash") or "") or None,
+        registration_hash=str(persisted.get("registration_hash") or "") or None,
+        source_scan_id=scan_id, verified=True,
+    )
+    return {
+        "zone_id": zone_id,
+        "role": "server" if zone["role"] == "physical" else "relay",
+        "generation": int(status.get("generation") or 0),
+        "routes": int(status.get("routes") or 0),
+        "containers": int(status.get("containers") or 0),
+        "status": "verified-clean",
+        "agent_action": "verified",
+        "registration_action": "skipped",
+    }
+
+
+def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *,
+                               force_existing: bool = False) -> dict[str, Any]:
+    """Refresh panel node endpoints without touching containers or data-plane routes."""
+    zone = store.zone_connection(zone_id)
+    if zone is None:
+        raise KeyError("zone not found")
+    if zone["role"] != "physical":
+        return {"zone_id": zone_id, "registrations": 0}
+    tools = Path(os.getenv("O3_AGENT_TOOLS", "/app/agent_tools"))
+    state_dir = settings.database_path.parent / "desired" / zone_id
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _run(_physical_build_command(settings, store, zone, state_dir))
+    command = [
+        sys.executable, str(tools / "register_nodes.py"),
+        "--db", str(settings.database_path),
+        "--registrations", str(state_dir / "registrations.json"),
+        "--zone-id", zone_id,
+        "--update-existing-by-name",
+    ]
+    if force_existing:
+        command.append("--force-update-existing")
+    output = _run(command)
+    registrations = json.loads(output)
+    return {
+        "zone_id": zone_id,
+        "address": _node_connect_ipv4(zone),
+        "registrations": len(registrations),
+        "results": registrations,
+    }
+
+
+def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
+                   force_node_refresh: bool = False,
+                   register_nodes: bool = True,
+                   force: bool = False) -> dict[str, Any]:
+    zone = store.zone_connection(zone_id)
+    if zone is None:
+        raise KeyError("zone not found")
+    tools = Path(os.getenv("O3_AGENT_TOOLS", "/app/agent_tools"))
+    state_dir = settings.database_path.parent / "desired" / zone_id
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    if zone["role"] == "relay":
+        command = [
+            sys.executable, str(tools / "build_relay_state.py"),
+            "--db", str(settings.database_path), "--output", str(state_dir),
+            "--node-id", zone_id,
+        ]
+    elif zone["role"] == "physical":
+        command = _physical_build_command(settings, store, zone, state_dir)
+    else:
+        raise RuntimeError(f"unsupported zone role {zone['role']!r}")
+
+    _run(command)
+    desired_path = state_dir / "desired.json"
+    desired = json.loads(desired_path.read_text())
+    desired_hash = desired_state_fingerprint(desired)
+    registration_hash = registration_fingerprint(
+        str(zone["role"]), state_dir / "registrations.json"
+    )
+    persisted = store.zone_reconciliation_state(zone_id) or {}
+    status = _agent_request(zone, "/v1/status?verify_runtime=1")
+    capabilities = {str(value) for value in status.get("capabilities") or []}
+    verified_unchanged = bool(
+        not force
+        and persisted.get("desired_hash") == desired_hash
+        and persisted.get("agent_hash")
+        and int(persisted.get("generation") or 0) > 0
+        and "runtime-aware-noop-v1" in capabilities
+        and str(status.get("node_id") or "") == zone_id
+        and bool(status.get("apply_enabled"))
+        and not status.get("reconciling")
+        and not status.get("last_error")
+        and not status.get("meter_error")
+        and bool(status.get("runtime_verified"))
+        and bool(status.get("runtime_healthy"))
+        and int(status.get("generation") or 0) == int(persisted.get("generation") or 0)
+        and str(status.get("state_hash") or "") == str(persisted.get("agent_hash") or "")
+    )
+    observed_generation = int(status.get("generation") or 0)
+    desired["generation"] = max(
+        time.time_ns(), int(persisted.get("generation") or 0) + 1,
+        observed_generation + 1,
+    )
+    if verified_unchanged:
+        desired["generation"] = observed_generation
+    desired_path.write_text(json.dumps(desired, ensure_ascii=False, indent=2) + "\n")
+    desired_path.chmod(0o600)
+
+    accepted: dict[str, Any] = {"status": "verified-unchanged"}
+    agent_action = "verified"
+    if not verified_unchanged:
+        accepted = _agent_request(zone, "/v1/state", "PUT", desired)
+        agent_action = str(accepted.get("status") or "accepted")
+        synchronous = agent_action == "unchanged"
+        if synchronous:
+            status = _agent_request(zone, "/v1/status")
+        else:
+            deadline = time.monotonic() + 600
+            while time.monotonic() < deadline:
+                status = _agent_request(zone, "/v1/status")
+                if not status.get("reconciling"):
+                    break
+                time.sleep(1)
+            else:
+                raise RuntimeError("agent reconciliation timed out")
+        if status.get("last_error"):
+            raise RuntimeError(str(status["last_error"]))
+        if int(status.get("generation") or 0) != int(desired["generation"]):
+            raise RuntimeError("agent did not apply the requested generation")
+
+    registrations = None
+    registration_action = "skipped"
+    registration_changed = persisted.get("registration_hash") != registration_hash
+    if zone["role"] == "physical" and register_nodes and (
+        registration_changed or force_node_refresh
+    ):
+        command = [
+            sys.executable, str(tools / "register_nodes.py"),
+            "--db", str(settings.database_path),
+            "--registrations", str(state_dir / "registrations.json"),
+            "--zone-id", zone_id,
+            "--update-existing-by-name",
+        ]
+        if force_node_refresh:
+            command.append("--force-update-existing")
+        output = _run(command)
+        registrations = json.loads(output)
+        registration_action = "updated"
+    if zone["role"] == "physical":
+        store.release_container_allocations(
+            zone_id, [str(name) for name in desired.get("retire_containers") or []]
+        )
+    elif register_nodes and registration_changed:
+        # A server promoted to relay no longer owns panel node sessions. Keep
+        # its stopped containers/credentials on disk, but retire registrations
+        # so panels cannot reconnect to a suspended backend.
+        command = [
+            sys.executable, str(tools / "register_nodes.py"),
+            "--db", str(settings.database_path),
+            "--registrations", str(state_dir / "registrations.json"),
+            "--zone-id", zone_id, "--retire-all",
+        ]
+        output = _run(command)
+        registrations = json.loads(output)
+        registration_action = "retired"
+
+    plan_id = store.latest_route_plan_id()
+    if plan_id is not None:
+        acknowledged_generation = int(status.get("generation") or desired["generation"])
+        acknowledged_hash = str(status.get("state_hash") or persisted.get("agent_hash") or "")
+        store.mark_zone_plan_current(
+            zone_id, plan_id, acknowledged_generation,
+            desired_hash=desired_hash, agent_hash=acknowledged_hash or None,
+            registration_hash=(registration_hash if register_nodes else None),
+            source_scan_id=store.latest_inventory_scan_id(),
+            verified=True,
+        )
+
+    return {
+        "zone_id": zone_id,
+        "role": "server" if zone["role"] == "physical" else "relay",
+        "generation": int(status.get("generation") or desired["generation"]),
+        "routes": len(desired.get("routes") or []),
+        "containers": len(desired.get("containers") or []),
+        "materials": len(desired.get("materials") or []),
+        "registrations": len(registrations or []),
+        "status": accepted.get("status", "applied"),
+        "agent_action": agent_action,
+        "registration_action": registration_action,
+        "desired_hash": desired_hash[:12],
+    }

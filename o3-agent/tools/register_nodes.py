@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import ssl
+import socket
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+
+def request(base: str, token: str, path: str, method: str = "GET", value=None):
+    data = None if value is None else json.dumps(value).encode()
+    headers = {"Accept": "application/json", "Authorization": "Bearer " + token}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(base.rstrip("/") + path, headers=headers, data=data, method=method)
+    # PasarGuard can spend well over 30 seconds regenerating a large core when
+    # a node endpoint changes. This runs outside any SQLite transaction.
+    with urllib.request.urlopen(req, context=ssl._create_unverified_context(), timeout=90) as response:
+        body = response.read()
+        return json.loads(body) if body else {}
+
+
+def authenticate(panel: sqlite3.Row) -> str:
+    if panel["api_token"]:
+        return panel["api_token"]
+    data = urllib.parse.urlencode(
+        {"username": panel["username"], "password": panel["password"]}
+    ).encode()
+    req = urllib.request.Request(
+        panel["base_url"].rstrip("/") + "/api/admin/token",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        data=data,
+    )
+    with urllib.request.urlopen(req, context=ssl._create_unverified_context(), timeout=20) as response:
+        return json.load(response)["access_token"]
+
+
+def node_identity(node: dict) -> tuple[str, str, int]:
+    return (
+        str(node.get("name") or ""),
+        str(node.get("address") or "").rstrip(".").lower(),
+        int(node.get("port") or 0),
+    )
+
+
+def is_owned_node(node: dict, zone_address: str) -> bool:
+    """Identify only nodes created by O3 for this physical zone.
+
+    The address check is important: every physical zone reconciles the same
+    panels, so a zone must never retire another zone's registrations.
+    """
+    name, address, _ = node_identity(node)
+    return (name.startswith("O3 ") or name.lower().startswith("o3-")) and address == zone_address.rstrip(".").lower()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--db", required=True)
+    parser.add_argument("--registrations", required=True)
+    parser.add_argument("--zone-id", required=True)
+    parser.add_argument(
+        "--retire-all",
+        action="store_true",
+        help="Retire every tracked panel registration for this zone.",
+    )
+    parser.add_argument(
+        "--update-existing-by-name",
+        action="store_true",
+        help="Update an existing node with the same name instead of creating a duplicate",
+    )
+    parser.add_argument(
+        "--force-update-existing",
+        action="store_true",
+        help=("PUT an exact existing registration too. Use this after replacing or "
+              "reinstalling a physical machine so panel-side node sessions reconnect."),
+    )
+    args = parser.parse_args()
+    # Never hold SQLite's single writer lock across panel API requests. Each
+    # ledger mutation is independent and safe to autocommit; the remote panel
+    # remains the source of truth and the next reconcile repairs interruption.
+    db = sqlite3.connect(args.db, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA busy_timeout=30000")
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS o3_panel_node_registrations (
+               zone_id TEXT NOT NULL,panel_id TEXT NOT NULL,container_name TEXT NOT NULL,
+               remote_node_id TEXT NOT NULL,remote_name TEXT NOT NULL,
+               management_port INTEGER NOT NULL,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+               PRIMARY KEY(zone_id,panel_id,container_name)
+           )"""
+    )
+    registrations = [] if args.retire_all else json.loads(Path(args.registrations).read_text())
+    zone = db.execute(
+        "SELECT address,role FROM o3_zones WHERE zone_id=?",
+        (args.zone_id,),
+    ).fetchone()
+    if zone is None or not str(zone["address"] or "").strip() or (
+        not args.retire_all and zone["role"] != "physical"
+    ):
+        raise SystemExit(f"physical zone unavailable: {args.zone_id}")
+    zone_address = str(zone["address"])
+    results = []
+    for registration in registrations:
+        panel = db.execute(
+            "SELECT * FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0",
+            (registration["panel_id"],),
+        ).fetchone()
+        if panel is None:
+            raise SystemExit(f"panel unavailable: {registration['panel_id']}")
+        token = authenticate(panel)
+        listed = request(panel["base_url"], token, "/api/nodes")
+        nodes = listed.get("nodes", []) if isinstance(listed, dict) else listed
+        body = registration["body"]
+        existing = next(
+            (
+                node for node in nodes
+                if node.get("name") == body["name"]
+                and node.get("address") == body["address"]
+                and int(node.get("port", 0)) == int(body["port"])
+            ),
+            None,
+        )
+        same_name = next((node for node in nodes if node.get("name") == body["name"]), None)
+        same_endpoint = next(
+            (
+                node for node in nodes
+                if node.get("address") == body["address"]
+                and int(node.get("port", 0)) == int(body["port"])
+            ),
+            None,
+        )
+        update_target = same_name or same_endpoint
+        if args.update_existing_by_name and update_target and (
+            not existing or args.force_update_existing
+        ):
+            try:
+                updated = request(
+                    panel["base_url"], token, f"/api/node/{update_target['id']}", "PUT", body
+                )
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+                detail = (exc.read().decode("utf-8", "replace")[:1000]
+                          if isinstance(exc, urllib.error.HTTPError) else str(exc))
+                results.append({"panel_id": panel["panel_id"], "container": registration["container"],
+                                "status": "error", "http_status": getattr(exc, "code", None),
+                                "detail": detail})
+                continue
+            results.append({"panel_id": panel["panel_id"], "container": registration["container"],
+                            "status": "updated", "node_id": updated.get("id", update_target.get("id"))})
+            db.execute(
+                """INSERT OR REPLACE INTO o3_panel_node_registrations
+                   (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
+                   VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+                (args.zone_id, panel["panel_id"], registration["container"],
+                 str(updated.get("id", update_target.get("id"))), body["name"], int(body["port"])),
+            )
+            continue
+        if existing:
+            results.append({"panel_id": panel["panel_id"], "container": registration["container"],
+                            "status": "existing", "node_id": existing.get("id")})
+            db.execute(
+                """INSERT OR REPLACE INTO o3_panel_node_registrations
+                   (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
+                   VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+                (args.zone_id, panel["panel_id"], registration["container"],
+                 str(existing.get("id")), body["name"], int(body["port"])),
+            )
+            continue
+        try:
+            created = request(panel["base_url"], token, "/api/node", "POST", body)
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+            detail = (exc.read().decode("utf-8", "replace")[:1000]
+                      if isinstance(exc, urllib.error.HTTPError) else str(exc))
+            results.append({"panel_id": panel["panel_id"], "container": registration["container"],
+                            "status": "error", "http_status": getattr(exc, "code", None),
+                            "detail": detail})
+            continue
+        results.append({"panel_id": panel["panel_id"], "container": registration["container"],
+                        "status": "created", "node_id": created.get("id")})
+        db.execute(
+            """INSERT OR REPLACE INTO o3_panel_node_registrations
+               (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
+               VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+            (args.zone_id, panel["panel_id"], registration["container"],
+             str(created.get("id")), body["name"], int(body["port"])),
+        )
+
+    desired_keys = {(str(item["panel_id"]), str(item["container"])) for item in registrations}
+    stale = db.execute(
+        "SELECT * FROM o3_panel_node_registrations WHERE zone_id=?",
+        (args.zone_id,),
+    ).fetchall()
+    for tracked in stale:
+        key = (str(tracked["panel_id"]), str(tracked["container_name"]))
+        if key in desired_keys:
+            continue
+        panel = db.execute(
+            "SELECT * FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0",
+            (tracked["panel_id"],),
+        ).fetchone()
+        if panel is None:
+            results.append({"panel_id": tracked["panel_id"], "container": tracked["container_name"],
+                            "status": "error", "detail": "panel unavailable for node retirement"})
+            continue
+        try:
+            token = authenticate(panel)
+            request(panel["base_url"], token, f"/api/node/{tracked['remote_node_id']}", "DELETE")
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+                db.execute(
+                    "DELETE FROM o3_panel_node_registrations WHERE zone_id=? AND panel_id=? AND container_name=?",
+                    (args.zone_id, tracked["panel_id"], tracked["container_name"]),
+                )
+                results.append({"panel_id": panel["panel_id"], "container": tracked["container_name"],
+                                "status": "already-retired", "node_id": tracked["remote_node_id"]})
+                continue
+            detail = (exc.read().decode("utf-8", "replace")[:1000]
+                      if isinstance(exc, urllib.error.HTTPError) else str(exc))
+            results.append({"panel_id": panel["panel_id"], "container": tracked["container_name"],
+                            "status": "error", "http_status": getattr(exc, "code", None),
+                            "detail": detail})
+            continue
+        db.execute(
+            "DELETE FROM o3_panel_node_registrations WHERE zone_id=? AND panel_id=? AND container_name=?",
+            (args.zone_id, tracked["panel_id"], tracked["container_name"]),
+        )
+        results.append({"panel_id": panel["panel_id"], "container": tracked["container_name"],
+                        "status": "retired", "node_id": tracked["remote_node_id"]})
+
+    # The local ledger is an optimization, not the source of truth. Reconcile
+    # the panel's live node list as well so a lost ledger, interrupted upgrade,
+    # or old controller cannot leave injected O3 nodes visible after their
+    # panel/core/profile is disabled. O3 ownership is deliberately constrained
+    # by both the name prefix and this zone's exact public address.
+    desired_remote: dict[str, set[tuple[str, str, int]]] = {}
+    for registration in registrations:
+        desired_remote.setdefault(str(registration["panel_id"]), set()).add(
+            node_identity(registration["body"])
+        )
+    panels = db.execute(
+        """SELECT * FROM panel_registry
+           WHERE enabled=1 AND deleted=0 AND panel_type='managed'
+           ORDER BY panel_id"""
+    ).fetchall()
+    for panel in panels:
+        try:
+            token = authenticate(panel)
+            listed = request(panel["base_url"], token, "/api/nodes")
+            nodes = listed.get("nodes", []) if isinstance(listed, dict) else listed
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+            detail = (exc.read().decode("utf-8", "replace")[:1000]
+                      if isinstance(exc, urllib.error.HTTPError) else str(exc))
+            results.append({"panel_id": panel["panel_id"], "container": "",
+                            "status": "error", "http_status": getattr(exc, "code", None),
+                            "detail": "cannot audit panel nodes: " + detail})
+            continue
+        wanted = desired_remote.get(str(panel["panel_id"]), set())
+        for node in nodes or []:
+            if not is_owned_node(node, zone_address) or node_identity(node) in wanted:
+                continue
+            node_id = str(node.get("id") or "")
+            if not node_id:
+                results.append({"panel_id": panel["panel_id"], "container": "",
+                                "status": "error", "detail": "owned node has no id"})
+                continue
+            try:
+                request(panel["base_url"], token, f"/api/node/{node_id}", "DELETE")
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+                if not (isinstance(exc, urllib.error.HTTPError) and exc.code == 404):
+                    detail = (exc.read().decode("utf-8", "replace")[:1000]
+                              if isinstance(exc, urllib.error.HTTPError) else str(exc))
+                    results.append({"panel_id": panel["panel_id"], "container": "",
+                                    "status": "error", "node_id": node_id,
+                                    "http_status": getattr(exc, "code", None), "detail": detail})
+                    continue
+            db.execute(
+                "DELETE FROM o3_panel_node_registrations WHERE zone_id=? AND panel_id=? AND remote_node_id=?",
+                (args.zone_id, panel["panel_id"], node_id),
+            )
+            results.append({"panel_id": panel["panel_id"], "container": "",
+                            "status": "orphan-retired", "node_id": node_id})
+    db.commit()
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+    if any(result["status"] == "error" for result in results):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

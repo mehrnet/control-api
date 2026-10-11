@@ -1,0 +1,17 @@
+[Unit]
+Description=Pull and safely deploy O3 controller from Git
+Wants=network-online.target
+After=network-online.target docker.service caddy.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/o3-git-deploy.env
+ExecStart=/usr/bin/python3 /opt/o3-git-runner/deploy_o3_from_git.py sync
+TimeoutStartSec=30min
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+PrivateTmp=true
+NoNewPrivileges=true
+

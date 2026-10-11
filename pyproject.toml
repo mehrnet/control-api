@@ -1,0 +1,19 @@
+[project]
+name = "o3-controller"
+version = "0.1.0"
+description = "Inventory-only controller for PasarGuard/Marzban infrastructure"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "PyYAML>=6.0",
+  "cryptography>=44.0",
+  "certbot>=3.1",
+  "certbot-dns-cloudflare>=3.1",
+]
+
+[project.scripts]
+o3-controller = "o3_controller.app:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

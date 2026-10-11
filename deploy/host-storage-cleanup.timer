@@ -1,0 +1,12 @@
+[Unit]
+Description=Hourly safe host storage cleanup
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=10m
+AccuracySec=1m
+Unit=host-storage-cleanup.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,253 @@
+import json
+
+from o3_controller.client import XUIClient
+from o3_controller.config import PanelConfig
+from o3_controller.routing import RoutingOrchestrator
+from o3_controller.store import Store, utc_now
+
+
+def test_xui_inventory_uses_enabled_listener_matching_host_port():
+    class Client(XUIClient):
+        def authenticate(self):
+            self.authenticated = True
+
+        def get(self, path):
+            if path == "/panel/api/inbounds/list":
+                return [
+                    {"id": 1, "tag": "reality", "remark": "Reality", "enable": True,
+                     "listen": "", "port": 8443, "protocol": "vless",
+                     "streamSettings": {"network": "tcp", "security": "reality"}},
+                    {"id": 2, "tag": "old", "remark": "Old", "enable": False,
+                     "port": 8444, "protocol": "vless"},
+                ]
+            if path == "/panel/api/hosts/list":
+                return [{"groupId": "g1", "remark": "DE", "hosts": ["edge.example.com:443"],
+                         "port": 8443, "inboundIds": [1], "isDisabled": False}]
+            raise AssertionError(path)
+
+    client = Client(PanelConfig(
+        id="external", name="External", base_url="https://panel.example/path",
+        panel_type="xui", external_target="198.51.100.9", external_slot=4,
+    ))
+    result = client.scan()
+    assert result["errors"] == []
+    assert [row["tag"] for row in result["cores"][0]["config"]["inbounds"]] == ["reality"]
+    assert result["hosts"][0]["address"] == ["edge.example.com"]
+    assert result["hosts"][0]["inbound_tag"] == "reality"
+
+
+def test_xui_inventory_keeps_custom_hosts_without_unique_inbound():
+    class Client(XUIClient):
+        def authenticate(self):
+            self.authenticated = True
+
+        def get(self, path):
+            if path == "/panel/api/inbounds/list":
+                return [
+                    {"id": 1, "tag": "one", "remark": "Inbound one", "enable": True,
+                     "port": 8443, "protocol": "vless"},
+                    {"id": 2, "tag": "two", "remark": "Inbound two", "enable": True,
+                     "port": 8444, "protocol": "vless"},
+                ]
+            if path == "/panel/api/hosts/list":
+                return [
+                    {"groupId": "version", "remark": "v5.0",
+                     "hosts": ["127.0.0.1:1234"], "port": 1234,
+                     "inboundIds": [1, 2], "isDisabled": False},
+                    {"groupId": "empty", "remark": "Announcement",
+                     "hosts": [], "port": None, "inboundIds": [], "isDisabled": False},
+                ]
+            raise AssertionError(path)
+
+    client = Client(PanelConfig(
+        id="external", name="External", base_url="https://panel.example/path",
+        panel_type="xui", external_target="198.51.100.9", external_slot=4,
+    ))
+    result = client.scan()
+
+    assert result["errors"] == []
+    assert [row["id"] for row in result["hosts"]] == ["version", "empty"]
+    assert result["hosts"][0]["remark"] == "v5.0"
+    assert result["hosts"][0]["inbound_tag"] is None
+    assert result["hosts"][0]["_xui_inbound_tags"] == ["one", "two"]
+    assert result["hosts"][1]["address"] == []
+
+
+def test_xui_host_can_read_and_update_unmatched_custom_group():
+    class Client(XUIClient):
+        def __init__(self, config):
+            super().__init__(config)
+            self.group = {"groupId": "meta", "remark": "v1.0",
+                          "hosts": ["127.0.0.1:1234"], "port": 1234,
+                          "inboundIds": [], "isDisabled": False}
+
+        def get(self, path):
+            if path == "/panel/api/hosts/get/meta":
+                return dict(self.group)
+            if path == "/panel/api/inbounds/list":
+                return [{"id": 1, "tag": "reality", "enable": True, "port": 8443}]
+            if path == "/panel/api/hosts/list":
+                return [dict(self.group)]
+            raise AssertionError(path)
+
+        def _post(self, path, value):
+            self.group = dict(value)
+            return []
+
+    client = Client(PanelConfig(
+        id="external", name="External", base_url="https://panel.example",
+        panel_type="xui", external_target="198.51.100.9", external_slot=4,
+    ))
+    assert client.host("meta")["inbound_tag"] is None
+    updated = client.update_host("meta", {"port": 1235})
+    assert updated["port"] == 1235
+    assert client.group["hosts"] == ["127.0.0.1:1235"]
+
+
+def test_xui_host_update_rewrites_group_and_embedded_host_ports():
+    class Client(XUIClient):
+        def __init__(self, config):
+            super().__init__(config)
+            self.group = {
+                "groupId": "g1", "remark": "DE",
+                "hosts": ["edge.example.com:8443", "[2001:db8::1]:8443"],
+                "port": 8443, "inboundIds": [1], "isDisabled": False,
+            }
+
+        def get(self, path):
+            if path == "/panel/api/hosts/get/g1":
+                return dict(self.group)
+            if path == "/panel/api/inbounds/list":
+                return [{"id": 1, "tag": "reality", "remark": "DE",
+                         "enable": True, "port": 8443}]
+            if path == "/panel/api/hosts/list":
+                return [dict(self.group)]
+            raise AssertionError(path)
+
+        def _post(self, path, value):
+            assert path == "/panel/api/hosts/update/g1"
+            self.group = dict(value)
+            return []
+
+    client = Client(PanelConfig(
+        id="external", name="External", base_url="https://panel.example",
+        panel_type="xui", external_target="198.51.100.9", external_slot=4,
+    ))
+    updated = client.update_host("g1", {"port": 30811})
+    assert updated["port"] == 30811
+    assert client.group["hosts"] == [
+        "edge.example.com:30811", "[2001:db8::1]:30811",
+    ]
+
+
+def test_xui_version_update_changes_only_group_remark():
+    class Client(XUIClient):
+        def __init__(self, config):
+            super().__init__(config)
+            self.group = {"groupId": "g1", "remark": "5.0", "hosts": ["v.test:443"],
+                          "port": 443, "inboundIds": [1], "isDisabled": False}
+
+        def get(self, path):
+            if path == "/panel/api/hosts/get/g1":
+                return dict(self.group)
+            if path == "/panel/api/inbounds/list":
+                return [{"id": 1, "tag": "meta", "enable": True, "port": 443}]
+            raise AssertionError(path)
+
+        def _post(self, path, value):
+            self.group = dict(value)
+            return []
+
+    client = Client(PanelConfig(
+        id="external", name="External", base_url="https://panel.example",
+        panel_type="xui", external_target="198.51.100.9", external_slot=4,
+    ))
+    client.update_version_host("g1", "5.1")
+    assert client.group["remark"] == "5.1"
+    assert client.group["hosts"] == ["v.test:443"]
+
+
+def test_xui_version_update_can_target_one_inbound_in_a_shared_host_group():
+    class Client(XUIClient):
+        def __init__(self, config):
+            super().__init__(config)
+            self.inbounds = [
+                {"id": 20, "tag": "info-title", "remark": "Info", "port": 8090},
+                {"id": 26, "tag": "version-title", "remark": "Version 5.0", "port": 1234},
+            ]
+
+        def get(self, path):
+            if path == "/panel/api/inbounds/list":
+                return [dict(row) for row in self.inbounds]
+            if path == "/panel/api/hosts/list":
+                return [{"groupId": "info", "remark": "info", "inboundIds": [20, 26]}]
+            raise AssertionError(path)
+
+        def _post(self, path, value):
+            assert path == "/panel/api/inbounds/update/26"
+            assert value["id"] == 26
+            self.inbounds[1] = dict(value)
+            return value
+
+    client = Client(PanelConfig(
+        id="external", name="External", base_url="https://panel.example",
+        panel_type="xui", external_target="198.51.100.9", external_slot=4,
+    ))
+    assert client.host("xui-inbound:26")["remark"] == "Version 5.0"
+    client.update_version_host("xui-inbound:26", "Version 5.1")
+    assert client.inbounds[0]["remark"] == "Info"
+    assert client.inbounds[1]["remark"] == "Version 5.1"
+
+
+def test_external_panel_is_planned_directly_to_relay_without_physical_zone(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    now = utc_now()
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO scans(id,started_at,finished_at,status) VALUES (1,?,?,?)",
+            (now, now, "ok"),
+        )
+        db.execute(
+            """INSERT INTO panel_registry
+               (panel_id,panel_number,name,base_url,panel_type,external_target,external_slot,
+                verify_tls,timeout_seconds,enabled,deleted,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("external", 8, "External", "https://panel.example", "xui",
+             "198.51.100.9", 4, 1, 15, 1, 0, now, now),
+        )
+        db.execute(
+            "INSERT INTO inbound_registry VALUES (?,?,?,?,?,?)",
+            ("external", "xui", "reality", 7, now, now),
+        )
+        payload = json.dumps({"tag": "reality", "panel_number": 8, "inbound_number": "07"})
+        db.execute(
+            "INSERT INTO inbounds VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (1, "external", "xui", "3x-ui", "reality", "0.0.0.0", 8443,
+             "vless", "tcp", "reality", payload),
+        )
+        db.execute(
+            "INSERT INTO hosts VALUES (?,?,?,?,?,?,?,?)",
+            (1, "external", "group", "DE", "edge.example.com", 8443,
+             "reality", json.dumps({"is_disabled": False})),
+        )
+        db.execute(
+            """INSERT INTO o3_zones
+               (zone_id,node_number,name,role,address,api_url,api_token,enabled,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            ("relay1", None, "Relay", "relay", "relay.example.com",
+             "http://192.0.2.1:30000", "token", 1, now, now),
+        )
+    run_id = store.begin_probe_run(7, 1500)
+    store.save_probe_result(run_id, "relay1", "external:external:07", {
+        "sent": 7, "received": 7, "loss_pct": 0, "min_ms": 8,
+        "average_ms": 9, "median_ms": 9, "p95_ms": 10, "max_ms": 10,
+    })
+    store.finish_probe_run(run_id, "ok")
+
+    result = RoutingOrchestrator(store).build_plan(run_id)
+    assignment = result["assignments"][0]
+    assert assignment["destination_type"] == "external"
+    assert assignment["physical_zone"] == "external:external"
+    assert assignment["destination_address"] == "198.51.100.9"
+    assert assignment["destination_port"] == 8443
+    assert assignment["public_port"] == 34807

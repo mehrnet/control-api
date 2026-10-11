@@ -1,0 +1,394 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mehrnet/o3-agent/internal/model"
+	"github.com/mehrnet/o3-agent/internal/nft"
+)
+
+func TestControllerCIDRAlwaysAllowsLoopback(t *testing.T) {
+	s, err := New(Config{
+		NodeID: "relay-1", Role: "relay", Token: "secret",
+		StateDir:     filepath.Join(t.TempDir(), "state"),
+		AllowedCIDRs: []netip.Prefix{netip.MustParsePrefix("192.0.2.10/32")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestFrom := func(remote string) int {
+		r := httptest.NewRequest(http.MethodGet, "/v1/status", nil)
+		r.RemoteAddr = remote
+		r.Header.Set("Authorization", "Bearer secret")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		return w.Code
+	}
+	if got := requestFrom("127.0.0.1:12345"); got != http.StatusOK {
+		t.Fatalf("loopback status=%d", got)
+	}
+	if got := requestFrom("198.51.100.1:12345"); got != http.StatusForbidden {
+		t.Fatalf("external status=%d", got)
+	}
+}
+
+func TestApplyRejectedDuringUpgrade(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stateDir, "upgrade.lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(Config{
+		NodeID: "relay-1", Role: "relay", Token: "secret", StateDir: stateDir, ApplyEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := request(t, s.Handler(), http.MethodPut, "/v1/state", "secret", []byte(`{}`))
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "upgrade is in progress") {
+		t.Fatalf("apply status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+type fakeNFT struct {
+	mu       sync.Mutex
+	exists   bool
+	script   string
+	counters []nft.KernelCounter
+	applies  int
+}
+
+func (f *fakeNFT) TableExists() bool       { f.mu.Lock(); defer f.mu.Unlock(); return f.exists }
+func (f *fakeNFT) MeterTableExists() bool  { f.mu.Lock(); defer f.mu.Unlock(); return f.exists }
+func (f *fakeNFT) EdgeTableExists() bool   { f.mu.Lock(); defer f.mu.Unlock(); return f.exists }
+func (f *fakeNFT) EdgeSchemaCurrent() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.exists }
+func (f *fakeNFT) RoutingMatches([]model.RouteSpec) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.exists {
+		return errors.New("routing table missing")
+	}
+	return nil
+}
+func (f *fakeNFT) MeterCounters() ([]nft.KernelCounter, error)             { return f.counters, nil }
+func (f *fakeNFT) EdgeCounters(context.Context) ([]nft.EdgeCounter, error) { return nil, nil }
+func (f *fakeNFT) Apply(script string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.script = script
+	f.applies++
+	f.exists = true
+	return nil
+}
+
+func (f *fakeNFT) applyCount() int { f.mu.Lock(); defer f.mu.Unlock(); return f.applies }
+
+func TestMeteringEndpointAggregatesProtocols(t *testing.T) {
+	s, err := New(Config{NodeID: "relay-1", Role: "relay", Token: "secret", StateDir: filepath.Join(t.TempDir(), "state")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := relayState()
+	state.Routes[0].PanelID = "premium"
+	state.Routes[0].BackendID = "sv1"
+	if err := s.store.SaveApplied(model.AppliedState{DesiredState: state}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.SaveMeter(MeterState{PolicyHash: nft.MeterPolicyHash(state.Routes), Epoch: "epoch-1"}); err != nil {
+		t.Fatal(err)
+	}
+	id := nft.MeterGroups(state.Routes)[0].MeterID
+	s.nft = &fakeNFT{exists: true, counters: []nft.KernelCounter{
+		{Name: "m_" + id + "_tu", Packets: 2, Bytes: 20},
+		{Name: "m_" + id + "_uu", Packets: 3, Bytes: 30},
+		{Name: "m_" + id + "_td", Packets: 4, Bytes: 40},
+		{Name: "m_" + id + "_ud", Packets: 5, Bytes: 50},
+	}}
+	w := request(t, s.Handler(), "GET", "/v1/metering", "secret", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("metering=%d %s", w.Code, w.Body.String())
+	}
+	var response struct {
+		CounterEpoch string         `json:"counter_epoch"`
+		Counters     []meterCounter `json:"counters"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.CounterEpoch != "epoch-1" || len(response.Counters) != 1 {
+		t.Fatalf("unexpected response: %+v", response)
+	}
+	got := response.Counters[0]
+	if got.ClientToBackendBytes != 50 || got.BackendToClientBytes != 90 || got.ClientToBackendPackets != 5 || got.BackendToClientPackets != 9 || !got.EdgeAccounted {
+		t.Fatalf("unexpected aggregate: %+v", got)
+	}
+	if got.PublicPort != state.Routes[0].PublicPort || got.Protocol != state.Routes[0].Protocol {
+		t.Fatalf("missing route identity: %+v", got)
+	}
+}
+
+func TestCompactSnapshotSeparatesMeterMetadata(t *testing.T) {
+	s, err := New(Config{NodeID: "relay-1", Role: "relay", Token: "secret", StateDir: filepath.Join(t.TempDir(), "state")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := relayState()
+	state.Routes[0].PanelID = "premium"
+	state.Routes[0].BackendID = "sv1"
+	if err := s.store.SaveApplied(model.AppliedState{DesiredState: state}); err != nil {
+		t.Fatal(err)
+	}
+	policyHash := nft.MeterPolicyHashForRole(state.Routes, state.Role)
+	if err := s.store.SaveMeter(MeterState{PolicyHash: policyHash, Epoch: "epoch-1"}); err != nil {
+		t.Fatal(err)
+	}
+	id := nft.MeterGroupsForRole(state.Routes, state.Role)[0].MeterID
+	s.nft = &fakeNFT{exists: true, counters: []nft.KernelCounter{
+		{Name: "m_" + id + "_tu", Packets: 2, Bytes: 20},
+		{Name: "m_" + id + "_td", Packets: 4, Bytes: 40},
+	}}
+	w := request(t, s.Handler(), http.MethodGet, "/v1/snapshot", "secret", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("snapshot=%d %s", w.Code, w.Body.String())
+	}
+	var snapshot map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	observability := snapshot["observability"].(map[string]any)
+	if _, exists := observability["routes"]; exists {
+		t.Fatal("compact snapshot must not contain routes")
+	}
+	if _, exists := observability["containers"]; exists {
+		t.Fatal("compact snapshot must not contain containers")
+	}
+	counters := snapshot["metering"].(map[string]any)["counters"].([]any)
+	if len(counters) != 1 || len(counters[0].([]any)) != 5 {
+		t.Fatalf("unexpected compact counters: %#v", counters)
+	}
+	w = request(t, s.Handler(), http.MethodGet, "/v1/metering/metadata", "secret", nil)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"panel_id":"premium"`) {
+		t.Fatalf("metadata=%d %s", w.Code, w.Body.String())
+	}
+}
+func (f *fakeNFT) hasScript() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.script != "" }
+
+func relayState() model.DesiredState {
+	return model.DesiredState{Version: 1, Generation: 1, NodeID: "relay-1", Role: "relay", Routes: []model.RouteSpec{{PublicPort: 31583, Protocol: "both", DestinationIP: "192.0.2.5", DestinationPort: 83, Mode: "relay", Scope: "edge", EdgeAccounted: true}}}
+}
+func request(t *testing.T, h http.Handler, method, path, token string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var b bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&b).Encode(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := httptest.NewRequest(method, path, &b)
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func TestPlanAndApplyRelay(t *testing.T) {
+	s, err := New(Config{NodeID: "relay-1", Role: "relay", Token: "secret", StateDir: filepath.Join(t.TempDir(), "state"), ApplyEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeNFT{}
+	s.nft = fake
+	if w := request(t, s.Handler(), "POST", "/v1/plan", "", relayState()); w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized plan=%d", w.Code)
+	}
+	if w := request(t, s.Handler(), "POST", "/v1/plan", "secret", relayState()); w.Code != http.StatusOK {
+		t.Fatalf("plan=%d %s", w.Code, w.Body.String())
+	}
+	if w := request(t, s.Handler(), "PUT", "/v1/state", "secret", relayState()); w.Code != http.StatusAccepted {
+		t.Fatalf("apply=%d %s", w.Code, w.Body.String())
+	}
+	deadline := time.Now().Add(time.Second)
+	for !fake.hasScript() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !fake.hasScript() {
+		t.Fatal("nft script was not applied")
+	}
+	for time.Now().Before(deadline) {
+		applied, _ := s.store.Applied()
+		if applied.Generation == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if w := request(t, s.Handler(), "PUT", "/v1/state", "secret", relayState()); w.Code != http.StatusOK {
+		t.Fatalf("idempotent apply=%d", w.Code)
+	}
+}
+
+func TestInstalledPhysicalAgentAcceptsRelayDesiredState(t *testing.T) {
+	s, err := New(Config{NodeID: "relay-1", Role: "physical", Token: "secret", StateDir: filepath.Join(t.TempDir(), "state"), ApplyEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeNFT{}
+	s.nft = fake
+	w := request(t, s.Handler(), http.MethodPut, "/v1/state", "secret", relayState())
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("dynamic role apply=%d %s", w.Code, w.Body.String())
+	}
+	deadline := time.Now().Add(time.Second)
+	for !fake.hasScript() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !fake.hasScript() {
+		t.Fatal("relay rules were not applied during role transition")
+	}
+}
+
+func TestNewGenerationWithIdenticalTopologyOnlyAcknowledges(t *testing.T) {
+	s, err := New(Config{NodeID: "relay-1", Role: "relay", Token: "secret", StateDir: filepath.Join(t.TempDir(), "state"), ApplyEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeNFT{exists: true}
+	s.nft = fake
+	old := relayState()
+	hash, _ := old.ContentHash()
+	if err := s.store.SaveApplied(model.AppliedState{DesiredState: old, Hash: hash, AppliedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.SaveMeter(MeterState{
+		PolicyHash: nft.MeterPolicyHashForRole(old.Routes, old.Role), Epoch: "epoch-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.SaveEdge(EdgeState{PolicyHash: nft.EdgePolicyHash(old.Routes)}); err != nil {
+		t.Fatal(err)
+	}
+	next := old
+	next.Generation = old.Generation + 1
+	w := request(t, s.Handler(), "PUT", "/v1/state", "secret", next)
+	if w.Code != http.StatusOK {
+		t.Fatalf("apply=%d %s", w.Code, w.Body.String())
+	}
+	if fake.applyCount() != 0 {
+		t.Fatal("identical topology touched nftables")
+	}
+	applied, _ := s.store.Applied()
+	if applied.Generation != next.Generation {
+		t.Fatalf("generation=%d want %d", applied.Generation, next.Generation)
+	}
+}
+
+func TestIdenticalStateRepairsMissingRuntime(t *testing.T) {
+	s, err := New(Config{NodeID: "relay-1", Role: "relay", Token: "secret", StateDir: filepath.Join(t.TempDir(), "state"), ApplyEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeNFT{}
+	s.nft = fake
+	state := relayState()
+	hash, _ := state.ContentHash()
+	if err := s.store.SaveApplied(model.AppliedState{DesiredState: state, Hash: hash, AppliedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	w := request(t, s.Handler(), http.MethodPut, "/v1/state", "secret", state)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("repair status=%d body=%s", w.Code, w.Body.String())
+	}
+	deadline := time.Now().Add(time.Second)
+	for fake.applyCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if fake.applyCount() == 0 {
+		t.Fatal("missing runtime was not repaired")
+	}
+}
+
+func TestVerifiedStatusReportsRuntimeHealth(t *testing.T) {
+	s, err := New(Config{NodeID: "relay-1", Role: "relay", Token: "secret", StateDir: filepath.Join(t.TempDir(), "state")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := relayState()
+	hash, _ := state.ContentHash()
+	if err := s.store.SaveApplied(model.AppliedState{DesiredState: state, Hash: hash, AppliedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.SaveMeter(MeterState{
+		PolicyHash: nft.MeterPolicyHashForRole(state.Routes, state.Role), Epoch: "epoch-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.SaveEdge(EdgeState{PolicyHash: nft.EdgePolicyHash(state.Routes)}); err != nil {
+		t.Fatal(err)
+	}
+	s.nft = &fakeNFT{exists: true}
+	w := request(t, s.Handler(), http.MethodGet, "/v1/status?verify_runtime=1", "secret", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var value map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &value); err != nil {
+		t.Fatal(err)
+	}
+	if value["runtime_verified"] != true || value["runtime_healthy"] != true {
+		t.Fatalf("runtime is not healthy: %+v", value)
+	}
+}
+
+func TestObservabilityRelayIsAuthenticatedAndReportsAppliedState(t *testing.T) {
+	s, err := New(Config{NodeID: "relay-1", Role: "relay", Token: "secret", StateDir: filepath.Join(t.TempDir(), "state")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appliedAt := time.Date(2026, time.October, 6, 12, 0, 0, 0, time.UTC)
+	state := relayState()
+	state.Routes[0].PanelID = "panel-5"
+	state.Routes[0].InboundID = "83"
+	if err := s.store.SaveApplied(model.AppliedState{DesiredState: state, Hash: "state-hash", AppliedAt: appliedAt}); err != nil {
+		t.Fatal(err)
+	}
+
+	if w := request(t, s.Handler(), "GET", "/v1/observability", "", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized observability=%d", w.Code)
+	}
+	w := request(t, s.Handler(), "GET", "/v1/observability", "secret", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("observability=%d %s", w.Code, w.Body.String())
+	}
+	var response observabilityResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Identity.Generation != 1 || response.Identity.Hash != "state-hash" || response.Identity.Role != "relay" {
+		t.Fatalf("unexpected identity: %+v", response.Identity)
+	}
+	if len(response.Containers) != 0 || response.Counts.DesiredContainers != 0 {
+		t.Fatalf("relay unexpectedly reported containers: %+v", response)
+	}
+	if response.Counts.Routes != 1 || len(response.Routes) != 1 {
+		t.Fatalf("unexpected route count: %+v", response.Counts)
+	}
+	if response.Host.SampledAt.IsZero() || response.Host.MemoryTotalBytes == nil {
+		t.Fatalf("host telemetry missing from observability: %+v", response.Host)
+	}
+	route := response.Routes[0]
+	if route.PublicPort != 31583 || route.PanelID != "panel-5" || route.InboundID != "83" || route.DestinationContainer != "" {
+		t.Fatalf("unexpected route: %+v", route)
+	}
+}

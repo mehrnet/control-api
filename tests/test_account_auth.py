@@ -1,0 +1,189 @@
+import asyncio
+import json
+from http.cookies import SimpleCookie
+from pathlib import Path
+
+from o3_controller.app import create_app
+from o3_controller.config import Settings
+
+
+ACCOUNT_ID = "7av4zn3"
+ACCOUNT_SECRET = "A" * 43
+ROOT_UUID = "00000000-0000-4000-8000-000000000123"
+
+
+def settings(tmp_path: Path) -> Settings:
+    return Settings(
+        root_uuid=ROOT_UUID,
+        database_path=tmp_path / "o3.sqlite3",
+        scan_interval_seconds=0,
+        panels=(),
+        public_url="https://o3.example.test",
+        controller_cidrs="127.0.0.1/32",
+        telemetry_interval_seconds=3600,
+        telemetry_retention_days=7,
+        account_id=ACCOUNT_ID,
+        account_secret=ACCOUNT_SECRET,
+    )
+
+
+async def asgi_request(app, method: str, path: str, *, body: dict | None = None,
+                       headers: dict[str, str] | None = None):
+    encoded = json.dumps(body).encode() if body is not None else b""
+    raw_headers = [(key.lower().encode(), value.encode()) for key, value in (headers or {}).items()]
+    if body is not None:
+        raw_headers.append((b"content-type", b"application/json"))
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": method, "scheme": "https", "path": path, "raw_path": path.encode(),
+        "query_string": b"", "root_path": "", "headers": raw_headers,
+        "client": ("198.51.100.20", 4242), "server": ("o3.example.test", 443),
+    }
+    received = False
+    messages = []
+
+    async def receive():
+        nonlocal received
+        if not received:
+            received = True
+            return {"type": "http.request", "body": encoded, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        messages.append(message)
+
+    await app(scope, receive, send)
+    start = next(message for message in messages if message["type"] == "http.response.start")
+    response_body = b"".join(
+        message.get("body", b"") for message in messages if message["type"] == "http.response.body"
+    )
+    response_headers = [(key.decode(), value.decode()) for key, value in start["headers"]]
+    return start["status"], response_headers, response_body
+
+
+def request(app, method: str, path: str, **kwargs):
+    return asyncio.run(asgi_request(app, method, path, **kwargs))
+
+
+def header(headers, name: str) -> str | None:
+    return next((value for key, value in headers if key.lower() == name.lower()), None)
+
+
+def sign_in(app) -> str:
+    status, headers, _ = request(app, "POST", "/auth/login", body={
+        "account_id": ACCOUNT_ID, "account_secret": ACCOUNT_SECRET,
+    })
+    assert status == 200
+    cookie = SimpleCookie()
+    cookie.load(header(headers, "set-cookie") or "")
+    return cookie["o3_session"].value
+
+
+def test_root_renders_login_without_embedding_credentials(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    status, headers, body = request(app, "GET", "/", headers={"accept": "text/html"})
+    assert status == 200
+    assert b"Sign in to O\xc2\xb3" in body
+    assert ACCOUNT_SECRET.encode() not in body
+    assert header(headers, "cache-control") == "no-store"
+
+
+def test_login_issues_hardened_cookie_and_protects_app_alias(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    status, _, _ = request(app, "GET", "/app/", headers={"accept": "text/html"})
+    assert status == 303
+
+    status, headers, _ = request(app, "POST", "/auth/login", body={
+        "account_id": ACCOUNT_ID, "account_secret": ACCOUNT_SECRET,
+    })
+    assert status == 200
+    set_cookie = header(headers, "set-cookie") or ""
+    assert "HttpOnly" in set_cookie
+    assert "Secure" in set_cookie
+    assert "SameSite=strict" in set_cookie
+    cookie = SimpleCookie(); cookie.load(set_cookie)
+    session = cookie["o3_session"].value
+
+    status, _, body = request(
+        app, "GET", "/app/", headers={"accept": "text/html", "cookie": f"o3_session={session}"}
+    )
+    assert status == 200
+    assert b"Fleet overview" in body
+
+    status, _, body = request(
+        app, "GET", "/app/api/v1/panels", headers={"cookie": f"o3_session={session}"}
+    )
+    assert status == 200
+    assert json.loads(body) == {"panels": []}
+
+
+def test_invalid_or_tampered_credentials_never_open_account_alias(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    status, _, body = request(app, "POST", "/auth/login", body={
+        "account_id": ACCOUNT_ID, "account_secret": "B" * 43,
+    })
+    assert status == 401
+    assert ACCOUNT_SECRET.encode() not in body
+
+    session = sign_in(app)
+    status, _, _ = request(
+        app, "GET", "/app/", headers={"accept": "text/html", "cookie": f"o3_session={session}x"}
+    )
+    assert status == 303
+
+    # The legacy capability remains available during the seamless migration.
+    status, _, body = request(app, "GET", f"/{ROOT_UUID}/", headers={"accept": "text/html"})
+    assert status == 200
+    assert b"Fleet overview" in body
+
+
+def test_logout_invalidates_browser_cookie(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    session = sign_in(app)
+    status, headers, body = request(
+        app, "POST", "/auth/logout", headers={"cookie": f"o3_session={session}"}
+    )
+    assert status == 200
+    assert json.loads(body)["authenticated"] is False
+    set_cookie = header(headers, "set-cookie") or ""
+    assert "o3_session=" in set_cookie and "Max-Age=0" in set_cookie
+
+
+def test_certificate_inventory_requires_account_session_even_on_legacy_uuid(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    path = f"/{ROOT_UUID}/api/v1/panels/missing/certificates"
+    status, _, body = request(app, "GET", path)
+    assert status == 401
+    assert json.loads(body)["detail"] == "authentication required"
+
+    session = sign_in(app)
+    status, _, body = request(
+        app, "GET", "/app/api/v1/panels/missing/certificates",
+        headers={"cookie": f"o3_session={session}"},
+    )
+    assert status == 404
+    assert json.loads(body)["detail"] == "panel not found"
+
+
+def test_provider_credentials_require_session_and_explicit_reveal(tmp_path):
+    app = create_app(settings(tmp_path))
+    status, _, _ = request(app, 'GET', f'/{ROOT_UUID}/api/v1/domain-providers')
+    assert status == 401
+    session = sign_in(app)
+    headers = {'cookie': f'o3_session={session}'}
+    path = '/app/api/v1/domain-providers'
+    status, _, body = request(app, 'POST', path, headers=headers, body={
+        'name':'Main', 'account_id':'account', 'api_token':'secret-test-token'})
+    assert status == 200
+    assert b'secret-test-token' not in body
+    pid = json.loads(body)['id']
+    reveal = f'/{ROOT_UUID}/api/v1/domain-providers/{pid}/reveal-token'
+    assert request(app, 'POST', reveal)[0] == 401
+    status, response_headers, revealed = request(app, 'POST', reveal, headers=headers)
+    assert status == 200
+    assert json.loads(revealed)['api_token'] == 'secret-test-token'
+    assert header(response_headers, 'cache-control') == 'no-store'
+    status, _, body = request(app, 'GET', path, headers=headers)
+    assert status == 200
+    assert json.loads(body)['routing_integration'] == 'legacy'
+    assert b'token_ciphertext' not in body

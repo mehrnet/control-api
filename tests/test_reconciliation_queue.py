@@ -1,0 +1,207 @@
+import time
+
+from o3_controller.store import Store
+
+
+def enqueue(store: Store, address: str = "192.0.2.1"):
+    return store.enqueue_reconciliation(
+        "zone-ip:sv1", "zone.ip-change", scope_type="zone", scope_id="sv1",
+        trigger="heartbeat", payload={"zone_id": "sv1", "address": address},
+        reason=f"endpoint {address}", priority=100,
+    )
+
+
+def test_queue_coalesces_pending_events_and_keeps_latest_payload(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    first = enqueue(store)
+    second = enqueue(store, "192.0.2.2")
+
+    assert first["generation"] == 1
+    assert second["generation"] == 2
+    assert second["status"] == "pending"
+    assert second["payload"]["address"] == "192.0.2.2"
+    assert second["reasons"] == ["endpoint 192.0.2.1", "endpoint 192.0.2.2"]
+    assert len(store.reconciliation_jobs()) == 1
+
+
+def test_event_arriving_during_claim_is_requeued_after_completion(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    enqueue(store)
+    claimed = store.claim_reconciliation_job()
+    assert claimed is not None
+    assert claimed["status"] == "running"
+    assert claimed["claimed_generation"] == 1
+
+    updated = enqueue(store, "192.0.2.3")
+    assert updated["status"] == "running"
+    assert updated["generation"] == 2
+    assert store.finish_reconciliation_job(
+        claimed["work_key"], claimed["claimed_generation"]
+    ) == "pending"
+
+    next_claim = store.claim_reconciliation_job()
+    assert next_claim is not None
+    assert next_claim["claimed_generation"] == 2
+    assert next_claim["payload"]["address"] == "192.0.2.3"
+
+
+def test_failed_jobs_back_off_and_eventually_dead_letter(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.enqueue_reconciliation(
+        "zone:sv1", "zone.reconcile", scope_type="zone", scope_id="sv1",
+        trigger="test", payload={"zone_id": "sv1"}, max_attempts=1,
+    )
+    claimed = store.claim_reconciliation_job()
+    status = store.finish_reconciliation_job(
+        claimed["work_key"], claimed["claimed_generation"], error="offline"
+    )
+    assert status == "dead"
+    job = store.reconciliation_jobs()[0]
+    assert job["status"] == "dead"
+    assert job["error"] == "offline"
+
+
+def test_running_jobs_recover_after_controller_restart(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    enqueue(store)
+    assert store.claim_reconciliation_job()["status"] == "running"
+
+    assert store.recover_reconciliation_jobs() == 1
+    recovered = store.claim_reconciliation_job()
+    assert recovered is not None
+    assert recovered["attempts"] == 2
+
+
+def test_idle_claim_does_not_wait_for_sqlite_writer_lock(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    writer = store.connect()
+    writer.execute("BEGIN IMMEDIATE")
+    started = time.monotonic()
+    try:
+        assert store.claim_reconciliation_job() is None
+    finally:
+        writer.rollback()
+        writer.close()
+    assert time.monotonic() - started < 1
+
+
+def test_provider_jobs_union_resource_lists_while_coalescing(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    first = store.enqueue_reconciliation(
+        "dns-provider:o3", "provider.dns", scope_type="provider", scope_id="o3",
+        trigger="heartbeat", payload={"zone_ids": ["sv1"], "route_numbers": [1]},
+    )
+    second = store.enqueue_reconciliation(
+        "dns-provider:o3", "provider.dns", scope_type="provider", scope_id="o3",
+        trigger="heartbeat", payload={"zone_ids": ["sv2", "sv1"],
+                                      "route_numbers": [2]},
+    )
+
+    assert first["generation"] == 1
+    assert second["generation"] == 2
+    assert second["payload"]["zone_ids"] == ["sv1", "sv2"]
+    assert second["payload"]["route_numbers"] == [1, 2]
+
+    claimed = store.claim_reconciliation_job()
+    assert store.finish_reconciliation_job(
+        claimed["work_key"], claimed["claimed_generation"]
+    ) == "succeeded"
+    later = store.enqueue_reconciliation(
+        "dns-provider:o3", "provider.dns", scope_type="provider", scope_id="o3",
+        trigger="heartbeat", payload={"zone_ids": ["sv3"], "route_numbers": [3]},
+    )
+    assert later["payload"]["zone_ids"] == ["sv3"]
+    assert later["payload"]["route_numbers"] == [3]
+
+
+def test_dependencies_block_claim_until_prerequisite_succeeds(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.enqueue_reconciliation(
+        "physical:sv1", "zone.reconcile", scope_type="zone", scope_id="sv1",
+        trigger="test", priority=10,
+    )
+    store.enqueue_reconciliation(
+        "relay:r1", "zone.reconcile", scope_type="zone", scope_id="r1",
+        trigger="test", priority=100, depends_on=["physical:sv1"],
+    )
+
+    claimed = store.claim_reconciliation_job()
+    assert claimed["work_key"] == "physical:sv1"
+    store.finish_reconciliation_job(
+        claimed["work_key"], claimed["claimed_generation"]
+    )
+    assert store.claim_reconciliation_job()["work_key"] == "relay:r1"
+
+
+def test_cancel_and_operator_retry_are_durable(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    enqueue(store)
+    cancelled = store.cancel_reconciliation_job("zone-ip:sv1")
+    assert cancelled["status"] == "cancelled"
+    assert store.claim_reconciliation_job() is None
+
+    retried = store.retry_reconciliation_job("zone-ip:sv1")
+    assert retried["status"] == "pending"
+    assert retried["attempts"] == 0
+    assert store.claim_reconciliation_job()["work_key"] == "zone-ip:sv1"
+
+
+def test_checkpoint_extends_lease_and_is_exposed(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    enqueue(store)
+    claimed = store.claim_reconciliation_job()
+    previous_lease = claimed["lease_expires_at_ms"]
+    store.checkpoint_reconciliation_job(
+        claimed["work_key"], "physical-staging", {"completed": ["sv1"]}
+    )
+    current = store.reconciliation_jobs()[0]
+    assert current["phase"] == "physical-staging"
+    assert current["checkpoint"] == {"completed": ["sv1"]}
+    assert current["lease_expires_at_ms"] >= previous_lease
+
+
+def test_terminal_dependency_blocks_job_and_retry_unblocks_it(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.enqueue_reconciliation(
+        "physical:sv1", "zone.reconcile", scope_type="zone", scope_id="sv1",
+        trigger="test", max_attempts=1,
+    )
+    store.enqueue_reconciliation(
+        "relay:r1", "zone.reconcile", scope_type="zone", scope_id="r1",
+        trigger="test", depends_on=["physical:sv1"], priority=100,
+    )
+    physical = next(
+        job for job in store.reconciliation_jobs() if job["work_key"] == "physical:sv1"
+    )
+    claimed = store.claim_reconciliation_job()
+    assert claimed["work_key"] == physical["work_key"]
+    store.finish_reconciliation_job(
+        claimed["work_key"], claimed["claimed_generation"], error="offline"
+    )
+
+    assert store.claim_reconciliation_job() is None
+    blocked = next(
+        job for job in store.reconciliation_jobs() if job["work_key"] == "relay:r1"
+    )
+    assert blocked["status"] == "blocked"
+    assert "physical:sv1:dead" in blocked["error"]
+
+    store.retry_reconciliation_job("physical:sv1")
+    dependent = next(
+        job for job in store.reconciliation_jobs() if job["work_key"] == "relay:r1"
+    )
+    assert dependent["status"] == "pending"
+
+
+def test_expired_job_lease_is_recovered(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    enqueue(store)
+    claimed = store.claim_reconciliation_job()
+    with store.connect() as db:
+        db.execute(
+            "UPDATE reconciliation_jobs SET lease_expires_at_ms=0 WHERE work_key=?",
+            (claimed["work_key"],),
+        )
+    recovered = store.claim_reconciliation_job()
+    assert recovered["work_key"] == claimed["work_key"]
+    assert recovered["attempts"] == 2

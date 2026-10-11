@@ -1,0 +1,284 @@
+import json
+from datetime import datetime, timedelta, timezone
+
+from o3_controller.routing import (
+    RoutingOrchestrator, _coalesced_group_keys, _zone_is_routable,
+)
+from o3_controller.store import Store, utc_now
+
+
+def test_dns_dependencies_are_coalesced_transitively():
+    keys = _coalesced_group_keys([
+        {"public:a", "record:shared-a"},
+        {"public:b", "record:shared-a", "record:shared-b"},
+        {"public:c", "record:shared-b"},
+        {"public:d"},
+    ])
+    assert keys[0] == keys[1] == keys[2]
+    assert keys[3] != keys[0]
+
+
+def test_known_stale_heartbeat_is_excluded_but_unseen_zone_is_allowed():
+    now = datetime(2026, 10, 10, 3, 0, tzinfo=timezone.utc)
+    assert _zone_is_routable({}, now)
+    assert _zone_is_routable({"last_heartbeat_at": (now - timedelta(seconds=60)).isoformat()}, now)
+    assert not _zone_is_routable({"last_heartbeat_at": (now - timedelta(minutes=10)).isoformat()}, now)
+    assert not _zone_is_routable({"last_heartbeat_at": "not-a-date"}, now)
+
+
+def test_route_movement_budget_suppresses_excess_healthy_churn(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    planner = RoutingOrchestrator(store)
+    previous = {}
+    proposed = []
+    for index in range(20):
+        key = ("panel", str(index))
+        previous[key] = {
+            "panel_id": "panel", "host_id": str(index),
+            "relay_zone": "r1", "route_host": "old.example",
+            "physical_zone": "sv1", "public_port": 31000 + index,
+            "path_mode": "relay", "destination_type": "physical",
+            "destination_address": None, "destination_port": 8000 + index,
+            "latency_ms": 20, "loss_pct": 0, "score": 20,
+        }
+        proposed.append({
+            **previous[key], "relay_zone": "r2", "route_host": "new.example",
+            "physical_zone": "sv2", "score": 10,
+        })
+    report = planner._apply_movement_policy(
+        proposed, previous, {"r1": {}, "r2": {}}, {"sv1": {}, "sv2": {}}
+    )
+    assert report["movement_budget"] == 2
+    assert report["moves_allowed"] == 2
+    assert report["moves_suppressed"] == 18
+    assert sum(row["relay_zone"] == "r2" for row in proposed) == 2
+
+
+def test_route_movement_policy_never_blocks_emergency_evacuation(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    planner = RoutingOrchestrator(store)
+    old = {
+        ("panel", "1"): {
+            "panel_id": "panel", "host_id": "1", "relay_zone": "dead-relay",
+            "route_host": "dead.example", "physical_zone": "dead-server",
+            "public_port": 31001, "path_mode": "relay",
+            "destination_type": "physical", "destination_address": None,
+            "destination_port": 8001, "latency_ms": 99, "loss_pct": 100,
+            "score": 999,
+        }
+    }
+    proposed = [{
+        **old[("panel", "1")], "relay_zone": "r1", "route_host": "live.example",
+        "physical_zone": "sv1", "score": 10,
+    }]
+    report = planner._apply_movement_policy(
+        proposed, old, {"r1": {}}, {"sv1": {}}
+    )
+    assert report["emergency_moves"] == 1
+    assert proposed[0]["relay_zone"] == "r1"
+
+
+def test_stale_physical_zone_is_removed_from_new_plan(tmp_path):
+    store, run_id = seed(tmp_path)
+    before = RoutingOrchestrator(store).build_plan(run_id)["assignments"]
+    stale = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    with store.connect() as db:
+        db.execute("UPDATE o3_zones SET last_heartbeat_at=? WHERE zone_id='sv1'", (stale,))
+
+    result = RoutingOrchestrator(store).build_plan(run_id)
+
+    assert {row["physical_zone"] for row in result["assignments"]} == {"sv2"}
+    assert result["plan"]["summary"]["physical_distribution"] == {"sv2": 12}
+    old = {(row["panel_id"], row["host_id"]): row for row in before}
+    for row in result["assignments"]:
+        previous = old[(row["panel_id"], row["host_id"])]
+        if previous["physical_zone"] == "sv2":
+            assert row["route_host"] == previous["route_host"]
+            assert row["public_port"] == previous["public_port"]
+
+
+def seed(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    now = utc_now()
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO scans(id,started_at,finished_at,status) VALUES (1,?,?,?)",
+            (now, now, "ok"),
+        )
+        db.execute(
+            """INSERT INTO panel_registry
+               (panel_id,panel_number,name,base_url,username,password,api_token,
+                verify_tls,timeout_seconds,enabled,deleted,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("panel", 2, "Panel", "https://panel.test", None, None, "token", 1, 15, 1, 0, now, now),
+        )
+        for number in range(12):
+            tag = f"inbound-{number}"
+            db.execute(
+                "INSERT INTO inbound_registry VALUES (?,?,?,?,?,?)",
+                ("panel", "1", tag, number, now, now),
+            )
+            payload = json.dumps({"tag": tag, "panel_number": 2, "inbound_number": f"{number:02d}"})
+            db.execute(
+                "INSERT INTO inbounds VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (1, "panel", "1", "Main", tag, "0.0.0.0", 8000 + number,
+                 "vless", "tcp", "reality", payload),
+            )
+            host_payload = json.dumps({"id": number + 1, "is_disabled": False})
+            db.execute(
+                "INSERT INTO hosts VALUES (?,?,?,?,?,?,?,?)",
+                (1, "panel", str(number + 1), f"Host {number + 1}",
+                 f"edge{number // 2}.example.com", 8000 + number, tag, host_payload),
+            )
+        for index in range(1, 4):
+            db.execute(
+                """INSERT INTO o3_zones
+                   (zone_id,node_number,name,role,address,api_url,api_token,enabled,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (f"relay{index}", None, f"Relay {index}", "relay", f"relay{index}.example.com",
+                 f"http://192.0.2.{index}:30000", f"token-r{index}", 1, now, now),
+            )
+        for index in range(1, 3):
+            db.execute(
+                """INSERT INTO o3_zones
+                   (zone_id,node_number,name,role,address,api_url,api_token,enabled,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (f"sv{index}", index, f"Physical {index}", "physical", f"sv{index}.example.com",
+                 f"http://198.51.100.{index}:30000", f"token-s{index}", 1, now, now),
+            )
+    run_id = store.begin_probe_run(7, 1500)
+    for relay in range(1, 4):
+        for physical in range(1, 3):
+            # Every relay prefers sv1, but the planner must still honor the
+            # hard physical and per-pair concentration ceilings.
+            latency = 10 + relay + physical * 10
+            store.save_probe_result(run_id, f"relay{relay}", f"sv{physical}", {
+                "sent": 7, "received": 7, "loss_pct": 0,
+                "min_ms": latency - 1, "average_ms": latency,
+                "median_ms": latency, "p95_ms": latency + 1, "max_ms": latency + 1,
+            })
+    store.finish_probe_run(run_id, "ok")
+    return store, run_id
+
+
+def test_balanced_route_plan(tmp_path):
+    store, run_id = seed(tmp_path)
+    result = RoutingOrchestrator(store).build_plan(run_id)
+    summary = result["plan"]["summary"]
+    assert len(result["assignments"]) == 12
+    assert max(summary["physical_distribution"].values()) <= 6
+    assert max(summary["relay_dns_distribution"].values()) <= 4
+    assert summary["panel_relay_distribution"]["panel"] == {
+        "relay1": 4, "relay2": 4, "relay3": 4,
+    }
+    for pair, count in summary["pair_distribution"].items():
+        relay = pair.split("->", 1)[0]
+        assert count <= summary["pair_limits"][relay]
+    for assignment in result["assignments"]:
+        digit = int(assignment["physical_zone"][-1])
+        assert assignment["public_port"] == 30000 + digit * 1000 + 200 + assignment["inbound_number"]
+        assert assignment["route_host"].startswith("route")
+
+
+def test_removing_routes_does_not_reshuffle_healthy_existing_ingress(tmp_path):
+    store, run_id = seed(tmp_path)
+    first = RoutingOrchestrator(store).build_plan(run_id)["assignments"]
+    previous = {
+        (row["panel_id"], row["host_id"]):
+            (row["relay_zone"], row["physical_zone"])
+        for row in first
+    }
+    with store.connect() as db:
+        for host_id in ("1", "2", "3"):
+            row = db.execute(
+                "SELECT payload FROM hosts WHERE panel_id='panel' AND host_id=?", (host_id,)
+            ).fetchone()
+            payload = json.loads(row[0])
+            payload["is_disabled"] = True
+            db.execute(
+                "UPDATE hosts SET payload=? WHERE panel_id='panel' AND host_id=?",
+                (json.dumps(payload), host_id),
+            )
+
+    second = RoutingOrchestrator(store).build_plan(run_id)["assignments"]
+    assert len(second) == len(first) - 3
+    for row in second:
+        assert (row["relay_zone"], row["physical_zone"]) == previous[
+            (row["panel_id"], row["host_id"])
+        ]
+
+
+def test_plan_can_remove_every_o3_scope(tmp_path):
+    store, run_id = seed(tmp_path)
+    store.set_core_o3_enabled("panel", "1", False)
+    result = RoutingOrchestrator(store).build_plan(run_id)
+    assert result["assignments"] == []
+    assert result["plan"]["summary"]["managed_hosts"] == 0
+
+
+def test_managed_host_keeps_its_relay_and_physical_digit(tmp_path):
+    store, run_id = seed(tmp_path)
+    store.save_managed_host(
+        "panel", "1", 1,
+        {"id": 1, "address": ["edge0.example.com"], "port": 8000},
+        {"id": 1, "address": ["edge0.example.com"], "port": 32200},
+        [{
+            "managed_zone_id": "zone", "managed_record_id": "record",
+            "desired_target": "route1.o3.w4r.app", "public_name": "edge0.example.com",
+            "original_record": {"type": "A", "name": "edge0.example.com",
+                                "content": "192.0.2.1", "ttl": 1},
+        }],
+    )
+
+    result = RoutingOrchestrator(store).build_plan(run_id)
+    assignment = next(row for row in result["assignments"] if row["host_id"] == "1")
+    assert assignment["relay_zone"] == "relay1"
+    assert assignment["physical_zone"] == "sv2"
+    assert assignment["public_port"] == 32200
+
+
+def test_physical_route_binding_keeps_managed_host_direct(tmp_path):
+    store, run_id = seed(tmp_path)
+    with store.connect() as db:
+        db.execute("UPDATE o3_zones SET enabled=0 WHERE role='relay'")
+    store.set_route_binding(6, "sv2")
+    store.save_managed_host(
+        "panel", "1", 1,
+        {"id": 1, "address": ["edge0.example.com"], "port": 8000},
+        {"id": 1, "address": ["edge0.example.com"], "port": 32200},
+        [{
+            "managed_zone_id": "zone", "managed_record_id": "record",
+            "desired_target": "route1.o3.w4r.app", "public_name": "edge0.example.com",
+            "original_record": {"type": "A", "name": "edge0.example.com",
+                                "content": "192.0.2.1", "ttl": 1},
+        }],
+    )
+
+    result = RoutingOrchestrator(store).build_plan(run_id)
+    assignment = next(row for row in result["assignments"] if row["host_id"] == "1")
+    assert assignment["physical_zone"] == "sv2"
+    assert assignment["path_mode"] == "direct"
+    assert assignment["route_host"] == "route6.o3.w4r.app"
+    assert assignment["public_port"] == 32200
+    assert result["plan"]["summary"]["direct_distribution"]["sv2"] == result["plan"]["summary"]["physical_distribution"]["sv2"]
+
+
+def test_direct_routes_are_consumed_per_panel_before_reuse(tmp_path):
+    store, run_id = seed(tmp_path)
+    with store.connect() as db:
+        db.execute("UPDATE o3_zones SET enabled=0 WHERE role='relay'")
+    bindings = [(1, "sv1"), (2, "sv2"), (3, "sv1"), (4, "sv2")]
+    for number, target in bindings:
+        store.set_route_binding(number, target)
+
+    result = RoutingOrchestrator(store).build_plan(run_id)
+    distribution = result["plan"]["summary"]["panel_route_distribution"]["panel"]
+    assert set(distribution) == {f"route{number}.o3.w4r.app" for number, _ in bindings}
+    assert max(distribution.values()) - min(distribution.values()) <= 1
+    targets = dict(bindings)
+    for assignment in result["assignments"]:
+        route_number = int(assignment["route_host"].split("route", 1)[1].split(".", 1)[0])
+        expected = targets[route_number]
+        assert assignment["physical_zone"] == expected
+        digit = int(expected[-1])
+        assert assignment["public_port"] == 30000 + digit * 1000 + 200 + assignment["inbound_number"]

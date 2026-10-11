@@ -1,0 +1,23 @@
+server:
+  # Generate with: python3 -c 'import uuid; print(uuid.uuid4())'
+  root_uuid: "replace-with-a-random-uuid"
+  # Optional during migration; required for account-scoped auto-provisioning.
+  account_id: ""
+  account_secret: ""
+database: data/o3.sqlite3
+scan_interval_seconds: 300
+
+# Inventory-only panel adapters. Prefer api_token in production.
+# For a local panel, base_url can be https://127.0.0.1:8005 with verify_tls: false.
+panels:
+  - id: sanly
+    name: Sanly
+    base_url: https://127.0.0.1:8005
+    username: ""
+    password: ""
+    verify_tls: false
+  # - id: another-panel
+  #   name: Another panel
+  #   base_url: https://panel.example.test
+  #   api_token: "set-this-outside-git"
+  #   verify_tls: true

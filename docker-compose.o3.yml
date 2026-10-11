@@ -1,0 +1,82 @@
+x-o3-common: &o3-common
+  image: o3-controller:${O3_BUILD_ID:-local}
+  build:
+    context: .
+    dockerfile: Dockerfile.o3
+    target: runtime
+  restart: unless-stopped
+  init: true
+  stop_grace_period: 45s
+  network_mode: host
+  env_file: [${O3_ENV_FILE:-.env.o3}]
+  volumes:
+    - ${O3_CONFIG_FILE:-./config/o3.yaml}:/app/config/o3.yaml:ro
+    - ${O3_DATA_DIR:-./data}:/app/data
+  logging:
+    driver: json-file
+    options: {max-size: "20m", max-file: "3"}
+
+services:
+  # Kept only for the one-time migration from the historical monolith.
+  o3-controller:
+    <<: *o3-common
+    profiles: [legacy]
+    container_name: o3-controller
+    environment:
+      O3_PROCESS_ROLE: all
+      O3_SLOT: legacy
+      O3_LISTEN_HOST: 0.0.0.0
+      O3_LISTEN_PORT: 30000
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:30000/readyz', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 3
+
+  o3-web-blue:
+    <<: *o3-common
+    container_name: o3-web-blue
+    environment:
+      O3_PROCESS_ROLE: web
+      O3_SLOT: blue
+      O3_BUILD_ID: ${O3_BUILD_ID:-local}
+      O3_LISTEN_HOST: 127.0.0.1
+      O3_LISTEN_PORT: 30001
+    command: ["uvicorn", "o3_controller.app:app", "--host", "127.0.0.1", "--port", "30001", "--timeout-graceful-shutdown", "30"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:30001/readyz', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  o3-web-green:
+    <<: *o3-common
+    container_name: o3-web-green
+    environment:
+      O3_PROCESS_ROLE: web
+      O3_SLOT: green
+      O3_BUILD_ID: ${O3_BUILD_ID:-local}
+      O3_LISTEN_HOST: 127.0.0.1
+      O3_LISTEN_PORT: 30002
+    command: ["uvicorn", "o3_controller.app:app", "--host", "127.0.0.1", "--port", "30002", "--timeout-graceful-shutdown", "30"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:30002/readyz', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  o3-worker:
+    <<: *o3-common
+    container_name: o3-worker
+    environment:
+      O3_PROCESS_ROLE: worker
+      O3_SLOT: worker
+      O3_BUILD_ID: ${O3_BUILD_ID:-local}
+      O3_LISTEN_HOST: 127.0.0.1
+      O3_LISTEN_PORT: 30003
+    command: ["uvicorn", "o3_controller.app:app", "--host", "127.0.0.1", "--port", "30003", "--timeout-graceful-shutdown", "30"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:30003/readyz', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 3

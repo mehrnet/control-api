@@ -1,0 +1,6 @@
+ARG PASARGUARD_BASE=pasarguard/panel:latest
+FROM ${PASARGUARD_BASE}
+
+COPY pasarguard_o3_inventory.py /code/app/routers/o3_inventory.py
+RUN python -c "from pathlib import Path; p=Path('/code/app/routers/__init__.py'); s=p.read_text(); s=s.replace('    node,\\n', '    node,\\n    o3_inventory,\\n'); s=s.replace('    node.router,\\n', '    node.router,\\n    o3_inventory.router,\\n'); p.write_text(s)" \
+ && grep -q 'o3_inventory.router' /code/app/routers/__init__.py

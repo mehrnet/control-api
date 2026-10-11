@@ -1,0 +1,22 @@
+[Unit]
+Description=O3 node agent
+After=network-online.target nftables.service docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/o3-agent.env
+ExecStart=/usr/local/bin/o3-agent
+Restart=always
+RestartSec=3
+TimeoutStopSec=90
+LimitNOFILE=1048576
+TasksMax=infinity
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/o3-agent /var/lib/o3 -/run/docker.sock
+
+[Install]
+WantedBy=multi-user.target

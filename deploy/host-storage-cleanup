@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+
+LOCK_FILE=/run/lock/host-storage-cleanup.lock
+
+exec 9>"${LOCK_FILE}"
+if ! flock -n 9; then
+  echo "host storage cleanup is already running"
+  exit 0
+fi
+
+before_kib=$(df -Pk / | awk 'NR == 2 {print $3}')
+echo "host storage cleanup started; root_used_kib=${before_kib}"
+
+# Keep recent layers so normal deployments remain fast, while bounding cache
+# growth caused by repeated image builds.
+if systemctl is-active --quiet docker.service; then
+  docker builder prune --all --force --filter until=24h
+
+  # Only dangling layers are eligible here. Named/tagged images, running or
+  # stopped containers, volumes, and application data are never pruned.
+  docker image prune --force --filter until=168h
+fi
+
+# Journald and tmpfiles already understand which files are active and safe to
+# remove; use their native retention mechanisms rather than deleting by path.
+journalctl --vacuum-size=384M
+systemd-tmpfiles --clean
+
+after_kib=$(df -Pk / | awk 'NR == 2 {print $3}')
+if [ "${before_kib}" -ge "${after_kib}" ]; then
+  reclaimed_kib=$((before_kib - after_kib))
+else
+  reclaimed_kib=0
+fi
+
+echo "host storage cleanup finished; root_used_kib=${after_kib}; reclaimed_kib=${reclaimed_kib}"
