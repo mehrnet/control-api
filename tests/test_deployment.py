@@ -148,3 +148,14 @@ def test_successful_git_deploy_records_exact_revision(tmp_path, monkeypatch):
     assert result["previous_revision"] == previous
     assert current == [release]
 
+
+def test_local_git_inbox_trusts_only_its_exact_path(tmp_path, monkeypatch):
+    inbox = tmp_path / "incoming.git"
+    inbox.mkdir()
+    monkeypatch.setattr(git_deploy, "REMOTE", str(inbox))
+
+    env = git_deploy.git_env()
+
+    assert env["GIT_CONFIG_COUNT"] == "1"
+    assert env["GIT_CONFIG_KEY_0"] == "safe.directory"
+    assert env["GIT_CONFIG_VALUE_0"] == str(inbox.resolve())

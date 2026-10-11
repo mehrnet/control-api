@@ -33,6 +33,13 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 def git_env() -> dict[str, str]:
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
+    # The local receive-only inbox is intentionally owned by the unprivileged
+    # git-shell account while this deployer runs as root. Trust that exact path
+    # without weakening safe.directory checks for any other repository.
+    if Path(REMOTE).is_absolute():
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "safe.directory"
+        env["GIT_CONFIG_VALUE_0"] = str(Path(REMOTE).resolve())
     env["GIT_SSH_COMMAND"] = (
         f"ssh -i {SSH_KEY} -o IdentitiesOnly=yes "
         "-o BatchMode=yes -o StrictHostKeyChecking=yes"
