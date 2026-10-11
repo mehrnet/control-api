@@ -15,5 +15,8 @@ dependencies = [
 [project.scripts]
 o3-controller = "o3_controller.app:main"
 
+[tool.setuptools]
+packages = ["o3_controller"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]

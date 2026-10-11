@@ -317,6 +317,16 @@ func TestIdenticalStateRepairsMissingRuntime(t *testing.T) {
 	if fake.applyCount() == 0 {
 		t.Fatal("missing runtime was not repaired")
 	}
+	// nftables is applied before meter/edge state and the durable applied-state
+	// acknowledgement. Wait for the whole asynchronous reconciliation rather
+	// than racing TempDir cleanup against its atomic state writes.
+	done := make(chan struct{})
+	go func() { s.jobWG.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("runtime repair did not drain")
+	}
 }
 
 func TestVerifiedStatusReportsRuntimeHealth(t *testing.T) {

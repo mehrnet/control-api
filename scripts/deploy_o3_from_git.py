@@ -136,7 +136,7 @@ def validate_release(release: Path, revision: str) -> None:
     # The test stage runs the committed suite in the same Python environment
     # used to construct production. A failure never touches either live slot.
     run(
-        "docker", "build", "--target", "test",
+        "docker", "build", "-f", "Dockerfile.o3", "--target", "test",
         "--label", f"o3.git.revision={revision}",
         "-t", f"o3-controller-test:{revision[:12]}", ".", cwd=release,
     )
