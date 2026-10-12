@@ -571,7 +571,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=35) as response:
+            with urllib.request.urlopen(request, timeout=12) as response:
                 result = json.load(response)
             return {"zone_id": zone_id, "release": wanted_release,
                     "transport": "agent-webhook", **result}
@@ -579,10 +579,14 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             if exc.code not in {404, 405}:
                 raise RuntimeError(f"agent update webhook returned HTTP {exc.code}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            # Bedrock is deliberately independent from the agent and is the
-            # bootstrap path for agents which predate the update webhook.
-            if not zone.get("bedrock_id") or not zone.get("bedrock_secret"):
-                raise RuntimeError(f"agent update webhook failed: {exc}") from exc
+            # An offline agent will receive the desired release through its
+            # first successful heartbeat. Do not turn a network failure into
+            # a long Bedrock call which blocks healthy fleet work.
+            raise RuntimeError(f"agent update webhook failed: {exc}") from exc
+        # Bedrock is deliberately independent from the agent and is used only
+        # as the one-time bootstrap for a reachable pre-webhook agent.
+        if not zone.get("bedrock_id") or not zone.get("bedrock_secret"):
+            raise RuntimeError("legacy agent has no Bedrock bootstrap credentials")
         upgrade_url = (
             f"{settings.public_url}{prefix}/agent/upgrade/"
             f"{urllib.parse.quote(zone_id, safe='')}?"
@@ -603,10 +607,35 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         release = current_agent_release()
         release_id = str(release["release"])
         setting_key = "agent_release_queued"
-        if str(store.controller_setting(setting_key, "") or "") == release_id:
-            return {"release": release_id, "queued": [], "unchanged": True}
-        queued = []
+        now = datetime.now(timezone.utc)
+        recent: list[dict[str, Any]] = []
+        skipped = []
         for zone in store.zone_connections():
+            zone_id = str(zone["zone_id"])
+            heartbeat = str(zone.get("last_heartbeat_at") or "")
+            try:
+                heartbeat_age = (now - datetime.fromisoformat(
+                    heartbeat.replace("Z", "+00:00")
+                )).total_seconds()
+            except (TypeError, ValueError):
+                heartbeat_age = float("inf")
+            if heartbeat_age > 5 * 60:
+                skipped.append(zone_id)
+                continue
+            recent.append(zone)
+        recent_ids = {str(zone["zone_id"]) for zone in recent}
+        cancelled = []
+        for job in store.reconciliation_jobs(limit=500):
+            if (job.get("kind") == "agent.release"
+                    and job.get("status") in {"pending", "running", "dead"}
+                    and str(job.get("scope_id") or "") not in recent_ids):
+                store.cancel_reconciliation_job(str(job["work_key"]))
+                cancelled.append(str(job["work_key"]))
+        if str(store.controller_setting(setting_key, "") or "") == release_id:
+            return {"release": release_id, "queued": [], "unchanged": True,
+                    "heartbeat_deferred": skipped, "cancelled": cancelled}
+        queued = []
+        for zone in recent:
             zone_id = str(zone["zone_id"])
             queued.append(store.enqueue_reconciliation(
                 f"agent-release:{zone_id}", "agent.release",
@@ -616,7 +645,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 reason=f"agent release {release_id[:12]} is available",
             )["work_key"])
         store.save_controller_setting(setting_key, release_id)
-        return {"release": release_id, "queued": queued}
+        return {"release": release_id, "queued": queued,
+                "heartbeat_deferred": skipped, "cancelled": cancelled}
 
     def heartbeat_ipv4(request: Request) -> str:
         candidates = [request.client.host] if request.client else []
