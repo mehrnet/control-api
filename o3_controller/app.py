@@ -3575,6 +3575,39 @@ exec sudo "$tmp"
     def panels() -> dict[str, Any]:
         return {"panels": store.panel_registry()}
 
+    @app.post(prefix + "/api/v1/panels/{panel_id}/test")
+    async def test_panel_connection(panel_id: str) -> dict[str, Any]:
+        """Verify the configured endpoint and credentials without scanning it."""
+        config = store.panel_config(panel_id)
+        if config is None:
+            raise HTTPException(status_code=404, detail="panel not found")
+        started = time.monotonic()
+
+        def check() -> None:
+            client = panel_client(config)
+            client.authenticate()
+            # Token-based managed panels do not perform I/O during
+            # authenticate(), so read one small protected resource as proof.
+            if config.panel_type == "xui":
+                client.get("/panel/api/inbounds/list")
+            else:
+                client.get("/api/admin")
+
+        try:
+            await run_in_threadpool(check)
+        except PanelError as exc:
+            return {
+                "panel_id": panel_id, "ok": False,
+                "latency_ms": round((time.monotonic() - started) * 1000),
+                "error": str(exc), "checked_at": datetime.now(timezone.utc).isoformat(),
+            }
+        return {
+            "panel_id": panel_id, "ok": True, "reachable": True,
+            "credentials_valid": True,
+            "latency_ms": round((time.monotonic() - started) * 1000),
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+
     @app.get(prefix + "/api/v1/topology/cells")
     def topology_cells() -> dict[str, Any]:
         return {"cells": store.topology_cells()}

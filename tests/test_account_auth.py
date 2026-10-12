@@ -4,6 +4,7 @@ from http.cookies import SimpleCookie
 from pathlib import Path
 
 from o3_controller.app import create_app
+from o3_controller.client import PanelError
 from o3_controller.config import Settings
 
 
@@ -88,6 +89,55 @@ def test_root_renders_login_without_embedding_credentials(tmp_path: Path) -> Non
     assert b"Sign in to O\xc2\xb3" in body
     assert ACCOUNT_SECRET.encode() not in body
     assert header(headers, "cache-control") == "no-store"
+
+
+def test_panel_connection_test_checks_credentials(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(settings(tmp_path))
+    app.state.o3_store.upsert_panel({
+        "id": "panel-a", "name": "Panel A", "base_url": "https://panel.example",
+        "username": "admin", "password": "secret",
+    })
+
+    class Client:
+        def authenticate(self):
+            return None
+
+        def get(self, path):
+            assert path == "/api/admin"
+            return {"username": "admin"}
+
+    monkeypatch.setattr("o3_controller.app.panel_client", lambda _config: Client())
+    status, _, body = request(
+        app, "POST", f"/{ROOT_UUID}/api/v1/panels/panel-a/test"
+    )
+
+    assert status == 200
+    result = json.loads(body)
+    assert result["ok"] is True
+    assert result["credentials_valid"] is True
+    assert result["latency_ms"] >= 0
+
+
+def test_panel_connection_test_reports_auth_failure(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(settings(tmp_path))
+    app.state.o3_store.upsert_panel({
+        "id": "panel-a", "name": "Panel A", "base_url": "https://panel.example",
+        "username": "admin", "password": "wrong",
+    })
+
+    class Client:
+        def authenticate(self):
+            raise PanelError("authentication failed")
+
+    monkeypatch.setattr("o3_controller.app.panel_client", lambda _config: Client())
+    status, _, body = request(
+        app, "POST", f"/{ROOT_UUID}/api/v1/panels/panel-a/test"
+    )
+
+    assert status == 200
+    result = json.loads(body)
+    assert result["ok"] is False
+    assert "authentication failed" in result["error"]
 
 
 def test_local_authenticated_deployment_drain_controls_readiness(tmp_path: Path) -> None:
