@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
@@ -52,6 +52,7 @@ from .providers import ProviderRegistry
 from .reality import RealityMutationError, RealityMutationService
 from .runtime import WorkerLeadership
 from .ports import AGENT_API_PORT, LEGACY_AGENT_API_PORT, agent_api_url
+from . import bedrock
 
 
 logger = logging.getLogger("o3.controller")
@@ -61,6 +62,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or load_settings()
     agent_dist_root = Path(os.getenv("O3_AGENT_DIST", "/app/agent_dist"))
     agent_install_root = Path(os.getenv("O3_AGENT_INSTALL", "/app/agent_install"))
+    bedrock_root = Path(os.getenv("O3_BEDROCK_ROOT", "/app/source/o3-bedrock"))
     store = Store(
         settings.database_path,
         expected_traffic_interval_ms=settings.telemetry_interval_seconds * 1000,
@@ -346,31 +348,73 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         reconcile_url = f"{settings.public_url}{prefix}/agent/reconcile/{zone['zone_id']}"
         heartbeat_url = f"{settings.public_url}{prefix}/agent/heartbeat/{zone['zone_id']}"
         files = "install.sh 99-o3-network.conf o3-agent.service o3-zram o3-zram.service docker-o3.conf"
-        return f"""#!/bin/sh
+        bedrock_env = "\n".join((
+            f"O3_BEDROCK_NODE_ID={zone['bedrock_id']}",
+            f"O3_BEDROCK_NODE_SECRET={zone['bedrock_secret']}",
+            "O3_BEDROCK_LISTEN=0.0.0.0:63002",
+            f"O3_BEDROCK_ALLOWED_CIDRS={settings.controller_cidrs}",
+            "O3_BEDROCK_STATE_DIR=/var/lib/o3-bedrock",
+            "",
+        ))
+        bootstrap_body = f"""#!/bin/sh
 set -eu
-arch=$(uname -m)
-case "$arch" in x86_64) arch=amd64;; aarch64|arm64) arch=arm64;; *) echo "unsupported architecture: $arch" >&2; exit 2;; esac
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-base={shlex.quote(base)}
-for file in {files}; do curl -fsSL --retry 3 "$base/$file" -o "$tmp/$file"; done
-curl -fsSL --retry 3 "$base/o3-agent-linux-$arch" -o "$tmp/o3-agent"
-chmod 0700 "$tmp/install.sh"
+stage=/var/lib/o3-bedrock/bootstrap
+chmod 0700 "$stage/install.sh" "$stage/o3-agent"
 O3_NODE_ID={shlex.quote(str(zone['zone_id']))} \\
 O3_ROLE={shlex.quote(str(zone['role']))} \\
 O3_API_TOKEN={shlex.quote(str(zone['api_token']))} \\
 O3_ALLOWED_CIDRS={shlex.quote(settings.controller_cidrs)} \\
 O3_CONTROLLER_URL={shlex.quote(heartbeat_url)} \\
 O3_APPLY=true \\
-O3_AGENT_BINARY="$tmp/o3-agent" \\
-"$tmp/install.sh"
+O3_AGENT_BINARY="$stage/o3-agent" \\
+"$stage/install.sh"
 if [ {shlex.quote(str(zone['role']))} = auto ]; then
   echo "Agent enrolled; controller classification is now running."
 else
   echo "Requesting desired state from O3 controller..."
   curl -fsS --retry 8 --retry-delay 2 --retry-all-errors -X POST {shlex.quote(reconcile_url)}
 fi
-echo
+systemctl disable o3-bootstrap.service >/dev/null 2>&1 || true
+rm -f "$stage/bootstrap.sh"
+"""
+        return f"""#!/bin/sh
+set -eu
+[ "$(uname -s)" = Linux ] || {{ echo "o3 requires Linux" >&2; exit 2; }}
+for command in curl python3 systemctl install; do
+  command -v "$command" >/dev/null 2>&1 || {{ echo "$command is required" >&2; exit 3; }}
+done
+arch=$(uname -m)
+case "$arch" in x86_64) arch=amd64;; aarch64|arm64) arch=arm64;; *) echo "unsupported architecture: $arch" >&2; exit 2;; esac
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+base={shlex.quote(base)}
+curl -fsSL --retry 3 "$base/o3_bedrock.py" -o "$tmp/o3_bedrock.py"
+curl -fsSL --retry 3 "$base/o3-bedrock.service" -o "$tmp/o3-bedrock.service"
+curl -fsSL --retry 3 "$base/o3-bootstrap.service" -o "$tmp/o3-bootstrap.service"
+install -d -m 0700 /usr/local/lib/o3-bedrock /var/lib/o3-bedrock
+install -m 0700 "$tmp/o3_bedrock.py" /usr/local/lib/o3-bedrock/o3_bedrock.py
+install -m 0644 "$tmp/o3-bedrock.service" /etc/systemd/system/o3-bedrock.service
+umask 077
+printf %s {shlex.quote(bedrock_env)} > /etc/o3-bedrock.env
+systemctl daemon-reload
+systemctl enable --now o3-bedrock.service
+for attempt in 1 2 3 4 5; do
+  systemctl is-active --quiet o3-bedrock.service && break
+  [ "$attempt" -lt 5 ] || {{ journalctl -u o3-bedrock.service -n 30 --no-pager >&2; exit 5; }}
+  sleep 1
+done
+echo "O3 Bedrock recovery service is ready on port 63002."
+stage=/var/lib/o3-bedrock/bootstrap
+install -d -m 0700 "$stage"
+for file in {files}; do curl -fsSL --retry 3 "$base/$file" -o "$stage/$file"; done
+curl -fsSL --retry 3 "$base/o3-agent-linux-$arch" -o "$stage/o3-agent"
+printf %s {shlex.quote(bootstrap_body)} > "$stage/bootstrap.sh"
+chmod 0700 "$stage/bootstrap.sh"
+install -m 0644 "$tmp/o3-bootstrap.service" /etc/systemd/system/o3-bootstrap.service
+systemctl daemon-reload
+systemctl enable --now --no-block o3-bootstrap.service
+echo "O3 agent installation is running as o3-bootstrap.service."
+echo "Progress: journalctl -fu o3-bootstrap.service"
 """
 
     def classify_auto_zone(zone_id: str) -> None:
@@ -387,8 +431,17 @@ echo
                     break
                 time.sleep(2)
             if not observed or not observed.get("observability"):
+                diagnostic: dict[str, Any] = {
+                    "error": (observed or {}).get("last_error", "agent telemetry unavailable")
+                }
+                try:
+                    diagnostic["bedrock"] = bedrock.status(store.zone_connection(zone_id) or zone)
+                    store.save_bedrock_probe(zone_id, ok=True)
+                except bedrock.BedrockError as exc:
+                    diagnostic["bedrock_error"] = str(exc)
+                    store.save_bedrock_probe(zone_id, ok=False, error=str(exc))
                 store.upsert_zone({**zone, "id": zone_id, "provision_state": "probe_failed",
-                    "classification_reason": json.dumps({"error": (observed or {}).get("last_error", "agent telemetry unavailable")})}, zone_id)
+                    "classification_reason": json.dumps(diagnostic)}, zone_id)
                 return
             host = observed["observability"].get("host") or {}
             hardware = host.get("hardware") or {}
@@ -2843,6 +2896,67 @@ exec sudo "$tmp"
             raise HTTPException(status_code=404, detail="zone not found")
         return {"command": upgrade_command(zone_id)}
 
+    @app.get(prefix + "/api/v1/zones/{zone_id}/bedrock/status")
+    def bedrock_status(zone_id: str) -> dict[str, Any]:
+        zone = store.zone_connection(zone_id)
+        if zone is None:
+            raise HTTPException(status_code=404, detail="zone not found")
+        try:
+            value = bedrock.status(zone)
+            store.save_bedrock_probe(zone_id, ok=True)
+            return value
+        except bedrock.BedrockError as exc:
+            store.save_bedrock_probe(zone_id, ok=False, error=str(exc))
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post(prefix + "/api/v1/zones/{zone_id}/bedrock/exec")
+    async def bedrock_exec(zone_id: str, request: Request) -> dict[str, Any]:
+        zone = store.zone_connection(zone_id)
+        if zone is None:
+            raise HTTPException(status_code=404, detail="zone not found")
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("JSON body must be an object")
+            return await run_in_threadpool(bedrock.execute, zone, payload)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except bedrock.BedrockError as exc:
+            store.save_bedrock_probe(zone_id, ok=False, error=str(exc))
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get(prefix + "/api/v1/zones/{zone_id}/bedrock/file")
+    async def bedrock_file_read(zone_id: str, path: str) -> Response:
+        zone = store.zone_connection(zone_id)
+        if zone is None:
+            raise HTTPException(status_code=404, detail="zone not found")
+        try:
+            body, headers = await run_in_threadpool(bedrock.read_file, zone, path)
+        except bedrock.BedrockError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return Response(
+            body, media_type="application/octet-stream",
+            headers={key: value for key, value in headers.items()
+                     if key.lower() in {"x-o3-sha256", "x-o3-mode"}},
+        )
+
+    @app.put(prefix + "/api/v1/zones/{zone_id}/bedrock/file")
+    async def bedrock_file_write(zone_id: str, request: Request, path: str,
+                                 mode: str = "0600") -> dict[str, Any]:
+        zone = store.zone_connection(zone_id)
+        if zone is None:
+            raise HTTPException(status_code=404, detail="zone not found")
+        body = await request.body()
+        if len(body) > 16 << 20:
+            raise HTTPException(status_code=413, detail="file exceeds 16 MiB")
+        try:
+            return await run_in_threadpool(
+                bedrock.write_file, zone, path, body,
+                sha256=hashlib.sha256(body).hexdigest(), mode=mode,
+            )
+        except bedrock.BedrockError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
     @app.get(prefix + "/agent/assets/{asset}")
     def agent_asset(asset: str):
         allowed = {
@@ -2855,6 +2969,9 @@ exec sudo "$tmp"
             "o3-zram": agent_install_root / "o3-zram",
             "o3-zram.service": agent_install_root / "o3-zram.service",
             "docker-o3.conf": agent_install_root / "docker-o3.conf",
+            "o3_bedrock.py": bedrock_root / "o3_bedrock.py",
+            "o3-bedrock.service": bedrock_root / "o3-bedrock.service",
+            "o3-bootstrap.service": bedrock_root / "o3-bootstrap.service",
         }
         path = allowed.get(asset)
         if path is None or not Path(path).is_file():

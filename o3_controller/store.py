@@ -30,6 +30,7 @@ SECRET_FIELDS = {
     "server_ca",
     "token",
     "access_token",
+    "bedrock_secret",
 }
 
 
@@ -137,6 +138,24 @@ def compact_inbound(inbound: dict[str, Any], panel_number: int, inbound_number: 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+_ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def _new_ulid() -> str:
+    """Create a sortable 26-character ULID without an external dependency."""
+    value = (int(time.time() * 1000) << 80) | secrets.randbits(80)
+    chars = []
+    for _ in range(26):
+        chars.append(_ULID_ALPHABET[value & 31])
+        value >>= 5
+    return "".join(reversed(chars))
+
+
+def _new_base62_secret(length: int) -> str:
+    return "".join(secrets.choice(_BASE62_ALPHABET) for _ in range(length))
 
 
 VOLATILE_FIELDS = {
@@ -686,6 +705,10 @@ class Store:
                     address TEXT NOT NULL,
                     api_url TEXT NOT NULL,
                     api_token TEXT NOT NULL,
+                    bedrock_id TEXT,
+                    bedrock_secret TEXT,
+                    bedrock_last_seen_at TEXT,
+                    bedrock_last_error TEXT,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     machine_id_hash TEXT,
                     instance_id TEXT,
@@ -1257,6 +1280,10 @@ class Store:
                 "provision_state": "TEXT NOT NULL DEFAULT 'ready'",
                 "classification_reason": "TEXT",
                 "cell_id": "TEXT NOT NULL DEFAULT 'cell-1'",
+                "bedrock_id": "TEXT",
+                "bedrock_secret": "TEXT",
+                "bedrock_last_seen_at": "TEXT",
+                "bedrock_last_error": "TEXT",
             }.items():
                 if column not in zone_columns:
                     db.execute(f"ALTER TABLE o3_zones ADD COLUMN {column} {declaration}")
@@ -1302,6 +1329,13 @@ class Store:
                     if not db.execute("SELECT 1 FROM o3_zones WHERE node_alias=?", (alias,)).fetchone():
                         db.execute("UPDATE o3_zones SET node_alias=? WHERE zone_id=?", (alias, row[0]))
                         break
+            for row in db.execute(
+                "SELECT zone_id FROM o3_zones WHERE bedrock_id IS NULL OR bedrock_secret IS NULL"
+            ).fetchall():
+                db.execute(
+                    "UPDATE o3_zones SET bedrock_id=?,bedrock_secret=? WHERE zone_id=?",
+                    (_new_ulid(), _new_base62_secret(54), row[0]),
+                )
             panel_columns = {row[1] for row in db.execute("PRAGMA table_info(panel_registry)")}
 
             # Route-aware traffic metering was added after the initial aggregate
@@ -3657,7 +3691,8 @@ class Store:
             rows = db.execute(
                 "SELECT zone_id,node_number,node_alias,name,role,role_mode,provision_state,"
                 "classification_reason,address,api_url,enabled,"
-                "identity_state,observed_ipv4,last_heartbeat_at,created_at,updated_at "
+                "identity_state,observed_ipv4,last_heartbeat_at,bedrock_last_seen_at,"
+                "bedrock_last_error,created_at,updated_at "
                 "FROM o3_zones WHERE enabled=1 ORDER BY node_number IS NULL,node_number,zone_id"
             ).fetchall()
         return [{**dict(row), "node_fqdn": f"n-{row['node_alias']}.o3.w4r.app"} for row in rows]
@@ -3827,12 +3862,13 @@ class Store:
                     """INSERT INTO o3_zones
                        (zone_id,node_number,node_alias,name,role,role_mode,provision_state,
                         classification_reason,address,api_url,api_token,cell_id,
-                        enabled,identity_state,created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,'unseen',?,?)""",
+                        bedrock_id,bedrock_secret,enabled,identity_state,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,'unseen',?,?)""",
                     (zid, node_number, node_alias, data["name"], data["role"],
                      data.get("role_mode", "fixed"), data.get("provision_state", "ready"),
                      data.get("classification_reason"), data["address"],
-                     data["api_url"].rstrip("/"), data["api_token"], cell_id, now, now),
+                     data["api_url"].rstrip("/"), data["api_token"], cell_id,
+                     _new_ulid(), _new_base62_secret(54), now, now),
                 )
             row = db.execute(
                 "SELECT * FROM o3_zones WHERE zone_id=?",
@@ -3841,6 +3877,16 @@ class Store:
         result = dict(row)
         result["node_fqdn"] = f"n-{result['node_alias']}.o3.w4r.app"
         return result
+
+    def save_bedrock_probe(self, zone_id: str, *, ok: bool, error: str | None = None) -> None:
+        with self.connect() as db:
+            db.execute(
+                """UPDATE o3_zones SET bedrock_last_seen_at=CASE WHEN ? THEN ? ELSE bedrock_last_seen_at END,
+                     bedrock_last_error=?,updated_at=?
+                   WHERE zone_id=?""",
+                (int(ok), utc_now(), None if ok else (error or "probe failed")[:1000],
+                 utc_now(), zone_id),
+            )
 
     def topology_cells(self) -> list[dict[str, Any]]:
         with self.connect() as db:

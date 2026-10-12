@@ -1,0 +1,18 @@
+[Unit]
+Description=O3 agent bootstrap
+Wants=network-online.target o3-bedrock.service
+After=network-online.target o3-bedrock.service
+
+[Service]
+Type=oneshot
+ExecStart=/var/lib/o3-bedrock/bootstrap/bootstrap.sh
+Restart=on-failure
+RestartSec=15
+StartLimitIntervalSec=900
+StartLimitBurst=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=o3-bootstrap
+
+[Install]
+WantedBy=multi-user.target

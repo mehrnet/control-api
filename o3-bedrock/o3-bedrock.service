@@ -1,0 +1,23 @@
+[Unit]
+Description=O3 Bedrock recovery service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/o3-bedrock.env
+ExecStart=/usr/bin/python3 /usr/local/lib/o3-bedrock/o3_bedrock.py
+Restart=always
+RestartSec=2
+User=root
+Group=root
+UMask=0077
+LimitNOFILE=65536
+NoNewPrivileges=no
+PrivateTmp=true
+ProtectHome=false
+ProtectSystem=false
+RestrictAddressFamilies=AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

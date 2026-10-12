@@ -104,6 +104,11 @@ def test_enrollment_grant_is_single_use_and_auto_zone_stays_pending(tmp_path: Pa
     assert zones[0]["role_mode"] == "auto"
     assert zones[0]["provision_state"] == "pending"
     assert zones[0]["address"] == "8.8.8.8"
+    assert len(zones[0]["bedrock_id"]) == 26
+    assert len(zones[0]["bedrock_secret"]) == 54
+    assert "o3-bedrock.service" in enrolled
+    assert "systemctl enable --now o3-bedrock.service" in enrolled
+    assert enrolled.index("systemctl enable --now o3-bedrock.service") < enrolled.index('for file in install.sh')
 
 
 def test_account_enrollment_reuses_unseen_zone_after_failed_install(tmp_path: Path) -> None:
