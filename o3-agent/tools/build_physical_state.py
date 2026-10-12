@@ -109,6 +109,79 @@ def ensure_pasarguard_material(directory: Path, domain: str, address: str) -> tu
     return cert.read_text(), api_key.read_text().strip()
 
 
+def ensure_management_port_schema(db: sqlite3.Connection) -> None:
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS o3_management_port_allocations (
+          zone_id TEXT NOT NULL,
+          panel_id TEXT NOT NULL,
+          container_name TEXT NOT NULL,
+          channel TEXT NOT NULL,
+          port INTEGER NOT NULL CHECK(port BETWEEN 60000 AND 62999),
+          legacy_port INTEGER NOT NULL,
+          migration_state TEXT NOT NULL DEFAULT 'dual'
+            CHECK(migration_state IN ('dual','panel_updated','verified','new_only')),
+          switched_at TEXT,
+          verified_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY(zone_id,panel_id,container_name,channel),
+          UNIQUE(zone_id,port)
+        );
+        CREATE INDEX IF NOT EXISTS o3_management_ports_by_state
+          ON o3_management_port_allocations(migration_state,zone_id,port);
+        """
+    )
+
+
+def allocate_management_ports(
+    db: sqlite3.Connection, zone_id: str, panel_id: str, container_name: str,
+    legacy_ports: dict[str, int],
+) -> dict[str, dict[str, int | str]]:
+    """Allocate stable per-server management ports without renumbering."""
+    ensure_management_port_schema(db)
+    allocated: dict[str, dict[str, int | str]] = {}
+    for channel, legacy_port in legacy_ports.items():
+        row = db.execute(
+            """SELECT port,legacy_port,migration_state
+               FROM o3_management_port_allocations
+               WHERE zone_id=? AND panel_id=? AND container_name=? AND channel=?""",
+            (zone_id, panel_id, container_name, channel),
+        ).fetchone()
+        if row is None:
+            used = {
+                int(item[0]) for item in db.execute(
+                    "SELECT port FROM o3_management_port_allocations WHERE zone_id=?",
+                    (zone_id,),
+                )
+            }
+            port = next((candidate for candidate in range(60000, 63000) if candidate not in used), None)
+            if port is None:
+                raise SystemExit(f"management port range exhausted on {zone_id}")
+            db.execute(
+                """INSERT INTO o3_management_port_allocations
+                   (zone_id,panel_id,container_name,channel,port,legacy_port,
+                    migration_state,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,'dual',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
+                (zone_id, panel_id, container_name, channel, port, legacy_port),
+            )
+            state = "dual"
+        else:
+            port = int(row["port"])
+            state = str(row["migration_state"])
+            if int(row["legacy_port"]) != legacy_port:
+                db.execute(
+                    """UPDATE o3_management_port_allocations
+                       SET legacy_port=?,updated_at=CURRENT_TIMESTAMP
+                       WHERE zone_id=? AND panel_id=? AND container_name=? AND channel=?""",
+                    (legacy_port, zone_id, panel_id, container_name, channel),
+                )
+        allocated[channel] = {
+            "port": port, "legacy_port": legacy_port, "state": state,
+        }
+    return allocated
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", required=True)
@@ -145,6 +218,7 @@ def main() -> None:
 
     db = sqlite3.connect(args.db)
     db.row_factory = sqlite3.Row
+    ensure_management_port_schema(db)
 
     # Only customer-facing assignments for this zone are traffic-accounting
     # edges. The same public mapping may also exist here as a downstream hop;
@@ -386,7 +460,14 @@ def main() -> None:
                 )
                 shutil.copytree(credential_dir, directory, dirs_exist_ok=True)
                 management_slot = 80 + workload_index
-                management_port = 20000 + args.node_digit * 1000 + panel_number * 100 + management_slot
+                legacy_management_port = (
+                    20000 + args.node_digit * 1000 + panel_number * 100 + management_slot
+                )
+                management = allocate_management_ports(
+                    db, args.node_id, panel_id, name,
+                    {"service": legacy_management_port},
+                )
+                management_port = int(management["service"]["port"])
                 container = {
                     "name": name,
                     "panel_id": panel_id,
@@ -438,13 +519,37 @@ def main() -> None:
                         "default_timeout": 60,
                         "internal_timeout": 60,
                     },
+                    "management_ports": [
+                        {"channel": "service", **management["service"]},
+                    ],
+                    "legacy_body": {
+                        "name": f"{panel_node_name} · core {core_id}",
+                        "address": args.node_address,
+                        "port": legacy_management_port,
+                        "usage_coefficient": 1,
+                        "connection_type": "grpc",
+                        "server_ca": server_ca,
+                        "keep_alive": 60,
+                        "api_key": api_key,
+                        "core_config_id": int(core_id),
+                        "data_limit": 0,
+                        "data_limit_reset_strategy": "no_reset",
+                        "reset_time": -1,
+                        "default_timeout": 60,
+                        "internal_timeout": 60,
+                    },
                 })
-                routes.append({
-                    "public_port": management_port, "protocol": "tcp",
-                    "destination_ip": ipv4, "destination_port": 62050,
+                management_route = {
+                    "protocol": "tcp", "destination_ip": ipv4, "destination_port": 62050,
                     "mode": "local", "panel_id": panel_id, "inbound_id": f"mgmt-{core_id}",
                     "scope": "management", "edge_accounted": False,
-                })
+                }
+                routes.append({**management_route, "public_port": management_port})
+                if management["service"]["state"] != "new_only":
+                    routes.append({
+                        **management_route, "public_port": legacy_management_port,
+                        "inbound_id": f"mgmt-{core_id}-legacy",
+                    })
             else:
                 cert_path = directory / "ssl_client_cert.pem"
                 write_private(cert_path, client_certificate)
@@ -453,6 +558,13 @@ def main() -> None:
                     raise SystemExit(f"panel {panel_id} has too many ratio-node profiles")
                 service_port = 20000 + args.node_digit * 1000 + panel_number * 100 + management_slot
                 api_port = service_port + 1
+                legacy_service_port, legacy_api_port = service_port, api_port
+                management = allocate_management_ports(
+                    db, args.node_id, panel_id, name,
+                    {"service": legacy_service_port, "xray-api": legacy_api_port},
+                )
+                service_port = int(management["service"]["port"])
+                api_port = int(management["xray-api"]["port"])
                 container = {
                     "name": name,
                     "panel_id": panel_id,
@@ -488,16 +600,37 @@ def main() -> None:
                         "api_port": api_port, "add_as_new_host": False,
                         "usage_coefficient": workload["usage_coefficient"],
                     },
+                    "management_ports": [
+                        {"channel": channel, **management[channel]}
+                        for channel in ("service", "xray-api")
+                    ],
+                    "legacy_body": {
+                        "name": panel_node_name + (
+                            f" · {workload['name']}" if not workload["is_default"] else ""
+                        ),
+                        "address": args.node_address,
+                        "port": legacy_service_port,
+                        "api_port": legacy_api_port,
+                        "add_as_new_host": False,
+                        "usage_coefficient": workload["usage_coefficient"],
+                    },
                 })
-                for public_port, destination_port, label in (
-                    (service_port, 62050, "service"), (api_port, 62051, "xray-api")
+                for public_port, legacy_port, destination_port, label in (
+                    (service_port, legacy_service_port, 62050, "service"),
+                    (api_port, legacy_api_port, 62051, "xray-api"),
                 ):
-                    routes.append({
+                    management_route = {
                         "public_port": public_port, "protocol": "tcp", "destination_ip": ipv4,
                         "destination_port": destination_port, "mode": "local", "panel_id": panel_id,
                         "inbound_id": "mgmt-" + label,
                         "scope": "management", "edge_accounted": False,
-                    })
+                    }
+                    routes.append(management_route)
+                    if management[label]["state"] != "new_only":
+                        routes.append({
+                            **management_route, "public_port": legacy_port,
+                            "inbound_id": "mgmt-" + label + "-legacy",
+                        })
             containers.append(container)
             if is_pasarguard:
                 core_targets[core_id] = (name, ipv4)
@@ -538,7 +671,7 @@ def main() -> None:
             for route_digit in range(10):
                 public_port = 30000 + route_digit * 1000 + panel_number * 100 + inbound_number
                 if public_port == 30000:
-                    # Reserved for the o3-agent HTTP control plane.
+                    # Reserved until the O3 agent control API migrates to 63003.
                     continue
                 routes.append({
                     "public_port": public_port,
@@ -580,8 +713,8 @@ def main() -> None:
     write_private(output / "registrations.json", json.dumps(registrations, ensure_ascii=False, indent=2) + "\n")
     summary = {
         "scan_id": scan_id, "containers": len(containers), "routes": len(routes),
-        "client_routes": sum(route["public_port"] >= 30000 for route in routes),
-        "management_routes": sum(route["public_port"] < 30000 for route in routes),
+        "client_routes": sum(30001 <= route["public_port"] <= 39999 for route in routes),
+        "management_routes": sum(20000 <= route["public_port"] <= 29999 for route in routes),
         "registrations": len(registrations), "materials": len(material_specs),
     }
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

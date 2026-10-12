@@ -442,6 +442,24 @@ class Store:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (zone_id, panel_id, container_name)
                 );
+                CREATE TABLE IF NOT EXISTS o3_management_port_allocations (
+                    zone_id TEXT NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    container_name TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    port INTEGER NOT NULL CHECK(port BETWEEN 60000 AND 62999),
+                    legacy_port INTEGER NOT NULL,
+                    migration_state TEXT NOT NULL DEFAULT 'dual'
+                        CHECK(migration_state IN ('dual','panel_updated','verified','new_only')),
+                    switched_at TEXT,
+                    verified_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(zone_id,panel_id,container_name,channel),
+                    UNIQUE(zone_id,port)
+                );
+                CREATE INDEX IF NOT EXISTS o3_management_ports_by_state
+                    ON o3_management_port_allocations(migration_state,zone_id,port);
                 CREATE TABLE IF NOT EXISTS changes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     scan_id INTEGER NOT NULL,

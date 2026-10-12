@@ -58,6 +58,48 @@ def is_owned_node(node: dict, zone_address: str) -> bool:
     return (name.startswith("O3 ") or name.lower().startswith("o3-")) and address == zone_address.rstrip(".").lower()
 
 
+def probe_management_ports(address: str, registration: dict) -> None:
+    for mapping in registration.get("management_ports") or []:
+        port = int(mapping["port"])
+        try:
+            with socket.create_connection((address, port), timeout=5):
+                pass
+        except OSError as exc:
+            raise RuntimeError(
+                f"new {mapping['channel']} mapping {address}:{port} is unreachable"
+            ) from exc
+
+
+def mark_management_switched(
+    db: sqlite3.Connection, zone_id: str, registration: dict,
+) -> None:
+    for mapping in registration.get("management_ports") or []:
+        db.execute(
+            """UPDATE o3_management_port_allocations
+               SET migration_state=CASE
+                     WHEN migration_state='dual' THEN 'panel_updated'
+                     ELSE migration_state END,
+                   switched_at=coalesce(switched_at,CURRENT_TIMESTAMP),
+                   updated_at=CURRENT_TIMESTAMP
+               WHERE zone_id=? AND panel_id=? AND container_name=? AND channel=?
+                 AND port=?""",
+            (zone_id, registration["panel_id"], registration["container"],
+             mapping["channel"], int(mapping["port"])),
+        )
+
+
+def endpoint_matches(node: dict, body: dict) -> bool:
+    if str(node.get("address") or "").rstrip(".").lower() != str(
+        body.get("address") or ""
+    ).rstrip(".").lower():
+        return False
+    if int(node.get("port") or 0) != int(body.get("port") or 0):
+        return False
+    if body.get("api_port") is not None and int(node.get("api_port") or 0) != int(body["api_port"]):
+        return False
+    return True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", required=True)
@@ -94,6 +136,15 @@ def main() -> None:
                PRIMARY KEY(zone_id,panel_id,container_name)
            )"""
     )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS o3_management_port_allocations (
+               zone_id TEXT NOT NULL,panel_id TEXT NOT NULL,container_name TEXT NOT NULL,
+               channel TEXT NOT NULL,port INTEGER NOT NULL,legacy_port INTEGER NOT NULL,
+               migration_state TEXT NOT NULL DEFAULT 'dual',switched_at TEXT,verified_at TEXT,
+               created_at TEXT NOT NULL,updated_at TEXT NOT NULL,
+               PRIMARY KEY(zone_id,panel_id,container_name,channel),UNIQUE(zone_id,port)
+           )"""
+    )
     registrations = [] if args.retire_all else json.loads(Path(args.registrations).read_text())
     zone = db.execute(
         "SELECT address,role FROM o3_zones WHERE zone_id=?",
@@ -116,6 +167,14 @@ def main() -> None:
         listed = request(panel["base_url"], token, "/api/nodes")
         nodes = listed.get("nodes", []) if isinstance(listed, dict) else listed
         body = registration["body"]
+        try:
+            probe_management_ports(str(body["address"]), registration)
+        except RuntimeError as exc:
+            results.append({
+                "panel_id": panel["panel_id"], "container": registration["container"],
+                "status": "error", "detail": str(exc),
+            })
+            continue
         existing = next(
             (
                 node for node in nodes
@@ -151,6 +210,33 @@ def main() -> None:
                 continue
             results.append({"panel_id": panel["panel_id"], "container": registration["container"],
                             "status": "updated", "node_id": updated.get("id", update_target.get("id"))})
+            try:
+                confirmed = request(panel["base_url"], token, "/api/nodes")
+                confirmed_nodes = confirmed.get("nodes", []) if isinstance(confirmed, dict) else confirmed
+                live = next(
+                    (node for node in confirmed_nodes if str(node.get("id")) == str(
+                        updated.get("id", update_target.get("id"))
+                    )),
+                    None,
+                )
+                if live is None or not endpoint_matches(live, body):
+                    raise RuntimeError("panel did not retain the new management endpoint")
+            except Exception as exc:
+                legacy_body = registration.get("legacy_body")
+                if legacy_body:
+                    try:
+                        request(
+                            panel["base_url"], token,
+                            f"/api/node/{update_target['id']}", "PUT", legacy_body,
+                        )
+                    except Exception:
+                        pass
+                results[-1] = {
+                    "panel_id": panel["panel_id"], "container": registration["container"],
+                    "status": "error", "node_id": update_target.get("id"),
+                    "detail": f"new endpoint verification failed; legacy endpoint restored: {exc}",
+                }
+                continue
             db.execute(
                 """INSERT OR REPLACE INTO o3_panel_node_registrations
                    (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
@@ -158,6 +244,7 @@ def main() -> None:
                 (args.zone_id, panel["panel_id"], registration["container"],
                  str(updated.get("id", update_target.get("id"))), body["name"], int(body["port"])),
             )
+            mark_management_switched(db, args.zone_id, registration)
             continue
         if existing:
             results.append({"panel_id": panel["panel_id"], "container": registration["container"],
@@ -169,6 +256,7 @@ def main() -> None:
                 (args.zone_id, panel["panel_id"], registration["container"],
                  str(existing.get("id")), body["name"], int(body["port"])),
             )
+            mark_management_switched(db, args.zone_id, registration)
             continue
         try:
             created = request(panel["base_url"], token, "/api/node", "POST", body)
@@ -188,6 +276,7 @@ def main() -> None:
             (args.zone_id, panel["panel_id"], registration["container"],
              str(created.get("id")), body["name"], int(body["port"])),
         )
+        mark_management_switched(db, args.zone_id, registration)
 
     desired_keys = {(str(item["panel_id"]), str(item["container"])) for item in registrations}
     stale = db.execute(
