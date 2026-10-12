@@ -274,8 +274,9 @@ def _wait_for_agent_convergence(zone: dict[str, Any], expected_generation: int,
             int(last.get("generation") or 0) == int(expected_generation)
             and plan_ok
             and bool(last.get("runtime_verified"))
-            and bool(last.get("runtime_healthy"))
             and last.get("data_plane_health") is not False
+            and bool(last.get("service_health"))
+            and bool(last.get("routing_map_health"))
             and not last.get("last_error")
         ):
             return last
