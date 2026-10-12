@@ -716,6 +716,10 @@ class Store:
                     identity_state TEXT NOT NULL DEFAULT 'unseen',
                     observed_ipv4 TEXT,
                     last_heartbeat_at TEXT,
+                    agent_version TEXT,
+                    agent_update_state TEXT,
+                    agent_update_error TEXT,
+                    agent_version_observed_at TEXT,
                     last_identity_change_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -742,6 +746,22 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS o3_zone_identity_events_by_zone
                     ON o3_zone_identity_events(zone_id,id DESC);
+                CREATE TABLE IF NOT EXISTS agent_release_rollouts (
+                    release_id TEXT NOT NULL,
+                    zone_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    transport TEXT,
+                    desired_at TEXT NOT NULL,
+                    accepted_at TEXT,
+                    confirmed_at TEXT,
+                    failed_at TEXT,
+                    observed_version TEXT,
+                    error TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(release_id,zone_id)
+                );
+                CREATE INDEX IF NOT EXISTS agent_release_rollouts_by_state
+                    ON agent_release_rollouts(release_id,state,updated_at);
                 CREATE TABLE IF NOT EXISTS o3_dns_config (
                     singleton_id INTEGER PRIMARY KEY CHECK(singleton_id=1),
                     provider TEXT NOT NULL,
@@ -1275,6 +1295,8 @@ class Store:
                 "node_alias": "TEXT", "machine_id_hash": "TEXT", "instance_id": "TEXT",
                 "boot_id": "TEXT", "identity_state": "TEXT NOT NULL DEFAULT 'unseen'",
                 "observed_ipv4": "TEXT", "last_heartbeat_at": "TEXT",
+                "agent_version": "TEXT", "agent_update_state": "TEXT",
+                "agent_update_error": "TEXT", "agent_version_observed_at": "TEXT",
                 "last_identity_change_at": "TEXT",
                 "role_mode": "TEXT NOT NULL DEFAULT 'fixed'",
                 "provision_state": "TEXT NOT NULL DEFAULT 'ready'",
@@ -3701,10 +3723,99 @@ class Store:
                 "SELECT zone_id,node_number,node_alias,name,role,role_mode,provision_state,"
                 "classification_reason,address,api_url,enabled,"
                 "identity_state,observed_ipv4,last_heartbeat_at,bedrock_last_seen_at,"
-                "bedrock_last_error,created_at,updated_at "
+                "bedrock_last_error,agent_version,agent_update_state,agent_update_error,"
+                "agent_version_observed_at,created_at,updated_at "
                 "FROM o3_zones WHERE enabled=1 ORDER BY node_number IS NULL,node_number,zone_id"
             ).fetchall()
         return [{**dict(row), "node_fqdn": f"n-{row['node_alias']}.o3.w4r.app"} for row in rows]
+
+    def set_agent_rollout(self, release_id: str, zone_id: str, state: str, *,
+                          transport: str | None = None,
+                          observed_version: str | None = None,
+                          error: str | None = None) -> None:
+        allowed = {"deferred", "queued", "accepted", "installing", "confirmed",
+                   "failed", "rolled_back", "superseded"}
+        if state not in allowed:
+            raise ValueError(f"invalid agent rollout state: {state}")
+        now = utc_now()
+        accepted = now if state in {"accepted", "installing", "confirmed"} else None
+        confirmed = now if state == "confirmed" else None
+        failed = now if state == "failed" else None
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO agent_release_rollouts
+                   (release_id,zone_id,state,transport,desired_at,accepted_at,
+                    confirmed_at,failed_at,observed_version,error,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(release_id,zone_id) DO UPDATE SET
+                     state=excluded.state,
+                     transport=coalesce(excluded.transport,agent_release_rollouts.transport),
+                     accepted_at=coalesce(excluded.accepted_at,agent_release_rollouts.accepted_at),
+                     confirmed_at=coalesce(excluded.confirmed_at,agent_release_rollouts.confirmed_at),
+                     failed_at=coalesce(excluded.failed_at,agent_release_rollouts.failed_at),
+                     observed_version=coalesce(excluded.observed_version,agent_release_rollouts.observed_version),
+                     error=excluded.error,updated_at=excluded.updated_at""",
+                (release_id, zone_id, state, transport, now, accepted, confirmed,
+                 failed, observed_version, str(error)[:2000] if error else None, now),
+            )
+
+    def observe_agent_version(self, zone_id: str, version: str,
+                              update_pending: bool = False,
+                              update_error: str | None = None) -> None:
+        now = utc_now()
+        state = "installing" if update_pending else "current"
+        with self.connect() as db:
+            db.execute(
+                """UPDATE o3_zones SET agent_version=?,agent_update_state=?,
+                   agent_update_error=?,agent_version_observed_at=?,updated_at=?
+                   WHERE zone_id=?""",
+                (version or None, state, str(update_error)[:2000] if update_error else None,
+                 now, now, zone_id),
+            )
+            rows = db.execute(
+                """SELECT release_id,state FROM agent_release_rollouts
+                   WHERE zone_id=? AND state NOT IN ('confirmed','rolled_back','superseded')""",
+                (zone_id,),
+            ).fetchall()
+            for row in rows:
+                release_id = str(row["release_id"])
+                if version == release_id and not update_pending:
+                    db.execute(
+                        """UPDATE agent_release_rollouts SET state='confirmed',
+                           confirmed_at=?,observed_version=?,error=NULL,updated_at=?
+                           WHERE release_id=? AND zone_id=?""",
+                        (now, version, now, release_id, zone_id),
+                    )
+                elif update_error:
+                    db.execute(
+                        """UPDATE agent_release_rollouts SET state='failed',failed_at=?,
+                           observed_version=?,error=?,updated_at=?
+                           WHERE release_id=? AND zone_id=?""",
+                        (now, version or None, str(update_error)[:2000], now,
+                         release_id, zone_id),
+                    )
+
+    def agent_release_overview(self, release_id: str | None = None) -> dict[str, Any]:
+        if release_id is None:
+            release_id = str(self.controller_setting("agent_release_queued", "") or "")
+        with self.connect() as db:
+            rows = [dict(row) for row in db.execute(
+                """SELECT r.*,z.name AS zone_name,z.node_alias,z.role,
+                          z.last_heartbeat_at,z.agent_version,z.agent_update_state,
+                          z.agent_update_error
+                   FROM agent_release_rollouts r
+                   LEFT JOIN o3_zones z ON z.zone_id=r.zone_id
+                   WHERE r.release_id=? ORDER BY r.zone_id""",
+                (release_id,),
+            )] if release_id else []
+        counts: dict[str, int] = {}
+        for row in rows:
+            counts[str(row["state"])] = counts.get(str(row["state"]), 0) + 1
+        return {
+            "desired_release": release_id or None,
+            "total": len(rows), "counts": counts, "zones": rows,
+            "complete": bool(rows) and counts.get("confirmed", 0) == len(rows),
+        }
 
     def zone_connections(self) -> list[dict[str, Any]]:
         with self.connect() as db:

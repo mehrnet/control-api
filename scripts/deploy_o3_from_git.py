@@ -13,6 +13,9 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Iterator
 
@@ -22,6 +25,7 @@ REPOSITORY = DEPLOY_HOME / "repository"
 RELEASES = DEPLOY_HOME / "releases"
 CURRENT = DEPLOY_HOME / "current"
 STATE = DEPLOY_HOME / "state.json"
+HISTORY = DEPLOY_HOME / "deployment-history.jsonl"
 LOCK = DEPLOY_HOME / "deploy.lock"
 RUNTIME = Path(os.getenv("O3_DEPLOY_ROOT", "/opt/o3-controller"))
 REMOTE = os.getenv("O3_GIT_REMOTE", "git@github.com:mehrnet/o3-controller.git")
@@ -29,7 +33,92 @@ BRANCH = os.getenv("O3_GIT_BRANCH", "production")
 SSH_KEY = os.getenv("O3_GIT_SSH_KEY", "/root/.ssh/o3-controller-deploy")
 KEEP_RELEASES = max(2, int(os.getenv("O3_KEEP_RELEASES", "3")))
 AGENT_BUILDS = DEPLOY_HOME / "agent-builds"
+SYSTEMD_DIR = Path(os.getenv("O3_SYSTEMD_DIR", "/etc/systemd/system"))
+HANDOFF_ENV = "O3_GIT_DEPLOY_HANDOFF"
 SHA = re.compile(r"^[0-9a-f]{40}$")
+MANAGED_UNITS = (
+    "o3-git-deploy.service",
+    "o3-git-deploy.timer",
+)
+
+
+def append_history(value: dict) -> None:
+    HISTORY.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(value, separators=(",", ":"), ensure_ascii=False) + "\n"
+    with HISTORY.open("a", encoding="utf-8") as handle:
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
+    # Keep host reporting bounded and independent from controller maintenance.
+    if HISTORY.stat().st_size > 4 * 1024 * 1024:
+        lines = HISTORY.read_text(encoding="utf-8").splitlines()[-2000:]
+        temporary = HISTORY.with_suffix(".new")
+        temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(temporary, HISTORY)
+
+
+def _json_request(url: str, payload: dict, headers: dict[str, str],
+                  timeout: float = 10) -> dict:
+    request = urllib.request.Request(
+        url, data=json.dumps(payload, separators=(",", ":")).encode(),
+        method="POST", headers={"Content-Type": "application/json", **headers},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+def report_deployment(value: dict, *, telegram: bool = False) -> None:
+    """Best-effort external status. Reporting can never change promotion state."""
+    try:
+        append_history(value)
+    except OSError:
+        pass
+    token = os.getenv("O3_GITHUB_STATUS_TOKEN", "").strip()
+    repository = os.getenv("O3_GITHUB_REPOSITORY", "mehrnet/o3-controller").strip()
+    revision = str(value.get("revision") or value.get("deployed_revision")
+                   or value.get("failed_revision") or "")
+    status = str(value.get("status") or "")
+    github_state = {"validating": "pending", "deployed": "success",
+                    "failed": "failure", "degraded": "error"}.get(status)
+    if token and SHA.fullmatch(revision) and github_state:
+        description = str(value.get("error") or value.get("gate") or status)[:140]
+        try:
+            _json_request(
+                f"https://api.github.com/repos/{repository}/statuses/{revision}",
+                {"state": github_state, "context": "o3/production-host",
+                 "description": description,
+                 "target_url": os.getenv("O3_PUBLIC_URL", "https://o3.w4r.app")},
+                {"Authorization": f"Bearer {token}",
+                 "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28"},
+            )
+        except Exception as exc:
+            with contextlib.suppress(OSError):
+                append_history({"status": "report-failed", "provider": "github",
+                                "revision": revision, "error": str(exc),
+                                "at": int(time.time())})
+    bot_token = os.getenv("O3_DEPLOY_TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("O3_DEPLOY_TELEGRAM_CHAT_ID", "").strip()
+    if telegram and bot_token and chat_id:
+        icon = "✅" if status == "deployed" else "❌"
+        active = str(value.get("deployed_revision") or value.get("active_revision") or "")
+        lines = [f"{icon} O³ production deployment {status}",
+                 f"Revision: {revision[:12] or 'unknown'}",
+                 f"Active: {active[:12] or 'unknown'}"]
+        if value.get("gate"):
+            lines.append(f"Gate: {value['gate']}")
+        if value.get("error"):
+            lines.append(f"Error: {str(value['error'])[:500]}")
+        try:
+            _json_request(
+                f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                {"chat_id": chat_id, "text": "\n".join(lines)}, {},
+            )
+        except Exception as exc:
+            with contextlib.suppress(OSError):
+                append_history({"status": "report-failed", "provider": "telegram",
+                                "revision": revision, "error": str(exc),
+                                "at": int(time.time())})
 
 
 def git_env() -> dict[str, str]:
@@ -72,6 +161,14 @@ def atomic_json(path: Path, value: dict) -> None:
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def load_state() -> dict:
@@ -139,6 +236,13 @@ def checkout_release(revision: str) -> Path:
         actual = run("git", "rev-parse", "HEAD", cwd=release, capture=True).stdout.strip()
         if actual != revision:
             raise RuntimeError(f"release path {release} has unexpected revision {actual}")
+        dirty = run("git", "status", "--porcelain", cwd=release, capture=True).stdout
+        # Agent artifacts generated by older deployers are the only tolerated
+        # legacy mutation. New releases keep generated files outside Git state.
+        unexpected = [line for line in dirty.splitlines()
+                      if " o3-agent/dist/" not in line and not line.endswith(" o3-agent/dist")]
+        if unexpected:
+            raise RuntimeError(f"release worktree is dirty: {unexpected[0]}")
         return release
     RELEASES.mkdir(parents=True, exist_ok=True)
     # A partial clone may lazily fetch missing blobs while materializing the
@@ -175,7 +279,20 @@ def prepare_agent_release(release: Path, revision: str) -> dict:
     names = ("o3-agent-linux-amd64", "o3-agent-linux-arm64", "release.json")
     destination = release / "o3-agent/dist"
     destination.mkdir(parents=True, exist_ok=True)
-    if not all((cache / name).is_file() for name in names):
+    cached = all((cache / name).is_file() for name in names)
+    if cached:
+        try:
+            cached_manifest = json.loads((cache / "release.json").read_text())
+            cached = cached_manifest.get("release") == release_id and all(
+                sha256_file(cache / f"o3-agent-linux-{arch}")
+                == str((cached_manifest.get("binaries") or {}).get(arch) or "")
+                for arch in ("amd64", "arm64")
+            )
+        except (OSError, ValueError):
+            cached = False
+    if not cached:
+        if cache.exists():
+            shutil.rmtree(cache)
         run(
             "docker", "run", "--rm",
             "--user", f"{os.getuid()}:{os.getgid()}",
@@ -195,6 +312,13 @@ def prepare_agent_release(release: Path, revision: str) -> dict:
             "upgrade_sha256": hashlib.sha256(
                 (release / "o3-agent/install/upgrade.sh").read_bytes()
             ).hexdigest(),
+            "assets": {
+                name: sha256_file(release / "o3-agent/install" / name)
+                for name in (
+                    "upgrade.sh", "o3-agent.service", "o3-zram",
+                    "o3-zram.service", "docker-o3.conf", "99-o3-network.conf",
+                )
+            },
         }
         atomic_json(destination / "release.json", manifest)
         cache.mkdir(parents=True, exist_ok=True)
@@ -206,10 +330,97 @@ def prepare_agent_release(release: Path, revision: str) -> dict:
     return json.loads((destination / "release.json").read_text())
 
 
+def runner_changed(release: Path) -> bool:
+    candidate = release / "scripts/deploy_o3_from_git.py"
+    current = Path(__file__).resolve()
+    if not candidate.is_file():
+        return False
+    return candidate.resolve() != current and sha256_file(candidate) != sha256_file(current)
+
+
+def handoff_to_release(release: Path, revision: str, *, retry_failed: bool,
+                       dry_run: bool, skip_tests: bool) -> dict:
+    """Let a newly checked-out deployer drive its own first release.
+
+    The parent keeps the host lock. The authenticated child receives the exact
+    fetched SHA and skips only the second lock acquisition, not validation.
+    """
+    command = ["python3", str(release / "scripts/deploy_o3_from_git.py"), "sync",
+               "--revision", revision, "--handoff"]
+    if retry_failed:
+        command.append("--retry-failed")
+    if dry_run:
+        command.append("--dry-run")
+    if skip_tests:
+        command.append("--skip-tests")
+    env = os.environ.copy()
+    env[HANDOFF_ENV] = f"{os.getpid()}:{revision}"
+    completed = run(*command, cwd=release, capture=True, env=env)
+    try:
+        return json.loads(completed.stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError) as exc:
+        raise RuntimeError("new deployment runner returned invalid status") from exc
+
+
+def validate_systemd_units(release: Path) -> None:
+    units = [release / "deploy" / name for name in MANAGED_UNITS]
+    missing = [str(path) for path in units if not path.is_file()]
+    if missing:
+        raise RuntimeError("deployment units are missing: " + ", ".join(missing))
+    if shutil.which("systemd-analyze"):
+        run("systemd-analyze", "verify", *(str(path) for path in units))
+
+
+def reconcile_systemd_units(release: Path) -> dict[str, bytes | None]:
+    """Atomically install changed Git-owned units and return rollback bytes."""
+    validate_systemd_units(release)
+    SYSTEMD_DIR.mkdir(parents=True, exist_ok=True)
+    previous: dict[str, bytes | None] = {}
+    changed = False
+    try:
+        for name in MANAGED_UNITS:
+            source = release / "deploy" / name
+            target = SYSTEMD_DIR / name
+            old = target.read_bytes() if target.exists() else None
+            previous[name] = old
+            data = source.read_bytes()
+            if old == data:
+                continue
+            temporary = target.with_name(f".{name}.{os.getpid()}")
+            temporary.write_bytes(data)
+            os.chmod(temporary, 0o644)
+            os.replace(temporary, target)
+            changed = True
+        if changed and SYSTEMD_DIR == Path("/etc/systemd/system"):
+            run("systemctl", "daemon-reload")
+            run("systemctl", "enable", "o3-git-deploy.timer")
+    except Exception:
+        restore_systemd_units(previous)
+        raise
+    return previous
+
+
+def restore_systemd_units(previous: dict[str, bytes | None]) -> None:
+    for name, data in previous.items():
+        target = SYSTEMD_DIR / name
+        if data is None:
+            with contextlib.suppress(FileNotFoundError):
+                target.unlink()
+            continue
+        temporary = target.with_name(f".{name}.rollback.{os.getpid()}")
+        temporary.write_bytes(data)
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, target)
+    if SYSTEMD_DIR == Path("/etc/systemd/system"):
+        run("systemctl", "daemon-reload", check=False)
+
+
 def validate_release(release: Path, revision: str) -> None:
     required = (
         "Dockerfile.o3", "docker-compose.o3.yml", "pyproject.toml",
         "o3_controller/app.py", "scripts/deploy_o3_blue_green.py",
+        "scripts/deploy_o3_from_git.py", "deploy/o3-git-deploy.service",
+        "deploy/o3-git-deploy.timer",
     )
     missing = [item for item in required if not (release / item).is_file()]
     if missing:
@@ -261,7 +472,8 @@ def prune_releases(protected: set[str]) -> None:
 
 
 def sync(*, revision: str | None = None, retry_failed: bool = False,
-         dry_run: bool = False, skip_tests: bool = False) -> dict:
+         dry_run: bool = False, skip_tests: bool = False,
+         allow_handoff: bool = True) -> dict:
     started = int(time.time())
     previous = load_state()
     target = revision or fetch_revision()
@@ -272,36 +484,59 @@ def sync(*, revision: str | None = None, retry_failed: bool = False,
     if target == previous.get("failed_revision") and not retry_failed:
         return {"status": "known-failed", "revision": target}
     release = checkout_release(target)
+    if allow_handoff and not os.getenv(HANDOFF_ENV) and runner_changed(release):
+        return handoff_to_release(
+            release, target, retry_failed=retry_failed,
+            dry_run=dry_run, skip_tests=skip_tests,
+        )
     pending = {
         **previous, "status": "validating", "pending_revision": target,
-        "started_at": started, "branch": BRANCH,
+        "revision": target, "started_at": started, "branch": BRANCH,
+        "gate": "checkout",
     }
     atomic_json(STATE, pending)
+    report_deployment(pending)
+    unit_backup: dict[str, bytes | None] | None = None
+    old_current = CURRENT.resolve() if CURRENT.exists() else None
+    gate = "host-tests"
     try:
         if not skip_tests:
             validate_release(release, target)
+        gate = "agent-artifacts"
         agent_release = prepare_agent_release(release, target)
+        gate = "blue-green-promotion"
         deploy_release(release, target, dry_run=dry_run)
         if dry_run:
             result = {**pending, "status": "dry-run", "finished_at": int(time.time())}
         else:
+            gate = "runner-activation"
             point_current(release)
+            unit_backup = reconcile_systemd_units(release)
             result = {
                 "status": "deployed", "deployed_revision": target,
+                "revision": target, "gate": "complete",
                 "previous_revision": previous.get("deployed_revision"),
                 "branch": BRANCH, "started_at": started,
                 "finished_at": int(time.time()), "release": str(release),
                 "agent_release": agent_release["release"],
             }
         atomic_json(STATE, result)
+        report_deployment(result, telegram=not dry_run)
         prune_releases({target, str(result.get("previous_revision") or "")})
         return result
     except Exception as exc:
+        if unit_backup is not None:
+            restore_systemd_units(unit_backup)
+        if old_current is not None and CURRENT.exists() and CURRENT.resolve() != old_current:
+            point_current(old_current)
         failure = {
             **previous, "status": "failed", "failed_revision": target,
+            "revision": target, "active_revision": previous.get("deployed_revision"),
             "failed_at": int(time.time()), "error": str(exc), "branch": BRANCH,
+            "gate": gate,
         }
         atomic_json(STATE, failure)
+        report_deployment(failure, telegram=True)
         raise
 
 
@@ -313,15 +548,23 @@ def main() -> None:
     sync_parser.add_argument("--retry-failed", action="store_true")
     sync_parser.add_argument("--dry-run", action="store_true")
     sync_parser.add_argument("--skip-tests", action="store_true")
+    sync_parser.add_argument("--handoff", action="store_true",
+                             help=argparse.SUPPRESS)
     sub.add_parser("status")
     args = parser.parse_args()
     if args.command == "status":
         print(json.dumps(load_state()))
         return
-    with deploy_lock():
+    handoff = bool(getattr(args, "handoff", False))
+    expected_handoff = f"{os.getppid()}:{args.revision}" if handoff else ""
+    if handoff and os.getenv(HANDOFF_ENV) != expected_handoff:
+        raise SystemExit("invalid deployment handoff")
+    lock_context = contextlib.nullcontext() if handoff else deploy_lock()
+    with lock_context:
         result = sync(
             revision=args.revision, retry_failed=args.retry_failed,
             dry_run=args.dry_run, skip_tests=args.skip_tests,
+            allow_handoff=not handoff,
         )
     print(json.dumps(result))
 

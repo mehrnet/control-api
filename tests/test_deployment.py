@@ -307,6 +307,7 @@ def test_successful_git_deploy_records_exact_revision(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(git_deploy, "deploy_release", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(git_deploy, "point_current", lambda path: current.append(path))
+    monkeypatch.setattr(git_deploy, "reconcile_systemd_units", lambda _path: {})
     monkeypatch.setattr(git_deploy, "prune_releases", lambda *_args: None)
 
     result = git_deploy.sync(revision=revision)
@@ -327,3 +328,118 @@ def test_local_git_inbox_trusts_only_its_exact_path(tmp_path, monkeypatch):
     assert env["GIT_CONFIG_COUNT"] == "1"
     assert env["GIT_CONFIG_KEY_0"] == "safe.directory"
     assert env["GIT_CONFIG_VALUE_0"] == str(inbox.resolve())
+
+
+def test_changed_runner_hands_off_before_validation(tmp_path, monkeypatch):
+    revision = "e" * 40
+    release = tmp_path / "release"
+    (release / "scripts").mkdir(parents=True)
+    (release / "scripts/deploy_o3_from_git.py").write_text("# newer\n")
+    state_file = tmp_path / "state.json"
+    monkeypatch.setattr(git_deploy, "STATE", state_file)
+    monkeypatch.setattr(git_deploy, "checkout_release", lambda _revision: release)
+    monkeypatch.setattr(git_deploy, "runner_changed", lambda _release: True)
+    monkeypatch.setattr(
+        git_deploy, "handoff_to_release",
+        lambda path, target, **options: {
+            "status": "deployed", "revision": target,
+            "release": str(path), "options": options,
+        },
+    )
+    monkeypatch.setattr(
+        git_deploy, "validate_release",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("parent must not validate")),
+    )
+
+    result = git_deploy.sync(revision=revision, skip_tests=True)
+
+    assert result["status"] == "deployed"
+    assert result["revision"] == revision
+    assert result["options"]["skip_tests"] is True
+
+
+def test_systemd_units_are_reconciled_atomically(tmp_path, monkeypatch):
+    release = tmp_path / "release"
+    deploy = release / "deploy"
+    deploy.mkdir(parents=True)
+    units = tmp_path / "systemd"
+    units.mkdir()
+    monkeypatch.setattr(git_deploy, "SYSTEMD_DIR", units)
+    monkeypatch.setattr(git_deploy, "validate_systemd_units", lambda _release: None)
+    for name in git_deploy.MANAGED_UNITS:
+        (deploy / name).write_text("new " + name)
+        (units / name).write_text("old " + name)
+
+    previous = git_deploy.reconcile_systemd_units(release)
+
+    assert all((units / name).read_text() == "new " + name
+               for name in git_deploy.MANAGED_UNITS)
+    git_deploy.restore_systemd_units(previous)
+    assert all((units / name).read_text() == "old " + name
+               for name in git_deploy.MANAGED_UNITS)
+
+
+def test_corrupt_cached_agent_binary_forces_rebuild(tmp_path, monkeypatch):
+    release = tmp_path / "release"
+    install = release / "o3-agent" / "install"
+    destination = release / "o3-agent" / "dist"
+    install.mkdir(parents=True)
+    destination.mkdir(parents=True)
+    for name in ("upgrade.sh", "o3-agent.service", "o3-zram", "o3-zram.service",
+                 "docker-o3.conf", "99-o3-network.conf"):
+        (install / name).write_bytes(name.encode())
+    build_root = tmp_path / "builds"
+    release_id = "f" * 64
+    cache = build_root / release_id
+    cache.mkdir(parents=True)
+    (cache / "o3-agent-linux-amd64").write_bytes(b"corrupt")
+    (cache / "o3-agent-linux-arm64").write_bytes(b"arm-old")
+    (cache / "release.json").write_text(json.dumps({
+        "schema": 1, "release": release_id,
+        "binaries": {"amd64": "0" * 64, "arm64": "1" * 64},
+    }))
+    monkeypatch.setattr(git_deploy, "AGENT_BUILDS", build_root)
+    monkeypatch.setattr(git_deploy, "agent_source_release", lambda _revision: release_id)
+    builds = []
+
+    def fake_run(*args, **_kwargs):
+        builds.append(args)
+        (destination / "o3-agent-linux-amd64").write_bytes(b"amd-new")
+        (destination / "o3-agent-linux-arm64").write_bytes(b"arm-new")
+
+    monkeypatch.setattr(git_deploy, "run", fake_run)
+    result = git_deploy.prepare_agent_release(release, "a" * 40)
+
+    assert builds
+    assert result["binaries"]["amd64"] == git_deploy.sha256_file(
+        destination / "o3-agent-linux-amd64"
+    )
+    assert result["assets"]["upgrade.sh"] == git_deploy.sha256_file(
+        install / "upgrade.sh"
+    )
+
+
+def test_host_deployment_reports_exact_commit_status(tmp_path, monkeypatch):
+    history = tmp_path / "history.jsonl"
+    calls = []
+    monkeypatch.setattr(git_deploy, "HISTORY", history)
+    monkeypatch.setenv("O3_GITHUB_STATUS_TOKEN", "status-token")
+    monkeypatch.setattr(
+        git_deploy, "_json_request",
+        lambda url, payload, headers, timeout=10: calls.append(
+            (url, payload, headers, timeout)
+        ) or {},
+    )
+    revision = "1" * 40
+
+    git_deploy.report_deployment({
+        "status": "failed", "failed_revision": revision,
+        "active_revision": "2" * 40, "gate": "candidate-smoke",
+        "error": "candidate did not become ready",
+    })
+
+    assert calls[0][0].endswith("/statuses/" + revision)
+    assert calls[0][1]["state"] == "failure"
+    assert calls[0][1]["context"] == "o3/production-host"
+    recorded = json.loads(history.read_text().splitlines()[0])
+    assert recorded["gate"] == "candidate-smoke"

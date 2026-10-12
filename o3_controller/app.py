@@ -522,8 +522,12 @@ echo "Progress: journalctl -fu o3-bootstrap.service"
         base = f"{settings.public_url}{prefix}/agent/assets"
         release = current_agent_release()
         binaries = release.get("binaries") or {}
+        assets = release.get("assets") or {}
         if not binaries.get("amd64") or not binaries.get("arm64"):
             raise RuntimeError("agent release checksums are unavailable")
+        upgrade_sha = str(assets.get("upgrade.sh") or release.get("upgrade_sha256") or "")
+        if len(upgrade_sha) != 64:
+            raise RuntimeError("agent upgrade checksum is unavailable")
         return f"""#!/bin/sh
 set -eu
 [ "$(id -u)" -eq 0 ] || {{ echo 'run with sudo' >&2; exit 1; }}
@@ -537,6 +541,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 base={shlex.quote(base)}
 curl -fsSL --retry 3 "$base/upgrade.sh" -o "$tmp/upgrade.sh"
+printf '%s  %s\n' {shlex.quote(upgrade_sha)} "$tmp/upgrade.sh" | sha256sum -c - >/dev/null
 chmod 0700 "$tmp/upgrade.sh"
 O3_AGENT_URL="$base/o3-agent-linux-$arch" \
 O3_AGENT_SHA256="$sha256" \
@@ -635,8 +640,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             return {"release": release_id, "queued": [], "unchanged": True,
                     "heartbeat_deferred": skipped, "cancelled": cancelled}
         queued = []
+        for zone_id in skipped:
+            store.set_agent_rollout(release_id, zone_id, "deferred")
         for zone in recent:
             zone_id = str(zone["zone_id"])
+            store.set_agent_rollout(release_id, zone_id, "queued")
             queued.append(store.enqueue_reconciliation(
                 f"agent-release:{zone_id}", "agent.release",
                 scope_type="zone", scope_id=zone_id,
@@ -761,7 +769,26 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 job["work_key"], "agent-webhook",
                 {"zone_id": zone_id, "release": release},
             )
-            return dispatch_agent_update(zone_id, release)
+            try:
+                result = dispatch_agent_update(zone_id, release)
+                result_state = str(result.get("status") or "accepted")
+                if result_state == "current":
+                    store.set_agent_rollout(
+                        release, zone_id, "confirmed",
+                        transport=str(result.get("transport") or "agent-webhook"),
+                        observed_version=release,
+                    )
+                elif result_state == "superseded":
+                    store.set_agent_rollout(release, zone_id, "superseded")
+                else:
+                    store.set_agent_rollout(
+                        release, zone_id, "accepted",
+                        transport=str(result.get("transport") or "agent-webhook"),
+                    )
+                return result
+            except Exception as exc:
+                store.set_agent_rollout(release, zone_id, "failed", error=str(exc))
+                raise
         if kind == "panel.scan":
             panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
             if not panel_id:
@@ -2402,6 +2429,18 @@ exec sudo "$tmp"
             "jobs": store.reconciliation_jobs(limit=limit),
         }
 
+    @app.get(prefix + "/api/v1/releases/current")
+    def current_release_status(request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        value = store.agent_release_overview()
+        value["controller_revision"] = settings.build_id
+        try:
+            value["served_agent_release"] = current_agent_release()["release"]
+        except RuntimeError as exc:
+            value["served_agent_release"] = None
+            value["release_error"] = str(exc)
+        return value
+
     @app.post(prefix + "/api/v1/reconciliation-jobs/{work_key:path}/retry")
     def retry_reconciliation_job(work_key: str, request: Request) -> dict[str, Any]:
         require_account_session(request)
@@ -3162,6 +3201,12 @@ exec sudo "$tmp"
             "instance_id": str(payload.get("instance_id") or ""),
             "boot_id": str(payload.get("boot_id") or ""),
         }
+        await run_in_threadpool(
+            store.observe_agent_version, zone_id,
+            str(payload.get("version") or ""),
+            bool(payload.get("update_pending")),
+            str(payload.get("update_error") or "") or None,
+        )
         current_parsed = urllib.parse.urlsplit(str(zone["api_url"]))
         try:
             management_port = int(
