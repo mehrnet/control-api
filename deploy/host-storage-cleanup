@@ -147,6 +147,8 @@ fi
 # state, certificates, and deployment releases are not under these selectors.
 prune_files "${O3_BACKUP_ROOT}" "${O3_BACKUP_RETENTION_DAYS}" 'o3-*.sqlite3.gz' 'database backup'
 prune_files "${O3_BACKUP_ROOT}" "${O3_BACKUP_RETENTION_DAYS}" 'o3-*.sqlite3.gz.verified.json' 'database backup manifest'
+prune_files "${O3_BACKUP_ROOT}" "${O3_BACKUP_RETENTION_DAYS}" 'o3-*.dump' 'PostgreSQL database backup'
+prune_files "${O3_BACKUP_ROOT}" "${O3_BACKUP_RETENTION_DAYS}" 'o3-*.dump.verified.json' 'PostgreSQL backup manifest'
 prune_files "${O3_BACKUP_ROOT}" "${O3_BACKUP_RETENTION_DAYS}" 'o3-certificates-*.tar.gz' 'certificate backup'
 prune_children "${O3_BACKUP_ROOT}/ad-hoc" "${O3_ADHOC_BACKUP_RETENTION_DAYS}" 'managed ad-hoc backup'
 prune_children "${O3_ROOT}/backups" "${O3_ADHOC_BACKUP_RETENTION_DAYS}" 'ad-hoc backup'
