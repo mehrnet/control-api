@@ -125,6 +125,36 @@ def test_push_fed_zone_is_not_marked_stale_when_pull_is_skipped(tmp_path: Path) 
     assert zones[0].get("probe_backoff") is False
 
 
+def test_push_fed_zone_uses_shared_snapshot_instead_of_worker_cache(tmp_path: Path) -> None:
+    store = Store(tmp_path / "o3.sqlite3")
+    add_zone(store, "sv1")
+    stale = observed(store.zone_connection("sv1") or {}, 10)
+    fresh = observed(store.zone_connection("sv1") or {}, 77)
+    collector = TelemetryCollector(store, probe=lambda _zone: stale)
+    collector.accept_pushed(stale)
+    store.save_current_zones([fresh], 900_000)
+    store.fresh_agent_telemetry_zones = lambda _since: {"sv1"}  # type: ignore[method-assign]
+
+    zones = collector.collect_once(now_ms=1_000_000)
+
+    assert zones[0]["observability"]["host"]["cpu_percent"] == 77
+    current = store.current_zones()[0]
+    assert current["observability"]["host"]["cpu_percent"] == 77
+    assert current["_collected_at_ms"] == 900_000
+
+
+def test_read_only_replica_reads_shared_current_snapshot(tmp_path: Path) -> None:
+    store = Store(tmp_path / "o3.sqlite3")
+    add_zone(store, "sv1")
+    replica = TelemetryCollector(store, read_only=True)
+    replica.accept_pushed(observed(store.zone_connection("sv1") or {}, 10))
+    store.save_current_zones([observed(store.zone_connection("sv1") or {}, 88)], 1_000)
+
+    zones = replica.latest_zones()
+
+    assert zones[0]["observability"]["host"]["cpu_percent"] == 88
+
+
 def test_history_is_bounded_and_reports_summary(tmp_path: Path) -> None:
     store = Store(tmp_path / "o3.sqlite3")
     add_zone(store, "sv1")

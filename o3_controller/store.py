@@ -1885,13 +1885,22 @@ class Store:
             result.append(value)
         return result
 
-    def save_current_zones(self, zones: list[dict[str, Any]], collected_at_ms: int) -> None:
+    def save_current_zones(self, zones: list[dict[str, Any]], collected_at_ms: int,
+                           skip_zone_ids: set[str] | None = None) -> None:
         """Publish a compact token-free snapshot for HTTP-only replicas."""
+        skip_zone_ids = skip_zone_ids or set()
         seen = []
         with self.connect() as db:
             for zone in zones:
                 zone_id = str(zone.get("zone_id") or zone.get("id") or "")
                 if not zone_id:
+                    continue
+                # Push-fed snapshots are already committed atomically by
+                # ingest_agent_telemetry. A collector in another process may
+                # still have an older in-memory copy, so it must not publish
+                # that copy over the shared current row.
+                if zone_id in skip_zone_ids:
+                    seen.append(zone_id)
                     continue
                 public = {
                     key: value for key, value in zone.items()

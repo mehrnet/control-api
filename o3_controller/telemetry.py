@@ -243,14 +243,17 @@ class TelemetryCollector:
                 break
 
     def latest_zones(self) -> list[dict[str, Any]]:
-        with self._cache_lock:
-            if self._cache:
-                zones = copy.deepcopy(self._cache)
-            else:
-                zones = self.store.current_zones()
-                if not zones:
-                    zones = [{**_public_zone(zone),
-                              "status": "pending"} for zone in self.store.zone_connections()]
+        # Web replicas receive agent pushes independently behind Caddy. Their
+        # process-local caches therefore cannot be authoritative: always read
+        # the shared snapshot so either replica presents the same live state.
+        if self.read_only:
+            zones = self.store.current_zones()
+        else:
+            with self._cache_lock:
+                zones = copy.deepcopy(self._cache) if self._cache else self.store.current_zones()
+        if not zones:
+            zones = [{**_public_zone(zone),
+                      "status": "pending"} for zone in self.store.zone_connections()]
         reachability = self.store.reachability()
         now_ms = int(time.time() * 1000)
         stale_after_ms = max(90_000, self.interval_seconds * 3_000)
@@ -415,8 +418,24 @@ class TelemetryCollector:
                 # their freshly accepted state as-is. Only probes skipped by
                 # failure backoff are stale; treating every omitted probe as a
                 # failure made live cards alternate between current and stale.
-                for prior in self.latest_zones():
-                    zone_id = str(prior.get("zone_id") or prior.get("id") or "")
+                # Pushed telemetry may have been accepted by either web
+                # replica. Read it from shared storage rather than relying on
+                # this worker's process-local cache.
+                persisted = {
+                    str(row.get("zone_id") or row.get("id") or ""): row
+                    for row in self.store.current_zones()
+                }
+                prior_zones = {
+                    str(row.get("zone_id") or row.get("id") or ""): row
+                    for row in self.latest_zones()
+                }
+                for zone_id in set(persisted) | set(prior_zones):
+                    prior = (
+                        persisted.get(zone_id) or prior_zones.get(zone_id)
+                        if zone_id in pushed else prior_zones.get(zone_id)
+                    )
+                    if prior is None:
+                        continue
                     if zone_id not in current and any(
                         str(row.get("zone_id") or row.get("id") or "") == zone_id
                         for row in connections
@@ -443,7 +462,7 @@ class TelemetryCollector:
                 for zone in zones:
                     if str(zone.get("zone_id") or zone.get("id")) == failure["zone_id"]:
                         zone["metering_error"] = failure["error"]
-            self.store.save_current_zones(zones, collected_at_ms)
+            self.store.save_current_zones(zones, collected_at_ms, skip_zone_ids=pushed)
             with self._cache_lock:
                 self._cache = copy.deepcopy(zones)
             if collected_at_ms - self._last_prune_ms >= 60 * 60 * 1000:
