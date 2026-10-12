@@ -214,8 +214,13 @@ def retire_legacy_mappings(settings: Settings, store: Store, zone_id: str, *,
                WHERE zone_id=? AND migration_state='verified'""",
             (datetime.now(timezone.utc).isoformat(), zone_id),
         )
-    from .reconcile import reconcile_zone
+    from .reconcile import reconcile_zone, refresh_fleet_manifest
     try:
+        # Inventory scans and route planning are independent background jobs.
+        # Refresh this cheap derived artifact immediately before changing the
+        # desired state so a harmless intervening scan cannot strand a port
+        # migration in a stale-plan failure.
+        refresh_fleet_manifest(settings)
         reconciliation = reconcile_zone(
             settings, store, zone_id, force=True, force_node_refresh=False,
         )
@@ -227,7 +232,7 @@ def retire_legacy_mappings(settings: Settings, store: Store, zone_id: str, *,
         final["status"] = "retired"
         final["reconciliation"] = reconciliation
         return final
-    except Exception:
+    except Exception as original:
         # Restore dual forwarding before returning the error. Panel nodes keep
         # using the already-verified new endpoint throughout this rollback.
         with store.connect() as db:
@@ -237,7 +242,13 @@ def retire_legacy_mappings(settings: Settings, store: Store, zone_id: str, *,
                    WHERE zone_id=? AND migration_state='new_only'""",
                 (datetime.now(timezone.utc).isoformat(), zone_id),
             )
-        reconcile_zone(settings, store, zone_id, force=True, force_node_refresh=False)
+        try:
+            refresh_fleet_manifest(settings)
+            reconcile_zone(settings, store, zone_id, force=True, force_node_refresh=False)
+        except Exception as rollback:
+            raise RuntimeError(
+                f"legacy retirement failed: {original}; dual-route restoration also failed: {rollback}"
+            ) from original
         raise
 
 

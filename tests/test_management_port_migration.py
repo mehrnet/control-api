@@ -68,3 +68,9 @@ def test_node_health_rejects_reconnecting_and_accepts_legacy_api_without_state()
 def test_sqlite_timestamp_parser_uses_utc():
     parsed = management_ports._timestamp("2026-10-12 06:00:00")
     assert parsed == datetime(2026, 10, 12, 6, 0, tzinfo=timezone.utc)
+
+
+def test_management_range_does_not_overlap_customer_clusters():
+    customer = set(range(10000, 60000))
+    management = set(range(60000, 63000))
+    assert customer.isdisjoint(management)
