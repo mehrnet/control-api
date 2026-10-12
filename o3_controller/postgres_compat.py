@@ -204,6 +204,19 @@ def translate_sql(sql: str) -> tuple[str, bool]:
     for old, new in replacements.items():
         statement = statement.replace(old, new)
 
+    # SQLite's scalar min/max accept multiple arguments, while PostgreSQL
+    # reserves min/max for aggregates. O3 uses the two-argument scalar form
+    # in UPSERT accumulators; translate every such excluded-row comparison
+    # instead of maintaining a fragile per-table list.
+    statement = re.sub(
+        r"\bmin\(([^(),]+),\s*(excluded\.[^)]+)\)",
+        r"LEAST(\1,\2)", statement, flags=re.IGNORECASE,
+    )
+    statement = re.sub(
+        r"\bmax\(([^(),]+),\s*(excluded\.[^)]+)\)",
+        r"GREATEST(\1,\2)", statement, flags=re.IGNORECASE,
+    )
+
     returning = False
     insert = re.match(r"INSERT\s+INTO\s+([A-Za-z_][A-Za-z0-9_]*)", statement, re.IGNORECASE)
     if insert and insert.group(1) in _SERIAL_TABLES and " RETURNING " not in statement.upper():

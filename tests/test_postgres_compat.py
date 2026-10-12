@@ -41,6 +41,19 @@ def test_bounded_rowid_delete_uses_ctid():
     assert "ctid IN (SELECT ctid" in sql
 
 
+def test_scalar_upsert_min_max_use_postgres_functions():
+    sql, _ = translate_sql(
+        "INSERT INTO counters(id,first_seen_ms,last_seen_ms) VALUES (?,?,?) "
+        "ON CONFLICT(id) DO UPDATE SET "
+        "first_seen_ms=min(counters.first_seen_ms,excluded.first_seen_ms),"
+        "last_seen_ms=max(counters.last_seen_ms,excluded.last_seen_ms)"
+    )
+    assert "LEAST(counters.first_seen_ms,excluded.first_seen_ms)" in sql
+    assert "GREATEST(counters.last_seen_ms,excluded.last_seen_ms)" in sql
+    assert "min(" not in sql.lower()
+    assert "max(" not in sql.lower()
+
+
 def test_compat_row_supports_numeric_named_and_dict_access():
     row = CompatRow(("id", "name"), (7, "zone"))
     assert row[0] == 7
