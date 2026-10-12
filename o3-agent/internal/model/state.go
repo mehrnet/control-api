@@ -15,9 +15,11 @@ import (
 )
 
 const (
+	MinRoutePort      = 10000
+	MaxRoutePort      = 62999
 	MinManagementPort = 20000
 	MaxManagementPort = 29999
-	MinPublicPort     = 30001
+	MinPublicPort     = 30000
 	MaxPublicPort     = 39999
 )
 
@@ -225,10 +227,8 @@ func (s DesiredState) validate(configuredNodeID, configuredRole string) error {
 	}
 	seen := map[routeKey]bool{}
 	for i, r := range s.Routes {
-		managementPort := r.PublicPort >= MinManagementPort && r.PublicPort <= MaxManagementPort
-		publicPort := r.PublicPort >= MinPublicPort && r.PublicPort <= MaxPublicPort
-		if !managementPort && !publicPort {
-			return fmt.Errorf("route %d public_port must be within %d-%d or %d-%d", i, MinManagementPort, MaxManagementPort, MinPublicPort, MaxPublicPort)
+		if r.PublicPort < MinRoutePort || r.PublicPort > MaxRoutePort {
+			return fmt.Errorf("route %d public_port must be within %d-%d", i, MinRoutePort, MaxRoutePort)
 		}
 		if r.DestinationPort == 0 {
 			return fmt.Errorf("route %d destination_port is required", i)

@@ -34,9 +34,29 @@ func TestRejectDuplicateProtocolPort(t *testing.T) {
 }
 func TestRejectOutOfRangePort(t *testing.T) {
 	s := baseState()
-	s.Routes[0].PublicPort = 30000
+	s.Routes[0].PublicPort = 9999
 	if err := s.Validate("sv1", "physical"); err == nil {
-		t.Fatal("expected reserved management port rejection")
+		t.Fatal("expected out-of-range route rejection")
+	}
+}
+
+func TestAllFiveDataPlaneClustersAreAccepted(t *testing.T) {
+	for _, port := range []uint16{10000, 20000, 30000, 40000, 50000, 59999} {
+		s := baseState()
+		s.Routes[0].PublicPort = port
+		if err := s.Validate("sv1", "physical"); err != nil {
+			t.Fatalf("port %d was rejected: %v", port, err)
+		}
+	}
+}
+
+func TestContainerManagementRangeIsAccepted(t *testing.T) {
+	for _, port := range []uint16{60000, 62050, 62999} {
+		s := baseState()
+		s.Routes[0].PublicPort = port
+		if err := s.Validate("sv1", "physical"); err != nil {
+			t.Fatalf("management port %d was rejected: %v", port, err)
+		}
 	}
 }
 func TestRelayCannotContainContainers(t *testing.T) {

@@ -220,6 +220,30 @@ func request(t *testing.T, h http.Handler, method, path, token string, body any)
 	return w
 }
 
+func TestAgentManagementPortIsReported(t *testing.T) {
+	s, err := New(Config{
+		NodeID: "relay-1", Role: "relay", Token: "secret",
+		StateDir: filepath.Join(t.TempDir(), "state"), Listen: "0.0.0.0:63003",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := request(t, s.Handler(), http.MethodGet, "/v1/status", "secret", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d %s", w.Code, w.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if got := int(payload["management_port"].(float64)); got != 63003 {
+		t.Fatalf("management_port=%d", got)
+	}
+	if !strings.Contains(w.Body.String(), "agent-port-discovery-v1") {
+		t.Fatal("port discovery capability is missing")
+	}
+}
+
 func TestPlanAndApplyRelay(t *testing.T) {
 	s, err := New(Config{NodeID: "relay-1", Role: "relay", Token: "secret", StateDir: filepath.Join(t.TempDir(), "state"), ApplyEnabled: true})
 	if err != nil {

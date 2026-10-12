@@ -53,7 +53,7 @@ func main() {
 	allowedCIDRs := env("O3_ALLOWED_CIDRS", "")
 	flag.StringVar(&cfg.NodeID, "node-id", env("O3_NODE_ID", ""), "stable O3 node ID")
 	flag.StringVar(&cfg.Role, "role", env("O3_ROLE", ""), "physical server, relay, or auto pending classification")
-	flag.StringVar(&cfg.Listen, "listen", env("O3_LISTEN", "0.0.0.0:30000"), "HTTP listen address")
+	flag.StringVar(&cfg.Listen, "listen", env("O3_LISTEN", "0.0.0.0:63003"), "HTTP listen address")
 	flag.StringVar(&cfg.Token, "token", env("O3_API_TOKEN", ""), "controller bearer token")
 	flag.StringVar(&cfg.StateDir, "state-dir", env("O3_STATE_DIR", "/var/lib/o3-agent"), "persistent state directory")
 	flag.StringVar(&cfg.ControllerURL, "controller-url", env("O3_CONTROLLER_URL", ""), "authenticated controller heartbeat URL")

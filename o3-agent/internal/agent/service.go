@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -144,7 +145,7 @@ func New(cfg Config) (*Service, error) {
 		cfg.StateDir = "/var/lib/o3-agent"
 	}
 	if cfg.Listen == "" {
-		cfg.Listen = "0.0.0.0:30000"
+		cfg.Listen = "0.0.0.0:63003"
 	}
 	if cfg.DrainTimeout <= 0 {
 		cfg.DrainTimeout = 75 * time.Second
@@ -493,13 +494,32 @@ func (s *Service) repairLoop(ctx context.Context) {
 	}
 }
 
+func managementPort(listen string) int {
+	_, rawPort, err := net.SplitHostPort(listen)
+	if err != nil {
+		return 0
+	}
+	port, err := strconv.Atoi(rawPort)
+	if err != nil || port < 1 || port > 65535 {
+		return 0
+	}
+	return port
+}
+
 func (s *Service) heartbeat(ctx context.Context) {
 	client := &http.Client{Timeout: 15 * time.Second}
 	report := func() {
+		apiPort := managementPort(s.cfg.Listen)
+		if apiPort == 0 {
+			s.statusMu.Lock()
+			s.heartbeatError = "invalid configured management listen address"
+			s.statusMu.Unlock()
+			return
+		}
 		encoded, _ := json.Marshal(map[string]any{
 			"node_id": s.cfg.NodeID, "role": s.currentRole(), "version": s.cfg.Version,
 			"instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash,
-			"boot_id": s.identity.BootID,
+			"boot_id": s.identity.BootID, "management_port": apiPort,
 		})
 		body := bytes.NewReader(encoded)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.ControllerURL, body)
@@ -591,7 +611,7 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 	s.statusMu.RLock()
 	shuttingDown := s.shuttingDown
 	s.statusMu.RUnlock()
-	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1", "durable-access-spool-v2", "adaptive-access-spool-v1"}}
+	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "management_port": managementPort(s.cfg.Listen), "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1", "durable-access-spool-v2", "adaptive-access-spool-v1", "agent-port-discovery-v1"}}
 	response["configuration_match"] = applied.Generation > 0 && !reconciling && lastError == ""
 	response["service_health"] = dockerAvailable
 	response["routing_map_health"] = nftAvailable && s.nft.TableExists()
