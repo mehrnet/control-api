@@ -4821,11 +4821,28 @@ class Store:
         health_by_panel: dict[str, dict[str, Any]] = {}
         registration_counts: dict[tuple[str, str], int] = {}
         for registration in registrations:
+            current = zone_current.get(str(registration["zone_id"])) or {}
+            zone_alive = bool(
+                current.get("_controller_status") == "connected" and
+                now_ms - int(current.get("_collected_at_ms") or 0) <= 120_000
+            )
+            if not zone_alive:
+                continue
             key = (str(registration["panel_id"]), str(registration["zone_id"]))
             registration_counts[key] = registration_counts.get(key, 0) + 1
         for registration in registrations:
             panel_id = str(registration["panel_id"])
             zone_id = str(registration["zone_id"])
+            current = zone_current.get(zone_id) or {}
+            # Historical registrations can remain while a server is retired,
+            # unreachable, or awaiting cleanup.  They are not part of the
+            # active O3 fleet and must not inflate the panel denominator.
+            zone_alive = bool(
+                current.get("_controller_status") == "connected" and
+                now_ms - int(current.get("_collected_at_ms") or 0) <= 120_000
+            )
+            if not zone_alive:
+                continue
             health = health_by_panel.setdefault(panel_id, {
                 "expected": 0, "connected": 0, "reported_connected": 0,
                 "stale_plan": 0, "data_plane_failed": 0, "unavailable": 0,
@@ -4836,14 +4853,6 @@ class Store:
             ) in {"connected", "healthy", "online"}
             if panel_connected:
                 health["reported_connected"] += 1
-            current = zone_current.get(zone_id) or {}
-            # A failed collection still updates ``collected_at_ms`` so the UI
-            # can show when the controller last tried the agent.  It must not
-            # make stale payload data look like a fresh, reachable agent.
-            fresh = bool(
-                current.get("_controller_status") == "connected" and
-                now_ms - int(current.get("_collected_at_ms") or 0) <= 120_000
-            )
             plan_current = bool(latest_plan_id and
                                 plan_by_zone.get(zone_id) == latest_plan_id and
                                 int(current.get("plan_id") or 0) == latest_plan_id)
@@ -4863,13 +4872,11 @@ class Store:
             control_ok = all(current.get(key) is True for key in (
                 "configuration_match", "routing_map_health",
             ))
-            if not fresh:
-                health["unavailable"] += 1
-            elif not plan_current:
+            if not plan_current:
                 health["stale_plan"] += 1
             elif not data_plane_ok:
                 health["data_plane_failed"] += 1
-            if (panel_connected and fresh and plan_current and data_plane_ok and
+            if (panel_connected and plan_current and data_plane_ok and
                     container_ok and control_ok):
                 health["connected"] += 1
         for row in rows:

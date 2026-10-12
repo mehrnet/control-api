@@ -66,7 +66,7 @@ def test_disabled_panel_registrations_are_not_maintenance_desired(tmp_path):
     assert store.desired_panel_node_ids() == {}
 
 
-def test_panel_node_health_treats_failed_poll_as_unavailable(tmp_path):
+def test_panel_node_health_excludes_inactive_server_registrations(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     seed_panel(store, "one", 0, 0)
     now = utc_now()
@@ -121,9 +121,10 @@ def test_panel_node_health_treats_failed_poll_as_unavailable(tmp_path):
 
     health = store.panel_registry()[0]["o3_node_health"]
 
-    assert health["reported_connected"] == 1
+    assert health["expected"] == 0
+    assert health["reported_connected"] == 0
     assert health["connected"] == 0
-    assert health["unavailable"] == 1
+    assert health["unavailable"] == 0
     assert health["stale_plan"] == 0
 
 
