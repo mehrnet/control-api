@@ -39,7 +39,7 @@ from .notifications import (
     SYSTEM_PANEL_ID, NotificationError, NotificationService, validate_destination,
 )
 from .reconcile import (
-    _node_connect_ipv4, reconcile_zone, refresh_fleet_manifest,
+    _node_connect_ipv4, ensure_fleet_manifest_current, reconcile_zone, refresh_fleet_manifest,
     refresh_node_registrations, verify_zone_current,
 )
 from .routing import RoutingOrchestrator
@@ -1021,6 +1021,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             return result
         if kind == "zone.reconcile":
             zone_id = str(payload["zone_id"])
+            zone = store.zone_connection(zone_id)
+            if zone is None:
+                raise RuntimeError(f"zone {zone_id} no longer exists")
+            if zone.get("role") == "physical":
+                ensure_fleet_manifest_current(settings, store)
             return reconcile_zone(
                 settings, store, zone_id,
                 force_node_refresh=bool(payload.get("force_node_refresh")),

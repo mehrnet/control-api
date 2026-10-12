@@ -138,6 +138,24 @@ def refresh_fleet_manifest(settings: Settings) -> dict[str, Any]:
     return json.loads(result)
 
 
+def ensure_fleet_manifest_current(settings: Settings, store: Store) -> dict[str, Any] | None:
+    """Refresh shared panel material only when inventory advanced.
+
+    Targeted event-driven reconciliations must not depend on a prior full-fleet
+    maintenance pass. This cheap local check keeps the healthy path free of
+    panel API calls while guaranteeing a physical build sees current material.
+    """
+    path = settings.database_path.parent / "desired" / "fleet-manifest.json"
+    scan_id = store.latest_inventory_scan_id()
+    try:
+        current = json.loads(path.read_text())
+    except (OSError, TypeError, ValueError):
+        current = {}
+    if scan_id is not None and int(current.get("scan_id") or 0) == int(scan_id):
+        return None
+    return refresh_fleet_manifest(settings)
+
+
 def verify_zone_current(store: Store, zone: dict[str, Any]) -> dict[str, Any] | None:
     """Return a clean-zone report, or None when a full reconcile is required."""
     zone_id = str(zone["zone_id"])
