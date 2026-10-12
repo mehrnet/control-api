@@ -32,6 +32,7 @@ REMOTE = os.getenv("O3_GIT_REMOTE", "git@github.com:mehrnet/o3-controller.git")
 BRANCH = os.getenv("O3_GIT_BRANCH", "production")
 SSH_KEY = os.getenv("O3_GIT_SSH_KEY", "/root/.ssh/o3-controller-deploy")
 KEEP_RELEASES = max(2, int(os.getenv("O3_KEEP_RELEASES", "3")))
+OCI_IMAGE = os.getenv("O3_OCI_IMAGE", "").strip().rstrip(":")
 AGENT_BUILDS = DEPLOY_HOME / "agent-builds"
 SYSTEMD_DIR = Path(os.getenv("O3_SYSTEMD_DIR", "/etc/systemd/system"))
 HANDOFF_ENV = "O3_GIT_DEPLOY_HANDOFF"
@@ -425,24 +426,50 @@ def validate_release(release: Path, revision: str) -> None:
     missing = [item for item in required if not (release / item).is_file()]
     if missing:
         raise RuntimeError("release is incomplete: " + ", ".join(missing))
-    # The test stage runs the committed suite in the same Python environment
-    # used to construct production. A failure never touches either live slot.
-    run(
-        "docker", "build", "-f", "Dockerfile.o3", "--target", "test",
-        "--label", f"o3.git.revision={revision}",
-        "-t", f"o3-controller-test:{revision[:12]}", ".", cwd=release,
-    )
+    if not OCI_IMAGE:
+        # Compatibility fallback for installations which have not enrolled in
+        # immutable CI artifacts yet. New production deployments pull the
+        # exact image already tested by GitHub Actions.
+        run(
+            "docker", "build", "-f", "Dockerfile.o3", "--target", "test",
+            "--label", f"o3.git.revision={revision}",
+            "-t", f"o3-controller-test:{revision[:12]}", ".", cwd=release,
+        )
+
+
+def prepare_controller_image(revision: str) -> str | None:
+    if not OCI_IMAGE:
+        return None
+    remote = f"{OCI_IMAGE}:{revision}"
+    run("docker", "pull", remote)
+    observed = run(
+        "docker", "image", "inspect", "--format",
+        '{{ index .Config.Labels "org.opencontainers.image.revision" }}',
+        remote, capture=True,
+    ).stdout.strip()
+    if observed != revision:
+        raise RuntimeError(
+            f"OCI image revision mismatch: expected {revision}, found {observed or 'missing'}"
+        )
+    local = f"o3-controller:{revision}"
+    run("docker", "tag", remote, local)
+    return local
 
 
 def deploy_release(release: Path, revision: str, *, dry_run: bool) -> None:
+    image = prepare_controller_image(revision) if not dry_run else None
     command = [
         "python3", str(release / "scripts/deploy_o3_blue_green.py"),
         "deploy", "--build-id", revision,
     ]
+    if image:
+        command.append("--no-build")
     if dry_run:
         command.append("--dry-run")
     env = os.environ.copy()
     env.update({"O3_SOURCE_ROOT": str(release), "O3_DEPLOY_ROOT": str(RUNTIME)})
+    if image:
+        env["O3_IMAGE"] = image
     run(*command, cwd=release, env=env)
 
 

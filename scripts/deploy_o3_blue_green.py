@@ -204,6 +204,7 @@ def compose_env(build_id: str | None = None) -> dict[str, str]:
     env = os.environ.copy()
     if build_id:
         env["O3_BUILD_ID"] = build_id
+        env.setdefault("O3_IMAGE", f"o3-controller:{build_id}")
     env.update({
         "O3_ENV_FILE": str(ROOT / ".env.o3"),
         "O3_CONFIG_FILE": str(ROOT / "config/o3.yaml"),

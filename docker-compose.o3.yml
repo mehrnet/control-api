@@ -1,5 +1,5 @@
 x-o3-common: &o3-common
-  image: o3-controller:${O3_BUILD_ID:-local}
+  image: ${O3_IMAGE:-o3-controller:local}
   build:
     context: .
     dockerfile: Dockerfile.o3

@@ -318,6 +318,47 @@ def test_successful_git_deploy_records_exact_revision(tmp_path, monkeypatch):
     assert current == [release]
 
 
+def test_immutable_controller_image_is_verified_and_tagged(monkeypatch):
+    revision = "1" * 40
+    calls = []
+    monkeypatch.setattr(git_deploy, "OCI_IMAGE", "ghcr.io/mehrnet/o3-controller")
+
+    def fake_run(*args, **kwargs):
+        calls.append(args)
+        return type("Result", (), {"stdout": revision + "\n"})()
+
+    monkeypatch.setattr(git_deploy, "run", fake_run)
+    image = git_deploy.prepare_controller_image(revision)
+
+    assert image == f"o3-controller:{revision}"
+    assert calls[0] == ("docker", "pull", f"ghcr.io/mehrnet/o3-controller:{revision}")
+    assert calls[-1] == (
+        "docker", "tag", f"ghcr.io/mehrnet/o3-controller:{revision}", image,
+    )
+
+
+def test_deploy_uses_prebuilt_image_without_local_build(tmp_path, monkeypatch):
+    release = tmp_path / "release"
+    (release / "scripts").mkdir(parents=True)
+    (release / "scripts/deploy_o3_blue_green.py").write_text("# deployment runner\n")
+    revision = "2" * 40
+    calls = []
+    monkeypatch.setattr(
+        git_deploy, "prepare_controller_image",
+        lambda _revision: f"o3-controller:{revision}",
+    )
+    monkeypatch.setattr(
+        git_deploy, "run",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+
+    git_deploy.deploy_release(release, revision, dry_run=False)
+
+    args, options = calls[0]
+    assert "--no-build" in args
+    assert options["env"]["O3_IMAGE"] == f"o3-controller:{revision}"
+
+
 def test_local_git_inbox_trusts_only_its_exact_path(tmp_path, monkeypatch):
     inbox = tmp_path / "incoming.git"
     inbox.mkdir()
