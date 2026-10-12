@@ -7,7 +7,7 @@ import random
 import threading
 import time
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Callable
 
 
 class WorkerLeadership:
@@ -17,21 +17,28 @@ class WorkerLeadership:
     is diagnostic only; correctness comes from flock, not wall-clock leases.
     """
 
-    def __init__(self, data_dir: Path, *, slot: str, build_id: str):
+    def __init__(self, data_dir: Path, *, slot: str, build_id: str,
+                 postgres_dsn: str = "", postgres_connect: Callable[..., Any] | None = None):
         self.lock_path = data_dir / "o3-worker.lock"
         self.state_path = data_dir / "o3-worker-leader.json"
         self.slot = slot
         self.build_id = build_id
         self.handle: IO[str] | None = None
+        self.postgres_dsn = postgres_dsn.strip()
+        self.postgres_connect = postgres_connect
+        self.postgres = None
+        self.lock_name = "o3-controller-worker-leader"
         self.acquired_at: float | None = None
 
     @property
     def owned(self) -> bool:
-        return self.handle is not None
+        return self.handle is not None or self.postgres is not None
 
     def acquire(self) -> bool:
-        if self.handle is not None:
+        if self.owned:
             return True
+        if self.postgres_dsn:
+            return self._acquire_postgres()
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         handle = self.lock_path.open("a+")
         try:
@@ -40,6 +47,31 @@ class WorkerLeadership:
             handle.close()
             return False
         self.handle = handle
+        self.acquired_at = time.time()
+        self.write_state("active")
+        return True
+
+    def _acquire_postgres(self) -> bool:
+        connect = self.postgres_connect
+        if connect is None:
+            try:
+                import psycopg
+            except ImportError as exc:  # pragma: no cover - deployment dependency gate
+                raise RuntimeError("psycopg is required for PostgreSQL leadership") from exc
+            connect = psycopg.connect
+        connection = connect(self.postgres_dsn, autocommit=True, connect_timeout=5)
+        try:
+            row = connection.execute(
+                "SELECT pg_try_advisory_lock(hashtextextended(%s,0))",
+                (self.lock_name,),
+            ).fetchone()
+            if not row or not bool(row[0]):
+                connection.close()
+                return False
+        except Exception:
+            connection.close()
+            raise
+        self.postgres = connection
         self.acquired_at = time.time()
         self.write_state("active")
         return True
@@ -57,12 +89,31 @@ class WorkerLeadership:
         delay = max(0.05, float(minimum_delay))
         ceiling = max(delay, float(maximum_delay))
         while not stop_event.is_set():
-            if self.acquire():
-                return True
+            try:
+                if self.acquire():
+                    return True
+            except Exception:
+                # A coordination database outage leaves this process safely in
+                # standby. Retrying is preferable to killing the warm replica.
+                pass
             if stop_event.wait(random.uniform(delay, min(ceiling, delay * 1.5))):
                 return False
             delay = min(ceiling, delay * 1.5)
         return False
+
+    def refresh(self) -> bool:
+        """Confirm the session-scoped lock still exists before worker activity."""
+        if self.postgres is None:
+            return self.handle is not None
+        try:
+            self.postgres.execute("SELECT 1").fetchone()
+            return True
+        except Exception:
+            try:
+                self.postgres.close()
+            finally:
+                self.postgres = None
+            return False
 
     def write_state(self, state: str) -> None:
         if not self.owned:
@@ -77,9 +128,19 @@ class WorkerLeadership:
         os.replace(temporary, self.state_path)
 
     def release(self) -> None:
-        if self.handle is None:
+        if not self.owned:
             return
         self.write_state("released")
-        fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
-        self.handle.close()
-        self.handle = None
+        if self.postgres is not None:
+            connection, self.postgres = self.postgres, None
+            try:
+                connection.execute(
+                    "SELECT pg_advisory_unlock(hashtextextended(%s,0))",
+                    (self.lock_name,),
+                )
+            finally:
+                connection.close()
+        if self.handle is not None:
+            fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+            self.handle.close()
+            self.handle = None

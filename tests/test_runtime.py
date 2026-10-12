@@ -59,3 +59,60 @@ def test_startup_grace_gives_existing_contender_priority(tmp_path):
     assert leader.wait_for_acquire(stop, initial_delay=1) is False
     assert time.monotonic() - started < 0.1
     assert leader.owned is False
+
+
+class FakeCursor:
+    def __init__(self, value=True):
+        self.value = value
+
+    def fetchone(self):
+        return (self.value,)
+
+
+class FakePostgres:
+    def __init__(self, acquired=True):
+        self.acquired = acquired
+        self.closed = False
+        self.statements = []
+
+    def execute(self, sql, parameters=None):
+        self.statements.append((sql, parameters))
+        if "pg_try_advisory_lock" in sql:
+            return FakeCursor(self.acquired)
+        return FakeCursor(True)
+
+    def close(self):
+        self.closed = True
+
+
+def test_postgres_advisory_lock_supports_cross_host_leadership(tmp_path):
+    connection = FakePostgres()
+    calls = []
+    leader = WorkerLeadership(
+        tmp_path, slot="worker-blue", build_id="a",
+        postgres_dsn="postgresql://db/o3",
+        postgres_connect=lambda *args, **kwargs: calls.append((args, kwargs)) or connection,
+    )
+
+    assert leader.acquire() is True
+    assert leader.owned is True
+    assert leader.refresh() is True
+    leader.release()
+
+    assert calls[0][1] == {"autocommit": True, "connect_timeout": 5}
+    assert any("pg_try_advisory_lock" in sql for sql, _ in connection.statements)
+    assert any("pg_advisory_unlock" in sql for sql, _ in connection.statements)
+    assert connection.closed is True
+
+
+def test_postgres_contender_stays_standby_when_lock_is_owned(tmp_path):
+    connection = FakePostgres(acquired=False)
+    contender = WorkerLeadership(
+        tmp_path, slot="worker-green", build_id="b",
+        postgres_dsn="postgresql://db/o3",
+        postgres_connect=lambda *args, **kwargs: connection,
+    )
+
+    assert contender.acquire() is False
+    assert contender.owned is False
+    assert connection.closed is True

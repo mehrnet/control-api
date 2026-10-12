@@ -193,6 +193,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         settings.database_path.parent,
         slot=settings.process_slot,
         build_id=settings.build_id,
+        postgres_dsn=settings.coordination_database_url,
     )
     app.state.o3_ready = False
     app.state.o3_draining = False
@@ -2074,6 +2075,12 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         app.state.o3_ready = True
         failed_since: float | None = None
         while not stop_event.wait(2):
+            if not leadership.refresh():
+                # A lost PostgreSQL advisory-lock session means leadership is
+                # no longer ours. Exiting releases all work immediately and
+                # lets the warm standby acquire a fresh session safely.
+                logger.critical("worker leadership lock was lost; exiting")
+                os._exit(71)
             leadership.write_state("active")
             critical_ok = bool(background_workers) and all(
                 worker.is_alive() for worker in background_workers
