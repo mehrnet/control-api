@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -27,6 +28,7 @@ REMOTE = os.getenv("O3_GIT_REMOTE", "git@github.com:mehrnet/o3-controller.git")
 BRANCH = os.getenv("O3_GIT_BRANCH", "production")
 SSH_KEY = os.getenv("O3_GIT_SSH_KEY", "/root/.ssh/o3-controller-deploy")
 KEEP_RELEASES = max(2, int(os.getenv("O3_KEEP_RELEASES", "3")))
+AGENT_BUILDS = DEPLOY_HOME / "agent-builds"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -150,6 +152,60 @@ def checkout_release(revision: str) -> Path:
     return release
 
 
+def agent_source_release(revision: str) -> str:
+    listing = run(
+        "git", "ls-tree", "-r", "--full-tree", revision, "o3-agent",
+        cwd=REPOSITORY, capture=True,
+    ).stdout.splitlines()
+    relevant = [line for line in listing if "\to3-agent/dist/" not in line]
+    if not relevant:
+        raise RuntimeError("the release has no O3 agent sources")
+    return hashlib.sha256("\n".join(relevant).encode()).hexdigest()
+
+
+def prepare_agent_release(release: Path, revision: str) -> dict:
+    """Build each architecture once per distinct agent source tree.
+
+    The cache key excludes committed dist artifacts, so controller-only pushes
+    reuse the exact previous binaries. A push containing any number of agent
+    commits still creates one final pair of binaries.
+    """
+    release_id = agent_source_release(revision)
+    cache = AGENT_BUILDS / release_id
+    names = ("o3-agent-linux-amd64", "o3-agent-linux-arm64", "release.json")
+    destination = release / "o3-agent/dist"
+    destination.mkdir(parents=True, exist_ok=True)
+    if not all((cache / name).is_file() for name in names):
+        run(
+            "docker", "run", "--rm",
+            "--user", f"{os.getuid()}:{os.getgid()}",
+            "-e", "GOCACHE=/tmp/go-build", "-e", "GOMODCACHE=/tmp/go-mod",
+            "-v", f"{release / 'o3-agent'}:/src", "-w", "/src",
+            "golang:1.24", "make", "build-all", f"VERSION={release_id}",
+        )
+        binaries = {
+            architecture: hashlib.sha256(
+                (destination / f"o3-agent-linux-{architecture}").read_bytes()
+            ).hexdigest()
+            for architecture in ("amd64", "arm64")
+        }
+        manifest = {
+            "schema": 1, "release": release_id, "git_revision": revision,
+            "binaries": binaries,
+            "upgrade_sha256": hashlib.sha256(
+                (release / "o3-agent/install/upgrade.sh").read_bytes()
+            ).hexdigest(),
+        }
+        atomic_json(destination / "release.json", manifest)
+        cache.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            shutil.copy2(destination / name, cache / name)
+    else:
+        for name in names:
+            shutil.copy2(cache / name, destination / name)
+    return json.loads((destination / "release.json").read_text())
+
+
 def validate_release(release: Path, revision: str) -> None:
     required = (
         "Dockerfile.o3", "docker-compose.o3.yml", "pyproject.toml",
@@ -224,6 +280,7 @@ def sync(*, revision: str | None = None, retry_failed: bool = False,
     try:
         if not skip_tests:
             validate_release(release, target)
+        agent_release = prepare_agent_release(release, target)
         deploy_release(release, target, dry_run=dry_run)
         if dry_run:
             result = {**pending, "status": "dry-run", "finished_at": int(time.time())}
@@ -234,6 +291,7 @@ def sync(*, revision: str | None = None, retry_failed: bool = False,
                 "previous_revision": previous.get("deployed_revision"),
                 "branch": BRANCH, "started_at": started,
                 "finished_at": int(time.time()), "release": str(release),
+                "agent_release": agent_release["release"],
             }
         atomic_json(STATE, result)
         prune_releases({target, str(result.get("previous_revision") or "")})

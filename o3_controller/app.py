@@ -16,6 +16,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -53,6 +54,7 @@ from .reality import RealityMutationError, RealityMutationService
 from .runtime import WorkerLeadership
 from .ports import AGENT_API_PORT, LEGACY_AGENT_API_PORT, agent_api_url
 from . import bedrock
+from .agent_release import load_agent_release
 
 
 logger = logging.getLogger("o3.controller")
@@ -200,6 +202,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     session_ttl_seconds = 12 * 60 * 60
     login_attempts: dict[str, list[float]] = {}
     login_attempt_guard = threading.Lock()
+    agent_release_cache: dict[str, Any] | None = None
 
     @app.middleware("http")
     async def deployment_drain_middleware(request: Request, call_next):
@@ -509,6 +512,112 @@ echo "Progress: journalctl -fu o3-bootstrap.service"
     def upgrade_command(zone_id: str) -> str:
         return f"curl -fsSL {settings.public_url}{prefix}/agent/upgrade/{zone_id} | sudo sh"
 
+    def current_agent_release() -> dict[str, Any]:
+        nonlocal agent_release_cache
+        if agent_release_cache is None:
+            agent_release_cache = load_agent_release(agent_dist_root, agent_install_root)
+        return agent_release_cache
+
+    def render_upgrade_launcher(zone_id: str) -> str:
+        base = f"{settings.public_url}{prefix}/agent/assets"
+        release = current_agent_release()
+        binaries = release.get("binaries") or {}
+        if not binaries.get("amd64") or not binaries.get("arm64"):
+            raise RuntimeError("agent release checksums are unavailable")
+        return f"""#!/bin/sh
+set -eu
+[ "$(id -u)" -eq 0 ] || {{ echo 'run with sudo' >&2; exit 1; }}
+arch=$(uname -m)
+case "$arch" in
+  x86_64) arch=amd64; sha256={binaries['amd64']};;
+  aarch64|arm64) arch=arm64; sha256={binaries['arm64']};;
+  *) echo "unsupported architecture: $arch" >&2; exit 2;;
+esac
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+base={shlex.quote(base)}
+curl -fsSL --retry 3 "$base/upgrade.sh" -o "$tmp/upgrade.sh"
+chmod 0700 "$tmp/upgrade.sh"
+O3_AGENT_URL="$base/o3-agent-linux-$arch" \
+O3_AGENT_SHA256="$sha256" \
+O3_EXPECTED_NODE_ID={shlex.quote(zone_id)} \
+O3_CONTROLLER_URL={shlex.quote(f"{settings.public_url}{prefix}/agent/heartbeat/{zone_id}")} \
+O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
+"$tmp/upgrade.sh"
+"""
+
+    def agent_update_payload(zone_id: str) -> dict[str, str]:
+        release = current_agent_release()
+        launcher = render_upgrade_launcher(zone_id).encode()
+        return {
+            "release": str(release["release"]),
+            "launcher_sha256": hashlib.sha256(launcher).hexdigest(),
+        }
+
+    def dispatch_agent_update(zone_id: str, wanted_release: str) -> dict[str, Any]:
+        zone = store.zone_connection(zone_id)
+        if zone is None:
+            return {"zone_id": zone_id, "status": "retired"}
+        payload = agent_update_payload(zone_id)
+        if payload["release"] != wanted_release:
+            return {"zone_id": zone_id, "status": "superseded",
+                    "release": payload["release"]}
+        body = json.dumps(payload, separators=(",", ":")).encode()
+        request = urllib.request.Request(
+            str(zone["api_url"]).rstrip("/") + "/v1/update",
+            data=body, method="POST", headers={
+                "Authorization": f"Bearer {zone['api_token']}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=35) as response:
+                result = json.load(response)
+            return {"zone_id": zone_id, "release": wanted_release,
+                    "transport": "agent-webhook", **result}
+        except urllib.error.HTTPError as exc:
+            if exc.code not in {404, 405}:
+                raise RuntimeError(f"agent update webhook returned HTTP {exc.code}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            # Bedrock is deliberately independent from the agent and is the
+            # bootstrap path for agents which predate the update webhook.
+            if not zone.get("bedrock_id") or not zone.get("bedrock_secret"):
+                raise RuntimeError(f"agent update webhook failed: {exc}") from exc
+        upgrade_url = (
+            f"{settings.public_url}{prefix}/agent/upgrade/"
+            f"{urllib.parse.quote(zone_id, safe='')}?"
+            + urllib.parse.urlencode({"release": wanted_release})
+        )
+        command = "set -eu; tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; " \
+            + f"curl -fsSL --retry 3 {shlex.quote(upgrade_url)} -o \"$tmp\"; /bin/sh \"$tmp\""
+        result = bedrock.execute(zone, {
+            "argv": ["/bin/sh", "-c", command], "cwd": "/",
+            "timeout_seconds": 240,
+        })
+        if result.get("status") != "completed" or int(result.get("exit_code") or 0) != 0:
+            raise RuntimeError("legacy agent upgrade failed through Bedrock")
+        return {"zone_id": zone_id, "release": wanted_release,
+                "transport": "bedrock-bootstrap", "status": "upgraded"}
+
+    def enqueue_agent_release() -> dict[str, Any]:
+        release = current_agent_release()
+        release_id = str(release["release"])
+        setting_key = "agent_release_queued"
+        if str(store.controller_setting(setting_key, "") or "") == release_id:
+            return {"release": release_id, "queued": [], "unchanged": True}
+        queued = []
+        for zone in store.zone_connections():
+            zone_id = str(zone["zone_id"])
+            queued.append(store.enqueue_reconciliation(
+                f"agent-release:{zone_id}", "agent.release",
+                scope_type="zone", scope_id=zone_id,
+                trigger="controller.release", priority=110, max_attempts=20,
+                payload={"zone_id": zone_id, "release": release_id},
+                reason=f"agent release {release_id[:12]} is available",
+            )["work_key"])
+        store.save_controller_setting(setting_key, release_id)
+        return {"release": release_id, "queued": queued}
+
     def heartbeat_ipv4(request: Request) -> str:
         candidates = [request.client.host] if request.client else []
         if candidates and candidates[0] in {"127.0.0.1", "::1"}:
@@ -613,6 +722,16 @@ echo "Progress: journalctl -fu o3-bootstrap.service"
                 "zone_id": zone_id, "address": payload["address"],
                 "management_port": management_port,
             }
+        if kind == "agent.release":
+            zone_id = str(payload.get("zone_id") or job.get("scope_id") or "")
+            release = str(payload.get("release") or "")
+            if not zone_id or not release:
+                raise ValueError("agent release job is incomplete")
+            store.checkpoint_reconciliation_job(
+                job["work_key"], "agent-webhook",
+                {"zone_id": zone_id, "release": release},
+            )
+            return dispatch_agent_update(zone_id, release)
         if kind == "panel.scan":
             panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
             if not panel_id:
@@ -1884,6 +2003,12 @@ echo "Progress: journalctl -fu o3-bootstrap.service"
         store.recover_interrupted_scans()
         store.recover_interrupted_operations()
         store.recover_reconciliation_jobs()
+        try:
+            enqueue_agent_release()
+        except Exception:
+            # A malformed/missing build artifact must remain observable, but
+            # must never prevent the standby worker from taking leadership.
+            logger.exception("could not enqueue the current agent release")
         start_scanner()
         app.state.o3_worker_state = "active"
         app.state.o3_ready = True
@@ -2979,43 +3104,16 @@ exec sudo "$tmp"
         return FileResponse(path, filename=asset, media_type="application/octet-stream")
 
     @app.get(prefix + "/agent/upgrade/{zone_id}", response_class=PlainTextResponse)
-    def upgrade_agent(zone_id: str) -> str:
+    def upgrade_agent(zone_id: str, release: str | None = None) -> str:
         if store.zone_connection(zone_id) is None:
             raise HTTPException(status_code=404, detail="zone not found")
-        base = f"{settings.public_url}{prefix}/agent/assets"
-        binaries = {
-            "amd64": agent_dist_root / "o3-agent-linux-amd64",
-            "arm64": agent_dist_root / "o3-agent-linux-arm64",
-        }
-        missing = [str(path) for path in binaries.values() if not path.is_file()]
-        upgrade_script = agent_install_root / "upgrade.sh"
-        if missing or not upgrade_script.is_file():
-            raise HTTPException(status_code=503, detail="agent upgrade assets are unavailable")
-        checksums = {
-            arch: hashlib.sha256(path.read_bytes()).hexdigest()
-            for arch, path in binaries.items()
-        }
-        return f"""#!/bin/sh
-set -eu
-[ "$(id -u)" -eq 0 ] || {{ echo 'run with sudo' >&2; exit 1; }}
-arch=$(uname -m)
-case "$arch" in
-  x86_64) arch=amd64; sha256={checksums['amd64']};;
-  aarch64|arm64) arch=arm64; sha256={checksums['arm64']};;
-  *) echo "unsupported architecture: $arch" >&2; exit 2;;
-esac
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-base={shlex.quote(base)}
-curl -fsSL --retry 3 "$base/upgrade.sh" -o "$tmp/upgrade.sh"
-chmod 0700 "$tmp/upgrade.sh"
-O3_AGENT_URL="$base/o3-agent-linux-$arch" \
-O3_AGENT_SHA256="$sha256" \
-O3_EXPECTED_NODE_ID={shlex.quote(zone_id)} \
-O3_CONTROLLER_URL={shlex.quote(f"{settings.public_url}{prefix}/agent/heartbeat/{zone_id}")} \
-O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
-"$tmp/upgrade.sh"
-"""
+        try:
+            current = current_agent_release()
+            if release is not None and release != current["release"]:
+                raise HTTPException(status_code=409, detail="agent release was superseded")
+            return render_upgrade_launcher(zone_id)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.post(prefix + "/agent/heartbeat/{zone_id}")
     async def agent_heartbeat(zone_id: str, request: Request) -> dict[str, Any]:
@@ -3047,7 +3145,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             raise HTTPException(status_code=400, detail="unsupported agent management port")
         access = await run_in_threadpool(store.access_log_settings)
         def heartbeat_response(status: str, ipv4: str, **extra: Any) -> dict[str, Any]:
-            return {
+            response = {
                 "status": status, "ipv4": ipv4, **extra,
                 "access_logs": {
                     "enabled": bool(access["enabled"]),
@@ -3059,6 +3157,13 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     ),
                 },
             }
+            try:
+                response["agent_release"] = agent_update_payload(zone_id)
+            except RuntimeError:
+                # Development checkouts and the old replica in a blue/green
+                # rollout may not have a release manifest yet.
+                pass
+            return response
         if not identity["machine_id_hash"] or not identity["instance_id"]:
             # Rolling upgrades leave older agents alive for a few minutes.
             # They may confirm their existing endpoint, but can never claim a

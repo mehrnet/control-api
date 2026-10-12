@@ -61,6 +61,44 @@ func TestApplyRejectedDuringUpgrade(t *testing.T) {
 	}
 }
 
+func TestUpgradeURLIsDerivedFromAuthenticatedHeartbeat(t *testing.T) {
+	s, err := New(Config{
+		NodeID: "node-1", Role: "relay", Token: "secret",
+		StateDir:      filepath.Join(t.TempDir(), "state"),
+		ControllerURL: "https://o3.example.test/root/agent/heartbeat/node-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := strings.Repeat("a", 64)
+	got, err := s.upgradeURL(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "https://o3.example.test/root/agent/upgrade/node-1?release=" + release
+	if got != want {
+		t.Fatalf("upgrade URL=%q want=%q", got, want)
+	}
+}
+
+func TestUpdateWebhookRequiresAuthenticationAndValidManifest(t *testing.T) {
+	s, err := New(Config{
+		NodeID: "relay-1", Role: "relay", Token: "secret",
+		StateDir:      filepath.Join(t.TempDir(), "state"),
+		ControllerURL: "https://o3.example.test/root/agent/heartbeat/relay-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := updateRequest{Release: strings.Repeat("a", 64), LauncherSHA256: "bad"}
+	if got := request(t, s.Handler(), http.MethodPost, "/v1/update", "", payload); got.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated update status=%d", got.Code)
+	}
+	if got := request(t, s.Handler(), http.MethodPost, "/v1/update", "secret", payload); got.Code != http.StatusConflict {
+		t.Fatalf("invalid update status=%d body=%s", got.Code, got.Body.String())
+	}
+}
+
 type fakeNFT struct {
 	mu       sync.Mutex
 	exists   bool

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -71,6 +73,8 @@ type Service struct {
 	runCtx            context.Context
 	runCancel         context.CancelFunc
 	shuttingDown      bool
+	updateMu          sync.Mutex
+	updatePending     bool
 	access            *accesslog.Collector
 }
 
@@ -247,9 +251,138 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/metering/metadata", s.auth(s.meteringMetadata))
 	mux.HandleFunc("GET /v1/snapshot", s.auth(s.snapshot))
 	mux.HandleFunc("POST /v1/probes", s.auth(s.probes))
+	mux.HandleFunc("POST /v1/update", s.auth(s.update))
 	mux.HandleFunc("POST /v1/plan", s.auth(s.plan))
 	mux.HandleFunc("PUT /v1/state", s.auth(s.apply))
 	return s.allowController(http.MaxBytesHandler(mux, 4<<20))
+}
+
+type updateRequest struct {
+	Release        string `json:"release"`
+	LauncherSHA256 string `json:"launcher_sha256"`
+}
+
+func validHexDigest(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
+func (s *Service) upgradeURL(release string) (string, error) {
+	parsed, err := url.Parse(s.cfg.ControllerURL)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "", errors.New("controller URL is unavailable")
+	}
+	marker := "/agent/heartbeat/" + url.PathEscape(s.cfg.NodeID)
+	if !strings.HasSuffix(parsed.Path, marker) {
+		return "", errors.New("controller heartbeat URL has an unsupported path")
+	}
+	parsed.Path = strings.TrimSuffix(parsed.Path, marker) + "/agent/upgrade/" + url.PathEscape(s.cfg.NodeID)
+	parsed.RawQuery = url.Values{"release": []string{release}}.Encode()
+	parsed.Fragment = ""
+	return parsed.String(), nil
+}
+
+func (s *Service) scheduleUpdate(ctx context.Context, wanted updateRequest) (string, error) {
+	if !validHexDigest(wanted.Release) || !validHexDigest(wanted.LauncherSHA256) {
+		return "", errors.New("invalid agent release manifest")
+	}
+	if s.cfg.Version == wanted.Release {
+		return "current", nil
+	}
+	s.updateMu.Lock()
+	if s.updatePending {
+		s.updateMu.Unlock()
+		return "pending", nil
+	}
+	s.updatePending = true
+	s.updateMu.Unlock()
+	failed := true
+	defer func() {
+		if failed {
+			s.updateMu.Lock()
+			s.updatePending = false
+			s.updateMu.Unlock()
+		}
+	}()
+
+	upgradeURL, err := s.upgradeURL(wanted.Release)
+	if err != nil {
+		return "", err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, upgradeURL, nil)
+	if err != nil {
+		return "", err
+	}
+	request.Header.Set("Authorization", "Bearer "+s.cfg.Token)
+	client := &http.Client{Timeout: 30 * time.Second}
+	response, err := client.Do(request)
+	if err != nil {
+		return "", fmt.Errorf("download upgrade launcher: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("download upgrade launcher: HTTP %d", response.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 512<<10))
+	if err != nil {
+		return "", fmt.Errorf("read upgrade launcher: %w", err)
+	}
+	actual := fmt.Sprintf("%x", sha256.Sum256(body))
+	if subtle.ConstantTimeCompare([]byte(actual), []byte(wanted.LauncherSHA256)) != 1 {
+		return "", errors.New("upgrade launcher checksum mismatch")
+	}
+	directory := filepath.Join(s.cfg.StateDir, "updates")
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return "", err
+	}
+	path := filepath.Join(directory, wanted.Release+".sh")
+	temporary := path + ".new"
+	if err := os.WriteFile(temporary, body, 0700); err != nil {
+		return "", err
+	}
+	if err := os.Rename(temporary, path); err != nil {
+		return "", err
+	}
+	unit := "o3-agent-update-" + wanted.Release[:16]
+	command := exec.Command(
+		"systemd-run", "--quiet", "--collect", "--wait", "--unit="+unit,
+		"/bin/sh", path,
+	)
+	go func() {
+		output, runErr := command.CombinedOutput()
+		if runErr != nil {
+			slog.Error("automatic agent update failed", "release", wanted.Release,
+				"err", runErr, "output", strings.TrimSpace(string(output)))
+			s.updateMu.Lock()
+			s.updatePending = false
+			s.updateMu.Unlock()
+		}
+	}()
+	failed = false
+	return "scheduled", nil
+}
+
+func (s *Service) update(w http.ResponseWriter, r *http.Request) {
+	var wanted updateRequest
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&wanted); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid update request")
+		return
+	}
+	status, err := s.scheduleUpdate(r.Context(), wanted)
+	if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	code := http.StatusAccepted
+	if status == "current" {
+		code = http.StatusOK
+	}
+	writeJSON(w, code, map[string]any{"status": status, "release": wanted.Release})
 }
 
 func (s *Service) observability(w http.ResponseWriter, r *http.Request) {
@@ -545,10 +678,19 @@ func (s *Service) heartbeat(ctx context.Context) {
 		s.lastHeartbeatAt = time.Now().UTC()
 		s.statusMu.Unlock()
 		var response struct {
-			AccessLogs accesslog.Config `json:"access_logs"`
+			AccessLogs   accesslog.Config `json:"access_logs"`
+			AgentRelease *updateRequest   `json:"agent_release"`
 		}
 		if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&response) == nil {
 			s.access.UpdateConfig(response.AccessLogs)
+			if response.AgentRelease != nil && response.AgentRelease.Release != s.cfg.Version {
+				wanted := *response.AgentRelease
+				go func() {
+					if _, updateErr := s.scheduleUpdate(context.Background(), wanted); updateErr != nil {
+						slog.Error("heartbeat-triggered agent update failed", "release", wanted.Release, "err", updateErr)
+					}
+				}()
+			}
 		}
 		resp.Body.Close()
 	}
@@ -611,7 +753,10 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 	s.statusMu.RLock()
 	shuttingDown := s.shuttingDown
 	s.statusMu.RUnlock()
-	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "management_port": managementPort(s.cfg.Listen), "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1", "durable-access-spool-v2", "adaptive-access-spool-v1", "agent-port-discovery-v1"}}
+	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "management_port": managementPort(s.cfg.Listen), "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1", "durable-access-spool-v2", "adaptive-access-spool-v1", "agent-port-discovery-v1", "self-update-v1"}}
+	s.updateMu.Lock()
+	response["update_pending"] = s.updatePending
+	s.updateMu.Unlock()
 	response["configuration_match"] = applied.Generation > 0 && !reconciling && lastError == ""
 	response["service_health"] = dockerAvailable
 	response["routing_map_health"] = nftAvailable && s.nft.TableExists()

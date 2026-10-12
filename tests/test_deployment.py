@@ -301,6 +301,10 @@ def test_successful_git_deploy_records_exact_revision(tmp_path, monkeypatch):
     monkeypatch.setattr(git_deploy, "STATE", state_file)
     monkeypatch.setattr(git_deploy, "checkout_release", lambda _revision: release)
     monkeypatch.setattr(git_deploy, "validate_release", lambda *_args: None)
+    monkeypatch.setattr(
+        git_deploy, "prepare_agent_release",
+        lambda *_args: {"release": "e" * 64},
+    )
     monkeypatch.setattr(git_deploy, "deploy_release", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(git_deploy, "point_current", lambda path: current.append(path))
     monkeypatch.setattr(git_deploy, "prune_releases", lambda *_args: None)
