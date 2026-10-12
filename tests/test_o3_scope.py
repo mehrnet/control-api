@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import time
 
 import pytest
 
@@ -63,6 +64,67 @@ def test_disabled_panel_registrations_are_not_maintenance_desired(tmp_path):
 
     store.begin_panel_o3_change("one", False)
     assert store.desired_panel_node_ids() == {}
+
+
+def test_panel_node_health_treats_failed_poll_as_unavailable(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    seed_panel(store, "one", 0, 0)
+    now = utc_now()
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO scans(id,started_at,finished_at,status) VALUES (1,?,?,?)",
+            (now, now, "ok"),
+        )
+        db.execute(
+            "INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?)",
+            (1, "one", "42", "node", "203.0.113.1", 62050, "connected", "{}"),
+        )
+        db.execute(
+            """INSERT INTO o3_zones
+               (zone_id,node_number,name,address,role,api_url,api_token,enabled,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            ("sv1", 1, "Server 1", "203.0.113.1", "physical",
+             "http://203.0.113.1:63003", "token", 1, now, now),
+        )
+        db.execute(
+            """INSERT INTO o3_panel_node_registrations
+               (panel_id,zone_id,container_name,remote_node_id,remote_name,
+                management_port,updated_at) VALUES (?,?,?,?,?,?,?)""",
+            ("one", "sv1", "o3-one", "42", "O3 Server 1", 60001, now),
+        )
+        db.execute(
+            """INSERT INTO route_plans
+               (id,probe_run_id,scan_id,created_at,status,summary)
+               VALUES (7,1,1,?,'active','{}')""",
+            (now,),
+        )
+        db.execute(
+            """INSERT INTO zone_plan_state(zone_id,plan_id,generation,updated_at)
+               VALUES ('sv1',7,1,?)""",
+            (now,),
+        )
+        payload = {
+            "plan_id": 7,
+            "data_plane_health": True,
+            "configuration_match": True,
+            "routing_map_health": True,
+            "observability": {"panels": [{
+                "panel_id": "one", "running": 1, "healthy": 1, "missing": 0,
+            }]},
+        }
+        db.execute(
+            """INSERT INTO controller_zone_current
+               VALUES (?,?,?,?,?,?,?,?)""",
+            ("sv1", int(time.time() * 1000), "stale", None, 0, 0, "timeout",
+             json.dumps(payload)),
+        )
+
+    health = store.panel_registry()[0]["o3_node_health"]
+
+    assert health["reported_connected"] == 1
+    assert health["connected"] == 0
+    assert health["unavailable"] == 1
+    assert health["stale_plan"] == 0
 
 
 def test_restart_marks_interrupted_scope_transition_retryable(tmp_path):

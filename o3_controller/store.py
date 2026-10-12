@@ -4784,7 +4784,7 @@ class Store:
                    WHERE p.enabled=1 AND p.deleted=0 AND p.o3_enabled=1"""
             ).fetchall()
             current_zones = db.execute(
-                "SELECT zone_id,collected_at_ms,payload_json FROM controller_zone_current"
+                "SELECT zone_id,collected_at_ms,status,payload_json FROM controller_zone_current"
             ).fetchall()
             latest_plan = db.execute(
                 "SELECT id FROM route_plans ORDER BY id DESC LIMIT 1"
@@ -4813,6 +4813,7 @@ class Store:
             except (TypeError, ValueError):
                 payload = {}
             payload["_collected_at_ms"] = int(row["collected_at_ms"] or 0)
+            payload["_controller_status"] = str(row["status"] or "")
             zone_current[str(row["zone_id"])] = payload
         plan_by_zone = {str(row["zone_id"]): int(row["plan_id"] or 0) for row in plan_rows}
         latest_plan_id = int(latest_plan["id"]) if latest_plan else 0
@@ -4836,7 +4837,13 @@ class Store:
             if panel_connected:
                 health["reported_connected"] += 1
             current = zone_current.get(zone_id) or {}
-            fresh = now_ms - int(current.get("_collected_at_ms") or 0) <= 120_000
+            # A failed collection still updates ``collected_at_ms`` so the UI
+            # can show when the controller last tried the agent.  It must not
+            # make stale payload data look like a fresh, reachable agent.
+            fresh = bool(
+                current.get("_controller_status") == "connected" and
+                now_ms - int(current.get("_collected_at_ms") or 0) <= 120_000
+            )
             plan_current = bool(latest_plan_id and
                                 plan_by_zone.get(zone_id) == latest_plan_id and
                                 int(current.get("plan_id") or 0) == latest_plan_id)
