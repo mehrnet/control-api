@@ -8,7 +8,7 @@ Requires=docker.service
 Type=oneshot
 Environment=HOME=/root
 EnvironmentFile=-/etc/o3-git-deploy.env
-ExecStart=/usr/bin/python3 /opt/o3-git-runner/deploy_o3_from_git.py sync
+ExecStart=/usr/bin/python3 /opt/o3-deploy/current/scripts/deploy_o3_from_git.py sync
 TimeoutStartSec=30min
 Nice=10
 IOSchedulingClass=best-effort

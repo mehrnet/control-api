@@ -13,21 +13,21 @@ the build, tests, health checks, Caddy promotion, and rollback.
    to the controller host.
 3. `o3-git-deploy.timer` fetches the private GitHub `production` branch within
    about one minute using the host's restricted `MehrWizard` SSH identity.
-5. The host checks the commit out into an immutable worktree under
+4. The host checks the commit out into an immutable worktree under
    `/opt/o3-deploy/releases/<full-sha>`.
-6. Docker independently rebuilds the `test` target and runs the complete
+5. Docker independently rebuilds the `test` target and runs the complete
    committed test suite on production.
+6. If the O3 agent source tree changed, the host cross-compiles amd64 and
+   arm64 exactly once and caches them by source hash. Controller-only releases
+   reuse the previous immutable agent release.
 7. The existing blue/green deployer validates production, builds the inactive
    web slot, performs direct smoke tests, atomically reloads Caddy, and then
    promotes the worker.
-8. If the O3 agent source tree changed, the host cross-compiles amd64 and
-   arm64 exactly once and caches them by source hash. Controller-only releases
-   reuse the previous immutable agent release.
-9. The worker durably queues an authenticated update webhook for every active
+8. The worker durably queues an authenticated update webhook for every active
    agent. Current agents safely self-update; legacy agents bootstrap once via
    Bedrock. Heartbeats also carry the desired release, so missed webhooks and
    temporarily offline nodes converge without SSH.
-10. The prior web slot and image stay warm for rollback. The three newest
+9. The prior web slot and image stay warm for rollback. The three newest
    release worktrees are retained.
 
 The mutable database, configuration, environment file, and deployment state
@@ -51,9 +51,8 @@ remain under `/opt/o3-controller`; no Git operation can overwrite them.
 
 Grant the production host's dedicated read-only SSH identity access to the
 private `mehrnet/o3-controller` repository through `MehrWizard`. Install
-`scripts/deploy_o3_from_git.py` at
-`/opt/o3-git-runner/deploy_o3_from_git.py`, install the service/timer from
-`deploy/`, copy `deploy/o3-git-deploy.env.example` to
+Install the service/timer from `deploy/`, copy
+`deploy/o3-git-deploy.env.example` to
 `/etc/o3-git-deploy.env`, set the remote to
 `git@github.com:mehrnet/o3-controller.git`, and enable the timer:
 
@@ -67,7 +66,7 @@ Useful operator commands:
 ```bash
 systemctl start o3-git-deploy.service
 journalctl -u o3-git-deploy.service -n 200 --no-pager
-python3 /opt/o3-git-runner/deploy_o3_from_git.py status
+python3 /opt/o3-deploy/current/scripts/deploy_o3_from_git.py status
 python3 /opt/o3-deploy/current/scripts/deploy_o3_blue_green.py status
 python3 /opt/o3-deploy/current/scripts/deploy_o3_blue_green.py rollback
 ```
