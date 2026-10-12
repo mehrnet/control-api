@@ -111,6 +111,20 @@ def test_collection_does_not_overlap(tmp_path: Path) -> None:
     assert store.telemetry_sample_count() == 1
 
 
+def test_push_fed_zone_is_not_marked_stale_when_pull_is_skipped(tmp_path: Path) -> None:
+    store = Store(tmp_path / "o3.sqlite3")
+    add_zone(store, "sv1")
+    current = observed(store.zone_connection("sv1") or {})
+    collector = TelemetryCollector(store, probe=lambda _zone: current)
+    collector.accept_pushed(current)
+    store.fresh_agent_telemetry_zones = lambda _since: {"sv1"}  # type: ignore[method-assign]
+
+    zones = collector.collect_once(now_ms=1_000_000)
+
+    assert zones[0]["status"] == "connected"
+    assert zones[0].get("probe_backoff") is False
+
+
 def test_history_is_bounded_and_reports_summary(tmp_path: Path) -> None:
     store = Store(tmp_path / "o3.sqlite3")
     add_zone(store, "sv1")

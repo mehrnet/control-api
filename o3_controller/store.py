@@ -2000,7 +2000,8 @@ class Store:
                      observability_sampled_at_ms=excluded.observability_sampled_at_ms,
                      observability_present=excluded.observability_present,
                      metering_present=excluded.metering_present,
-                     metering_error=excluded.metering_error,payload_json=excluded.payload_json""",
+                     metering_error=excluded.metering_error,payload_json=excluded.payload_json
+                   WHERE excluded.collected_at_ms>=controller_zone_current.collected_at_ms""",
                 (zone_id, captured_at_ms, str(zone.get("status") or "connected"),
                  sampled_ms, int(bool(observability)), int(isinstance(metering, dict)),
                  zone.get("metering_error"), json.dumps(public, separators=(",", ":"))),

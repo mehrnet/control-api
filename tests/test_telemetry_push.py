@@ -120,3 +120,31 @@ def test_durable_agent_telemetry_is_atomic_and_idempotent(tmp_path: Path) -> Non
         assert db.execute(
             "SELECT last_sequence FROM agent_telemetry_ingest_cursors"
         ).fetchone()[0] == 2
+
+
+def test_historical_spool_replay_does_not_replace_newer_current_snapshot(
+    tmp_path: Path,
+) -> None:
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    store.upsert_zone({
+        "id": "zone-a", "node_number": 1, "name": "Zone A", "role": "physical",
+        "address": "192.0.2.10", "api_url": "http://192.0.2.10:63003",
+        "api_token": "zone-secret",
+    })
+    now = int(time.time() * 1000)
+    store.save_current_zones([{
+        "zone_id": "zone-a", "status": "connected",
+        "observability": {"host": {"sampled_at": time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now / 1000)
+        )}},
+    }], now)
+
+    status, _ = asyncio.run(post(
+        app, f"/{ROOT_UUID}/agent/telemetry/zone-a",
+        batch(1, now - 60_000, 1000, 2000),
+    ))
+
+    assert status == 200
+    current = store.current_zones()[0]
+    assert current["_collected_at_ms"] == now

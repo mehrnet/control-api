@@ -411,16 +411,24 @@ class TelemetryCollector:
                 with ThreadPoolExecutor(max_workers=min(16, len(due) or 1)) as executor:
                     zones = list(executor.map(probe, due))
                 current = {str(row.get("zone_id") or row.get("id")): row for row in zones}
-                # Retain the last known values for backoff-skipped zones and
-                # mark them stale rather than replacing useful UI data with 0.
+                # Push-fed zones deliberately skip a redundant pull. Preserve
+                # their freshly accepted state as-is. Only probes skipped by
+                # failure backoff are stale; treating every omitted probe as a
+                # failure made live cards alternate between current and stale.
                 for prior in self.latest_zones():
                     zone_id = str(prior.get("zone_id") or prior.get("id") or "")
                     if zone_id not in current and any(
                         str(row.get("zone_id") or row.get("id") or "") == zone_id
                         for row in connections
                     ):
-                        current[zone_id] = {**prior, "status": "stale",
-                                            "probe_backoff": True}
+                        if zone_id in pushed:
+                            current[zone_id] = {
+                                **prior, "status": "connected", "probe_backoff": False,
+                            }
+                        else:
+                            current[zone_id] = {
+                                **prior, "status": "stale", "probe_backoff": True,
+                            }
                 zones = list(current.values())
             else:
                 zones = []
