@@ -44,7 +44,9 @@ from .reconcile import (
 )
 from .routing import RoutingOrchestrator
 from .store import Store
-from .telemetry import TelemetryCollector
+from .telemetry import (
+    TelemetryCollector, _attach_access_log_health, _normalize_observability,
+)
 from .versioning import VersionBumpService
 from .backend_versioning import BackendVersionService
 from .certificates import CertificateError, CertificateService
@@ -176,6 +178,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # worker thread and starve the rest of the API. Only the active write uses
     # a worker via run_in_threadpool below.
     access_ingest_lock = asyncio.Lock()
+    telemetry_ingest_lock = asyncio.Lock()
     stop_event = threading.Event()
     background_workers: list[threading.Thread] = []
     worker_supervisor: threading.Thread | None = None
@@ -3231,6 +3234,13 @@ exec sudo "$tmp"
                         f"{settings.public_url}{prefix}/agent/access-logs/{zone_id}"
                     ),
                 },
+                "telemetry": {
+                    "upload_url": (
+                        f"{settings.public_url}{prefix}/agent/telemetry/{zone_id}"
+                    ),
+                    "interval_seconds": int(settings.telemetry_interval_seconds),
+                    "max_spool_bytes": 32 * 1024 * 1024,
+                },
             }
             try:
                 response["agent_release"] = agent_update_payload(zone_id)
@@ -3396,6 +3406,94 @@ exec sudo "$tmp"
                 )
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"status": "accepted", **result}
+
+    @app.post(prefix + "/agent/telemetry/{zone_id}")
+    async def ingest_agent_telemetry(zone_id: str, request: Request) -> dict[str, Any]:
+        zone_connection = await run_in_threadpool(store.zone_connection, zone_id)
+        if zone_connection is None:
+            raise HTTPException(status_code=404, detail="zone not found")
+        token = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        if not secrets.compare_digest(token, str(zone_connection["api_token"])):
+            raise HTTPException(status_code=401, detail="invalid bearer token")
+        try:
+            content_length = int(request.headers.get("content-length", "0") or 0)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid content length") from exc
+        if content_length > 2 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="compressed telemetry is too large")
+        chunks = bytearray()
+        try:
+            async for chunk in request.stream():
+                chunks.extend(chunk)
+                if len(chunks) > 2 * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="compressed telemetry is too large")
+        except ClientDisconnect:
+            return JSONResponse({"status": "client_disconnected"}, status_code=499)
+        try:
+            body = bytes(chunks)
+            if request.headers.get("content-encoding", "").lower() == "gzip":
+                body = gzip.decompress(body)
+            if len(body) > 8 * 1024 * 1024:
+                raise ValueError("expanded telemetry is too large")
+            payload = json.loads(body)
+            if not isinstance(payload, dict) or int(payload.get("version") or 0) != 1:
+                raise ValueError("unsupported telemetry batch")
+            if str(payload.get("node_id") or "") != zone_id:
+                raise ValueError("telemetry node identity does not match endpoint")
+            instance_id = str(payload.get("instance_id") or "")
+            boot_id = str(payload.get("boot_id") or "")
+            sequence = int(payload.get("sequence") or 0)
+            captured_at_ms = int(payload.get("captured_at_ms") or 0)
+            snapshot = payload.get("snapshot")
+            if not instance_id or not boot_id or sequence < 1:
+                raise ValueError("telemetry identity or sequence is incomplete")
+            if zone_connection.get("instance_id") and instance_id != str(
+                zone_connection["instance_id"]
+            ):
+                raise HTTPException(status_code=409, detail="agent installation has been superseded")
+            now_ms = int(time.time() * 1000)
+            if captured_at_ms < now_ms - 8 * 24 * 3_600_000 or captured_at_ms > now_ms + 5 * 60_000:
+                raise ValueError("telemetry timestamp is outside the accepted window")
+            if not isinstance(snapshot, dict) or snapshot.get("schema") != "compact-snapshot-v1":
+                raise ValueError("unsupported agent snapshot")
+            control = snapshot.get("control") or {}
+            observability = _normalize_observability(snapshot.get("observability") or {})
+            access = control.get("access_logs") or {}
+            _attach_access_log_health(observability.get("host") or {}, access)
+            metering = snapshot.get("metering")
+            if not isinstance(metering, dict) or not isinstance(metering.get("counters"), list):
+                metering = None
+            public = {
+                key: value for key, value in zone_connection.items()
+                if key not in {"api_token", "bedrock_secret"}
+            }
+            public.update({
+                "zone_id": zone_id, "status": "connected",
+                "generation": control.get("generation"),
+                "containers": (observability.get("counts") or {}).get("desired_containers"),
+                "routes": (observability.get("counts") or {}).get("routes"),
+                "last_error": control.get("last_error"),
+                "configuration_match": control.get("configuration_match"),
+                "service_health": control.get("service_health"),
+                "routing_map_health": control.get("routing_map_health"),
+                "observability": observability, "access_logs": access,
+                "telemetry_spool": control.get("telemetry_spool") or {},
+                "metering": metering,
+            })
+            sample = TelemetryCollector._sample(public, captured_at_ms)
+        except HTTPException:
+            raise
+        except (TypeError, ValueError, json.JSONDecodeError, gzip.BadGzipFile) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        async with telemetry_ingest_lock:
+            result = await run_in_threadpool(
+                store.ingest_agent_telemetry,
+                zone_id=zone_id, instance_id=instance_id, boot_id=boot_id,
+                sequence=sequence, captured_at_ms=captured_at_ms,
+                zone=public, sample=sample,
+            )
+        telemetry.accept_pushed(public)
         return {"status": "accepted", **result}
 
     @app.get(prefix + "/agent/install/{zone_id}", response_class=PlainTextResponse)

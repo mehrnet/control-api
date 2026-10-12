@@ -951,6 +951,17 @@ class Store:
                     metering_error TEXT,
                     payload_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS agent_telemetry_ingest_cursors (
+                    zone_id TEXT NOT NULL,
+                    instance_id TEXT NOT NULL,
+                    boot_id TEXT NOT NULL,
+                    last_sequence INTEGER NOT NULL,
+                    last_captured_at_ms INTEGER NOT NULL,
+                    last_ingested_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (zone_id,instance_id,boot_id)
+                );
+                CREATE INDEX IF NOT EXISTS agent_telemetry_cursors_by_ingest
+                    ON agent_telemetry_ingest_cursors(last_ingested_at_ms);
                 CREATE TABLE IF NOT EXISTS traffic_meter_catalog (
                     zone_id TEXT NOT NULL,
                     policy_hash TEXT NOT NULL,
@@ -1913,7 +1924,7 @@ class Store:
                      sampled_ms, int(bool(observability)),
                      int(isinstance(zone.get("metering"), dict)),
                      zone.get("metering_error"),
-                     json.dumps(public, separators=(",", ":"))),
+                    json.dumps(public, separators=(",", ":"))),
                 )
                 seen.append(zone_id)
             if seen:
@@ -1922,6 +1933,103 @@ class Store:
                     f"DELETE FROM controller_zone_current WHERE zone_id NOT IN ({placeholders})",
                     tuple(seen),
                 )
+
+    def ingest_agent_telemetry(self, *, zone_id: str, instance_id: str, boot_id: str,
+                               sequence: int, captured_at_ms: int,
+                               zone: dict[str, Any], sample: dict[str, Any]) -> dict[str, Any]:
+        """Atomically ingest one durable agent snapshot and acknowledge it.
+
+        Cursor advancement, host telemetry, cumulative traffic deltas, and the
+        UI's current-zone snapshot share one transaction. A retry after an
+        ambiguous HTTP response is therefore harmless.
+        """
+        now_ms = int(time.time() * 1000)
+        columns = (
+            "zone_id", "collected_at_ms", "sampled_at_ms", "online", "cpu_percent",
+            "memory_used_bytes", "memory_total_bytes", "rx_bytes_total", "tx_bytes_total",
+            "rx_bytes_per_second", "tx_bytes_per_second", "interface",
+            "cpu_pressure_avg10", "load_per_cpu", "retransmits_per_second",
+            "network_drops_per_second", "softnet_drops_per_second",
+            "softnet_squeezed_per_second", "listen_drops_per_second",
+            "conntrack_percent", "warning_score",
+        )
+        with self.connect() as db:
+            prior = db.execute(
+                """SELECT last_sequence FROM agent_telemetry_ingest_cursors
+                   WHERE zone_id=? AND instance_id=? AND boot_id=?""",
+                (zone_id, instance_id, boot_id),
+            ).fetchone()
+            previous_sequence = int(prior["last_sequence"]) if prior else 0
+            if sequence <= previous_sequence:
+                return {"accepted": 0, "duplicate": True,
+                        "ack_sequence": sequence, "gap": None}
+            db.execute(
+                f"INSERT OR REPLACE INTO zone_telemetry_samples ({','.join(columns)}) "
+                f"VALUES ({','.join('?' for _ in columns)})",
+                tuple(sample.get(column) for column in columns),
+            )
+            stats = {"quarantined": 0}
+            accepted = 0
+            metering = zone.get("metering")
+            if isinstance(metering, dict):
+                accepted = self.ingest_traffic(
+                    zone_id, metering, captured_at_ms, db, stats
+                )
+            public = {
+                key: value for key, value in zone.items()
+                if key not in {"api_token", "bedrock_secret", "metering"}
+            }
+            observability = public.get("observability") or {}
+            host = observability.get("host") or {}
+            sampled = host.get("sampled_at") or observability.get("sampled_at")
+            sampled_ms = None
+            if sampled:
+                try:
+                    sampled_ms = int(datetime.fromisoformat(
+                        str(sampled).replace("Z", "+00:00")
+                    ).timestamp() * 1000)
+                except (TypeError, ValueError):
+                    sampled_ms = None
+            db.execute(
+                """INSERT INTO controller_zone_current
+                   (zone_id,collected_at_ms,status,observability_sampled_at_ms,
+                    observability_present,metering_present,metering_error,payload_json)
+                   VALUES (?,?,?,?,?,?,?,?)
+                   ON CONFLICT(zone_id) DO UPDATE SET
+                     collected_at_ms=excluded.collected_at_ms,status=excluded.status,
+                     observability_sampled_at_ms=excluded.observability_sampled_at_ms,
+                     observability_present=excluded.observability_present,
+                     metering_present=excluded.metering_present,
+                     metering_error=excluded.metering_error,payload_json=excluded.payload_json""",
+                (zone_id, captured_at_ms, str(zone.get("status") or "connected"),
+                 sampled_ms, int(bool(observability)), int(isinstance(metering, dict)),
+                 zone.get("metering_error"), json.dumps(public, separators=(",", ":"))),
+            )
+            db.execute(
+                """INSERT INTO agent_telemetry_ingest_cursors
+                   (zone_id,instance_id,boot_id,last_sequence,last_captured_at_ms,last_ingested_at_ms)
+                   VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(zone_id,instance_id,boot_id) DO UPDATE SET
+                     last_sequence=excluded.last_sequence,
+                     last_captured_at_ms=excluded.last_captured_at_ms,
+                     last_ingested_at_ms=excluded.last_ingested_at_ms""",
+                (zone_id, instance_id, boot_id, sequence, captured_at_ms, now_ms),
+            )
+        return {
+            "accepted": accepted, "quarantined": stats["quarantined"],
+            "duplicate": False, "ack_sequence": sequence,
+            "gap": ({"expected": previous_sequence + 1, "received": sequence}
+                    if previous_sequence and sequence > previous_sequence + 1 else None),
+        }
+
+    def fresh_agent_telemetry_zones(self, since_ms: int) -> set[str]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT DISTINCT zone_id FROM agent_telemetry_ingest_cursors
+                   WHERE last_ingested_at_ms>=?""",
+                (int(since_ms),),
+            ).fetchall()
+        return {str(row[0]) for row in rows}
 
     def current_zones(self) -> list[dict[str, Any]]:
         with self.connect() as db:

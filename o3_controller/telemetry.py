@@ -299,6 +299,19 @@ class TelemetryCollector:
                 zone["ingress_status"] = "suspect"
         return zones
 
+    def accept_pushed(self, zone: dict[str, Any]) -> None:
+        """Publish an already-persisted push without waiting for a pull cycle."""
+        zone_id = str(zone.get("zone_id") or zone.get("id") or "")
+        if not zone_id:
+            return
+        with self._cache_lock:
+            current = {
+                str(item.get("zone_id") or item.get("id") or ""): item
+                for item in self._cache
+            }
+            current[zone_id] = copy.deepcopy(zone)
+            self._cache = [current[key] for key in sorted(current)]
+
     def public_zones(self, detail: bool = False) -> list[dict[str, Any]]:
         """Return a UI-safe projection without duplicating raw meter payloads."""
         if detail:
@@ -369,8 +382,12 @@ class TelemetryCollector:
             connections = self.store.zone_connections()
             if connections:
                 now = time.monotonic()
+                pushed = self.store.fresh_agent_telemetry_zones(
+                    collected_at_ms - max(90_000, self.interval_seconds * 3_000)
+                )
                 due = [row for row in connections
-                       if now >= self._probe_after.get(str(row.get("zone_id")), 0)]
+                       if (str(row.get("zone_id") or row.get("id") or "") not in pushed
+                           and now >= self._probe_after.get(str(row.get("zone_id")), 0))]
 
                 def probe(connection: dict[str, Any]) -> dict[str, Any]:
                     zone_id = str(connection.get("zone_id") or connection.get("id") or "")

@@ -31,6 +31,7 @@ import (
 	"github.com/mehrnet/o3-agent/internal/model"
 	"github.com/mehrnet/o3-agent/internal/nft"
 	dockerruntime "github.com/mehrnet/o3-agent/internal/runtime"
+	"github.com/mehrnet/o3-agent/internal/telemetryspool"
 )
 
 type Config struct {
@@ -76,6 +77,7 @@ type Service struct {
 	updateMu          sync.Mutex
 	updatePending     bool
 	access            *accesslog.Collector
+	telemetry         *telemetryspool.Collector
 }
 
 type Plan struct {
@@ -170,6 +172,12 @@ func New(cfg Config) (*Service, error) {
 		service.accessSources,
 	)
 	service.access.SetEdgeProvider(service.edgeSamples)
+	service.telemetry = telemetryspool.New(
+		cfg.NodeID, identity.InstanceID, identity.BootID, cfg.Token, cfg.StateDir,
+		func(ctx context.Context) (map[string]any, error) {
+			return service.buildSnapshot(ctx, false)
+		},
+	)
 	return service, nil
 }
 
@@ -490,7 +498,13 @@ func (s *Service) Run(ctx context.Context) error {
 	go s.host.Run(ctx)
 	accessCtx, stopAccess := context.WithCancel(context.Background())
 	go s.access.Run(accessCtx)
+	telemetryCtx, stopTelemetry := context.WithCancel(context.Background())
+	go s.telemetry.Run(telemetryCtx)
 	defer func() {
+		stopTelemetry()
+		if !s.telemetry.Wait(8 * time.Second) {
+			slog.Error("telemetry spool drain deadline reached; sealed snapshots remain durable")
+		}
 		stopAccess()
 		if !s.access.Wait(10 * time.Second) {
 			slog.Error("access-log collector drain deadline reached; unsealed events will be replayed from source logs on restart")
@@ -678,11 +692,13 @@ func (s *Service) heartbeat(ctx context.Context) {
 		s.lastHeartbeatAt = time.Now().UTC()
 		s.statusMu.Unlock()
 		var response struct {
-			AccessLogs   accesslog.Config `json:"access_logs"`
-			AgentRelease *updateRequest   `json:"agent_release"`
+			AccessLogs   accesslog.Config      `json:"access_logs"`
+			Telemetry    telemetryspool.Config `json:"telemetry"`
+			AgentRelease *updateRequest        `json:"agent_release"`
 		}
 		if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&response) == nil {
 			s.access.UpdateConfig(response.AccessLogs)
+			s.telemetry.UpdateConfig(response.Telemetry)
 			if response.AgentRelease != nil && response.AgentRelease.Release != s.cfg.Version {
 				wanted := *response.AgentRelease
 				go func() {
@@ -962,11 +978,10 @@ func summarizePanels(containers []dockerruntime.ContainerObservation) []panelRes
 	return result
 }
 
-func (s *Service) snapshot(w http.ResponseWriter, r *http.Request) {
-	observation, age, err := s.cachedObservability(r.Context())
+func (s *Service) buildSnapshot(ctx context.Context, compactMeters bool) (map[string]any, error) {
+	observation, age, err := s.cachedObservability(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 	metering, meterErr := s.meteringPayload()
 	if meterErr != nil {
@@ -974,15 +989,17 @@ func (s *Service) snapshot(w http.ResponseWriter, r *http.Request) {
 		metering = map[string]any{"error": meterErr.Error(), "counters": []any{}}
 	} else {
 		s.setMeterError(nil)
-		full, _ := metering["counters"].([]meterCounter)
-		compact := make([][5]any, 0, len(full))
-		for _, counter := range full {
-			compact = append(compact, [5]any{
-				counter.MeterID, counter.ClientToBackendBytes, counter.BackendToClientBytes,
-				counter.ClientToBackendPackets, counter.BackendToClientPackets,
-			})
+		if compactMeters {
+			full, _ := metering["counters"].([]meterCounter)
+			compact := make([][5]any, 0, len(full))
+			for _, counter := range full {
+				compact = append(compact, [5]any{
+					counter.MeterID, counter.ClientToBackendBytes, counter.BackendToClientBytes,
+					counter.ClientToBackendPackets, counter.BackendToClientPackets,
+				})
+			}
+			metering["counters"] = compact
 		}
-		metering["counters"] = compact
 	}
 	s.statusMu.RLock()
 	control := map[string]any{
@@ -996,9 +1013,10 @@ func (s *Service) snapshot(w http.ResponseWriter, r *http.Request) {
 			observation.Counts.RunningContainers == observation.Counts.DesiredContainers,
 		"routing_map_health": s.nft.TableExists(),
 		"access_logs":        s.access.Snapshot(),
+		"telemetry_spool":    s.telemetry.Snapshot(),
 	}
 	s.statusMu.RUnlock()
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"schema": "compact-snapshot-v1", "sampled_at": time.Now().UTC(),
 		"observation_age_ms": age.Milliseconds(), "control": control,
 		"observability": map[string]any{
@@ -1006,7 +1024,16 @@ func (s *Service) snapshot(w http.ResponseWriter, r *http.Request) {
 			"counts": observation.Counts, "panels": summarizePanels(observation.Containers),
 		},
 		"metering": metering,
-	})
+	}, nil
+}
+
+func (s *Service) snapshot(w http.ResponseWriter, r *http.Request) {
+	payload, err := s.buildSnapshot(r.Context(), true)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Service) setMeterError(err error) {
