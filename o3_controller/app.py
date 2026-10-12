@@ -57,6 +57,7 @@ from .runtime import WorkerLeadership
 from .ports import AGENT_API_PORT, LEGACY_AGENT_API_PORT, agent_api_url
 from . import bedrock
 from .agent_release import load_agent_release
+from .host_stats import ControllerHostSampler
 
 
 logger = logging.getLogger("o3.controller")
@@ -73,6 +74,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         traffic_max_bytes_per_second=settings.traffic_max_bytes_per_second,
         traffic_max_packets_per_second=settings.traffic_max_packets_per_second,
     )
+    controller_host = ControllerHostSampler(settings.database_path.parent)
     providers = ProviderRegistry(store)
     routing = RoutingOrchestrator(store)
     dns_preview = DNSPreviewService(store)
@@ -293,6 +295,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # closes ingress first, then removes local routes and workloads.
         plan = routing.build_plan()
         zones = store.zone_connections()
+        current = {
+            str(row.get("zone_id") or row.get("id")): row
+            for row in store.current_zones()
+        }
+        active_zone_ids = {
+            zone_id for zone_id, row in current.items()
+            if str(row.get("_controller_status") or "").lower() == "connected"
+        }
+        skipped = [
+            {"zone_id": str(zone["zone_id"]), "reason": "agent is not active"}
+            for zone in zones if str(zone["zone_id"]) not in active_zone_ids
+        ]
+        zones = [
+            zone for zone in zones if str(zone["zone_id"]) in active_zone_ids
+        ]
         first_role = "physical" if enabled else "relay"
         ordered = sorted(
             zones,
@@ -302,6 +319,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             refresh_fleet_manifest(settings)
         applied = []
         failures = []
+        if enabled and not any(zone["role"] == "physical" for zone in zones):
+            failures.append({
+                "zone_id": "fleet",
+                "error": "no active physical O3 server is available",
+            })
         for zone in ordered:
             try:
                 applied.append(reconcile_zone(settings, store, str(zone["zone_id"])))
@@ -310,7 +332,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 # A released slot must mean every old route, registration, and
                 # container is gone. Continue collecting failures but never
                 # report the operation complete when one zone did not ack.
-        return {"plan_id": plan.get("plan", {}).get("id"), "applied": applied, "failures": failures}
+        cleanup = None
+        if not enabled:
+            # Panel registrations are controller-owned and can be retired even
+            # when their former agent is offline.  A returning agent will then
+            # receive the current desired state and remove its local workload.
+            cleanup = cleanup_orphan_panel_nodes(store, {panel_id})
+            failures.extend(cleanup.get("failures") or [])
+        return {
+            "plan_id": plan.get("plan", {}).get("id"),
+            "applied": applied,
+            "skipped": skipped,
+            "cleanup": cleanup,
+            "failures": failures,
+        }
 
     def queue_o3_scope_change(*, enabled: bool, scope_name: str,
                               panel_id: str, core_id: str | None = None,
@@ -2425,6 +2460,7 @@ exec sudo "$tmp"
     @app.get(prefix + "/api/v1/overview")
     def overview(detail: bool = False) -> dict[str, Any]:
         value = store.overview()
+        value["controller_host"] = controller_host.sample()
         value["zones"] = telemetry.public_zones(detail=detail)
         value["operations"] = {
             "workers": store.worker_health(),

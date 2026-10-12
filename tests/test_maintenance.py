@@ -58,3 +58,44 @@ def test_cleanup_removes_only_unowned_o3_nodes(monkeypatch):
     assert result["status"] == "ok"
     assert Client.deleted == ["/api/node/2"]
     assert store.forgotten == [("panel", "2")]
+
+
+def test_cleanup_can_be_scoped_to_one_panel(monkeypatch):
+    configs = tuple(
+        PanelConfig(
+            id=panel_id, name=panel_id, base_url=f"https://{panel_id}",
+            username="admin", password="secret", verify_tls=False,
+        )
+        for panel_id in ("target", "unrelated")
+    )
+
+    class Store:
+        forgotten = []
+
+        def desired_panel_node_ids(self):
+            return {}
+
+        def panel_configs(self):
+            return configs
+
+        def forget_panel_node_registration(self, panel_id, node_id):
+            self.forgotten.append((panel_id, node_id))
+
+    class Client:
+        visited = []
+
+        def __init__(self, value):
+            self.panel_id = value.id
+
+        def authenticate(self):
+            self.visited.append(self.panel_id)
+
+        def get(self, path):
+            return []
+
+    monkeypatch.setattr(maintenance, "PanelClient", Client)
+
+    result = maintenance.cleanup_orphan_panel_nodes(Store(), {"target"})
+
+    assert result["status"] == "ok"
+    assert Client.visited == ["target"]

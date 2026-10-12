@@ -23,7 +23,9 @@ def is_o3_node(node: dict[str, Any]) -> bool:
     return bool(O3_NODE_NAME.match(str(node.get("name") or "").strip()))
 
 
-def cleanup_orphan_panel_nodes(store: Store) -> dict[str, Any]:
+def cleanup_orphan_panel_nodes(
+    store: Store, panel_ids: set[str] | None = None,
+) -> dict[str, Any]:
     """Remove live panel nodes that no enabled O3 zone owns anymore.
 
     The panel is the source of truth for what still exists, while the active
@@ -35,6 +37,8 @@ def cleanup_orphan_panel_nodes(store: Store) -> dict[str, Any]:
     failures: list[dict[str, str]] = []
     for config in store.panel_configs():
         if config.panel_type != "managed":
+            continue
+        if panel_ids is not None and config.id not in panel_ids:
             continue
         client = PanelClient(replace(config, timeout_seconds=max(90, config.timeout_seconds)))
         try:
