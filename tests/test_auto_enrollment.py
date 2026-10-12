@@ -162,6 +162,31 @@ def test_heartbeat_migrates_only_the_agent_management_port(
     assert reconciles == []
 
 
+def test_ipv6_heartbeat_keeps_the_last_verified_ipv4_endpoint(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    store.upsert_zone({
+        "id": "dual-stack-node", "name": "Dual stack", "role": "relay",
+        "address": "8.8.4.4", "api_url": "http://8.8.4.4:63003",
+        "api_token": "node-secret",
+    })
+    heartbeat = endpoint(
+        app, "/00000000-0000-4000-8000-000000000099/agent/heartbeat/{zone_id}",
+    )
+    response = asyncio.run(heartbeat("dual-stack-node", json_request(
+        {
+            "machine_id_hash": "machine", "instance_id": "instance",
+            "boot_id": "boot", "management_port": 63003,
+        },
+        headers={
+            "Authorization": "Bearer node-secret",
+            "X-Forwarded-For": "2001:4860:4860::8888",
+        },
+    )))
+    assert response["ipv4"] == "8.8.4.4"
+    assert store.zone_connection("dual-stack-node")["api_url"] == "http://8.8.4.4:63003"
+
+
 def test_agent_installer_preserves_an_existing_docker_runtime() -> None:
     script = Path("o3-agent/install/install.sh").read_text()
     assert "if ! command -v docker" in script

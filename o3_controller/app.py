@@ -660,10 +660,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         return {"release": release_id, "queued": queued,
                 "heartbeat_deferred": skipped, "cancelled": cancelled}
 
-    def heartbeat_ipv4(request: Request) -> str:
+    def heartbeat_ipv4(request: Request, *, fallback: str | None = None) -> str:
         candidates = [request.client.host] if request.client else []
         if candidates and candidates[0] in {"127.0.0.1", "::1"}:
             candidates = [request.headers.get("x-forwarded-for", "").split(",")[0].strip()]
+        saw_global_ipv6 = False
         for raw in candidates:
             try:
                 address = ipaddress.ip_address(raw)
@@ -671,6 +672,18 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 continue
             if address.version == 4 and address.is_global:
                 return str(address)
+            saw_global_ipv6 = saw_global_ipv6 or (address.version == 6 and address.is_global)
+        # Agents may prefer the controller's AAAA record even though their
+        # customer-facing and management endpoint is still IPv4.  An IPv6
+        # heartbeat cannot prove an IPv4 move, but it can safely confirm the
+        # already authenticated zone at its last verified IPv4 endpoint.
+        if saw_global_ipv6 and fallback:
+            try:
+                previous = ipaddress.ip_address(fallback)
+            except ValueError:
+                previous = None
+            if previous is not None and previous.version == 4 and previous.is_global:
+                return str(previous)
         raise HTTPException(status_code=400, detail="heartbeat has no public IPv4 source")
 
     def apply_reported_endpoint(zone_id: str, address: str, management_port: int,
@@ -3260,7 +3273,7 @@ exec sudo "$tmp"
             # Rolling upgrades leave older agents alive for a few minutes.
             # They may confirm their existing endpoint, but can never claim a
             # new IP without the durable identity fields.
-            address = heartbeat_ipv4(request)
+            address = heartbeat_ipv4(request, fallback=_node_connect_ipv4(zone))
             if address == _node_connect_ipv4(zone):
                 return heartbeat_response("legacy", address, upgrade_required=True)
             raise HTTPException(status_code=409, detail="agent upgrade required before an IP move")
@@ -3269,7 +3282,7 @@ exec sudo "$tmp"
             zone_id, identity["machine_id_hash"], identity["instance_id"],
         ):
             raise HTTPException(status_code=409, detail="this agent installation has been superseded")
-        address = heartbeat_ipv4(request)
+        address = heartbeat_ipv4(request, fallback=_node_connect_ipv4(zone))
         current = _node_connect_ipv4(zone)
         same_endpoint = address == current
         current_port = current_parsed.port or LEGACY_AGENT_API_PORT
