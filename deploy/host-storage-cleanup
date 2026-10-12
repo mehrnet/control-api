@@ -2,6 +2,15 @@
 set -eu
 
 LOCK_FILE=/run/lock/host-storage-cleanup.lock
+O3_ROOT=${O3_ROOT:-/opt/o3-controller}
+O3_DEPLOY_HOME=${O3_DEPLOY_HOME:-/opt/o3-deploy}
+O3_BACKUP_ROOT=${O3_BACKUP_ROOT:-/var/backups/o3-controller}
+O3_BACKUP_RETENTION_DAYS=${O3_BACKUP_RETENTION_DAYS:-7}
+O3_ADHOC_BACKUP_RETENTION_DAYS=${O3_ADHOC_BACKUP_RETENTION_DAYS:-7}
+O3_CORE_BACKUP_RETENTION_DAYS=${O3_CORE_BACKUP_RETENTION_DAYS:-30}
+O3_BUILD_CACHE_RETENTION=${O3_BUILD_CACHE_RETENTION:-24h}
+DOCKER_UNUSED_RETENTION=${DOCKER_UNUSED_RETENTION:-168h}
+DRY_RUN=${DRY_RUN:-0}
 
 exec 9>"${LOCK_FILE}"
 if ! flock -n 9; then
@@ -12,20 +21,133 @@ fi
 before_kib=$(df -Pk / | awk 'NR == 2 {print $3}')
 echo "host storage cleanup started; root_used_kib=${before_kib}"
 
+run() {
+  if [ "${DRY_RUN}" = 1 ]; then
+    printf 'would run:'
+    printf ' %s' "$@"
+    printf '\n'
+    return 0
+  fi
+  "$@"
+}
+
+prune_children() {
+  root=$1
+  days=$2
+  label=$3
+  [ -d "${root}" ] || return 0
+  case "${root}" in
+    "${O3_ROOT}/backups"|"${O3_ROOT}/data/backups"|"${O3_ROOT}/data/core-backups") ;;
+    *) echo "refusing unapproved backup root: ${root}" >&2; return 1 ;;
+  esac
+  find "${root}" -mindepth 1 -maxdepth 1 -mtime "+${days}" -print | while IFS= read -r item; do
+    echo "removing expired ${label}: ${item}"
+    run rm -rf -- "${item}"
+  done
+}
+
+prune_files() {
+  root=$1
+  days=$2
+  pattern=$3
+  label=$4
+  [ -d "${root}" ] || return 0
+  case "${root}" in
+    "${O3_BACKUP_ROOT}"|"${O3_ROOT}/data") ;;
+    *) echo "refusing unapproved snapshot root: ${root}" >&2; return 1 ;;
+  esac
+  find "${root}" -maxdepth 1 -type f -name "${pattern}" -mtime "+${days}" -print | while IFS= read -r item; do
+    echo "removing expired ${label}: ${item}"
+    run rm -f -- "${item}"
+  done
+}
+
+remove_obsolete_o3_images() {
+  protected=$(mktemp)
+  candidates=$(mktemp)
+  trap 'rm -f "${protected}" "${candidates}"' EXIT HUP INT TERM
+
+  # Any image referenced by a running or stopped container remains protected.
+  docker ps -aq | while IFS= read -r container; do
+    [ -n "${container}" ] && docker inspect --format '{{.Image}}' "${container}"
+  done | sort -u >"${protected}"
+
+  # Deployment state can name a rollback image that is intentionally not
+  # attached to a container. Preserve both recorded revisions.
+  if [ -f "${O3_ROOT}/data/deployment-state.json" ]; then
+    python3 - "${O3_ROOT}/data/deployment-state.json" <<'PY' | while IFS= read -r build; do
+import json
+import sys
+try:
+    value = json.load(open(sys.argv[1], encoding="utf-8"))
+except (OSError, ValueError):
+    value = {}
+for key in ("build_id", "previous_build_id"):
+    build = str(value.get(key) or "").strip()
+    if build and build != "unknown":
+        print(build)
+PY
+      docker image inspect --format '{{.Id}}' "o3-controller:${build}" 2>/dev/null || true
+    done >>"${protected}"
+    sort -u -o "${protected}" "${protected}"
+  fi
+
+  # Test images are disposable after the gate. Historical O3 release images
+  # are disposable only when no warm/current/stopped container references them.
+  docker image ls --no-trunc --format '{{.Repository}}|{{.Tag}}|{{.ID}}' |
+    awk -F '|' '$1 == "o3-controller-test" || $1 == "o3-controller" {print $3}' |
+    sort -u >"${candidates}"
+  while IFS= read -r image; do
+    [ -n "${image}" ] || continue
+    if grep -Fxq "${image}" "${protected}"; then
+      continue
+    fi
+    echo "removing unreferenced O3 image: ${image}"
+    run docker image rm --force "${image}"
+  done <"${candidates}"
+
+  rm -f "${protected}" "${candidates}"
+  trap - EXIT HUP INT TERM
+}
+
 # Keep recent layers so normal deployments remain fast, while bounding cache
 # growth caused by repeated image builds.
 if systemctl is-active --quiet docker.service; then
-  docker builder prune --all --force --filter until=24h
+  # Failed legacy Docker builds can leave anonymous exited containers. Limit
+  # deletion to pytest build steps and the retired O3 monolith; panel
+  # containers are deliberately outside this selector.
+  docker ps -a --filter status=exited --format '{{.ID}}|{{.Names}}|{{.Command}}' |
+    awk -F '|' '$2 == "o3-controller" || $3 ~ /pytest/ {print $1}' |
+    while IFS= read -r container; do
+      [ -n "${container}" ] || continue
+      echo "removing stopped O3 build container: ${container}"
+      run docker rm "${container}"
+    done
 
-  # Only dangling layers are eligible here. Named/tagged images, running or
-  # stopped containers, volumes, and application data are never pruned.
-  docker image prune --force --filter until=168h
+  remove_obsolete_o3_images
+  run docker builder prune --all --force --filter "until=${O3_BUILD_CACHE_RETENTION}"
+
+  # Docker itself verifies that no running or stopped container references an
+  # image. This removes aged unused images but never volumes/application data.
+  run docker image prune --all --force --filter "until=${DOCKER_UNUSED_RETENTION}"
 fi
+
+# Keep database/certificate backups produced by the supported backup timer by
+# count and additionally remove unexpectedly stale files. Ad-hoc migration and
+# source snapshots have longer explicit windows; the current DB, WAL, desired
+# state, certificates, and deployment releases are not under these selectors.
+prune_files "${O3_BACKUP_ROOT}" "${O3_BACKUP_RETENTION_DAYS}" 'o3-*.sqlite3.gz' 'database backup'
+prune_files "${O3_BACKUP_ROOT}" "${O3_BACKUP_RETENTION_DAYS}" 'o3-certificates-*.tar.gz' 'certificate backup'
+prune_children "${O3_ROOT}/backups" "${O3_ADHOC_BACKUP_RETENTION_DAYS}" 'ad-hoc backup'
+prune_children "${O3_ROOT}/data/backups" "${O3_ADHOC_BACKUP_RETENTION_DAYS}" 'data snapshot'
+prune_children "${O3_ROOT}/data/core-backups" "${O3_CORE_BACKUP_RETENTION_DAYS}" 'core backup'
+prune_files "${O3_ROOT}/data" "${O3_ADHOC_BACKUP_RETENTION_DAYS}" '*.before-*' 'database snapshot'
+prune_files "${O3_ROOT}/data" "${O3_ADHOC_BACKUP_RETENTION_DAYS}" '*.pre-*' 'database snapshot'
 
 # Journald and tmpfiles already understand which files are active and safe to
 # remove; use their native retention mechanisms rather than deleting by path.
-journalctl --vacuum-size=384M
-systemd-tmpfiles --clean
+run journalctl --vacuum-size=384M
+run systemd-tmpfiles --clean
 
 after_kib=$(df -Pk / | awk 'NR == 2 {print $3}')
 if [ "${before_kib}" -ge "${after_kib}" ]; then

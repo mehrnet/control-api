@@ -4,6 +4,7 @@ After=docker.service
 
 [Service]
 Type=oneshot
+EnvironmentFile=-/etc/o3-storage-cleanup.env
 ExecStart=/usr/local/sbin/host-storage-cleanup
 Nice=15
 IOSchedulingClass=idle
