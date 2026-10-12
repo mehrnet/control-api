@@ -21,6 +21,12 @@ RANGES = {
     "7d": (7 * 24 * 60 * 60, 1800),
 }
 
+PRIVATE_ZONE_FIELDS = frozenset({"api_token", "bedrock_secret"})
+
+
+def _public_zone(zone: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in zone.items() if key not in PRIVATE_ZONE_FIELDS}
+
 
 def _timestamp_ms(value: Any) -> int | None:
     if not value:
@@ -243,7 +249,7 @@ class TelemetryCollector:
             else:
                 zones = self.store.current_zones()
                 if not zones:
-                    zones = [{**{k: v for k, v in zone.items() if k != "api_token"},
+                    zones = [{**_public_zone(zone),
                               "status": "pending"} for zone in self.store.zone_connections()]
         reachability = self.store.reachability()
         now_ms = int(time.time() * 1000)
@@ -368,8 +374,7 @@ class TelemetryCollector:
                         result = self._probe(connection)
                     except Exception as exc:
                         result = {
-                            **{key: value for key, value in connection.items()
-                               if key != "api_token"},
+                            **_public_zone(connection),
                             "status": "offline", "last_error": str(exc),
                         }
                     if result.get("status") == "connected":
@@ -525,7 +530,7 @@ class TelemetryCollector:
         return {**payload, "counters": counters}
 
     def probe_zone(self, zone: dict[str, Any]) -> dict[str, Any]:
-        public = {key: value for key, value in zone.items() if key != "api_token"}
+        public = _public_zone(zone)
         public["status"] = "offline"
         try:
             snapshot = self._request_json(zone, "/v1/snapshot", 18)

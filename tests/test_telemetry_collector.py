@@ -4,8 +4,16 @@ from pathlib import Path
 
 from o3_controller.store import Store
 from o3_controller.telemetry import (
-    TelemetryCollector, _attach_access_log_health, _normalize_observability,
+    TelemetryCollector, _attach_access_log_health, _normalize_observability, _public_zone,
 )
+
+
+def test_public_zone_never_contains_control_plane_secrets() -> None:
+    value = _public_zone({
+        "zone_id": "sv1", "api_token": "agent-secret",
+        "bedrock_secret": "recovery-secret", "bedrock_id": "public-identity",
+    })
+    assert value == {"zone_id": "sv1", "bedrock_id": "public-identity"}
 
 
 def add_zone(store: Store, zone_id: str) -> None:
