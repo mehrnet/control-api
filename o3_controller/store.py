@@ -6058,6 +6058,14 @@ class Store:
             ).fetchall()
         return [self._reconciliation_job(row) for row in rows]
 
+    def reconciliation_job_status(self, work_key: str) -> str | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT status FROM reconciliation_jobs WHERE work_key=?",
+                (str(work_key),),
+            ).fetchone()
+        return str(row["status"]) if row else None
+
     def reconciliation_queue_summary(self) -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
         with self.connect() as db:

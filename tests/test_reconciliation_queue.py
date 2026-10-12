@@ -138,6 +138,8 @@ def test_cancel_and_operator_retry_are_durable(tmp_path):
     enqueue(store)
     cancelled = store.cancel_reconciliation_job("zone-ip:sv1")
     assert cancelled["status"] == "cancelled"
+    assert store.reconciliation_job_status("zone-ip:sv1") == "cancelled"
+    assert store.reconciliation_job_status("missing") is None
     assert store.claim_reconciliation_job() is None
 
     retried = store.retry_reconciliation_job("zone-ip:sv1")

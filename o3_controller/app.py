@@ -1006,6 +1006,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             )
             try:
                 report = apply_o3_scope_change(enabled=enabled)
+                if store.reconciliation_job_status(job["work_key"]) == "cancelled":
+                    return {"status": "cancelled", "report": report}
                 failed = bool(report.get("failures"))
                 if core_id is None:
                     store.finish_panel_o3_change(panel_id, enabled, error=failed)
@@ -1025,16 +1027,17 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 )
                 return report
             except Exception:
-                if core_id is None:
-                    store.finish_panel_o3_change(panel_id, enabled, error=True)
-                elif tag is None:
-                    store.finish_core_o3_change(
-                        panel_id, str(core_id), enabled, error=True
-                    )
-                else:
-                    store.finish_inbound_o3_change(
-                        panel_id, str(core_id), str(tag), enabled, error=True
-                    )
+                if store.reconciliation_job_status(job["work_key"]) != "cancelled":
+                    if core_id is None:
+                        store.finish_panel_o3_change(panel_id, enabled, error=True)
+                    elif tag is None:
+                        store.finish_core_o3_change(
+                            panel_id, str(core_id), enabled, error=True
+                        )
+                    else:
+                        store.finish_inbound_o3_change(
+                            panel_id, str(core_id), str(tag), enabled, error=True
+                        )
                 raise
         if kind == "certificate.issue":
             panel_id = str(payload["panel_id"])
