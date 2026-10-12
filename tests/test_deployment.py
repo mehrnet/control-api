@@ -86,6 +86,41 @@ def test_switch_validation_failure_restores_fragment(tmp_path, monkeypatch):
     assert any(args[:3] == ("systemctl", "reload", "caddy") for args in calls)
 
 
+def test_preflight_tolerates_one_worker_cadence(monkeypatch, tmp_path):
+    for path in ("Dockerfile.o3", ".env.o3"):
+        (tmp_path / path).write_text("")
+    (tmp_path / "docker-compose.o3.yml").write_text("services: {}\n")
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/o3.yaml").write_text("")
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(blue_green, "SOURCE", tmp_path)
+    monkeypatch.setattr(blue_green, "ROOT", tmp_path)
+    monkeypatch.setattr(blue_green, "COMPOSE", tmp_path / "docker-compose.o3.yml")
+    monkeypatch.setattr(blue_green, "DATABASE", tmp_path / "data/o3.sqlite3")
+    monkeypatch.setattr(blue_green, "state", _blue_green_state)
+    monkeypatch.setattr(blue_green, "run", lambda *_args, **_kwargs: None)
+    probes = []
+    monkeypatch.setattr(
+        blue_green, "probe",
+        lambda slot, path="/readyz", attempts=30: probes.append(
+            (slot, path, attempts)
+        ) or {"ready": True},
+    )
+    monkeypatch.setattr(
+        blue_green, "probe_url",
+        lambda url, path, attempts=30: probes.append(
+            (url, path, attempts)
+        ) or {"ready": True, "leader": True},
+    )
+
+    blue_green.preflight()
+
+    assert probes == [
+        ("blue", "/readyz", 5),
+        ("http://127.0.0.1:30003/readyz", "/readyz", 15),
+    ]
+
+
 def test_git_validation_failure_is_quarantined(tmp_path, monkeypatch):
     state_file = tmp_path / "state.json"
     release = tmp_path / "release"

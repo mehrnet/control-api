@@ -183,8 +183,12 @@ def preflight(*, require_runtime: bool = True) -> dict[str, object]:
     run("caddy", "validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile")
     current = state()
     if require_runtime:
-        probe(str(current["active_slot"]), attempts=2)
-        worker = probe_url("http://127.0.0.1:30003/readyz", "/readyz", attempts=2)
+        # Readiness can briefly dip while a bounded maintenance transaction is
+        # finishing. A two-second gate quarantined otherwise healthy releases
+        # permanently. Keep the check strict, but allow one worker cadence for
+        # the existing leader to become ready again.
+        probe(str(current["active_slot"]), attempts=5)
+        worker = probe_url("http://127.0.0.1:30003/readyz", "/readyz", attempts=15)
         if not worker.get("leader"):
             raise RuntimeError("the current worker is not leader-ready")
     return {
