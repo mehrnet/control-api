@@ -20,7 +20,7 @@ import psycopg
 
 from o3_controller.postgres_migration import (
     quote_identifier,
-    rows_digest,
+    rows_multiset_digest,
     sqlite_schema,
     table_columns,
 )
@@ -34,12 +34,9 @@ def destination_tables(connection: psycopg.Connection[Any], schema: str) -> set[
     return {str(row[0]) for row in rows}
 
 
-def ordered_rows_sql(table: str, columns: list[str]) -> str:
+def rows_sql(table: str, columns: list[str]) -> str:
     selected = ",".join(quote_identifier(column) for column in columns)
-    # All values are normalized to text by the verifier. Ordering every column
-    # makes hashes deterministic even for tables without a primary key.
-    order = ",".join(quote_identifier(column) for column in columns)
-    return f"SELECT {selected} FROM {quote_identifier(table)} ORDER BY {order}"
+    return f"SELECT {selected} FROM {quote_identifier(table)}"
 
 
 def main() -> None:
@@ -92,20 +89,21 @@ def main() -> None:
         for table, _ddl in tables:
             columns = table_columns(source, table)
             names = ",".join(quote_identifier(column) for column in columns)
-            placeholders = ",".join("%s" for _ in columns)
-            insert = f"INSERT INTO {quote_identifier(table)} ({names}) VALUES ({placeholders})"
+            copy_sql = f"COPY {quote_identifier(table)} ({names}) FROM STDIN"
             cursor = source.execute(f"SELECT {names} FROM {quote_identifier(table)}")
             copied = 0
             with target.cursor() as writer:
-                while batch := cursor.fetchmany(max(1, args.batch_size)):
-                    writer.executemany(insert, batch)
-                    copied += len(batch)
+                with writer.copy(copy_sql) as copy:
+                    while batch := cursor.fetchmany(max(1, args.batch_size)):
+                        for row in batch:
+                            copy.write_row(row)
+                        copied += len(batch)
 
-            source_count, source_hash = rows_digest(
-                source.execute(ordered_rows_sql(table, columns))
+            source_count, source_hash = rows_multiset_digest(
+                source.execute(rows_sql(table, columns))
             )
-            target_count, target_hash = rows_digest(
-                target.execute(ordered_rows_sql(table, columns))
+            target_count, target_hash = rows_multiset_digest(
+                target.execute(rows_sql(table, columns))
             )
             if copied != source_count or (source_count, source_hash) != (target_count, target_hash):
                 raise RuntimeError(

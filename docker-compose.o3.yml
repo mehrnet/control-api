@@ -19,6 +19,42 @@ x-o3-common: &o3-common
     options: {max-size: "20m", max-file: "3"}
 
 services:
+  postgres:
+    image: postgres:17-bookworm
+    container_name: o3-postgres
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - ${O3_ENV_FILE:-.env.o3}
+    command:
+      - postgres
+      - -c
+      - listen_addresses=127.0.0.1,::1
+      - -c
+      - max_connections=100
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - effective_cache_size=3GB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - wal_compression=on
+      - -c
+      - log_min_duration_statement=1000
+    volumes:
+      - ${O3_POSTGRES_DATA_DIR:-/var/lib/o3-postgres}:/var/lib/postgresql/data
+    shm_size: 512mb
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    logging:
+      driver: json-file
+      options: {max-size: "20m", max-file: "3"}
+
   # Kept only for the one-time migration from the historical monolith.
   o3-controller:
     <<: *o3-common

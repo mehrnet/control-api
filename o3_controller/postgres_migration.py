@@ -91,3 +91,24 @@ def rows_digest(rows: Iterable[Sequence[Any]]) -> tuple[int, str]:
         digest.update(canonical_row(row))
         count += 1
     return count, digest.hexdigest()
+
+
+def rows_multiset_digest(rows: Iterable[Sequence[Any]]) -> tuple[int, str]:
+    """Return an order-independent digest without sorting a whole table.
+
+    A migration must not rely on SQLite and PostgreSQL returning rows in the
+    same physical order. Sorting every column made verification of the large
+    telemetry tables spill gigabytes of temporary data. Combining two
+    independent 256-bit accumulators preserves duplicate rows and lets both
+    databases be verified with one streaming scan.
+    """
+    count = 0
+    xor_value = 0
+    sum_value = 0
+    modulus = 1 << 256
+    for row in rows:
+        value = int.from_bytes(hashlib.sha256(canonical_row(row)).digest(), "big")
+        xor_value ^= value
+        sum_value = (sum_value + value) % modulus
+        count += 1
+    return count, f"{xor_value:064x}{sum_value:064x}"

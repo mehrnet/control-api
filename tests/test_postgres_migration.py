@@ -1,6 +1,11 @@
 import sqlite3
 
-from o3_controller.postgres_migration import postgres_ddl, rows_digest, sqlite_schema
+from o3_controller.postgres_migration import (
+    postgres_ddl,
+    rows_digest,
+    rows_multiset_digest,
+    sqlite_schema,
+)
 
 
 def test_postgres_ddl_translates_sqlite_storage_extensions():
@@ -32,3 +37,11 @@ def test_rows_digest_is_stable_and_type_aware():
     changed = rows_digest([("1", "23", None), (b"x", "", 4.5)])
     assert first == second
     assert changed != first
+
+
+def test_rows_multiset_digest_is_order_independent_and_duplicate_aware():
+    first = rows_multiset_digest([(1, "a"), (2, "b"), (1, "a")])
+    reordered = rows_multiset_digest([(1, "a"), (1, "a"), (2, "b")])
+    without_duplicate = rows_multiset_digest([(1, "a"), (2, "b")])
+    assert first == reordered
+    assert first != without_duplicate
