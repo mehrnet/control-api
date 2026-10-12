@@ -185,13 +185,16 @@ def test_disabling_scope_reports_managed_hosts(tmp_path):
     assert [(row["panel_id"], row["host_id"]) for row in affected] == [("panel", "host")]
 
 
-def test_no_slot_does_not_renumber_existing_panels(tmp_path):
+def test_full_cluster_uses_next_priority_without_renumbering(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     for number in range(10):
         seed_panel(store, f"p{number}", number, number)
-    with pytest.raises(ValueError, match="no free O3 panel slots"):
-        store.upsert_panel({"id": "overflow", "name": "overflow", "base_url": "https://overflow.example"})
-    assert [row["panel_number"] for row in store.panel_registry()] == list(range(10))
+    created = store.upsert_panel(
+        {"id": "overflow", "name": "overflow", "base_url": "https://overflow.example"}
+    )
+    assert created["o3_cluster_id"] == "A"
+    assert created["o3_slot"] == 0
+    assert [row["panel_number"] for row in store.panel_registry()[:10]] == list(range(10))
 
 
 def test_existing_registry_migrates_without_changing_live_slots(tmp_path):

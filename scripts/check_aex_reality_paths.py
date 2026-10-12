@@ -30,7 +30,7 @@ for link in links:
     q={k:v[0] for k,v in urllib.parse.parse_qs(u.query).items()}
     if u.scheme not in ('vless','ss') or (u.scheme == 'vless' and q.get('security') != 'reality'):
         continue
-    if u.port is None or not 30001 <= u.port <= 39999:
+    if u.port is None or not 30000 <= u.port <= 39999:
         continue
     index=len(tests); tag=f'test{index}'; port=19501+index
     config['inbounds'].append({'tag':tag,'listen':'127.0.0.1','port':port,'protocol':'socks','settings':{'auth':'noauth'}})

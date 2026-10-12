@@ -16,6 +16,7 @@ from typing import Any
 
 from .store import Store
 from .ports import AGENT_API_PORT
+from .topology import customer_port
 
 
 # Agent heartbeats are frequent. Keeping a generous three-minute window avoids
@@ -439,6 +440,8 @@ class RoutingOrchestrator:
                 "core_id": inbound["core_id"], "inbound_number": int(inbound["inbound_number"]),
                 "panel_number": int(inbound["panel_number"]),
                 "o3_slot": int(inbound["o3_slot"]),
+                "o3_cell_id": str(inbound["o3_cell_id"]),
+                "o3_cluster_id": str(inbound["o3_cluster_id"]),
                 "destination_type": "external" if inbound.get("panel_type") == "xui" else "physical",
                 "destination_address": inbound.get("external_target"),
                 "destination_port": int(inbound["port"]),
@@ -474,7 +477,7 @@ class RoutingOrchestrator:
                 port = int((current or {})["managed_payload"]["port"])
             except (KeyError, TypeError, ValueError):
                 return fallback
-            return port if 30000 <= port <= 39999 else fallback
+            return port if 10000 <= port <= 59999 else fallback
         def dns_identities(item: dict[str, Any]) -> set[str]:
             # Every host/inbound gets an additive O3 alias. Existing public
             # names are only used to select the Cloudflare zone and are never
@@ -619,17 +622,17 @@ class RoutingOrchestrator:
                             raise ValueError(
                                 f"external panel {item['panel_id']} has no valid destination slot"
                             )
-                        computed_port = (
-                            30000 + int(slot) * 1000
-                            + item["o3_slot"] * 100 + item["inbound_number"]
+                        computed_port = customer_port(
+                            item["o3_cluster_id"], int(slot), item["o3_slot"],
+                            item["inbound_number"],
                         )
                         public_port = stable_public_port(item, computed_port)
                         physical_zone = f"external:{item['panel_id']}"
                     else:
                         digit = int(ingress["node_number"])
-                        computed_port = (
-                            30000 + digit * 1000
-                            + item["o3_slot"] * 100 + item["inbound_number"]
+                        computed_port = customer_port(
+                            item["o3_cluster_id"], digit, item["o3_slot"],
+                            item["inbound_number"],
                         )
                         public_port = stable_public_port(item, computed_port)
                         physical_zone = ingress_zone
@@ -880,7 +883,9 @@ class RoutingOrchestrator:
             score = solver_cost(index, relay, physical) or 0
             probe = matrix[(relay, physical)]
             digit = int(physical_zones[physical]["node_number"])
-            computed_port = 30000 + digit * 1000 + item["o3_slot"] * 100 + item["inbound_number"]
+            computed_port = customer_port(
+                item["o3_cluster_id"], digit, item["o3_slot"], item["inbound_number"],
+            )
             public_port = stable_public_port(item, computed_port)
             direct_route = direct_routes.get(physical)
             assignment = {key: value for key, value in item.items() if key not in {"address_key", "panel_number", "o3_slot", "relay_zone"}}
@@ -911,7 +916,9 @@ class RoutingOrchestrator:
             slot = item.get("destination_slot")
             if slot is None or not 0 <= int(slot) <= 9:
                 raise ValueError(f"external panel {item['panel_id']} has no valid destination slot")
-            computed_port = 30000 + int(slot) * 1000 + item["o3_slot"] * 100 + item["inbound_number"]
+            computed_port = customer_port(
+                item["o3_cluster_id"], int(slot), item["o3_slot"], item["inbound_number"],
+            )
             public_port = stable_public_port(item, computed_port)
             assignment = {
                 key: value for key, value in item.items()

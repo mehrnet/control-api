@@ -3160,6 +3160,24 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
     def panels() -> dict[str, Any]:
         return {"panels": store.panel_registry()}
 
+    @app.get(prefix + "/api/v1/topology/cells")
+    def topology_cells() -> dict[str, Any]:
+        return {"cells": store.topology_cells()}
+
+    @app.put(prefix + "/api/v1/topology/cells/{cell_id}/cluster-priorities")
+    async def update_cluster_priorities(cell_id: str, request: Request) -> dict[str, Any]:
+        try:
+            payload = await request.json()
+            priorities = payload.get("priorities") if isinstance(payload, dict) else None
+            if not isinstance(priorities, dict):
+                raise ValueError("priorities must be an object")
+            cells = store.set_cluster_priorities(cell_id, priorities)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="cell not found") from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"cells": cells}
+
     @app.get(prefix + "/api/v1/panels/{panel_id}/access-activity")
     def panel_access_activity(panel_id: str, request: Request,
                               hours: int = 1, limit: int = 200) -> dict[str, Any]:

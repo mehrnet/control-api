@@ -17,10 +17,10 @@ import (
 const (
 	MinRoutePort      = 10000
 	MaxRoutePort      = 62999
-	MinManagementPort = 20000
-	MaxManagementPort = 29999
-	MinPublicPort     = 30000
-	MaxPublicPort     = 39999
+	MinManagementPort = 60000
+	MaxManagementPort = 62999
+	MinPublicPort     = 10000
+	MaxPublicPort     = 59999
 )
 
 var safeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)

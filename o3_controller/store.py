@@ -13,6 +13,7 @@ from typing import Any
 
 from .config import PanelConfig
 from .egress import normalize_egress, resolve_bindings
+from .topology import DEFAULT_CELL_ID, DEFAULT_CLUSTER_ID
 
 
 SECRET_FIELDS = {
@@ -402,6 +403,26 @@ class Store:
                     deleted INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS o3_cells (
+                    cell_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    priority INTEGER NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS o3_clusters (
+                    cell_id TEXT NOT NULL,
+                    cluster_id TEXT NOT NULL CHECK(cluster_id IN ('A','B','C','D','E')),
+                    port_digit INTEGER NOT NULL CHECK(port_digit BETWEEN 1 AND 5),
+                    priority INTEGER NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(cell_id,cluster_id),
+                    UNIQUE(cell_id,port_digit),
+                    UNIQUE(cell_id,priority)
                 );
                 CREATE TABLE IF NOT EXISTS inbound_registry (
                     panel_id TEXT NOT NULL,
@@ -1235,6 +1256,7 @@ class Store:
                 "role_mode": "TEXT NOT NULL DEFAULT 'fixed'",
                 "provision_state": "TEXT NOT NULL DEFAULT 'ready'",
                 "classification_reason": "TEXT",
+                "cell_id": "TEXT NOT NULL DEFAULT 'cell-1'",
             }.items():
                 if column not in zone_columns:
                     db.execute(f"ALTER TABLE o3_zones ADD COLUMN {column} {declaration}")
@@ -1336,6 +1358,9 @@ class Store:
                 "o3_enabled": "INTEGER NOT NULL DEFAULT 1",
                 "o3_state": "TEXT NOT NULL DEFAULT 'enabled'",
                 "version_host_id": "TEXT",
+                "o3_cell_id": "TEXT NOT NULL DEFAULT 'cell-1'",
+                "o3_cluster_id": "TEXT NOT NULL DEFAULT 'C'",
+                "o3_cluster_slot": "INTEGER",
             }
             for column, declaration in panel_migrations.items():
                 if column not in panel_columns:
@@ -1363,6 +1388,37 @@ class Store:
             db.execute(
                 "UPDATE panel_registry SET o3_slot=panel_number "
                 "WHERE o3_enabled=1 AND deleted=0 AND o3_slot IS NULL AND panel_number BETWEEN 0 AND 9"
+            )
+            now = utc_now()
+            db.execute(
+                """INSERT OR IGNORE INTO o3_cells
+                   (cell_id,name,priority,enabled,created_at,updated_at)
+                   VALUES ('cell-1','Cell 1',1,1,?,?)""", (now, now),
+            )
+            for cluster_id, digit, priority in (
+                ("A", 1, 2), ("B", 2, 3), ("C", 3, 1), ("D", 4, 4), ("E", 5, 5),
+            ):
+                db.execute(
+                    """INSERT OR IGNORE INTO o3_clusters
+                       (cell_id,cluster_id,port_digit,priority,enabled,created_at,updated_at)
+                       VALUES ('cell-1',?,?,?,?,?,?)""",
+                    (cluster_id, digit, priority, 1, now, now),
+                )
+            db.execute(
+                """UPDATE panel_registry SET
+                     o3_cell_id=coalesce(nullif(o3_cell_id,''),'cell-1'),
+                     o3_cluster_id=coalesce(nullif(o3_cluster_id,''),'C'),
+                     o3_cluster_slot=coalesce(o3_cluster_slot,o3_slot,panel_number)
+                   WHERE o3_enabled=1 AND deleted=0 AND o3_cluster_slot IS NULL
+                     AND coalesce(o3_slot,panel_number) BETWEEN 0 AND 9"""
+            )
+            db.execute(
+                "UPDATE o3_zones SET cell_id='cell-1' WHERE cell_id IS NULL OR cell_id=''"
+            )
+            db.execute(
+                """CREATE UNIQUE INDEX IF NOT EXISTS one_active_o3_panel_per_cluster_slot
+                   ON panel_registry(o3_cell_id,o3_cluster_id,o3_cluster_slot)
+                   WHERE o3_cluster_slot IS NOT NULL"""
             )
             db.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS one_active_o3_panel_per_slot "
@@ -3330,11 +3386,14 @@ class Store:
             )]
             inbounds = [dict(row) for row in db.execute(
                 """SELECT i.*,r.inbound_number,p.panel_number,
-                          coalesce(p.o3_slot,p.panel_number) AS o3_slot,p.panel_type,
-                          p.external_target,p.external_slot
+                          coalesce(p.o3_cluster_slot,p.o3_slot,p.panel_number) AS o3_slot,
+                          p.o3_cell_id,p.o3_cluster_id,c.port_digit AS o3_cluster_digit,
+                          p.panel_type,p.external_target,p.external_slot
                    FROM inbounds i
                    JOIN inbound_registry r ON r.panel_id=i.panel_id AND r.core_id=i.core_id AND r.tag=i.tag
                    JOIN panel_registry p ON p.panel_id=i.panel_id
+                   JOIN o3_clusters c ON c.cell_id=p.o3_cell_id
+                     AND c.cluster_id=p.o3_cluster_id AND c.enabled=1
                    LEFT JOIN o3_core_settings cs
                      ON cs.panel_id=i.panel_id AND cs.core_id=i.core_id
                    LEFT JOIN o3_inbound_settings ins
@@ -3739,16 +3798,24 @@ class Store:
         node_number = int(requested_number) if requested_number is not None else None
         with self.connect() as db:
             old = db.execute("SELECT * FROM o3_zones WHERE zone_id=?", (zid,)).fetchone()
+            cell_id = str(data.get("cell_id", old["cell_id"] if old else DEFAULT_CELL_ID))
+            if not db.execute(
+                "SELECT 1 FROM o3_cells WHERE cell_id=? AND enabled=1", (cell_id,)
+            ).fetchone():
+                raise ValueError(f"unknown or disabled O3 cell: {cell_id}")
             now = utc_now()
             if old:
                 db.execute(
-                    "UPDATE o3_zones SET node_number=?,name=?,role=?,role_mode=?,provision_state=?,classification_reason=?,address=?,api_url=?,api_token=?,enabled=1,updated_at=? WHERE zone_id=?",
+                    """UPDATE o3_zones SET node_number=?,name=?,role=?,role_mode=?,
+                       provision_state=?,classification_reason=?,address=?,api_url=?,
+                       api_token=?,cell_id=?,enabled=1,updated_at=? WHERE zone_id=?""",
                     (node_number, data.get("name", old["name"]),
                      data.get("role", old["role"]), data.get("role_mode", old["role_mode"]),
                      data.get("provision_state", old["provision_state"]),
                      data.get("classification_reason", old["classification_reason"]),
                      data.get("address", old["address"]),
-                     data.get("api_url", old["api_url"]).rstrip("/"), data.get("api_token", old["api_token"]), now, zid),
+                     data.get("api_url", old["api_url"]).rstrip("/"),
+                     data.get("api_token", old["api_token"]), cell_id, now, zid),
                 )
             else:
                 alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
@@ -3759,13 +3826,13 @@ class Store:
                 db.execute(
                     """INSERT INTO o3_zones
                        (zone_id,node_number,node_alias,name,role,role_mode,provision_state,
-                        classification_reason,address,api_url,api_token,
+                        classification_reason,address,api_url,api_token,cell_id,
                         enabled,identity_state,created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,1,'unseen',?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,'unseen',?,?)""",
                     (zid, node_number, node_alias, data["name"], data["role"],
                      data.get("role_mode", "fixed"), data.get("provision_state", "ready"),
                      data.get("classification_reason"), data["address"],
-                     data["api_url"].rstrip("/"), data["api_token"], now, now),
+                     data["api_url"].rstrip("/"), data["api_token"], cell_id, now, now),
                 )
             row = db.execute(
                 "SELECT * FROM o3_zones WHERE zone_id=?",
@@ -3774,6 +3841,58 @@ class Store:
         result = dict(row)
         result["node_fqdn"] = f"n-{result['node_alias']}.o3.w4r.app"
         return result
+
+    def topology_cells(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            cells = [dict(row) for row in db.execute(
+                "SELECT * FROM o3_cells ORDER BY priority,cell_id"
+            )]
+            clusters = [dict(row) for row in db.execute(
+                """SELECT c.*,
+                          count(p.panel_id) AS panel_count
+                   FROM o3_clusters c LEFT JOIN panel_registry p
+                     ON p.o3_cell_id=c.cell_id AND p.o3_cluster_id=c.cluster_id
+                    AND p.o3_enabled=1 AND p.deleted=0
+                   GROUP BY c.cell_id,c.cluster_id
+                   ORDER BY c.cell_id,c.priority,c.cluster_id"""
+            )]
+            zone_counts = {
+                str(row["cell_id"]): int(row["count"])
+                for row in db.execute(
+                    """SELECT cell_id,count(*) AS count FROM o3_zones
+                       WHERE enabled=1 GROUP BY cell_id"""
+                )
+            }
+        by_cell: dict[str, list[dict[str, Any]]] = {}
+        for cluster in clusters:
+            cluster["enabled"] = bool(cluster["enabled"])
+            cluster["capacity"] = 10
+            by_cell.setdefault(str(cluster["cell_id"]), []).append(cluster)
+        for cell in cells:
+            cell["enabled"] = bool(cell["enabled"])
+            cell["clusters"] = by_cell.get(str(cell["cell_id"]), [])
+            cell["zone_count"] = zone_counts.get(str(cell["cell_id"]), 0)
+            cell["panel_count"] = sum(int(row["panel_count"]) for row in cell["clusters"])
+            cell["capacity"] = sum(int(row["capacity"]) for row in cell["clusters"] if row["enabled"])
+        return cells
+
+    def set_cluster_priorities(self, cell_id: str, priorities: dict[str, int]) -> list[dict[str, Any]]:
+        normalized = {str(key).upper(): int(value) for key, value in priorities.items()}
+        if set(normalized) != {"A", "B", "C", "D", "E"}:
+            raise ValueError("cluster priorities must include A, B, C, D and E")
+        if set(normalized.values()) != {1, 2, 3, 4, 5}:
+            raise ValueError("cluster priorities must be a permutation of 1 through 5")
+        with self.connect() as db:
+            if not db.execute("SELECT 1 FROM o3_cells WHERE cell_id=?", (cell_id,)).fetchone():
+                raise KeyError(cell_id)
+            # Avoid transient UNIQUE(cell_id,priority) collisions.
+            db.execute("UPDATE o3_clusters SET priority=priority+10 WHERE cell_id=?", (cell_id,))
+            for cluster_id, priority in normalized.items():
+                db.execute(
+                    "UPDATE o3_clusters SET priority=?,updated_at=? WHERE cell_id=? AND cluster_id=?",
+                    (priority, utc_now(), cell_id, cluster_id),
+                )
+        return self.topology_cells()
 
     def issue_enrollment_grant(self, account_id: str, ttl_seconds: int = 600) -> str:
         token = secrets.token_urlsafe(32)
@@ -4045,23 +4164,21 @@ class Store:
                 number = int(db.execute(
                     "SELECT coalesce(max(panel_number),-1)+1 FROM panel_registry"
                 ).fetchone()[0])
-                used_slots = {
-                    int(row[0]) for row in db.execute(
-                        "SELECT coalesce(o3_slot,panel_number) FROM panel_registry "
-                        "WHERE o3_enabled=1 AND deleted=0"
-                    ) if row[0] is not None and 0 <= int(row[0]) <= 9
-                }
-                slot = next((n for n in range(10) if n not in used_slots), None)
-                if slot is None:
-                    raise RuntimeError("no free O3 panel slots remain (0-9)")
+                placement = self._free_o3_placement(db)
+                if placement is None:
+                    raise RuntimeError("no free O3 cluster slots remain")
+                cell_id, cluster_id, slot = placement
                 now = utc_now()
                 db.execute(
                     """INSERT INTO panel_registry
-                       (panel_id,panel_number,o3_slot,o3_enabled,o3_state,name,base_url,username,password,api_token,
+                       (panel_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
+                        o3_enabled,o3_state,name,base_url,username,password,api_token,
                         verify_tls,timeout_seconds,panel_type,external_target,external_slot,managed_core_ids,
                         enabled,deleted,created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (panel.id, number, slot, 1, "enabled", panel.name, panel.base_url, panel.username, panel.password,
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (panel.id, number, slot if cluster_id == "C" else None,
+                     cell_id, cluster_id, slot, 1, "enabled", panel.name, panel.base_url,
+                     panel.username, panel.password,
                      panel.api_token, int(panel.verify_tls), panel.timeout_seconds, panel.panel_type,
                      panel.external_target, panel.external_slot,
                      json.dumps(panel.managed_core_ids) if panel.managed_core_ids is not None else None,
@@ -4500,29 +4617,54 @@ class Store:
         result["api_token"] = bool(result.get("api_token"))
         result["dns_token_configured"] = bool(result.pop("dns_api_token", None))
         result["o3_enabled"] = bool(result.get("o3_enabled", 1))
-        result["o3_slot"] = result.get("o3_slot")
+        result["o3_slot"] = result.get("o3_cluster_slot", result.get("o3_slot"))
         return result
 
     @staticmethod
-    def _free_o3_slot(db: sqlite3.Connection, exclude_panel_id: str | None = None) -> int | None:
+    def _free_o3_slot(db: sqlite3.Connection, exclude_panel_id: str | None = None, *,
+                      cell_id: str = DEFAULT_CELL_ID,
+                      cluster_id: str = DEFAULT_CLUSTER_ID) -> int | None:
         sql = (
-            "SELECT coalesce(o3_slot,panel_number) FROM panel_registry "
-            "WHERE o3_enabled=1 AND deleted=0"
+            "SELECT coalesce(o3_cluster_slot,o3_slot,panel_number) FROM panel_registry "
+            "WHERE o3_enabled=1 AND deleted=0 AND o3_cell_id=? AND o3_cluster_id=?"
         )
-        args: tuple[Any, ...] = ()
+        args: tuple[Any, ...] = (cell_id, cluster_id)
         if exclude_panel_id is not None:
             sql += " AND panel_id<>?"
-            args = (exclude_panel_id,)
+            args += (exclude_panel_id,)
         used = {
             int(row[0]) for row in db.execute(sql, args)
             if row[0] is not None and 0 <= int(row[0]) <= 9
         }
         return next((number for number in range(10) if number not in used), None)
 
+    @classmethod
+    def _free_o3_placement(cls, db: sqlite3.Connection,
+                           exclude_panel_id: str | None = None) -> tuple[str, str, int] | None:
+        rows = db.execute(
+            """SELECT c.cell_id,c.cluster_id FROM o3_clusters c
+               JOIN o3_cells d ON d.cell_id=c.cell_id
+               WHERE c.enabled=1 AND d.enabled=1
+               ORDER BY d.priority,c.priority,c.cluster_id"""
+        ).fetchall()
+        for row in rows:
+            slot = cls._free_o3_slot(
+                db, exclude_panel_id, cell_id=str(row["cell_id"]),
+                cluster_id=str(row["cluster_id"]),
+            )
+            if slot is not None:
+                return str(row["cell_id"]), str(row["cluster_id"]), slot
+        return None
+
     def panel_o3_scope(self, panel_id: str) -> dict[str, Any]:
         with self.connect() as db:
             panel = db.execute(
-                "SELECT panel_id,panel_number,o3_slot,o3_enabled,o3_state FROM panel_registry "
+                """SELECT panel_id,panel_number,o3_slot,o3_cluster_slot,o3_cell_id,
+                          o3_cluster_id,o3_enabled,o3_state,
+                          CASE WHEN o3_enabled=1 OR o3_state='disabling' THEN
+                            coalesce(o3_cluster_slot,o3_slot,panel_number)
+                          END AS active_o3_slot
+                   FROM panel_registry """
                 "WHERE panel_id=? AND enabled=1 AND deleted=0", (panel_id,),
             ).fetchone()
             if not panel:
@@ -4530,7 +4672,7 @@ class Store:
             return {
                 "scope": "panel", "panel_id": panel["panel_id"],
                 "panel_number": int(panel["panel_number"]),
-                "o3_slot": panel["o3_slot"],
+                "o3_slot": panel["active_o3_slot"],
                 "enabled": bool(panel["o3_enabled"]),
                 "effective_enabled": bool(panel["o3_enabled"]),
                 "state": panel["o3_state"],
@@ -4584,14 +4726,19 @@ class Store:
             if not row:
                 raise KeyError(panel_id)
             if enabled:
-                slot = row["o3_slot"]
+                slot = row["o3_cluster_slot"] if row["o3_cluster_slot"] is not None else row["o3_slot"]
+                cell_id = str(row["o3_cell_id"] or DEFAULT_CELL_ID)
+                cluster_id = str(row["o3_cluster_id"] or DEFAULT_CLUSTER_ID)
                 if slot is None:
-                    slot = self._free_o3_slot(db, panel_id)
-                if slot is None:
-                    raise ValueError("no free O3 panel slots remain (0-9)")
+                    placement = self._free_o3_placement(db, panel_id)
+                    if placement is None:
+                        raise ValueError("no free O3 cluster slots remain")
+                    cell_id, cluster_id, slot = placement
                 db.execute(
-                    "UPDATE panel_registry SET o3_enabled=1,o3_slot=?,o3_state='enabling',updated_at=? WHERE panel_id=?",
-                    (int(slot), utc_now(), panel_id),
+                    """UPDATE panel_registry SET o3_enabled=1,o3_cluster_slot=?,
+                       o3_cell_id=?,o3_cluster_id=?,o3_state='enabling',updated_at=?
+                       WHERE panel_id=?""",
+                    (int(slot), cell_id, cluster_id, utc_now(), panel_id),
                 )
             else:
                 db.execute(
@@ -4614,7 +4761,8 @@ class Store:
                 )
             else:
                 db.execute(
-                    "UPDATE panel_registry SET o3_enabled=0,o3_slot=NULL,o3_state='disabled',updated_at=? WHERE panel_id=?",
+                    """UPDATE panel_registry SET o3_enabled=0,o3_slot=NULL,
+                       o3_cluster_slot=NULL,o3_state='disabled',updated_at=? WHERE panel_id=?""",
                     (utc_now(), panel_id),
                 )
         return self.panel_o3_scope(panel_id)
@@ -4781,22 +4929,20 @@ class Store:
                 number = int(db.execute(
                     "SELECT coalesce(max(panel_number),-1)+1 FROM panel_registry"
                 ).fetchone()[0])
-                used_slots = {
-                    int(row[0]) for row in db.execute(
-                        "SELECT coalesce(o3_slot,panel_number) FROM panel_registry "
-                        "WHERE o3_enabled=1 AND deleted=0"
-                    ) if row[0] is not None and 0 <= int(row[0]) <= 9
-                }
-                slot = next((n for n in range(10) if n not in used_slots), None)
-                if slot is None:
-                    raise ValueError("no free O3 panel slots remain (0-9)")
+                placement = self._free_o3_placement(db)
+                if placement is None:
+                    raise ValueError("no free O3 cluster slots remain")
+                cell_id, cluster_id, slot = placement
                 now = utc_now()
                 db.execute("""INSERT INTO panel_registry
-                           (panel_id,panel_number,o3_slot,o3_enabled,o3_state,name,base_url,username,password,api_token,
+                           (panel_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
+                            o3_enabled,o3_state,name,base_url,username,password,api_token,
                             dns_provider,dns_account_id,dns_api_token,verify_tls,timeout_seconds,
                             panel_type,external_target,external_slot,managed_core_ids,version_host_id,enabled,deleted,created_at,updated_at)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                           (pid, number, slot, 1, "enabled", data["name"], data["base_url"].rstrip("/"), data.get("username"), data.get("password"),
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           (pid, number, slot if cluster_id == "C" else None,
+                            cell_id, cluster_id, slot, 1, "enabled", data["name"],
+                            data["base_url"].rstrip("/"), data.get("username"), data.get("password"),
                             data.get("api_token"), dns_provider, dns_account_id, dns_api_token,
                             int(data.get("verify_tls", True)), float(data.get("timeout_seconds", 15)),
                             panel_type, external_target, external_slot, managed_core_ids, version_host_id, 1, 0, now, now))

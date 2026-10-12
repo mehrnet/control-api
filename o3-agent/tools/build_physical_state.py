@@ -286,11 +286,24 @@ def main() -> None:
     if fleet_manifest and int(fleet_manifest.get("scan_id") or 0) != int(scan_id):
         raise SystemExit("fleet manifest does not match the latest inventory scan")
 
+    zone_scope = db.execute(
+        "SELECT cell_id,api_url FROM o3_zones WHERE zone_id=?", (args.node_id,)
+    ).fetchone()
+    if zone_scope is None:
+        raise SystemExit(f"zone is not registered: {args.node_id}")
+    zone_cell_id = str(zone_scope["cell_id"] or "cell-1")
+    legacy_agent_port = str(zone_scope["api_url"] or "").rstrip("/").endswith(":30000")
     panels = db.execute(
-        """SELECT *,coalesce(o3_slot,panel_number) AS active_o3_slot
-           FROM panel_registry
-           WHERE enabled=1 AND deleted=0 AND o3_enabled=1
+        """SELECT p.*,
+                  coalesce(p.o3_cluster_slot,p.o3_slot,p.panel_number) AS active_o3_slot,
+                  c.port_digit AS cluster_digit
+           FROM panel_registry p
+           JOIN o3_clusters c ON c.cell_id=p.o3_cell_id
+             AND c.cluster_id=p.o3_cluster_id AND c.enabled=1
+           WHERE p.enabled=1 AND p.deleted=0 AND p.o3_enabled=1
+             AND p.o3_cell_id=?
            ORDER BY active_o3_slot"""
+        , (zone_cell_id,),
     ).fetchall()
     containers: list[dict] = []
     routes: list[dict] = []
@@ -309,6 +322,7 @@ def main() -> None:
     for panel in panels:
         panel_id = panel["panel_id"]
         panel_number = int(panel["active_o3_slot"])
+        cluster_digit = int(panel["cluster_digit"])
         # External panels do not create containers, but a route entry point may
         # resolve directly to this physical server. Install their direct DNAT
         # mappings here as well as on relays so a CNAME cutover is lossless.
@@ -336,9 +350,12 @@ def main() -> None:
                 continue
             for inbound in inbound_rows:
                 inbound_number = int(inbound["inbound_number"])
-                public_port = 30000 + int(slot) * 1000 + int(panel_number) * 100 + inbound_number
-                if public_port == 30000:
-                    raise SystemExit("external route cannot use reserved control-plane port 30000")
+                public_port = (
+                    cluster_digit * 10000 + int(slot) * 1000
+                    + int(panel_number) * 100 + inbound_number
+                )
+                if public_port == 30000 and legacy_agent_port:
+                    raise SystemExit("port 30000 remains reserved until this agent migrates to 63003")
                 # Public data-plane mappings always carry both transports.
                 # The destination service decides which protocols it accepts.
                 protocol = "both"
@@ -437,7 +454,12 @@ def main() -> None:
             suffix = f"-c{core_id}" if is_pasarguard else (
                 "" if workload["is_default"] else f"-r{slug(profile_id)}"
             )
-            name = f"o3-p{panel_number}-{slug(panel_id)}{suffix}"
+            cluster_name = str(panel["o3_cluster_id"] or "C").lower()
+            name = (
+                f"o3-p{panel_number}-{slug(panel_id)}{suffix}"
+                if cluster_name == "c"
+                else f"o3-{cluster_name}-p{panel_number}-{slug(panel_id)}{suffix}"
+            )
             if not is_pasarguard and workload_index > 0:
                 # Additional ratio nodes live in panel-scoped high slots. The
                 # default profile keeps the legacy sequential address, so
@@ -669,9 +691,12 @@ def main() -> None:
             # connect directly to any physical server with any 3Yppii port,
             # so install all ten aliases for the same local inbound.
             for route_digit in range(10):
-                public_port = 30000 + route_digit * 1000 + panel_number * 100 + inbound_number
-                if public_port == 30000:
-                    # Reserved until the O3 agent control API migrates to 63003.
+                public_port = (
+                    cluster_digit * 10000 + route_digit * 1000
+                    + panel_number * 100 + inbound_number
+                )
+                if public_port == 30000 and legacy_agent_port:
+                    # A stale/legacy agent still owns this local socket.
                     continue
                 routes.append({
                     "public_port": public_port,
@@ -713,8 +738,13 @@ def main() -> None:
     write_private(output / "registrations.json", json.dumps(registrations, ensure_ascii=False, indent=2) + "\n")
     summary = {
         "scan_id": scan_id, "containers": len(containers), "routes": len(routes),
-        "client_routes": sum(30001 <= route["public_port"] <= 39999 for route in routes),
-        "management_routes": sum(20000 <= route["public_port"] <= 29999 for route in routes),
+        "client_routes": sum(
+            10000 <= route["public_port"] <= 59999 and route.get("scope") != "management"
+            for route in routes
+        ),
+        "management_routes": sum(
+            60000 <= route["public_port"] <= 62999 for route in routes
+        ),
         "registrations": len(registrations), "materials": len(material_specs),
     }
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
