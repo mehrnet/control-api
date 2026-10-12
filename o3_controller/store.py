@@ -2049,7 +2049,6 @@ class Store:
         result = []
         for row in rows:
             value = json.loads(row["payload_json"])
-            value["_controller_status"] = str(row["status"] or "")
             value["_collected_at_ms"] = row["collected_at_ms"]
             value["_metering_present"] = bool(row["metering_present"])
             value["_observability_sampled_at_ms"] = row["observability_sampled_at_ms"]

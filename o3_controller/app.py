@@ -301,7 +301,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
         active_zone_ids = {
             zone_id for zone_id, row in current.items()
-            if str(row.get("_controller_status") or "").lower() == "connected"
+            if str(row.get("status") or "").lower() == "connected"
         }
         skipped = [
             {"zone_id": str(zone["zone_id"]), "reason": "agent is not active"}
