@@ -4769,6 +4769,27 @@ class Store:
             profiles = db.execute(
                 "SELECT * FROM panel_node_profiles WHERE enabled=1 ORDER BY panel_id,is_default DESC,profile_id"
             ).fetchall()
+            latest_scan = db.execute(
+                "SELECT id FROM scans WHERE status IN ('ok','degraded','partial') ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            node_rows = [] if latest_scan is None else db.execute(
+                "SELECT panel_id,node_id,status FROM nodes WHERE scan_id=?",
+                (int(latest_scan["id"]),),
+            ).fetchall()
+            registrations = db.execute(
+                """SELECT r.zone_id,r.panel_id,r.remote_node_id,r.container_name
+                   FROM o3_panel_node_registrations r
+                   JOIN o3_zones z ON z.zone_id=r.zone_id AND z.enabled=1
+                   JOIN panel_registry p ON p.panel_id=r.panel_id
+                   WHERE p.enabled=1 AND p.deleted=0 AND p.o3_enabled=1"""
+            ).fetchall()
+            current_zones = db.execute(
+                "SELECT zone_id,collected_at_ms,payload_json FROM controller_zone_current"
+            ).fetchall()
+            latest_plan = db.execute(
+                "SELECT id FROM route_plans ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            plan_rows = db.execute("SELECT zone_id,plan_id FROM zone_plan_state").fetchall()
         by_panel: dict[str, list[dict[str, Any]]] = {}
         for row in profiles:
             item = dict(row)
@@ -4781,11 +4802,67 @@ class Store:
         backend_version_by_panel = {
             str(row["panel_id"]): dict(row) for row in backend_version_rows
         }
+        reported = {
+            (str(row["panel_id"]), str(row["node_id"])): str(row["status"] or "").lower()
+            for row in node_rows
+        }
+        zone_current = {}
+        for row in current_zones:
+            try:
+                payload = json.loads(row["payload_json"])
+            except (TypeError, ValueError):
+                payload = {}
+            payload["_collected_at_ms"] = int(row["collected_at_ms"] or 0)
+            zone_current[str(row["zone_id"])] = payload
+        plan_by_zone = {str(row["zone_id"]): int(row["plan_id"] or 0) for row in plan_rows}
+        latest_plan_id = int(latest_plan["id"]) if latest_plan else 0
+        now_ms = int(time.time() * 1000)
+        health_by_panel: dict[str, dict[str, Any]] = {}
+        for registration in registrations:
+            panel_id = str(registration["panel_id"])
+            zone_id = str(registration["zone_id"])
+            health = health_by_panel.setdefault(panel_id, {
+                "expected": 0, "connected": 0, "reported_connected": 0,
+                "stale_plan": 0, "data_plane_failed": 0, "unavailable": 0,
+            })
+            health["expected"] += 1
+            panel_connected = reported.get(
+                (panel_id, str(registration["remote_node_id"])), ""
+            ) in {"connected", "healthy", "online"}
+            if panel_connected:
+                health["reported_connected"] += 1
+            current = zone_current.get(zone_id) or {}
+            fresh = now_ms - int(current.get("_collected_at_ms") or 0) <= 120_000
+            plan_current = bool(latest_plan_id and
+                                plan_by_zone.get(zone_id) == latest_plan_id and
+                                int(current.get("plan_id") or 0) == latest_plan_id)
+            failed_panels = {str(value) for value in current.get("data_plane_failed_panels") or []}
+            data_plane_ok = current.get("data_plane_health") is True and panel_id not in failed_panels
+            control_ok = all(current.get(key) is True for key in (
+                "configuration_match", "service_health", "routing_map_health",
+            ))
+            if not fresh:
+                health["unavailable"] += 1
+            elif not plan_current:
+                health["stale_plan"] += 1
+            elif not data_plane_ok:
+                health["data_plane_failed"] += 1
+            if panel_connected and fresh and plan_current and data_plane_ok and control_ok:
+                health["connected"] += 1
         for row in rows:
             item = self._public_panel(row)
             item["node_profiles"] = by_panel.get(item["panel_id"], [])
             item["version_state"] = version_by_panel.get(item["panel_id"])
             item["backend_version_state"] = backend_version_by_panel.get(item["panel_id"])
+            node_health = health_by_panel.get(item["panel_id"], {
+                "expected": 0, "connected": 0, "reported_connected": 0,
+                "stale_plan": 0, "data_plane_failed": 0, "unavailable": 0,
+            })
+            node_health["healthy"] = bool(
+                node_health["expected"] > 0 and
+                node_health["connected"] == node_health["expected"]
+            )
+            item["o3_node_health"] = node_health
             result.append(item)
         return result
 

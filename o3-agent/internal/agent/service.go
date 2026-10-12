@@ -129,6 +129,83 @@ type observabilityResponse struct {
 	Routes     []observabilityRoute                 `json:"routes"`
 }
 
+type dataPlaneCheck struct {
+	Checked      int      `json:"checked"`
+	Healthy      bool     `json:"healthy"`
+	Failures     []string `json:"failures,omitempty"`
+	FailedPanels []string `json:"failed_panels,omitempty"`
+}
+
+// verifyLocalDataPlane proves that customer TCP routes terminate at a live
+// listener inside the intended container. Container/node-daemon health alone
+// is insufficient: a panel can report a node connected while Xray failed to
+// start, which previously left the agent looking healthy during an outage.
+func verifyLocalDataPlane(ctx context.Context, routes []model.RouteSpec) dataPlaneCheck {
+	type endpoint struct{ address, panel string }
+	unique := map[string]endpoint{}
+	for _, route := range routes {
+		if route.Mode != "local" || route.Scope == "management" ||
+			(route.Protocol != "tcp" && route.Protocol != "both") {
+			continue
+		}
+		address := net.JoinHostPort(route.DestinationIP, strconv.Itoa(int(route.DestinationPort)))
+		unique[address] = endpoint{address: address, panel: route.PanelID}
+	}
+	result := dataPlaneCheck{Checked: len(unique), Healthy: true}
+	if len(unique) == 0 {
+		return result
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	jobs := make(chan endpoint)
+	var mu sync.Mutex
+	failedPanels := map[string]bool{}
+	workers := 16
+	if len(unique) < workers {
+		workers = len(unique)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dialer := net.Dialer{Timeout: 350 * time.Millisecond}
+			for target := range jobs {
+				conn, err := dialer.DialContext(checkCtx, "tcp", target.address)
+				if err == nil {
+					conn.Close()
+					continue
+				}
+				mu.Lock()
+				result.Healthy = false
+				if len(result.Failures) < 24 {
+					result.Failures = append(result.Failures, target.address)
+				}
+				if target.panel != "" {
+					failedPanels[target.panel] = true
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+dispatch:
+	for _, target := range unique {
+		select {
+		case jobs <- target:
+		case <-checkCtx.Done():
+			break dispatch
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	for panel := range failedPanels {
+		result.FailedPanels = append(result.FailedPanels, panel)
+	}
+	sort.Strings(result.Failures)
+	sort.Strings(result.FailedPanels)
+	return result
+}
+
 type panelResourceSummary struct {
 	PanelID          string  `json:"panel_id"`
 	Containers       int     `json:"containers"`
@@ -769,7 +846,7 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 	s.statusMu.RLock()
 	shuttingDown := s.shuttingDown
 	s.statusMu.RUnlock()
-	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "management_port": managementPort(s.cfg.Listen), "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1", "durable-access-spool-v2", "adaptive-access-spool-v1", "agent-port-discovery-v1", "self-update-v1"}}
+	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "management_port": managementPort(s.cfg.Listen), "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "plan_id": applied.PlanID, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "route-plan-revision-v1", "data-plane-listener-health-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1", "durable-access-spool-v2", "adaptive-access-spool-v1", "agent-port-discovery-v1", "self-update-v1"}}
 	s.updateMu.Lock()
 	response["update_pending"] = s.updatePending
 	s.updateMu.Unlock()
@@ -778,8 +855,13 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 	response["routing_map_health"] = nftAvailable && s.nft.TableExists()
 	if r.URL.Query().Get("verify_runtime") == "1" && applied.Generation > 0 {
 		plan, verifyErr := s.buildPlan(r.Context(), applied.DesiredState)
+		dataPlane := verifyLocalDataPlane(r.Context(), applied.Routes)
 		response["runtime_verified"] = verifyErr == nil
-		response["runtime_healthy"] = verifyErr == nil && plan.Noop
+		response["runtime_healthy"] = verifyErr == nil && plan.Noop && dataPlane.Healthy
+		response["data_plane_health"] = dataPlane.Healthy
+		response["data_plane_checked"] = dataPlane.Checked
+		response["data_plane_failures"] = dataPlane.Failures
+		response["data_plane_failed_panels"] = dataPlane.FailedPanels
 		response["repair_reasons"] = plan.RepairReasons
 		containerHealthy, routingHealthy := verifyErr == nil, verifyErr == nil
 		for _, reason := range plan.RepairReasons {
@@ -790,7 +872,7 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 				containerHealthy = false
 			}
 		}
-		response["service_health"] = dockerAvailable && containerHealthy
+		response["service_health"] = dockerAvailable && containerHealthy && dataPlane.Healthy
 		response["routing_map_health"] = nftAvailable && routingHealthy
 		if verifyErr != nil {
 			response["runtime_error"] = verifyErr.Error()
@@ -1001,19 +1083,30 @@ func (s *Service) buildSnapshot(ctx context.Context, compactMeters bool) (map[st
 			metering["counters"] = compact
 		}
 	}
+	applied, appliedErr := s.store.Applied()
+	if appliedErr != nil {
+		return nil, appliedErr
+	}
+	dataPlane := verifyLocalDataPlane(ctx, applied.Routes)
 	s.statusMu.RLock()
 	control := map[string]any{
 		"node_id": s.cfg.NodeID, "role": observation.Identity.Role,
 		"version": s.cfg.Version, "generation": observation.Identity.Generation,
+		"plan_id":    applied.PlanID,
 		"state_hash": observation.Identity.Hash, "reconciling": s.reconciling,
 		"pending_generation": s.pendingGeneration, "last_error": s.lastError,
 		"configuration_match": !s.reconciling && s.lastError == "",
 		"service_health": observation.Counts.MissingContainers == 0 &&
 			observation.Counts.UnhealthyContainers == 0 &&
-			observation.Counts.RunningContainers == observation.Counts.DesiredContainers,
-		"routing_map_health": s.nft.TableExists(),
-		"access_logs":        s.access.Snapshot(),
-		"telemetry_spool":    s.telemetry.Snapshot(),
+			observation.Counts.RunningContainers == observation.Counts.DesiredContainers &&
+			dataPlane.Healthy,
+		"routing_map_health":       s.nft.TableExists(),
+		"data_plane_health":        dataPlane.Healthy,
+		"data_plane_checked":       dataPlane.Checked,
+		"data_plane_failures":      dataPlane.Failures,
+		"data_plane_failed_panels": dataPlane.FailedPanels,
+		"access_logs":              s.access.Snapshot(),
+		"telemetry_spool":          s.telemetry.Snapshot(),
 	}
 	s.statusMu.RUnlock()
 	return map[string]any{

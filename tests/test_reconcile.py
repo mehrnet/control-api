@@ -73,6 +73,7 @@ def test_verify_zone_current_only_probes_runtime(monkeypatch):
             "node_id": "sv1", "apply_enabled": True, "reconciling": False,
             "last_error": "", "meter_error": "", "runtime_verified": True,
             "runtime_healthy": True, "generation": 123, "state_hash": "agent-hash",
+            "plan_id": 7,
             "routes": 9, "containers": 3,
             "capabilities": ["runtime-aware-noop-v1"],
         }

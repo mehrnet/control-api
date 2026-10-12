@@ -718,9 +718,11 @@ def main() -> None:
                 "mode": material.stat().st_mode & 0o777,
             })
 
+    plan = db.execute("SELECT id FROM route_plans ORDER BY id DESC LIMIT 1").fetchone()
     state = {
         "version": 1,
         "generation": int(time.time()),
+        "plan_id": int(plan["id"]) if plan else 0,
         "node_id": args.node_id,
         "role": "physical",
         "network": {"name": "o3-data", "subnet": "172.31.0.0/24", "gateway": "172.31.0.1"},

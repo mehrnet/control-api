@@ -171,6 +171,12 @@ def verify_zone_current(store: Store, zone: dict[str, Any]) -> dict[str, Any] | 
         and not status.get("meter_error")
         and bool(status.get("runtime_verified"))
         and bool(status.get("runtime_healthy"))
+        and (
+            "route-plan-revision-v1" not in {
+                str(value) for value in status.get("capabilities") or []
+            }
+            or int(status.get("plan_id") or 0) == int(plan_id)
+        )
         and int(status.get("generation") or 0) == int(persisted.get("generation") or 0)
         and str(status.get("state_hash") or "") == str(persisted.get("agent_hash") or "")
     )
@@ -219,12 +225,48 @@ def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *
         command.append("--force-update-existing")
     output = _run(command)
     registrations = json.loads(output)
+    failed = [row for row in registrations if str(row.get("status")) == "error"]
+    if failed:
+        raise RuntimeError(
+            "panel node registration refresh failed: " + "; ".join(
+                f"{row.get('panel_id')}/{row.get('container')}: {row.get('detail')}"
+                for row in failed[:8]
+            )
+        )
     return {
         "zone_id": zone_id,
         "address": _node_connect_ipv4(zone),
         "registrations": len(registrations),
         "results": registrations,
     }
+
+
+def _wait_for_agent_convergence(zone: dict[str, Any], expected_generation: int,
+                                expected_plan_id: int, timeout: float = 150) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    last: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last = _agent_request(zone, "/v1/status?verify_runtime=1", timeout=10)
+        capabilities = {str(value) for value in last.get("capabilities") or []}
+        plan_ok = (
+            "route-plan-revision-v1" not in capabilities
+            or int(last.get("plan_id") or 0) == int(expected_plan_id)
+        )
+        if (
+            int(last.get("generation") or 0) == int(expected_generation)
+            and plan_ok
+            and bool(last.get("runtime_verified"))
+            and bool(last.get("runtime_healthy"))
+            and last.get("data_plane_health") is not False
+            and not last.get("last_error")
+        ):
+            return last
+        time.sleep(2)
+    failures = last.get("data_plane_failures") or []
+    detail = f"; failed listeners: {', '.join(map(str, failures[:8]))}" if failures else ""
+    raise RuntimeError(
+        "agent did not prove route-plan and data-plane convergence before timeout" + detail
+    )
 
 
 def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
@@ -259,6 +301,12 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
     persisted = store.zone_reconciliation_state(zone_id) or {}
     status = _agent_request(zone, "/v1/status?verify_runtime=1")
     capabilities = {str(value) for value in status.get("capabilities") or []}
+    # Rolling compatibility: old agents reject unknown desired-state fields.
+    # They are upgraded independently, then the next heartbeat/reconcile
+    # begins enforcing route-plan acknowledgement.
+    if "route-plan-revision-v1" not in capabilities:
+        desired.pop("plan_id", None)
+        desired_hash = desired_state_fingerprint(desired)
     verified_unchanged = bool(
         not force
         and persisted.get("desired_hash") == desired_hash
@@ -272,6 +320,10 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
         and not status.get("meter_error")
         and bool(status.get("runtime_verified"))
         and bool(status.get("runtime_healthy"))
+        and (
+            "route-plan-revision-v1" not in capabilities
+            or int(status.get("plan_id") or 0) == int(desired.get("plan_id") or 0)
+        )
         and int(status.get("generation") or 0) == int(persisted.get("generation") or 0)
         and str(status.get("state_hash") or "") == str(persisted.get("agent_hash") or "")
     )
@@ -320,10 +372,18 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
             "--zone-id", zone_id,
             "--update-existing-by-name",
         ]
-        if force_node_refresh:
+        if force_node_refresh or registration_changed:
             command.append("--force-update-existing")
         output = _run(command)
         registrations = json.loads(output)
+        failed = [row for row in registrations if str(row.get("status")) == "error"]
+        if failed:
+            raise RuntimeError(
+                "panel node registration failed: " + "; ".join(
+                    f"{row.get('panel_id')}/{row.get('container')}: {row.get('detail')}"
+                    for row in failed[:8]
+                )
+            )
         registration_action = "updated"
     if zone["role"] == "physical":
         store.release_container_allocations(
@@ -342,6 +402,11 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
         output = _run(command)
         registrations = json.loads(output)
         registration_action = "retired"
+
+    if not verified_unchanged or registration_action != "skipped":
+        status = _wait_for_agent_convergence(
+            zone, int(desired["generation"]), int(desired.get("plan_id") or 0),
+        )
 
     plan_id = store.latest_route_plan_id()
     if plan_id is not None:

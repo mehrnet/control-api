@@ -220,6 +220,7 @@ def main() -> None:
     state = {
         "version": 1,
         "generation": time.time_ns(),
+        "plan_id": int(plan["id"]) if plan else 0,
         "node_id": args.node_id,
         "role": "relay",
         "network": {"name": "", "subnet": ""},

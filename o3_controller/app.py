@@ -3491,12 +3491,17 @@ exec sudo "$tmp"
             public.update({
                 "zone_id": zone_id, "status": "connected",
                 "generation": control.get("generation"),
+                "plan_id": control.get("plan_id"),
                 "containers": (observability.get("counts") or {}).get("desired_containers"),
                 "routes": (observability.get("counts") or {}).get("routes"),
                 "last_error": control.get("last_error"),
                 "configuration_match": control.get("configuration_match"),
                 "service_health": control.get("service_health"),
                 "routing_map_health": control.get("routing_map_health"),
+                "data_plane_health": control.get("data_plane_health"),
+                "data_plane_checked": control.get("data_plane_checked"),
+                "data_plane_failures": control.get("data_plane_failures") or [],
+                "data_plane_failed_panels": control.get("data_plane_failed_panels") or [],
                 "observability": observability, "access_logs": access,
                 "telemetry_spool": control.get("telemetry_spool") or {},
                 "metering": metering,
@@ -3514,6 +3519,36 @@ exec sudo "$tmp"
                 zone=public, sample=sample,
             )
         telemetry.accept_pushed(public)
+        # A heartbeat is also a convergence signal. Never wait for the next
+        # full-fleet audit when an agent acknowledges an older route plan or
+        # when its mapped customer ports no longer terminate at Xray.
+        latest_plan_id = await run_in_threadpool(store.latest_route_plan_id)
+        reported_plan_id = int(control.get("plan_id") or 0)
+        stale_plan = bool(latest_plan_id and reported_plan_id and
+                          reported_plan_id != int(latest_plan_id))
+        data_plane_failed = control.get("data_plane_health") is False
+        if not result.get("duplicate") and (stale_plan or data_plane_failed):
+            reasons = []
+            if stale_plan:
+                reasons.append(
+                    f"agent plan {reported_plan_id} is behind controller plan {latest_plan_id}"
+                )
+            if data_plane_failed:
+                failed = control.get("data_plane_failures") or []
+                reasons.append(f"{len(failed)} mapped data-plane listeners failed")
+            await run_in_threadpool(
+                store.enqueue_reconciliation,
+                f"zone:{zone_id}", "zone.reconcile",
+                scope_type="zone", scope_id=zone_id,
+                trigger="agent.telemetry", priority=100,
+                payload={
+                    "zone_id": zone_id,
+                    "force_node_refresh": bool(
+                        data_plane_failed and zone_connection.get("role") == "physical"
+                    ),
+                },
+                reason="; ".join(reasons),
+            )
         return {"status": "accepted", **result}
 
     @app.get(prefix + "/agent/install/{zone_id}", response_class=PlainTextResponse)

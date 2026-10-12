@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -432,6 +433,32 @@ func TestVerifiedStatusReportsRuntimeHealth(t *testing.T) {
 	}
 	if value["runtime_verified"] != true || value["runtime_healthy"] != true {
 		t.Fatalf("runtime is not healthy: %+v", value)
+	}
+}
+
+func TestVerifyLocalDataPlaneChecksCustomerListeners(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := uint16(listener.Addr().(*net.TCPAddr).Port)
+	healthy := verifyLocalDataPlane(context.Background(), []model.RouteSpec{{
+		Mode: "local", Scope: "edge", Protocol: "tcp", PanelID: "sanly",
+		DestinationIP: "127.0.0.1", DestinationPort: port,
+	}})
+	if !healthy.Healthy || healthy.Checked != 1 || len(healthy.Failures) != 0 {
+		t.Fatalf("expected live listener to pass: %#v", healthy)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	failed := verifyLocalDataPlane(context.Background(), []model.RouteSpec{{
+		Mode: "local", Scope: "edge", Protocol: "both", PanelID: "sanly",
+		DestinationIP: "127.0.0.1", DestinationPort: port,
+	}})
+	if failed.Healthy || failed.Checked != 1 || len(failed.Failures) != 1 ||
+		len(failed.FailedPanels) != 1 || failed.FailedPanels[0] != "sanly" {
+		t.Fatalf("expected closed listener to fail: %#v", failed)
 	}
 }
 

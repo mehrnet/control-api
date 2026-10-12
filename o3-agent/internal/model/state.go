@@ -29,6 +29,7 @@ var safeMaterialPath = regexp.MustCompile(`^[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*
 type DesiredState struct {
 	Version          int             `json:"version"`
 	Generation       uint64          `json:"generation"`
+	PlanID           int64           `json:"plan_id,omitempty"`
 	NodeID           string          `json:"node_id"`
 	Role             string          `json:"role"`
 	Network          NetworkSpec     `json:"network"`

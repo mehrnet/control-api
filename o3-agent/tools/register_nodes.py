@@ -111,6 +111,20 @@ def endpoint_matches(node: dict, body: dict) -> bool:
     return True
 
 
+def reconnect_if_needed(panel: sqlite3.Row, token: str, registration: dict,
+                        node_id: str) -> None:
+    """Make PasarGuard reload credentials and start Xray after registration.
+
+    Updating the node object alone can leave its control connection looking
+    healthy while the core process is absent. The reconnect operation is part
+    of the registration transaction from O3's perspective; failure is retried
+    by the durable reconciliation job.
+    """
+    if str(registration.get("kind") or "") != "pasarguard":
+        return
+    request(panel["base_url"], token, f"/api/node/{node_id}/reconnect", "POST")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", required=True)
@@ -255,6 +269,10 @@ def main() -> None:
                 (args.zone_id, panel["panel_id"], registration["container"],
                  str(updated.get("id", update_target.get("id"))), body["name"], int(body["port"])),
             )
+            reconnect_if_needed(
+                panel, token, registration,
+                str(updated.get("id", update_target.get("id"))),
+            )
             mark_management_switched(db, args.zone_id, registration)
             continue
         if existing:
@@ -287,6 +305,7 @@ def main() -> None:
             (args.zone_id, panel["panel_id"], registration["container"],
              str(created.get("id")), body["name"], int(body["port"])),
         )
+        reconnect_if_needed(panel, token, registration, str(created.get("id")))
         mark_management_switched(db, args.zone_id, registration)
 
     desired_keys = {(str(item["panel_id"]), str(item["container"])) for item in registrations}
