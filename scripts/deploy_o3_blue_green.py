@@ -207,6 +207,27 @@ def compose(service: str, *extra: str, build_id: str | None = None) -> None:
     )
 
 
+def discover_worker_active(current: dict[str, object]) -> str:
+    """Prefer the live flock owner over deployment metadata after failover."""
+    leaders: list[str] = []
+    for slot in ("blue", "green"):
+        try:
+            value = probe_url(
+                f"http://127.0.0.1:{WORKER_PORTS[slot]}/leaderz",
+                "/leaderz", attempts=1,
+            )
+            if value.get("leader"):
+                leaders.append(slot)
+        except Exception:
+            continue
+    if len(leaders) > 1:
+        raise RuntimeError("multiple worker replicas report leadership")
+    if leaders:
+        return leaders[0]
+    configured = str(current.get("worker_active_slot") or "legacy")
+    return configured if configured in WORKER_PORTS else "legacy"
+
+
 def preflight(*, require_runtime: bool = True) -> dict[str, object]:
     missing = [str(item) for item in (
         COMPOSE, SOURCE / "Dockerfile.o3", ROOT / ".env.o3",
@@ -256,7 +277,7 @@ def preflight(*, require_runtime: bool = True) -> dict[str, object]:
         # permanently. Keep the check strict, but allow one worker cadence for
         # the existing leader to become ready again.
         probe(str(current["active_slot"]), attempts=5)
-        worker_slot = str(current.get("worker_active_slot") or "legacy")
+        worker_slot = discover_worker_active(current)
         worker = probe_url(
             f"http://127.0.0.1:{WORKER_PORTS[worker_slot]}/readyz",
             "/readyz", attempts=15,
@@ -286,7 +307,7 @@ def smoke_test(slot: str, build_id: str) -> dict[str, object]:
 def promote_worker(build_id: str, *, current: dict[str, object] | None = None) -> dict:
     """Warm a contender, drain the leader, then restore same-version standby."""
     current = current or state()
-    active = str(current.get("worker_active_slot") or "legacy")
+    active = discover_worker_active(current)
     candidate = "green" if active in {"legacy", "blue"} else "blue"
     candidate_service = f"o3-worker-{candidate}"
     compose(candidate_service, "up", "-d", "--no-deps", build_id=build_id)

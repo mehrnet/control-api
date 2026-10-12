@@ -155,13 +155,15 @@ def test_preflight_tolerates_one_worker_cadence(monkeypatch, tmp_path):
         blue_green, "probe_url",
         lambda url, path, attempts=30: probes.append(
             (url, path, attempts)
-        ) or {"ready": True, "leader": True},
+        ) or {"ready": True, "leader": ":30003/" in url},
     )
 
     blue_green.preflight()
 
     assert probes == [
         ("blue", "/readyz", 5),
+        ("http://127.0.0.1:30003/leaderz", "/leaderz", 1),
+        ("http://127.0.0.1:30004/leaderz", "/leaderz", 1),
         ("http://127.0.0.1:30003/readyz", "/readyz", 15),
     ]
 
@@ -187,11 +189,26 @@ def test_worker_promotion_warms_contender_before_stopping_leader(monkeypatch):
 
     assert result["active_slot"] == "green"
     assert result["standby_slot"] == "blue"
-    assert calls[:3] == [
+    operational = [call for call in calls if not (
+        call[0] == "probe" and call[2] == "/leaderz"
+    )]
+    assert operational[:3] == [
         ("compose", "o3-worker-green", ("up", "-d", "--no-deps")),
         ("probe", "http://127.0.0.1:30004/livez", "/livez"),
         ("compose", "o3-worker-blue", ("stop",)),
     ]
+
+
+def test_worker_discovery_uses_live_leader_after_automatic_failover(monkeypatch):
+    def probe(url, path, attempts=1):
+        assert path == "/leaderz"
+        if ":30003/" in url:
+            return {"leader": True}
+        raise RuntimeError("standby")
+
+    monkeypatch.setattr(blue_green, "probe_url", probe)
+
+    assert blue_green.discover_worker_active({"worker_active_slot": "green"}) == "blue"
 
 
 def test_git_validation_failure_is_quarantined(tmp_path, monkeypatch):
