@@ -1824,10 +1824,12 @@ class Store:
                         rx_bytes,tx_bytes,rx_packets,tx_packets,sample_count)
                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
                        ON CONFLICT(zone_id,meter_id,bucket_ms) DO UPDATE SET
-                         sample_interval_ms=coalesce(sample_interval_ms,0)+excluded.sample_interval_ms,
-                         rx_bytes=rx_bytes+excluded.rx_bytes,tx_bytes=tx_bytes+excluded.tx_bytes,
-                         rx_packets=rx_packets+excluded.rx_packets,tx_packets=tx_packets+excluded.tx_packets,
-                         sample_count=sample_count+1""",
+                         sample_interval_ms=coalesce(traffic_meter_5m.sample_interval_ms,0)+excluded.sample_interval_ms,
+                         rx_bytes=traffic_meter_5m.rx_bytes+excluded.rx_bytes,
+                         tx_bytes=traffic_meter_5m.tx_bytes+excluded.tx_bytes,
+                         rx_packets=traffic_meter_5m.rx_packets+excluded.rx_packets,
+                         tx_packets=traffic_meter_5m.tx_packets+excluded.tx_packets,
+                         sample_count=traffic_meter_5m.sample_count+1""",
                     (zone_id, meter_id, *metadata, bucket_ms,
                      sample_interval_ms, *delta),
                 )
@@ -1845,8 +1847,10 @@ class Store:
                          inbound_id=excluded.inbound_id,protocol=excluded.protocol,
                          core_id=excluded.core_id,inbound_tag=excluded.inbound_tag,
                          last_seen_ms=excluded.last_seen_ms,
-                         rx_bytes=rx_bytes+excluded.rx_bytes,tx_bytes=tx_bytes+excluded.tx_bytes,
-                         rx_packets=rx_packets+excluded.rx_packets,tx_packets=tx_packets+excluded.tx_packets""",
+                         rx_bytes=traffic_meter_totals.rx_bytes+excluded.rx_bytes,
+                         tx_bytes=traffic_meter_totals.tx_bytes+excluded.tx_bytes,
+                         rx_packets=traffic_meter_totals.rx_packets+excluded.rx_packets,
+                         tx_packets=traffic_meter_totals.tx_packets+excluded.tx_packets""",
                     (zone_id, meter_id, *metadata, collected_at_ms, collected_at_ms, *delta),
                 )
                 if metadata[4]:
@@ -1856,8 +1860,10 @@ class Store:
                            VALUES (?,?,?,?,?,?,?)
                            ON CONFLICT(panel_id) DO UPDATE SET
                              last_seen_ms=excluded.last_seen_ms,
-                             rx_bytes=rx_bytes+excluded.rx_bytes,tx_bytes=tx_bytes+excluded.tx_bytes,
-                             rx_packets=rx_packets+excluded.rx_packets,tx_packets=tx_packets+excluded.tx_packets""",
+                             rx_bytes=panel_traffic_totals.rx_bytes+excluded.rx_bytes,
+                             tx_bytes=panel_traffic_totals.tx_bytes+excluded.tx_bytes,
+                             rx_packets=panel_traffic_totals.rx_packets+excluded.rx_packets,
+                             tx_packets=panel_traffic_totals.tx_packets+excluded.tx_packets""",
                         (panel_id, collected_at_ms, collected_at_ms, *delta),
                     )
         return accepted
@@ -2608,10 +2614,12 @@ class Store:
                     source_ip,destination,destination_network,destination_port,network,outcome,
                     connection_count,first_seen_ms,last_seen_ms)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT DO UPDATE SET
+                   ON CONFLICT(hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                     source_ip,destination,destination_network,destination_port,network,outcome)
+                   DO UPDATE SET
                      connection_count=access_log_hourly_dest.connection_count+excluded.connection_count,
-                     first_seen_ms=min(first_seen_ms,excluded.first_seen_ms),
-                     last_seen_ms=max(last_seen_ms,excluded.last_seen_ms)""",
+                     first_seen_ms=min(access_log_hourly_dest.first_seen_ms,excluded.first_seen_ms),
+                     last_seen_ms=max(access_log_hourly_dest.last_seen_ms,excluded.last_seen_ms)""",
                 [key + tuple(value) for key, value in counters.items()],
             )
             panel_counters: dict[tuple[int, str], list[int]] = {}
@@ -2637,12 +2645,12 @@ class Store:
                 """INSERT INTO access_log_panel_hourly
                    (hour_ms,panel_id,connection_count,unknown_connections,
                     edge_attempts,first_seen_ms,last_seen_ms)
-                   VALUES (?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
-                     connection_count=connection_count+excluded.connection_count,
-                     unknown_connections=unknown_connections+excluded.unknown_connections,
-                     edge_attempts=edge_attempts+excluded.edge_attempts,
-                     first_seen_ms=min(first_seen_ms,excluded.first_seen_ms),
-                     last_seen_ms=max(last_seen_ms,excluded.last_seen_ms)""",
+                   VALUES (?,?,?,?,?,?,?) ON CONFLICT(hour_ms,panel_id) DO UPDATE SET
+                     connection_count=access_log_panel_hourly.connection_count+excluded.connection_count,
+                     unknown_connections=access_log_panel_hourly.unknown_connections+excluded.unknown_connections,
+                     edge_attempts=access_log_panel_hourly.edge_attempts+excluded.edge_attempts,
+                     first_seen_ms=min(access_log_panel_hourly.first_seen_ms,excluded.first_seen_ms),
+                     last_seen_ms=max(access_log_panel_hourly.last_seen_ms,excluded.last_seen_ms)""",
                 [key + tuple(value) for key, value in panel_counters.items()],
             )
             db.executemany(
@@ -2659,7 +2667,7 @@ class Store:
                 """INSERT INTO access_log_ingest_cursors
                    (zone_id,instance_id,boot_id,last_sequence,last_received_at_ms)
                    VALUES (?,?,?,?,?) ON CONFLICT(zone_id,instance_id,boot_id) DO UPDATE SET
-                   last_sequence=max(last_sequence,excluded.last_sequence),
+                   last_sequence=max(access_log_ingest_cursors.last_sequence,excluded.last_sequence),
                    last_received_at_ms=excluded.last_received_at_ms""",
                 (zone_id, instance_id, boot_id, last_sequence, received_at_ms),
             )
@@ -2730,7 +2738,9 @@ class Store:
                                 source_ip,destination,destination_network,destination_port,
                                 network,outcome
                        LIMIT 100
-                       ON CONFLICT DO UPDATE SET
+                       ON CONFLICT(hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                         source_ip,destination,destination_network,destination_port,network,outcome)
+                       DO UPDATE SET
                          connection_count=access_log_hourly_dest.connection_count+excluded.connection_count,
                          first_seen_ms=min(access_log_hourly_dest.first_seen_ms,excluded.first_seen_ms),
                          last_seen_ms=max(access_log_hourly_dest.last_seen_ms,excluded.last_seen_ms)""",
