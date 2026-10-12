@@ -44,11 +44,27 @@ if [ -n "${O3_CONTROLLER_URL:-}" ]; then
   fi
 fi
 
-listen=${O3_LISTEN:-0.0.0.0:30000}
+old_listen=${O3_LISTEN:-0.0.0.0:30000}
+listen=${O3_TARGET_LISTEN:-$old_listen}
+old_port=${old_listen##*:}
 port=${listen##*:}
+case "$old_port" in *[!0-9]*|'') echo "unsupported current O3_LISTEN: $old_listen" >&2; exit 2;; esac
 case "$port" in *[!0-9]*|'') echo "unsupported O3_LISTEN: $listen" >&2; exit 2;; esac
-status_url="http://127.0.0.1:$port/v1/status"
+status_url="http://127.0.0.1:$old_port/v1/status"
 auth="Authorization: Bearer $O3_API_TOKEN"
+
+# Keep both O³ control-plane ports outside any administrator-expanded
+# ephemeral range. This is harmless on rollback and avoids a bind race after
+# reboot on hosts whose ip_local_port_range extends beyond 60999.
+reserved=$(sysctl -n net.ipv4.ip_local_reserved_ports 2>/dev/null || true)
+reserved=$(printf '%s\n' "$reserved,63002,63003" \
+  | tr ',' '\n' \
+  | awk '/^[0-9]+(-[0-9]+)?$/ { if (!seen[$0]++) print $0 }' \
+  | sort -n \
+  | paste -sd, -)
+printf 'net.ipv4.ip_local_reserved_ports = %s\n' "$reserved" \
+  >/etc/sysctl.d/99-o3-reserved-ports.conf
+sysctl -q -w "net.ipv4.ip_local_reserved_ports=$reserved"
 
 status() {
   curl --noproxy '*' -fsS --connect-timeout 2 --max-time 10 -H "$auth" "$status_url"
@@ -63,6 +79,11 @@ rollback() {
   echo "upgrade verification failed; restoring previous agent" >&2
   install -m 0755 "$previous" /usr/local/bin/.o3-agent.rollback.$$
   mv -f /usr/local/bin/.o3-agent.rollback.$$ /usr/local/bin/o3-agent
+  if grep -q '^O3_LISTEN=' /etc/o3-agent.env; then
+    sed -i "s|^O3_LISTEN=.*|O3_LISTEN=$old_listen|" /etc/o3-agent.env
+  else
+    printf '\nO3_LISTEN=%s\n' "$old_listen" >>/etc/o3-agent.env
+  fi
   systemctl restart o3-agent
   exit 1
 }
@@ -131,6 +152,13 @@ install -m 0755 /usr/local/bin/o3-agent "$previous.new"
 mv -f "$previous.new" "$previous"
 install -m 0755 "$candidate" /usr/local/bin/.o3-agent.new.$$
 mv -f /usr/local/bin/.o3-agent.new.$$ /usr/local/bin/o3-agent
+
+if grep -q '^O3_LISTEN=' /etc/o3-agent.env; then
+  sed -i "s|^O3_LISTEN=.*|O3_LISTEN=$listen|" /etc/o3-agent.env
+else
+  printf '\nO3_LISTEN=%s\n' "$listen" >>/etc/o3-agent.env
+fi
+status_url="http://127.0.0.1:$port/v1/status"
 
 # Only the userspace controller is restarted. Kernel routes and conntrack are
 # deliberately left untouched and continue forwarding throughout this step.

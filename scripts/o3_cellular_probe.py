@@ -74,7 +74,8 @@ def run() -> None:
         zones = json.load(response).get("zones") or []
 
     def probe(zone: dict) -> dict:
-        host = urllib.parse.urlsplit(str(zone.get("api_url") or "")).hostname
+        endpoint = urllib.parse.urlsplit(str(zone.get("api_url") or ""))
+        host = endpoint.hostname
         host = host or str(zone.get("observed_ipv4") or zone.get("address") or "")
         started = time.monotonic()
         try:
@@ -91,7 +92,9 @@ def run() -> None:
             error = None if ssh_ok else (result.stderr.strip()[-250:] or "SSH command failed")
         except (OSError, subprocess.TimeoutExpired) as exc:
             ssh_ok, latency, error = False, None, f"SSH session failed: {type(exc).__name__}"
-        agent_ok, _, agent_error = tcp(host, 30000)
+        # The stored endpoint is authoritative during the rolling 30000 →
+        # 63003 migration, so old and upgraded agents can coexist safely.
+        agent_ok, _, agent_error = tcp(host, endpoint.port or 30000)
         icmp_ok, packet_loss, icmp_latency, icmp_error = icmp(host)
         return {
             "zone_id": zone["zone_id"], "ssh_ok": ssh_ok, "agent_ok": agent_ok,

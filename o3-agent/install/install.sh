@@ -93,7 +93,7 @@ cat >/etc/o3-agent.env <<EOF
 O3_NODE_ID=$O3_NODE_ID
 O3_ROLE=$O3_ROLE
 O3_API_TOKEN=$O3_API_TOKEN
-O3_LISTEN=${O3_LISTEN:-0.0.0.0:30000}
+O3_LISTEN=${O3_LISTEN:-0.0.0.0:63003}
 O3_ALLOWED_CIDRS=${O3_ALLOWED_CIDRS:-}
 O3_CONTROLLER_URL=${O3_CONTROLLER_URL:-}
 O3_STATE_DIR=/var/lib/o3-agent
@@ -103,6 +103,16 @@ chmod 0600 /etc/o3-agent.env
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 install -m 0644 "$script_dir/99-o3-network.conf" /etc/sysctl.d/99-o3-network.conf
+# Keep O³ control-plane sockets out of any locally customized ephemeral range.
+# Preserve administrator-defined reservations rather than replacing them.
+reserved=$(sysctl -n net.ipv4.ip_local_reserved_ports 2>/dev/null || true)
+reserved=$(printf '%s\n' "$reserved,63002,63003" \
+  | tr ',' '\n' \
+  | awk '/^[0-9]+(-[0-9]+)?$/ { if (!seen[$0]++) print $0 }' \
+  | sort -n \
+  | paste -sd, -)
+printf 'net.ipv4.ip_local_reserved_ports = %s\n' "$reserved" \
+  >/etc/sysctl.d/99-o3-reserved-ports.conf
 install -m 0644 "$script_dir/o3-agent.service" /etc/systemd/system/o3-agent.service
 install -m 0755 "$script_dir/o3-zram" /usr/local/sbin/o3-zram
 install -m 0644 "$script_dir/o3-zram.service" /etc/systemd/system/o3-zram.service
@@ -113,6 +123,7 @@ fi
 modprobe tcp_bbr 2>/dev/null || true
 modprobe nf_conntrack 2>/dev/null || true
 sysctl --system >/dev/null
+sysctl -q -w "net.ipv4.ip_local_reserved_ports=$reserved"
 systemctl daemon-reload
 systemctl enable --now nftables
 if ! systemctl enable --now o3-zram.service; then

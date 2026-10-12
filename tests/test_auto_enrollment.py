@@ -1,3 +1,6 @@
+import asyncio
+import io
+import json
 from pathlib import Path
 
 import pytest
@@ -19,6 +22,40 @@ def request(*, headers: dict[str, str] | None = None) -> Request:
         "path": "/", "raw_path": b"/", "query_string": b"", "headers": raw_headers,
         "client": ("127.0.0.1", 12345), "server": ("testserver", 443),
     })
+
+
+def json_request(payload: dict, *, headers: dict[str, str]) -> Request:
+    body = json.dumps(payload).encode()
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if sent:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        sent = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    raw_headers = [(key.lower().encode(), value.encode()) for key, value in headers.items()]
+    return Request({
+        "type": "http", "http_version": "1.1", "method": "POST",
+        "scheme": "https", "path": "/", "raw_path": b"/",
+        "query_string": b"", "headers": raw_headers,
+        "client": ("127.0.0.1", 12345), "server": ("testserver", 443),
+    }, receive)
+
+
+class JSONResponse:
+    def __init__(self, payload: dict):
+        self.body = io.BytesIO(json.dumps(payload).encode())
+
+    def __enter__(self):
+        return self
+
+    def read(self, *args):
+        return self.body.read(*args)
+
+    def __exit__(self, *_args):
+        self.body.close()
 
 
 def endpoint(app, path: str):
@@ -83,11 +120,57 @@ def test_account_enrollment_reuses_unseen_zone_after_failed_install(tmp_path: Pa
     assert len(app.state.o3_store.zone_connections()) == 1
 
 
+def test_heartbeat_migrates_only_the_agent_management_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    store.upsert_zone({
+        "id": "node-port-test", "name": "Port test", "role": "relay",
+        "address": "8.8.8.8", "api_url": "http://8.8.8.8:30000",
+        "api_token": "node-secret",
+    })
+    identity = {
+        "machine_id_hash": "machine", "instance_id": "instance", "boot_id": "boot",
+    }
+    monkeypatch.setattr(
+        "o3_controller.app.urllib.request.urlopen",
+        lambda *_args, **_kwargs: JSONResponse({"node_id": "node-port-test", **identity}),
+    )
+    reconciles: list[str] = []
+    monkeypatch.setattr(
+        "o3_controller.app.reconcile_zone",
+        lambda *_args, **_kwargs: reconciles.append("unexpected"),
+    )
+    heartbeat = endpoint(
+        app, "/00000000-0000-4000-8000-000000000099/agent/heartbeat/{zone_id}",
+    )
+    response = asyncio.run(heartbeat("node-port-test", json_request(
+        {**identity, "management_port": 63003},
+        headers={
+            "Authorization": "Bearer node-secret",
+            "X-Forwarded-For": "8.8.8.8",
+        },
+    )))
+    assert response["management_port"] == 63003
+    assert store.zone_connection("node-port-test")["api_url"] == "http://8.8.8.8:63003"
+    assert reconciles == []
+
+
 def test_agent_installer_preserves_an_existing_docker_runtime() -> None:
     script = Path("o3-agent/install/install.sh").read_text()
     assert "if ! command -v docker" in script
     assert "apt-cache policy docker-ce" in script
     assert "apt-get remove -y containerd.io" in script
+    assert "O3_LISTEN=${O3_LISTEN:-0.0.0.0:63003}" in script
+
+
+def test_agent_upgrade_migrates_the_management_port_safely() -> None:
+    script = Path("o3-agent/install/upgrade.sh").read_text()
+    assert "O3_TARGET_LISTEN" in script
+    assert "old_listen" in script
+    assert "O3_LISTEN=$old_listen" in script
+    assert '"$reserved,63002,63003"' in script
 
 
 def test_account_enrollment_rejects_bad_api_token(tmp_path: Path) -> None:

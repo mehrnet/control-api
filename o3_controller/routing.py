@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .store import Store
+from .ports import AGENT_API_PORT
 
 
 # Agent heartbeats are frequent. Keeping a generous three-minute window avoids
@@ -89,7 +90,7 @@ def _target_endpoint(zone: dict[str, Any]) -> tuple[str, int]:
         address = str(ipaddress.ip_address(host))
     except ValueError:
         address = socket.gethostbyname(zone["address"])
-    return address, parsed.port or 30000
+    return address, parsed.port or AGENT_API_PORT
 
 
 def _coalesced_group_keys(identity_sets: list[set[str]]) -> list[str]:
@@ -310,7 +311,7 @@ class RoutingOrchestrator:
             parsed_source = urllib.parse.urlsplit(source["api_url"])
             try:
                 with socket.create_connection(
-                    (parsed_source.hostname or source["address"], parsed_source.port or 30000), 2
+                    (parsed_source.hostname or source["address"], parsed_source.port or AGENT_API_PORT), 2
                 ):
                     pass
             except OSError as exc:
@@ -468,13 +469,12 @@ class RoutingOrchestrator:
 
         def stable_public_port(item: dict[str, Any], fallback: int) -> int:
             """Keep a managed customer's 3xxxx endpoint stable across role changes."""
-            fallback = 31000 if fallback == 30000 else fallback
             current = managed_by_host.get((item["panel_id"], str(item["host_id"])))
             try:
                 port = int((current or {})["managed_payload"]["port"])
             except (KeyError, TypeError, ValueError):
                 return fallback
-            return port if 30001 <= port <= 39999 else fallback
+            return port if 30000 <= port <= 39999 else fallback
         def dns_identities(item: dict[str, Any]) -> set[str]:
             # Every host/inbound gets an additive O3 alias. Existing public
             # names are only used to select the Cloudflare zone and are never

@@ -6,7 +6,7 @@ binary can run as a `physical` server or a `relay` node.
 ## Data plane
 
 The agent does not proxy connections in userspace. It compiles the complete
-`30001-39999` client routes and `20000-29999` management routes into two
+`10000-59999` customer routes and `60000-62999` container-management routes into two
 nftables maps (TCP and UDP), then
 replaces the `ip o3_agent` table in one nft transaction. Lookup is performed
 in-kernel and is independent of the number of concurrent connections.
@@ -57,11 +57,11 @@ Example:
 curl -sS -H "Authorization: Bearer $O3_API_TOKEN" \
   -H 'Content-Type: application/json' \
   --data-binary @examples/physical.json \
-  http://node:30000/v1/plan
+  http://node:63003/v1/plan
 ```
 
 The agent API contains container credentials in desired-state requests. Port
-30000 must be restricted to the controller IP with `O3_ALLOWED_CIDRS` and at
+63003 must be restricted to the controller IP with `O3_ALLOWED_CIDRS` and at
 the provider firewall, or carried over a private/WireGuard network. Do not
 expose bearer-authenticated plain HTTP to an untrusted path.
 

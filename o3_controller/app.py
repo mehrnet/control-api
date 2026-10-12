@@ -51,6 +51,7 @@ from .zone_dns import ZoneDNSError, ZoneDNSManager
 from .providers import ProviderRegistry
 from .reality import RealityMutationError, RealityMutationService
 from .runtime import WorkerLeadership
+from .ports import AGENT_API_PORT, LEGACY_AGENT_API_PORT, agent_api_url
 
 
 logger = logging.getLogger("o3.controller")
@@ -402,7 +403,7 @@ echo
                 for peer in peers:
                     parsed = urllib.parse.urlsplit(str(peer["api_url"]))
                     targets.append({"id": peer["zone_id"], "address": parsed.hostname or peer["address"],
-                                    "port": parsed.port or 30000})
+                                    "port": parsed.port or AGENT_API_PORT})
                 body = json.dumps({"job_id": f"classify-{zone_id}", "samples": 3,
                                    "timeout_ms": 1200, "parallelism": 3, "targets": targets}).encode()
                 request = urllib.request.Request(str(zone["api_url"]).rstrip("/") + "/v1/probes",
@@ -468,15 +469,18 @@ echo
                 return str(address)
         raise HTTPException(status_code=400, detail="heartbeat has no public IPv4 source")
 
-    def apply_reported_ipv4(zone_id: str, address: str, identity: dict[str, str]) -> None:
+    def apply_reported_endpoint(zone_id: str, address: str, management_port: int,
+                                identity: dict[str, str]) -> None:
         zone = store.zone_connection(zone_id)
         # Relays and physical servers use the same authenticated agent
         # identity and may both be re-addressed by their provider. Auto zones
         # are included because their role may change after enrollment.
         if not zone or zone["role"] not in {"physical", "relay", "auto"}:
             return
-        parsed = urllib.parse.urlsplit(str(zone["api_url"]))
-        candidate_url = f"http://{address}:{parsed.port or 30000}"
+        if management_port not in {LEGACY_AGENT_API_PORT, AGENT_API_PORT}:
+            raise RuntimeError(f"unsupported agent management port {management_port}")
+        old_address = _node_connect_ipv4(zone)
+        candidate_url = agent_api_url(address, management_port)
         check = urllib.request.Request(
             candidate_url + "/v1/status",
             headers={"Authorization": "Bearer " + str(zone["api_token"])},
@@ -492,7 +496,11 @@ echo
         store.upsert_zone({**zone, "id": zone_id, "address": address,
                            "api_url": candidate_url}, zone_id)
         try:
-            reconcile_zone(settings, store, zone_id, force_node_refresh=True)
+            # A control-plane-only port migration must not rebuild containers,
+            # routes, DNS, or customer-facing configuration. An IP change still
+            # requires the full endpoint reconciliation.
+            if address != old_address:
+                reconcile_zone(settings, store, zone_id, force_node_refresh=True)
             store.observe_zone_identity(zone_id, ipv4=address, state="online", **identity)
         except Exception:
             store.upsert_zone({**old, "id": zone_id}, zone_id)
@@ -501,6 +509,9 @@ echo
         # Downstream work is durable and ordered by priority. Repeated
         # heartbeats or route events coalesce by key instead of spawning more
         # fleet-wide threads.
+        if address == old_address:
+            return
+
         assignments = store.routing_overview().get("assignments") or []
         dependent_relays = sorted({
             str(row.get("relay_zone")) for row in assignments
@@ -541,8 +552,14 @@ echo
             store.checkpoint_reconciliation_job(
                 job["work_key"], "zone-apply", {"zone_id": zone_id}
             )
-            apply_reported_ipv4(zone_id, str(payload["address"]), identity)
-            return {"zone_id": zone_id, "address": payload["address"]}
+            management_port = int(payload.get("management_port") or AGENT_API_PORT)
+            apply_reported_endpoint(
+                zone_id, str(payload["address"]), management_port, identity
+            )
+            return {
+                "zone_id": zone_id, "address": payload["address"],
+                "management_port": management_port,
+            }
         if kind == "panel.scan":
             panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
             if not panel_id:
@@ -2121,7 +2138,7 @@ exec sudo "$tmp"
             "provision_state": "pending" if requested_role == "auto" else "ready",
             "classification_reason": None,
             "address": address,
-            "api_url": f"http://{address}:30000",
+            "api_url": agent_api_url(address),
             "api_token": secrets.token_hex(32),
         })
         return render_agent_installer(zone)
@@ -2637,7 +2654,7 @@ exec sudo "$tmp"
         data["provision_state"] = "pending" if data["role"] == "auto" else "ready"
         data["node_number"] = routing_digit(data, data["role"])
         old = store.zone_record(str(data["id"]))
-        data["api_url"] = data.get("api_url") or f"http://{data['address']}:30000"
+        data["api_url"] = data.get("api_url") or agent_api_url(data["address"])
         data["api_token"] = data.get("api_token") or (old["api_token"] if old else secrets.token_hex(32))
         try:
             zone = store.upsert_zone(data)
@@ -2674,8 +2691,11 @@ exec sudo "$tmp"
         address = data.get("address", old["address"])
         node_number = routing_digit(data, role, old["node_number"])
         requested_api_url = data.get("api_url")
-        old_default_api_url = f"http://{old['address']}:30000"
-        if address != old["address"] and requested_api_url == old_default_api_url:
+        old_default_api_urls = {
+            agent_api_url(old["address"]),
+            agent_api_url(old["address"], LEGACY_AGENT_API_PORT),
+        }
+        if address != old["address"] and requested_api_url in old_default_api_urls:
             requested_api_url = None
         data.update({
             "node_number": node_number,
@@ -2683,7 +2703,7 @@ exec sudo "$tmp"
             "role_mode": "auto" if requested_role == "auto" else "fixed",
             "address": address,
             "api_url": requested_api_url or (
-                f"http://{address}:30000" if address != old["address"] else old["api_url"]
+                agent_api_url(address) if address != old["address"] else old["api_url"]
             ),
             "api_token": data.get("api_token") or old["api_token"],
         })
@@ -2876,6 +2896,7 @@ O3_AGENT_URL="$base/o3-agent-linux-$arch" \
 O3_AGENT_SHA256="$sha256" \
 O3_EXPECTED_NODE_ID={shlex.quote(zone_id)} \
 O3_CONTROLLER_URL={shlex.quote(f"{settings.public_url}{prefix}/agent/heartbeat/{zone_id}")} \
+O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
 "$tmp/upgrade.sh"
 """
 
@@ -2896,6 +2917,17 @@ O3_CONTROLLER_URL={shlex.quote(f"{settings.public_url}{prefix}/agent/heartbeat/{
             "instance_id": str(payload.get("instance_id") or ""),
             "boot_id": str(payload.get("boot_id") or ""),
         }
+        current_parsed = urllib.parse.urlsplit(str(zone["api_url"]))
+        try:
+            management_port = int(
+                payload.get("management_port")
+                or current_parsed.port
+                or LEGACY_AGENT_API_PORT
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="invalid agent management port") from exc
+        if management_port not in {LEGACY_AGENT_API_PORT, AGENT_API_PORT}:
+            raise HTTPException(status_code=400, detail="unsupported agent management port")
         access = await run_in_threadpool(store.access_log_settings)
         def heartbeat_response(status: str, ipv4: str, **extra: Any) -> dict[str, Any]:
             return {
@@ -2926,6 +2958,7 @@ O3_CONTROLLER_URL={shlex.quote(f"{settings.public_url}{prefix}/agent/heartbeat/{
         address = heartbeat_ipv4(request)
         current = _node_connect_ipv4(zone)
         same_endpoint = address == current
+        current_port = current_parsed.port or LEGACY_AGENT_API_PORT
         same_identity = (
             not zone.get("instance_id")
             or (zone.get("instance_id") == identity["instance_id"]
@@ -2933,13 +2966,22 @@ O3_CONTROLLER_URL={shlex.quote(f"{settings.public_url}{prefix}/agent/heartbeat/{
         )
         if same_endpoint:
             event = "replacement" if zone.get("instance_id") and not same_identity else None
+            if management_port != current_port:
+                await run_in_threadpool(
+                    apply_reported_endpoint,
+                    zone_id, address, management_port, identity,
+                )
+                zone = await run_in_threadpool(store.zone_connection, zone_id) or zone
             await run_in_threadpool(
                 store.observe_zone_identity, zone_id, ipv4=address,
                 event_type=event, state="online", **identity,
             )
             if zone.get("role_mode") == "auto" and zone.get("role") == "auto":
                 start_auto_classification(zone_id)
-            return heartbeat_response("current" if same_identity else "reinstalled", address)
+            return heartbeat_response(
+                "current" if same_identity else "reinstalled", address,
+                management_port=management_port,
+            )
         if zone.get("instance_id") and not same_identity and zone.get("last_heartbeat_at"):
             try:
                 age = (datetime.now(timezone.utc) - datetime.fromisoformat(
@@ -2953,11 +2995,14 @@ O3_CONTROLLER_URL={shlex.quote(f"{settings.public_url}{prefix}/agent/heartbeat/{
             store.enqueue_reconciliation,
             f"zone-ip:{zone_id}", "zone.ip-change", scope_type="zone",
             scope_id=zone_id, trigger="heartbeat",
-            payload={"zone_id": zone_id, "address": address, **identity},
+            payload={
+                "zone_id": zone_id, "address": address,
+                "management_port": management_port, **identity,
+            },
             reason=f"agent reported endpoint {address}", priority=100,
         )
         return heartbeat_response(
-            "accepted", address, reconciliation={
+            "accepted", address, management_port=management_port, reconciliation={
                 "work_key": job["work_key"], "status": job["status"],
                 "generation": job["generation"],
             }
