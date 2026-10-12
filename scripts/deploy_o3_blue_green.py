@@ -109,6 +109,18 @@ def probe_url(url: str, path: str, attempts: int = 30) -> dict:
     raise RuntimeError(f"health probe failed for {url}: {error}")
 
 
+def fetch_json_allow_error(url: str) -> tuple[int, dict]:
+    """Read a local diagnostic body even when readiness intentionally returns 503."""
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read())
+        except (ValueError, TypeError) as parse_error:
+            raise RuntimeError(f"invalid diagnostic response from {url}") from parse_error
+
+
 def render_upstreams(primary: str, standby: str | None = None) -> str:
     upstreams = [f"http://127.0.0.1:{PORTS[primary]}"]
     if standby and standby != primary:
@@ -278,10 +290,19 @@ def preflight(*, require_runtime: bool = True) -> dict[str, object]:
         # the existing leader to become ready again.
         probe(str(current["active_slot"]), attempts=5)
         worker_slot = discover_worker_active(current)
-        worker = probe_url(
-            f"http://127.0.0.1:{WORKER_PORTS[worker_slot]}/readyz",
-            "/readyz", attempts=15,
-        )
+        worker_url = f"http://127.0.0.1:{WORKER_PORTS[worker_slot]}"
+        try:
+            worker = probe_url(f"{worker_url}/readyz", "/readyz", attempts=15)
+        except RuntimeError:
+            _status, worker = fetch_json_allow_error(f"{worker_url}/healthz")
+            threads = list(worker.get("threads") or [])
+            migration_safe = bool(
+                worker.get("leader") and worker.get("http_ready") and threads
+                and all(bool(item.get("alive")) for item in threads)
+            )
+            if not migration_safe:
+                raise RuntimeError("the current worker is not safely running")
+            worker["readiness_compatibility_fallback"] = True
         if not worker.get("leader"):
             raise RuntimeError("the current worker is not leader-ready")
     return {

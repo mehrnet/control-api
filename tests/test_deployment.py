@@ -211,6 +211,44 @@ def test_worker_discovery_uses_live_leader_after_automatic_failover(monkeypatch)
     assert blue_green.discover_worker_active({"worker_active_slot": "green"}) == "blue"
 
 
+def test_preflight_accepts_only_live_threaded_leader_during_readiness_migration(
+    monkeypatch, tmp_path,
+):
+    for path in ("Dockerfile.o3", ".env.o3"):
+        (tmp_path / path).write_text("")
+    (tmp_path / "docker-compose.o3.yml").write_text("services: {}\n")
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/o3.yaml").write_text("")
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(blue_green, "SOURCE", tmp_path)
+    monkeypatch.setattr(blue_green, "ROOT", tmp_path)
+    monkeypatch.setattr(blue_green, "COMPOSE", tmp_path / "docker-compose.o3.yml")
+    monkeypatch.setattr(blue_green, "DATABASE", tmp_path / "data/o3.sqlite3")
+    monkeypatch.setattr(blue_green, "state", _blue_green_state)
+    monkeypatch.setattr(blue_green, "run", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(blue_green, "probe", lambda *_args, **_kwargs: {"ready": True})
+
+    def probe_url(url, path, attempts=30):
+        if path == "/leaderz" and ":30003/" in url:
+            return {"leader": True}
+        if path == "/leaderz":
+            raise RuntimeError("standby")
+        raise RuntimeError("stale optional audit")
+
+    monkeypatch.setattr(blue_green, "probe_url", probe_url)
+    monkeypatch.setattr(
+        blue_green, "fetch_json_allow_error",
+        lambda _url: (503, {
+            "leader": True, "http_ready": True,
+            "threads": [{"name": "critical", "alive": True}],
+        }),
+    )
+
+    result = blue_green.preflight()
+
+    assert result["database_ok"] is True
+
+
 def test_git_validation_failure_is_quarantined(tmp_path, monkeypatch):
     state_file = tmp_path / "state.json"
     release = tmp_path / "release"
