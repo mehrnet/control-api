@@ -139,7 +139,14 @@ def checkout_release(revision: str) -> Path:
             raise RuntimeError(f"release path {release} has unexpected revision {actual}")
         return release
     RELEASES.mkdir(parents=True, exist_ok=True)
-    run("git", "worktree", "add", "--detach", str(release), revision, cwd=REPOSITORY)
+    # A partial clone may lazily fetch missing blobs while materializing the
+    # worktree. Pass the deployment key here as well as during the explicit
+    # fetch, otherwise a private GitHub remote falls back to root's default
+    # SSH identity midway through checkout.
+    run(
+        "git", "worktree", "add", "--detach", str(release), revision,
+        cwd=REPOSITORY, env=git_env(),
+    )
     return release
 
 
