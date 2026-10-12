@@ -228,7 +228,10 @@ def test_detailed_zones_fetches_topology_on_demand_and_caches_it(tmp_path: Path)
     second = collector.public_zones(detail=True)
 
     assert calls == ["/v1/observability"]
-    assert first == second
+    # The topology payload is cached; freshness age is intentionally computed
+    # at read time and may cross a whole-second boundary on a pressured runner.
+    assert first[0]["observability"] == second[0]["observability"]
+    assert first[0]["status"] == second[0]["status"]
     assert first[0]["observability"]["containers"][0]["name"] == "o3-p1"
     assert first[0]["observability"]["routes"][0]["container_name"] == "o3-p1"
     assert "metering" not in first[0]
