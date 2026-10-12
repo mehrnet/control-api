@@ -167,6 +167,10 @@ func TestCompactSnapshotSeparatesMeterMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	observability := snapshot["observability"].(map[string]any)
+	control := snapshot["control"].(map[string]any)
+	if _, exists := control["access_logs"]; !exists {
+		t.Fatal("compact snapshot must expose access spool health")
+	}
 	if _, exists := observability["routes"]; exists {
 		t.Fatal("compact snapshot must not contain routes")
 	}

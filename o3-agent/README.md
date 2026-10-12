@@ -89,6 +89,16 @@ and 128 MiB by default). If a controller remains unavailable beyond either
 limit, the oldest batches are deliberately pruned and the resulting event loss
 is exposed through `access_logs.dropped_events` and `dropped_batches`.
 
+The configured size is a guaranteed baseline when disk headroom permits. The
+agent can expand the active spool up to 512 MiB, but always reserves the larger
+of 2 GiB or 10% of the filesystem for the operating system and data plane. It
+reports configured/effective capacity, utilization, queue age, upload age, and
+pressure at 50%, 75%, and 90%. Under pressure, unauthenticated rejected noise
+is evicted before accepted traffic, exact NAT mappings, or authenticated user
+events. Malformed batches are moved to `access-spool/quarantine` and surfaced
+as a critical warning instead of blocking every later batch. Quarantine is
+bounded to 64 MiB and the configured retention period.
+
 Do not use `install.sh` for routine updates. It is the bootstrap/repair path
 and may install host packages, apply sysctls, or repair Docker networking.
 Restarting the agent itself does not remove nftables or conntrack state, so the

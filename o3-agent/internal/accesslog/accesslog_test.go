@@ -5,13 +5,32 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
+
+func writeTestBatch(t *testing.T, spool, name string, value batch) string {
+	t.Helper()
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if err := json.NewEncoder(writer).Encode(value); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(spool, name)
+	if err := os.WriteFile(path, compressed.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
 
 func sealTestBatch(t *testing.T, collector *Collector) string {
 	t.Helper()
@@ -231,5 +250,152 @@ func TestShutdownSealsPendingBatchBeforeCollectorStops(t *testing.T) {
 	files, _ := filepath.Glob(filepath.Join(collector.stateDir, "access-spool", "*.json.gz"))
 	if len(files) != 1 {
 		t.Fatalf("pending shutdown batch was not sealed: %v", files)
+	}
+}
+
+func TestAdaptiveSpoolCapacityUsesDiskHeadroomButStaysBounded(t *testing.T) {
+	directory := t.TempDir()
+	limit := filesystemSpoolLimit(directory, 0, 128<<20)
+	if limit < 128<<20 || limit > 512<<20 {
+		t.Fatalf("unexpected adaptive capacity: %d", limit)
+	}
+}
+
+func TestAdaptiveSpoolCapacityReclaimsConfiguredDiskReserve(t *testing.T) {
+	const gib = int64(1 << 30)
+	if got := calculateSpoolLimit(512<<20, 128<<20, 20*gib, gib); got != 0 {
+		t.Fatalf("expected spool eviction below the 2 GiB reserve, got %d", got)
+	}
+	if got := calculateSpoolLimit(512<<20, 128<<20, 20*gib, 2*gib); got != 512<<20 {
+		t.Fatalf("existing spool should fit exactly at reserve boundary, got %d", got)
+	}
+}
+
+func TestPressureEvictsUnauthenticatedNoiseBeforeValuableEvents(t *testing.T) {
+	stateDir := t.TempDir()
+	spool := filepath.Join(stateDir, "access-spool")
+	if err := os.MkdirAll(spool, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	low := writeTestBatch(t, spool, "00000000000000000001-00000000000000000001.json.gz", batch{
+		Version: 1, FirstSequence: 1, LastSequence: 1,
+		Events: []Event{{Sequence: 1, Outcome: "rejected", SourceIP: "198.51.100.1"}},
+	})
+	high := writeTestBatch(t, spool, "00000000000000000002-00000000000000000002.json.gz", batch{
+		Version: 1, FirstSequence: 2, LastSequence: 2,
+		Events: []Event{{Sequence: 2, Outcome: "accepted", UserKey: "customer@example.test"}},
+	})
+	highInfo, _ := os.Stat(high)
+	collector := New("zone-a", "instance-a", "boot-a", "token", stateDir, nil)
+	collector.UpdateConfig(Config{Enabled: true, RetentionHours: 24, MaxSpoolBytes: 16 << 20, BatchEvents: 50})
+	collector.spoolLimit = func(string, int64, int64) int64 { return highInfo.Size() }
+	collector.enforceSpool(spool)
+	if _, err := os.Stat(low); !os.IsNotExist(err) {
+		t.Fatalf("low-value batch was retained: %v", err)
+	}
+	if _, err := os.Stat(high); err != nil {
+		t.Fatalf("valuable batch was evicted: %v", err)
+	}
+}
+
+func TestCorruptBatchIsQuarantinedWithoutBlockingQueue(t *testing.T) {
+	stateDir := t.TempDir()
+	spool := filepath.Join(stateDir, "access-spool")
+	if err := os.MkdirAll(spool, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(spool, "00000000000000000001-00000000000000000001.json.gz")
+	if err := os.WriteFile(path, []byte("broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	collector := New("zone-a", "instance-a", "boot-a", "token", stateDir, nil)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("corrupt batch remained in active queue: %v", err)
+	}
+	status := collector.Snapshot()
+	if status.CorruptBatches != 1 || status.QuarantineBytes == 0 {
+		t.Fatalf("quarantine was not reported: %+v", status)
+	}
+}
+
+func TestAgentRestartsReplayEveryAccessBatchAcrossControllerOutage(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(stateDir, "access-spool"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(stateDir, "container-json.log")
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	accepted := map[uint64]Event{}
+	available := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		up := available
+		mu.Unlock()
+		if !up {
+			http.Error(w, "controller restarting", http.StatusServiceUnavailable)
+			return
+		}
+		reader, err := gzip.NewReader(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var payload batch
+		if err := json.NewDecoder(reader).Decode(&payload); err != nil {
+			t.Error(err)
+			return
+		}
+		mu.Lock()
+		for _, event := range payload.Events {
+			accepted[event.Sequence] = event
+		}
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "accepted", "ack_sequence": payload.LastSequence})
+	}))
+	defer server.Close()
+
+	provider := func(context.Context) ([]Source, error) {
+		return []Source{{ContainerName: "node-a", PanelID: "panel-a", Path: logPath}}, nil
+	}
+	const total = 12
+	for cycle := 0; cycle < 3; cycle++ {
+		collector := New("zone-a", "instance-a", "boot-a", "token", stateDir, provider)
+		collector.UpdateConfig(Config{Enabled: true, RetentionHours: 24, MaxSpoolBytes: 16 << 20, BatchEvents: 50, UploadURL: server.URL})
+		collector.refreshSources(context.Background())
+		file, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for index := 0; index < total/3; index++ {
+			user := cycle*(total/3) + index
+			line := fmt.Sprintf(`{"log":"from 198.51.100.%d:5000 accepted tcp:example.test:443 [in >> direct] email: user-%d","time":"%s"}`+"\n", user+1, user, time.Now().UTC().Format(time.RFC3339Nano))
+			if _, err := file.WriteString(line); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = file.Close()
+		collector.readSources()
+		collector.flush(filepath.Join(stateDir, "access-spool"))
+		collector.uploadOne(context.Background(), filepath.Join(stateDir, "access-spool"))
+	}
+	mu.Lock()
+	available = true
+	mu.Unlock()
+	collector := New("zone-a", "instance-a", "boot-a", "token", stateDir, provider)
+	collector.UpdateConfig(Config{Enabled: true, RetentionHours: 24, MaxSpoolBytes: 16 << 20, BatchEvents: 50, UploadURL: server.URL})
+	for {
+		files, _ := filepath.Glob(filepath.Join(stateDir, "access-spool", "*.json.gz"))
+		if len(files) == 0 {
+			break
+		}
+		collector.uploadOne(context.Background(), filepath.Join(stateDir, "access-spool"))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(accepted) != total {
+		t.Fatalf("expected %d durable events after restarts, got %d", total, len(accepted))
 	}
 }

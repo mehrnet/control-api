@@ -3,7 +3,9 @@ import time
 from pathlib import Path
 
 from o3_controller.store import Store
-from o3_controller.telemetry import TelemetryCollector, _normalize_observability
+from o3_controller.telemetry import (
+    TelemetryCollector, _attach_access_log_health, _normalize_observability,
+)
 
 
 def add_zone(store: Store, zone_id: str) -> None:
@@ -145,6 +147,31 @@ def test_kernel_pressure_is_classified_and_retained(tmp_path: Path) -> None:
     assert summary["cpu_pressure_peak"] == 68
     assert summary["retransmits_peak"] == 75
     assert summary["critical_samples"] == 1
+
+
+def test_access_spool_pressure_and_stall_join_host_warnings() -> None:
+    host = {"sampled_at": "2026-10-07T09:00:00Z"}
+    _normalize_observability({"host": host})
+    _attach_access_log_health(host, {
+        "enabled": True, "spool_usage_percent": 76,
+        "spool_batches": 4, "oldest_batch_age_seconds": 240,
+    })
+
+    warnings = {item["code"]: item for item in host["health"]["warnings"]}
+    assert warnings["access_spool_pressure"]["severity"] == "warning"
+    assert warnings["access_upload_stalled"]["value"] == 240
+
+
+def test_corrupt_access_spool_is_critical() -> None:
+    host: dict = {}
+    _normalize_observability({"host": host})
+    _attach_access_log_health(host, {
+        "enabled": True, "corrupt_batches": 1, "quarantine_bytes": 8192,
+    })
+
+    assert host["health"]["level"] == "critical"
+    assert any(item["code"] == "access_spool_corrupt"
+               for item in host["health"]["warnings"])
 
 
 def test_compact_meter_snapshot_hydrates_catalog_once(tmp_path: Path) -> None:

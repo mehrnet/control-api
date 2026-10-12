@@ -91,17 +91,26 @@ type tail struct {
 }
 
 type Status struct {
-	Enabled        bool      `json:"enabled"`
-	Sources        int       `json:"sources"`
-	PendingEvents  int       `json:"pending_events"`
-	SpoolBytes     int64     `json:"spool_bytes"`
-	SpoolBatches   int       `json:"spool_batches"`
-	LastSequence   uint64    `json:"last_sequence"`
-	LastUploadAt   time.Time `json:"last_upload_at,omitempty"`
-	LastError      string    `json:"last_error,omitempty"`
-	DroppedBatches uint64    `json:"dropped_batches"`
-	DroppedEvents  uint64    `json:"dropped_events"`
-	OldestBatchAt  time.Time `json:"oldest_batch_at,omitempty"`
+	Enabled               bool      `json:"enabled"`
+	Sources               int       `json:"sources"`
+	PendingEvents         int       `json:"pending_events"`
+	SpoolBytes            int64     `json:"spool_bytes"`
+	SpoolBatches          int       `json:"spool_batches"`
+	ConfiguredSpoolBytes  int64     `json:"configured_spool_bytes"`
+	EffectiveSpoolBytes   int64     `json:"effective_spool_bytes"`
+	SpoolUsagePercent     float64   `json:"spool_usage_percent"`
+	PressureLevel         string    `json:"pressure_level"`
+	OldestBatchAgeSeconds int64     `json:"oldest_batch_age_seconds"`
+	LastUploadAgeSeconds  int64     `json:"last_upload_age_seconds"`
+	LastSequence          uint64    `json:"last_sequence"`
+	LastUploadAt          time.Time `json:"last_upload_at,omitempty"`
+	LastError             string    `json:"last_error,omitempty"`
+	DroppedBatches        uint64    `json:"dropped_batches"`
+	DroppedEvents         uint64    `json:"dropped_events"`
+	LastDropAt            time.Time `json:"last_drop_at,omitempty"`
+	CorruptBatches        uint64    `json:"corrupt_batches"`
+	QuarantineBytes       int64     `json:"quarantine_bytes"`
+	OldestBatchAt         time.Time `json:"oldest_batch_at,omitempty"`
 }
 
 type SourceProvider func(context.Context) ([]Source, error)
@@ -121,6 +130,7 @@ type Collector struct {
 	edgeCounters                                map[string]uint64
 	done                                        chan struct{}
 	runOnce                                     sync.Once
+	spoolLimit                                  func(string, int64, int64) int64
 }
 
 type uploadAck struct {
@@ -182,7 +192,8 @@ func New(nodeID, instanceID, bootID, token, stateDir string, provider SourceProv
 		stateDir: stateDir, provider: provider, client: &http.Client{Timeout: 15 * time.Second},
 		config:  Config{RetentionHours: 24, MaxSpoolBytes: 128 << 20, BatchEvents: 500},
 		cursors: map[string]cursor{}, tails: map[string]*tail{}, edgeCounters: map[string]uint64{},
-		done: make(chan struct{}),
+		done:       make(chan struct{}),
+		spoolLimit: filesystemSpoolLimit,
 	}
 	collector.loadState()
 	collector.loadConfig()
@@ -240,6 +251,7 @@ func (c *Collector) loadConfig() {
 }
 
 func (c *Collector) Snapshot() Status {
+	c.updateSpoolStatus(filepath.Join(c.stateDir, "access-spool"))
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.status
@@ -578,6 +590,11 @@ func (c *Collector) uploadOne(ctx context.Context, spool string) {
 		c.setError(err)
 		return
 	}
+	value, err := readBatchBytes(data)
+	if err != nil {
+		c.quarantineBatch(spool, files[0], fmt.Errorf("decode queued batch: %w", err))
+		return
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, config.UploadURL, bytes.NewReader(data))
 	if err != nil {
 		c.setError(err)
@@ -600,11 +617,6 @@ func (c *Collector) uploadOne(ctx context.Context, spool string) {
 	var ack uploadAck
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&ack); err != nil {
 		c.setError(fmt.Errorf("access-log upload returned an invalid acknowledgement: %w", err))
-		return
-	}
-	value, err := readBatchBytes(data)
-	if err != nil {
-		c.setError(fmt.Errorf("read uploaded access-log batch: %w", err))
 		return
 	}
 	if ack.AckSequence < value.LastSequence {
@@ -630,38 +642,101 @@ func (c *Collector) enforceSpool(spool string) {
 	files, _ := filepath.Glob(filepath.Join(spool, "*.json.gz"))
 	sort.Strings(files)
 	type entry struct {
-		path string
-		size int64
-		mod  time.Time
+		path     string
+		size     int64
+		mod      time.Time
+		events   int
+		priority int
 	}
 	entries := []entry{}
 	var total int64
 	for _, path := range files {
 		if info, err := os.Stat(path); err == nil {
-			entries = append(entries, entry{path, info.Size(), info.ModTime()})
+			value, readErr := readBatch(path)
+			if readErr != nil {
+				c.quarantineBatch(spool, path, fmt.Errorf("recover queued batch: %w", readErr))
+				continue
+			}
+			entries = append(entries, entry{path, info.Size(), info.ModTime(), len(value.Events), batchPriority(value)})
 			total += info.Size()
 		}
 	}
 	cutoff := time.Now().Add(-time.Duration(config.RetentionHours) * time.Hour)
 	dropped := false
-	for len(entries) > 0 && (total > config.MaxSpoolBytes || entries[0].mod.Before(cutoff)) {
+	for len(entries) > 0 && entries[0].mod.Before(cutoff) {
 		item := entries[0]
 		entries = entries[1:]
-		count := batchEventCount(item.path)
 		if os.Remove(item.path) == nil {
 			total -= item.size
 			c.mu.Lock()
 			c.status.DroppedBatches++
-			c.status.DroppedEvents += uint64(count)
+			c.status.DroppedEvents += uint64(item.events)
+			c.status.LastDropAt = time.Now().UTC()
 			c.mu.Unlock()
 			dropped = true
+		}
+	}
+	effective := c.effectiveSpoolLimit(spool, total)
+	if total > effective {
+		// Under disk pressure, discard unauthenticated/rejected aggregate noise
+		// before accepted traffic, exact NAT tuples, or authenticated events.
+		sort.SliceStable(entries, func(i, j int) bool {
+			if entries[i].priority != entries[j].priority {
+				return entries[i].priority < entries[j].priority
+			}
+			return entries[i].mod.Before(entries[j].mod)
+		})
+		for len(entries) > 0 && total > effective {
+			item := entries[0]
+			entries = entries[1:]
+			if os.Remove(item.path) == nil {
+				total -= item.size
+				c.mu.Lock()
+				c.status.DroppedBatches++
+				c.status.DroppedEvents += uint64(item.events)
+				c.status.LastDropAt = time.Now().UTC()
+				c.mu.Unlock()
+				dropped = true
+			}
 		}
 	}
 	if dropped {
 		c.saveState()
 		syncDirectory(spool)
 	}
+	c.enforceQuarantine(spool, cutoff)
 	c.updateSpoolStatus(spool)
+}
+
+func (c *Collector) enforceQuarantine(spool string, cutoff time.Time) {
+	files, _ := filepath.Glob(filepath.Join(spool, "quarantine", "*.json.gz"))
+	type quarantined struct {
+		path string
+		size int64
+		mod  time.Time
+	}
+	items := make([]quarantined, 0, len(files))
+	var total int64
+	for _, path := range files {
+		if info, err := os.Stat(path); err == nil {
+			items = append(items, quarantined{path, info.Size(), info.ModTime()})
+			total += info.Size()
+		}
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].mod.Before(items[j].mod) })
+	const maxQuarantineBytes = int64(64 << 20)
+	changed := false
+	for len(items) > 0 && (total > maxQuarantineBytes || items[0].mod.Before(cutoff)) {
+		item := items[0]
+		items = items[1:]
+		if os.Remove(item.path) == nil {
+			total -= item.size
+			changed = true
+		}
+	}
+	if changed {
+		syncDirectory(filepath.Join(spool, "quarantine"))
+	}
 }
 
 func (c *Collector) updateSpoolStatus(spool string) {
@@ -676,29 +751,105 @@ func (c *Collector) updateSpoolStatus(spool string) {
 			}
 		}
 	}
+	quarantineFiles, _ := filepath.Glob(filepath.Join(spool, "quarantine", "*.json.gz"))
+	var quarantineBytes int64
+	for _, path := range quarantineFiles {
+		if info, err := os.Stat(path); err == nil {
+			quarantineBytes += info.Size()
+		}
+	}
+	effective := c.effectiveSpoolLimit(spool, total)
+	usage := 0.0
+	if effective > 0 {
+		usage = float64(total) * 100 / float64(effective)
+	}
+	level := "healthy"
+	if usage >= 90 {
+		level = "critical"
+	} else if usage >= 75 {
+		level = "warning"
+	} else if usage >= 50 {
+		level = "notice"
+	}
+	now := time.Now().UTC()
+	oldestAge := int64(0)
+	if !oldest.IsZero() {
+		oldestAge = max(0, int64(now.Sub(oldest).Seconds()))
+	}
 	c.mu.Lock()
 	c.status.SpoolBytes = total
 	c.status.SpoolBatches = len(files)
+	c.status.ConfiguredSpoolBytes = c.config.MaxSpoolBytes
+	c.status.EffectiveSpoolBytes = effective
+	c.status.SpoolUsagePercent = usage
+	c.status.PressureLevel = level
+	c.status.OldestBatchAgeSeconds = oldestAge
+	if !c.status.LastUploadAt.IsZero() {
+		c.status.LastUploadAgeSeconds = max(0, int64(now.Sub(c.status.LastUploadAt).Seconds()))
+	}
+	c.status.QuarantineBytes = quarantineBytes
 	c.status.OldestBatchAt = oldest
 	c.mu.Unlock()
 }
 
-func batchEventCount(path string) int {
-	file, err := os.Open(path)
-	if err != nil {
-		return 0
+func batchPriority(value batch) int {
+	priority := 0
+	for _, event := range value.Events {
+		switch {
+		case event.UserKey != "" || event.Outcome == "nat_mapping":
+			return 2
+		case event.Outcome == "accepted":
+			priority = 1
+		}
 	}
-	defer file.Close()
-	reader, err := gzip.NewReader(file)
-	if err != nil {
-		return 0
+	return priority
+}
+
+func (c *Collector) effectiveSpoolLimit(spool string, current int64) int64 {
+	c.mu.RLock()
+	configured := c.config.MaxSpoolBytes
+	c.mu.RUnlock()
+	return c.spoolLimit(spool, current, configured)
+}
+
+func filesystemSpoolLimit(spool string, current, configured int64) int64 {
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(spool, &stat); err != nil {
+		return configured
 	}
-	defer reader.Close()
-	var value batch
-	if json.NewDecoder(reader).Decode(&value) != nil {
-		return 0
+	total := int64(stat.Blocks) * int64(stat.Bsize)
+	available := int64(stat.Bavail) * int64(stat.Bsize)
+	return calculateSpoolLimit(current, configured, total, available)
+}
+
+func calculateSpoolLimit(current, configured, total, available int64) int64 {
+	const adaptiveCeiling = int64(512 << 20)
+	reserve := max(int64(2<<30), total/10)
+	permitted := max(int64(0), current+available-reserve)
+	target := max(configured, adaptiveCeiling)
+	return max(int64(0), min(target, permitted))
+}
+
+func (c *Collector) quarantineBatch(spool, path string, cause error) {
+	directory := filepath.Join(spool, "quarantine")
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		c.setError(fmt.Errorf("quarantine corrupt access batch: %w", err))
+		return
 	}
-	return len(value.Events)
+	target := filepath.Join(directory, filepath.Base(path))
+	if err := os.Rename(path, target); err != nil {
+		c.setError(fmt.Errorf("quarantine corrupt access batch: %w", err))
+		return
+	}
+	syncDirectory(spool)
+	syncDirectory(directory)
+	c.mu.Lock()
+	c.status.CorruptBatches++
+	c.status.LastDropAt = time.Now().UTC()
+	c.mu.Unlock()
+	c.saveState()
+	c.setError(cause)
+	c.updateSpoolStatus(spool)
 }
 
 func fileInode(info os.FileInfo) uint64 {
@@ -717,6 +868,8 @@ func (c *Collector) loadState() {
 			EdgeCounters   map[string]uint64 `json:"edge_counters"`
 			DroppedBatches uint64            `json:"dropped_batches"`
 			DroppedEvents  uint64            `json:"dropped_events"`
+			LastDropAt     time.Time         `json:"last_drop_at"`
+			CorruptBatches uint64            `json:"corrupt_batches"`
 		}
 		if json.Unmarshal(data, &value) == nil {
 			c.sequence = value.Sequence
@@ -729,6 +882,8 @@ func (c *Collector) loadState() {
 			}
 			c.status.DroppedBatches = value.DroppedBatches
 			c.status.DroppedEvents = value.DroppedEvents
+			c.status.LastDropAt = value.LastDropAt
+			c.status.CorruptBatches = value.CorruptBatches
 		}
 	}
 	c.recoverSpoolState()
@@ -740,6 +895,7 @@ func (c *Collector) recoverSpoolState() {
 	for _, path := range files {
 		value, err := readBatch(path)
 		if err != nil {
+			c.quarantineBatch(filepath.Dir(path), path, fmt.Errorf("recover queued batch: %w", err))
 			continue
 		}
 		if value.LastSequence > c.sequence {
@@ -760,13 +916,17 @@ func (c *Collector) saveState() {
 		c.setError(err)
 		return
 	}
+	c.mu.RLock()
 	value := struct {
 		Sequence       uint64            `json:"sequence"`
 		Cursors        map[string]cursor `json:"cursors"`
 		EdgeCounters   map[string]uint64 `json:"edge_counters,omitempty"`
 		DroppedBatches uint64            `json:"dropped_batches,omitempty"`
 		DroppedEvents  uint64            `json:"dropped_events,omitempty"`
-	}{c.sequence, c.cursors, c.edgeCounters, c.status.DroppedBatches, c.status.DroppedEvents}
+		LastDropAt     time.Time         `json:"last_drop_at,omitempty"`
+		CorruptBatches uint64            `json:"corrupt_batches,omitempty"`
+	}{c.sequence, c.cursors, c.edgeCounters, c.status.DroppedBatches, c.status.DroppedEvents, c.status.LastDropAt, c.status.CorruptBatches}
+	c.mu.RUnlock()
 	data, err := json.Marshal(value)
 	if err != nil {
 		c.setError(err)

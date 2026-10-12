@@ -63,6 +63,36 @@ def test_access_log_ingest_is_idempotent_and_compiles_positive_counts(tmp_path: 
         assert tuple(hourly) == (3, 1, 1)
 
 
+def test_controller_restart_preserves_ack_and_deduplicates_agent_replay(tmp_path: Path) -> None:
+    database = tmp_path / "o3.sqlite3"
+    observed = (int(time.time() * 1000) // 60_000) * 60_000 + 10_000
+    first_batch = [event(1, observed), event(2, observed + 1_000)]
+    second_batch = [event(3, observed + 2_000), event(4, observed + 3_000)]
+
+    before_restart = Store(database)
+    ack = before_restart.ingest_access_log_batch(
+        "zone-a", "instance-a", "boot-a", first_batch, 1, 2, observed + 4_000,
+    )
+    assert ack["ack_sequence"] == 2
+
+    # Re-open the durable store as a newly promoted controller replica. The
+    # agent did not receive the first response and safely replays that batch.
+    after_restart = Store(database)
+    replay = after_restart.ingest_access_log_batch(
+        "zone-a", "instance-a", "boot-a", first_batch, 1, 2, observed + 5_000,
+    )
+    final = after_restart.ingest_access_log_batch(
+        "zone-a", "instance-a", "boot-a", second_batch, 3, 4, observed + 6_000,
+    )
+    assert replay["duplicate"] is True
+    assert replay["ack_sequence"] == 2
+    assert final["ack_sequence"] == 4
+    with after_restart.connect() as db:
+        assert db.execute(
+            "SELECT sum(connection_count) FROM access_log_hourly_dest"
+        ).fetchone()[0] == 4
+
+
 def test_access_log_compiler_removes_a_closed_hour_immediately(tmp_path: Path) -> None:
     store = Store(tmp_path / "o3.sqlite3")
     hour = 10 * 3_600_000

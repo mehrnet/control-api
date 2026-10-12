@@ -113,6 +113,58 @@ def _host_health(host: dict[str, Any]) -> dict[str, Any]:
     return health
 
 
+def _attach_access_log_health(host: dict[str, Any], access: dict[str, Any]) -> None:
+    """Merge durable spool pressure into the existing operator warning rail."""
+    if not isinstance(access, dict) or not access.get("enabled"):
+        return
+    health = host.get("health") or _host_health(host)
+    warnings = list(health.get("warnings") or [])
+    usage = _number(access.get("spool_usage_percent"))
+    if usage >= 50:
+        if usage >= 90:
+            severity, score = "critical", 2
+        elif usage >= 75:
+            severity, score = "warning", 1
+        else:
+            severity, score = "notice", 1
+        warnings.append({
+            "code": "access_spool_pressure", "label": "Access spool pressure",
+            "value": round(usage, 1), "unit": "%", "severity": severity,
+            "score": score,
+        })
+    queued = int(_number(access.get("spool_batches")))
+    oldest = int(_number(access.get("oldest_batch_age_seconds")))
+    # Queue age is authoritative. A node that was idle for days must not look
+    # stalled the instant its first new batch is created.
+    stalled = oldest
+    if queued and stalled >= 180:
+        severity = "critical" if stalled >= 900 else "warning"
+        warnings.append({
+            "code": "access_upload_stalled", "label": "Access upload stalled",
+            "value": stalled, "unit": "s", "severity": severity,
+            "score": 2 if severity == "critical" else 1,
+        })
+    corrupt = int(_number(access.get("corrupt_batches")))
+    if corrupt:
+        warnings.append({
+            "code": "access_spool_corrupt", "label": "Quarantined access batches",
+            "value": corrupt, "unit": "", "severity": "critical", "score": 2,
+        })
+    dropped = int(_number(access.get("dropped_events")))
+    dropped_at = _timestamp_ms(access.get("last_drop_at"))
+    if dropped and dropped_at and int(time.time() * 1000) - dropped_at <= 86_400_000:
+        warnings.append({
+            "code": "access_events_dropped", "label": "Access events dropped (24h)",
+            "value": dropped, "unit": "", "severity": "critical", "score": 2,
+        })
+    warnings.sort(key=lambda item: (-item["score"], -item["value"], item["code"]))
+    score = max((item["score"] for item in warnings), default=0)
+    health.update({
+        "level": "critical" if score == 2 else "warning" if score else "healthy",
+        "score": score, "warnings": warnings,
+    })
+
+
 class TelemetryCollector:
     """Single-process collector. Run the controller with one Uvicorn worker."""
 
@@ -490,7 +542,10 @@ class TelemetryCollector:
                 "routing_map_health": control.get("routing_map_health"),
                 "observability": _normalize_observability(snapshot.get("observability") or {}),
                 "observation_age_ms": snapshot.get("observation_age_ms"),
+                "access_logs": control.get("access_logs") or {},
             })
+            host = (public.get("observability") or {}).get("host") or {}
+            _attach_access_log_health(host, public["access_logs"])
             try:
                 public["metering"] = self._hydrate_compact_metering(
                     str(zone.get("zone_id") or zone.get("id") or ""), zone,
@@ -515,6 +570,7 @@ class TelemetryCollector:
                 "status": "connected", "generation": status.get("generation"),
                 "containers": status.get("containers"), "routes": status.get("routes"),
                 "last_error": status.get("last_error"),
+                "access_logs": status.get("access_logs") or {},
             })
         except Exception as exc:
             public["last_error"] = str(exc)
@@ -522,6 +578,10 @@ class TelemetryCollector:
         try:
             public["observability"] = _normalize_observability(
                 self._request_json(zone, "/v1/observability", 16)
+            )
+            _attach_access_log_health(
+                (public.get("observability") or {}).get("host") or {},
+                public.get("access_logs") or {},
             )
         except Exception as exc:
             public["observability"] = None
