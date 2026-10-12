@@ -73,6 +73,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         expected_traffic_interval_ms=settings.telemetry_interval_seconds * 1000,
         traffic_max_bytes_per_second=settings.traffic_max_bytes_per_second,
         traffic_max_packets_per_second=settings.traffic_max_packets_per_second,
+        database_url=settings.database_url,
     )
     controller_host = ControllerHostSampler(settings.database_path.parent)
     providers = ProviderRegistry(store)
@@ -2219,18 +2220,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             with store.connect() as db:
                 db.execute("SELECT 1").fetchone()
                 database_ok = True
-                page_size = int(db.execute("PRAGMA page_size").fetchone()[0])
-                page_count = int(db.execute("PRAGMA page_count").fetchone()[0])
-                free_pages = int(db.execute("PRAGMA freelist_count").fetchone()[0])
-                wal = Path(str(settings.database_path) + "-wal")
-                storage = {
-                    "database_bytes": settings.database_path.stat().st_size
-                    if settings.database_path.exists() else 0,
-                    "wal_bytes": wal.stat().st_size if wal.exists() else 0,
-                    "reclaimable_bytes": free_pages * page_size,
-                    "free_page_ratio": round(free_pages / page_count, 4)
-                    if page_count else 0,
-                }
+                storage = store.database_storage()
                 storage["accounting"] = store.storage_accounting()
         except Exception as exc:
             storage = None
@@ -2472,10 +2462,8 @@ exec sudo "$tmp"
                 "summary": store.reconciliation_queue_summary(),
                 "jobs": store.reconciliation_jobs(limit=100),
             },
-            "database_bytes": settings.database_path.stat().st_size
-            if settings.database_path.exists() else 0,
-            "wal_bytes": Path(str(settings.database_path) + "-wal").stat().st_size
-            if Path(str(settings.database_path) + "-wal").exists() else 0,
+            **{key: value for key, value in store.database_storage().items()
+               if key in {"engine", "database_bytes", "wal_bytes"}},
         }
         return value
 

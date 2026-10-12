@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import subprocess
+import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,6 +22,7 @@ def main() -> None:
     parser.add_argument("--postgres-dsn", default=os.getenv("O3_DATABASE_URL"))
     parser.add_argument("--retain", type=int, default=7)
     parser.add_argument("--schema", default="public")
+    parser.add_argument("--certificates", type=Path)
     args = parser.parse_args()
     if not args.postgres_dsn:
         raise SystemExit("postgres_dsn or O3_DATABASE_URL is required")
@@ -54,10 +56,33 @@ def main() -> None:
     }, separators=(",", ":")) + "\n")
     manifest.chmod(0o600)
 
+    certificate_output = None
+    if args.certificates and args.certificates.is_dir():
+        certificate_output = args.destination / f"o3-certificates-{stamp}.tar.gz"
+
+        def safe_certificate_files(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+            parts = Path(info.name).parts
+            if any(part in {"logs", "work"} for part in parts):
+                return None
+            if info.name.endswith(".tmp") or Path(info.name).name.startswith("cf-"):
+                return None
+            info.uid = info.gid = 0
+            info.uname = info.gname = "root"
+            return info
+
+        with tarfile.open(certificate_output, "w:gz") as archive:
+            archive.add(args.certificates, arcname="certificates", recursive=True,
+                        filter=safe_certificate_files)
+        certificate_output.chmod(0o600)
+
     for stale in sorted(args.destination.glob("o3-*.dump"), reverse=True)[max(1, args.retain):]:
         stale.unlink()
         stale.with_suffix(".dump.verified.json").unlink(missing_ok=True)
+    for stale in sorted(args.destination.glob("o3-certificates-*.tar.gz"), reverse=True)[max(1, args.retain):]:
+        stale.unlink()
     print(output)
+    if certificate_output:
+        print(certificate_output)
 
 
 if __name__ == "__main__":

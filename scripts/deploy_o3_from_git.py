@@ -39,9 +39,18 @@ SYSTEMD_DIR = Path(os.getenv("O3_SYSTEMD_DIR", "/etc/systemd/system"))
 HANDOFF_ENV = "O3_GIT_DEPLOY_HANDOFF"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 MANAGED_UNITS = (
+    "host-storage-cleanup.service",
+    "host-storage-cleanup.timer",
+    "o3-cellular-probe.service",
+    "o3-cellular-probe.timer",
+    "o3-controller-backup.service",
+    "o3-controller-backup.timer",
     "o3-git-deploy.service",
     "o3-git-deploy.timer",
+    "o3-storage-maintenance.service",
+    "o3-storage-maintenance.timer",
 )
+MANAGED_TIMERS = tuple(name for name in MANAGED_UNITS if name.endswith(".timer"))
 
 
 def append_history(value: dict) -> None:
@@ -396,7 +405,7 @@ def reconcile_systemd_units(release: Path) -> dict[str, bytes | None]:
             changed = True
         if changed and SYSTEMD_DIR == Path("/etc/systemd/system"):
             run("systemctl", "daemon-reload")
-            run("systemctl", "enable", "o3-git-deploy.timer")
+            run("systemctl", "enable", "--now", *MANAGED_TIMERS)
     except Exception:
         restore_systemd_units(previous)
         raise

@@ -7,6 +7,7 @@ import re
 import secrets
 import sqlite3
 import time
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from typing import Any
 from .config import PanelConfig
 from .egress import normalize_egress, resolve_bindings
 from .topology import DEFAULT_CELL_ID, DEFAULT_CLUSTER_ID
+from .postgres_compat import PostgresConnection, create_pool
 
 
 SECRET_FIELDS = {
@@ -224,9 +226,13 @@ def inbound_client_fingerprint(row: sqlite3.Row) -> str:
 class Store:
     def __init__(self, path: Path, *, expected_traffic_interval_ms: int = 30_000,
                  traffic_max_bytes_per_second: int = 12_500_000_000,
-                 traffic_max_packets_per_second: int = 20_000_000):
+                 traffic_max_packets_per_second: int = 20_000_000,
+                 database_url: str = ""):
         self.path = path
         self.hop_path = path.with_name(f"{path.stem}-hop{path.suffix}")
+        self.database_url = database_url.strip()
+        self.is_postgres = self.database_url.startswith(("postgres://", "postgresql://"))
+        self._postgres_pool = create_pool(self.database_url) if self.is_postgres else None
         self.expected_traffic_interval_ms = max(1, int(expected_traffic_interval_ms))
         self.traffic_max_bytes_per_second = max(1, int(traffic_max_bytes_per_second))
         self.traffic_max_packets_per_second = max(1, int(traffic_max_packets_per_second))
@@ -235,6 +241,8 @@ class Store:
         self.init_hop()
 
     def connect(self) -> sqlite3.Connection:
+        if self.is_postgres:
+            return PostgresConnection(self._postgres_pool)  # type: ignore[arg-type,return-value]
         connection = sqlite3.connect(self.path)
         connection.row_factory = sqlite3.Row
         # Agents retry durable uploads. A short wait preserves API/event-loop
@@ -252,6 +260,39 @@ class Store:
         connection.execute("PRAGMA synchronous=NORMAL")
         connection.execute("PRAGMA wal_autocheckpoint=1000")
         return connection
+
+    def database_storage(self) -> dict[str, Any]:
+        """Return backend-aware storage accounting for health and overview APIs."""
+        if self.is_postgres:
+            with self.connect() as db:
+                row = db.execute(
+                    """SELECT pg_database_size(current_database()) AS database_bytes,
+                              stats.dead_tuples,stats.live_tuples
+                       FROM (SELECT coalesce(sum(n_dead_tup),0) AS dead_tuples,
+                                    coalesce(sum(n_live_tup),0) AS live_tuples
+                             FROM pg_stat_user_tables) AS stats"""
+                ).fetchone()
+            return {
+                "engine": "postgresql",
+                "database_bytes": int(row["database_bytes"] or 0),
+                "wal_bytes": 0,
+                "reclaimable_bytes": 0,
+                "free_page_ratio": 0,
+                "dead_tuples": int(row["dead_tuples"] or 0),
+                "live_tuples": int(row["live_tuples"] or 0),
+            }
+        wal = Path(str(self.path) + "-wal")
+        with self.connect() as db:
+            page_size = int(db.execute("PRAGMA page_size").fetchone()[0])
+            page_count = int(db.execute("PRAGMA page_count").fetchone()[0])
+            free_pages = int(db.execute("PRAGMA freelist_count").fetchone()[0])
+        return {
+            "engine": "sqlite",
+            "database_bytes": self.path.stat().st_size if self.path.exists() else 0,
+            "wal_bytes": wal.stat().st_size if wal.exists() else 0,
+            "reclaimable_bytes": free_pages * page_size,
+            "free_page_ratio": round(free_pages / page_count, 4) if page_count else 0,
+        }
 
     def init_hop(self) -> None:
         """Initialize the disposable hop-correlation database.
@@ -302,6 +343,15 @@ class Store:
             db.execute("DROP INDEX IF EXISTS access_log_hop_5s_by_backend_tuple")
 
     def init(self) -> None:
+        if self.is_postgres:
+            with self.connect() as db:
+                missing = [table for table in ("scans", "panel_registry", "o3_zones") if not db.execute(
+                    "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name=?",
+                    (table,),
+                ).fetchone()]
+            if missing:
+                raise RuntimeError("PostgreSQL O3 schema is incomplete: " + ", ".join(missing))
+            return
         with self.connect() as db:
             db.executescript(
                 """
@@ -2854,7 +2904,7 @@ class Store:
                 storage_bytes = int(json.loads(row[0]).get("storage_bytes", 0)) if row else 0
             except (TypeError, ValueError, json.JSONDecodeError):
                 storage_bytes = 0
-            database_bytes = self.path.stat().st_size if self.path.exists() else 0
+            database_bytes = int(self.database_storage()["database_bytes"])
         return {"processed_rows": processed_rows, "compiled_minutes": compiled_minutes,
                 "compiled_hours": compiled_hours, "compiled_days": compiled_days,
                 "removed_rows": int(removed), "quota_removed_rows": int(quota_removed),
@@ -2881,7 +2931,7 @@ class Store:
             details = {}
         previous = max(0, int(details.get("storage_bytes") or 0))
         previous_database = max(0, int(details.get("database_bytes") or 0))
-        database_bytes = self.path.stat().st_size if self.path.exists() else 0
+        database_bytes = int(self.database_storage()["database_bytes"])
         growth = max(0, database_bytes - previous_database) if previous_database else 0
         return previous + growth, database_bytes
 

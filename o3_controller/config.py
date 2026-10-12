@@ -49,6 +49,7 @@ class Settings:
     traffic_max_bytes_per_second: int = 12_500_000_000
     traffic_max_packets_per_second: int = 20_000_000
     coordination_database_url: str = ""
+    database_url: str = ""
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
@@ -158,5 +159,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
         coordination_database_url=str(os.getenv(
             "O3_COORDINATION_DATABASE_URL",
             raw.get("coordination_database_url", ""),
+        )).strip(),
+        database_url=str(os.getenv(
+            "O3_STORAGE_DATABASE_URL", raw.get("database_url", ""),
         )).strip(),
     )

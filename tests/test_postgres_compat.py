@@ -1,0 +1,48 @@
+from o3_controller.postgres_compat import CompatRow, translate_sql
+
+
+def test_qmark_translation_preserves_quoted_question_marks():
+    sql, returning = translate_sql("SELECT '?' AS literal,value FROM things WHERE id=?")
+    assert sql == "SELECT '?' AS literal,value FROM things WHERE id=%s"
+    assert returning is False
+
+
+def test_ignore_translation_uses_postgres_conflict_clause():
+    sql, returning = translate_sql(
+        "INSERT OR IGNORE INTO o3_cells(cell_id,name) VALUES (?,?)"
+    )
+    assert sql == "INSERT INTO o3_cells(cell_id,name) VALUES (%s,%s) ON CONFLICT DO NOTHING"
+    assert returning is False
+
+
+def test_replace_translation_updates_non_key_columns():
+    sql, returning = translate_sql(
+        "INSERT OR REPLACE INTO panel_snapshots VALUES (?,?,?,?,?,?)"
+    )
+    assert sql.startswith("INSERT INTO panel_snapshots VALUES (%s,%s,%s,%s,%s,%s)")
+    assert "ON CONFLICT (scan_id,panel_id) DO UPDATE SET" in sql
+    assert "payload=EXCLUDED.payload" in sql
+    assert returning is False
+
+
+def test_serial_insert_returns_id():
+    sql, returning = translate_sql(
+        "INSERT INTO scans(started_at,status) VALUES (?,?)"
+    )
+    assert sql.endswith("RETURNING id")
+    assert returning is True
+
+
+def test_bounded_rowid_delete_uses_ctid():
+    sql, _ = translate_sql(
+        "DELETE FROM traffic_meter_raw WHERE rowid IN "
+        "(SELECT rowid FROM traffic_meter_raw WHERE collected_at_ms < ? LIMIT ?)"
+    )
+    assert "ctid IN (SELECT ctid" in sql
+
+
+def test_compat_row_supports_numeric_named_and_dict_access():
+    row = CompatRow(("id", "name"), (7, "zone"))
+    assert row[0] == 7
+    assert row["name"] == "zone"
+    assert dict(row) == {"id": 7, "name": "zone"}

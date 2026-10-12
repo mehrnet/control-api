@@ -21,6 +21,11 @@ Do not stop SQLite backups or select PostgreSQL as the runtime store until the
 dual-engine store compatibility suite and a production shadow-read pass are
 green. Preserve the SQLite database as the rollback source during cutover.
 
+Runtime selection is an explicit final gate. Set `O3_STORAGE_DATABASE_URL` to
+the verified PostgreSQL DSN only after the final quiesced copy; the historical
+`O3_DATABASE_URL` remains available to migration/backup tooling and does not
+silently change the live store.
+
 ## Backups
 
 ```sh
