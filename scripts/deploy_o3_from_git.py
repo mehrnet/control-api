@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Iterator
 
@@ -439,22 +440,66 @@ def validate_release(release: Path, revision: str) -> None:
 
 
 def prepare_controller_image(revision: str) -> str | None:
-    if not OCI_IMAGE:
-        return None
-    remote = f"{OCI_IMAGE}:{revision}"
-    run("docker", "pull", remote)
+    local = f"o3-controller:{revision}"
+    remote = f"{OCI_IMAGE}:{revision}" if OCI_IMAGE else ""
+    pulled = False
+    if remote:
+        pulled = run("docker", "pull", remote, check=False).returncode == 0
+    if pulled:
+        run("docker", "tag", remote, local)
+    else:
+        download_controller_artifact(revision)
     observed = run(
         "docker", "image", "inspect", "--format",
         '{{ index .Config.Labels "org.opencontainers.image.revision" }}',
-        remote, capture=True,
+        local, capture=True,
     ).stdout.strip()
     if observed != revision:
         raise RuntimeError(
             f"OCI image revision mismatch: expected {revision}, found {observed or 'missing'}"
         )
-    local = f"o3-controller:{revision}"
-    run("docker", "tag", remote, local)
     return local
+
+
+def download_controller_artifact(revision: str) -> None:
+    token = os.getenv("O3_GITHUB_STATUS_TOKEN", "").strip()
+    repository = os.getenv("O3_GITHUB_REPOSITORY", "mehrnet/o3-controller").strip()
+    if not token:
+        raise RuntimeError("O3_GITHUB_STATUS_TOKEN is required for CI artifact delivery")
+    name = f"o3-controller-{revision}"
+    request = urllib.request.Request(
+        "https://api.github.com/repos/" + repository + "/actions/artifacts?" +
+        urllib.parse.urlencode({"name": name, "per_page": 10}),
+        headers={"Authorization": f"Bearer {token}",
+                 "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28"},
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        payload = json.load(response)
+    artifacts = [item for item in payload.get("artifacts") or []
+                 if item.get("name") == name and not item.get("expired")]
+    if not artifacts:
+        raise RuntimeError(f"CI image artifact {name} is unavailable")
+    artifact = max(artifacts, key=lambda item: int(item.get("id") or 0))
+    archive_request = urllib.request.Request(
+        str(artifact["archive_download_url"]),
+        headers={"Authorization": f"Bearer {token}",
+                 "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28"},
+    )
+    with tempfile.TemporaryDirectory(prefix="o3-image-") as temporary:
+        archive = Path(temporary) / "artifact.zip"
+        with urllib.request.urlopen(archive_request, timeout=120) as response, archive.open("wb") as output:
+            shutil.copyfileobj(response, output, length=1024 * 1024)
+        with zipfile.ZipFile(archive) as bundle:
+            members = [item for item in bundle.infolist()
+                       if not item.is_dir() and Path(item.filename).name == "o3-controller.tar"]
+            if len(members) != 1:
+                raise RuntimeError("CI image artifact does not contain exactly one image tar")
+            image = Path(temporary) / "o3-controller.tar"
+            with bundle.open(members[0]) as source, image.open("wb") as output:
+                shutil.copyfileobj(source, output, length=1024 * 1024)
+        run("docker", "load", "--input", str(image))
 
 
 def deploy_release(release: Path, revision: str, *, dry_run: bool) -> None:

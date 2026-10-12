@@ -325,14 +325,14 @@ def test_immutable_controller_image_is_verified_and_tagged(monkeypatch):
 
     def fake_run(*args, **kwargs):
         calls.append(args)
-        return type("Result", (), {"stdout": revision + "\n"})()
+        return type("Result", (), {"stdout": revision + "\n", "returncode": 0})()
 
     monkeypatch.setattr(git_deploy, "run", fake_run)
     image = git_deploy.prepare_controller_image(revision)
 
     assert image == f"o3-controller:{revision}"
     assert calls[0] == ("docker", "pull", f"ghcr.io/mehrnet/o3-controller:{revision}")
-    assert calls[-1] == (
+    assert calls[1] == (
         "docker", "tag", f"ghcr.io/mehrnet/o3-controller:{revision}", image,
     )
 
