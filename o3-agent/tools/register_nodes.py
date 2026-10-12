@@ -12,9 +12,16 @@ import urllib.request
 from pathlib import Path
 
 
+PANEL_USER_AGENT = "O3-Controller/1.0"
+
+
 def request(base: str, token: str, path: str, method: str = "GET", value=None):
     data = None if value is None else json.dumps(value).encode()
-    headers = {"Accept": "application/json", "Authorization": "Bearer " + token}
+    headers = {
+        "Accept": "application/json",
+        "Authorization": "Bearer " + token,
+        "User-Agent": PANEL_USER_AGENT,
+    }
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(base.rstrip("/") + path, headers=headers, data=data, method=method)
@@ -33,7 +40,11 @@ def authenticate(panel: sqlite3.Row) -> str:
     ).encode()
     req = urllib.request.Request(
         panel["base_url"].rstrip("/") + "/api/admin/token",
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "User-Agent": PANEL_USER_AGENT,
+        },
         data=data,
     )
     with urllib.request.urlopen(req, context=ssl._create_unverified_context(), timeout=20) as response:
