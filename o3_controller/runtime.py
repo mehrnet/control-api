@@ -46,9 +46,14 @@ class WorkerLeadership:
 
     def wait_for_acquire(
         self, stop_event: threading.Event, *, minimum_delay: float = 0.5,
-        maximum_delay: float = 3.0,
+        maximum_delay: float = 3.0, initial_delay: float = 0.0,
     ) -> bool:
         """Contend for leadership until acquired or shutdown is requested."""
+        # A restarted former leader must not race ahead of the already-warm
+        # contender. The application supplies a short startup grace; tests and
+        # callers that already waited can leave it at zero.
+        if initial_delay > 0 and stop_event.wait(float(initial_delay)):
+            return False
         delay = max(0.05, float(minimum_delay))
         ceiling = max(delay, float(maximum_delay))
         while not stop_event.is_set():

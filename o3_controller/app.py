@@ -1803,7 +1803,7 @@ echo
     def leadership_loop() -> None:
         """Keep a warm worker contender and promote it after flock is released."""
         app.state.o3_worker_state = "standby"
-        if not leadership.wait_for_acquire(stop_event):
+        if not leadership.wait_for_acquire(stop_event, initial_delay=4):
             app.state.o3_worker_state = "stopped"
             return
         if stop_event.is_set():
