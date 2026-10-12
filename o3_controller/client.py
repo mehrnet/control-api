@@ -20,6 +20,9 @@ class PanelError(RuntimeError):
     pass
 
 
+PANEL_USER_AGENT = "O3-Controller/1.0"
+
+
 def _inventory_fingerprint(value: Any) -> str:
     """Hash an inventory projection without retaining another payload copy."""
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
@@ -81,7 +84,7 @@ class PanelClient:
     token: str | None = None
 
     def _request(self, path: str, method: str = "GET", body: bytes | None = None) -> Any:
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", "User-Agent": PANEL_USER_AGENT}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         request = urllib.request.Request(
@@ -110,7 +113,11 @@ class PanelClient:
         request = urllib.request.Request(
             f"{self.config.base_url}/api/admin/token",
             data=form,
-            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+                "User-Agent": PANEL_USER_AGENT,
+            },
             method="POST",
         )
         context = ssl.create_default_context()
@@ -135,7 +142,10 @@ class PanelClient:
     def put_json(self, path: str, value: dict[str, Any],
                  timeout_seconds: int | float | None = None) -> Any:
         body = json.dumps(value, separators=(",", ":")).encode()
-        headers = {"Accept": "application/json", "Content-Type": "application/json"}
+        headers = {
+            "Accept": "application/json", "Content-Type": "application/json",
+            "User-Agent": PANEL_USER_AGENT,
+        }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         request = urllib.request.Request(
@@ -395,7 +405,10 @@ class PanelClient:
         return self.update_host(host_id, {**current, "remark": remark})
 
     def probe(self) -> dict[str, Any]:
-        request = urllib.request.Request(f"{self.config.base_url}/", headers={"Accept": "text/html,application/json"})
+        request = urllib.request.Request(
+            f"{self.config.base_url}/",
+            headers={"Accept": "text/html,application/json", "User-Agent": PANEL_USER_AGENT},
+        )
         context = ssl.create_default_context()
         if not self.config.verify_tls:
             context.check_hostname = False
@@ -604,7 +617,7 @@ class XUIClient:
     def _request(self, path: str, method: str = "GET", value: Any = None,
                  accept: str = "application/json") -> Any:
         body = None if value is None else json.dumps(value, separators=(",", ":")).encode()
-        headers = {"Accept": accept, "User-Agent": "O3-Controller/1.0"}
+        headers = {"Accept": accept, "User-Agent": PANEL_USER_AGENT}
         if body is not None:
             headers["Content-Type"] = "application/json"
         if self.csrf_token and method not in {"GET", "HEAD"}:
