@@ -4818,6 +4818,10 @@ class Store:
         latest_plan_id = int(latest_plan["id"]) if latest_plan else 0
         now_ms = int(time.time() * 1000)
         health_by_panel: dict[str, dict[str, Any]] = {}
+        registration_counts: dict[tuple[str, str], int] = {}
+        for registration in registrations:
+            key = (str(registration["panel_id"]), str(registration["zone_id"]))
+            registration_counts[key] = registration_counts.get(key, 0) + 1
         for registration in registrations:
             panel_id = str(registration["panel_id"])
             zone_id = str(registration["zone_id"])
@@ -4837,9 +4841,20 @@ class Store:
                                 plan_by_zone.get(zone_id) == latest_plan_id and
                                 int(current.get("plan_id") or 0) == latest_plan_id)
             failed_panels = {str(value) for value in current.get("data_plane_failed_panels") or []}
-            data_plane_ok = current.get("data_plane_health") is True and panel_id not in failed_panels
+            data_plane_known = isinstance(current.get("data_plane_health"), bool)
+            data_plane_ok = data_plane_known and panel_id not in failed_panels
+            panel_summary = next((
+                value for value in ((current.get("observability") or {}).get("panels") or [])
+                if str(value.get("panel_id") or "") == panel_id
+            ), {})
+            expected_here = registration_counts.get((panel_id, zone_id), 0)
+            container_ok = (
+                int(panel_summary.get("running") or 0) >= expected_here and
+                int(panel_summary.get("healthy") or 0) >= expected_here and
+                int(panel_summary.get("missing") or 0) == 0
+            )
             control_ok = all(current.get(key) is True for key in (
-                "configuration_match", "service_health", "routing_map_health",
+                "configuration_match", "routing_map_health",
             ))
             if not fresh:
                 health["unavailable"] += 1
@@ -4847,7 +4862,8 @@ class Store:
                 health["stale_plan"] += 1
             elif not data_plane_ok:
                 health["data_plane_failed"] += 1
-            if panel_connected and fresh and plan_current and data_plane_ok and control_ok:
+            if (panel_connected and fresh and plan_current and data_plane_ok and
+                    container_ok and control_ok):
                 health["connected"] += 1
         for row in rows:
             item = self._public_panel(row)
