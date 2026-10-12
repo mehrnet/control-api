@@ -137,6 +137,38 @@ def test_access_log_compiler_chunks_large_minutes_atomically(tmp_path: Path) -> 
         assert db.execute("SELECT sum(connection_count) FROM access_log_hourly_dest").fetchone()[0] == 2_100
 
 
+def test_access_log_quota_check_reuses_cached_estimate(tmp_path: Path, monkeypatch) -> None:
+    store = Store(tmp_path / "o3.sqlite3")
+    with store.connect() as db:
+        db.execute(
+            """INSERT INTO worker_health(worker,details)
+               VALUES ('access-log-compiler',?)""",
+            (json.dumps({"storage_bytes": 900 * 1024**2,
+                         "database_bytes": store.path.stat().st_size}),),
+        )
+        for index in range(6_000):
+            db.execute(
+                """INSERT INTO access_log_hourly_dest
+                   (hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                    source_ip,destination,destination_network,destination_port,
+                    network,outcome,connection_count,first_seen_ms,last_seen_ms)
+                   VALUES (0,'z','p','c',?, 'i','192.0.2.1','example.test',
+                           'dns:example.test',443,'tcp','accepted',1,0,0)""",
+                (f"user-{index}",),
+            )
+
+    def forbidden(_db):
+        raise AssertionError("quota check performed a full logical-size scan")
+
+    monkeypatch.setattr(store, "_access_log_storage_bytes", forbidden)
+    report = store.compile_access_logs(now_ms=1, check_quota=True)
+
+    assert report["quota_checked"] is True
+    assert report["quota_removed_rows"] == 5_000
+    assert report["storage_bytes"] < 900 * 1024**2
+    assert report["database_bytes"] > 0
+
+
 def test_panel_access_activity_retains_destinations_and_unknown_identity(tmp_path: Path) -> None:
     store = Store(tmp_path / "o3.sqlite3")
     now = 10 * 3_600_000

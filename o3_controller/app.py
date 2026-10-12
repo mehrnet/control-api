@@ -1715,7 +1715,7 @@ echo
                     })
                 if quota_check:
                     next_quota_check = time.monotonic() + (
-                        60 if int(report.get("quota_removed_rows") or 0) else 10 * 60
+                        10 if int(report.get("quota_removed_rows") or 0) else 10 * 60
                     )
                 store.record_worker_health(
                     "access-log-compiler", success=True,

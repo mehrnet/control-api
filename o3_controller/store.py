@@ -2571,8 +2571,15 @@ class Store:
             ).rowcount
 
         if check_quota:
+            # A logical SUM(length(...)) over the multi-million-row destination
+            # table used to run here.  Besides burning a core for minutes, that
+            # made the worker fail readiness while it was otherwise healthy.
+            # Advance the previous conservative estimate by database-file
+            # growth instead.  Retention/quota deletes reduce the estimate
+            # below, while unrelated database growth merely makes the guard
+            # stricter (never less safe).
             with self.connect() as db:
-                storage_bytes = self._access_log_storage_bytes(db)
+                storage_bytes, database_bytes = self._cached_access_log_storage_bytes(db)
             if storage_bytes > int(settings["controller_quota_bytes"]):
                 with self.connect() as db:
                     quota_removed, storage_bytes = self._enforce_access_log_quota(
@@ -2590,10 +2597,36 @@ class Store:
                 storage_bytes = int(json.loads(row[0]).get("storage_bytes", 0)) if row else 0
             except (TypeError, ValueError, json.JSONDecodeError):
                 storage_bytes = 0
+            database_bytes = self.path.stat().st_size if self.path.exists() else 0
         return {"processed_rows": processed_rows, "compiled_minutes": compiled_minutes,
                 "compiled_hours": compiled_hours, "compiled_days": compiled_days,
                 "removed_rows": int(removed), "quota_removed_rows": int(quota_removed),
-                "storage_bytes": int(storage_bytes), "quota_checked": bool(check_quota)}
+                "storage_bytes": int(storage_bytes), "database_bytes": int(database_bytes),
+                "quota_checked": bool(check_quota)}
+
+    def _cached_access_log_storage_bytes(
+        self, db: sqlite3.Connection,
+    ) -> tuple[int, int]:
+        """Return an O(1), conservative access-log size estimate.
+
+        The last exact estimate is retained for upgrades from older releases.
+        Between checks we add positive main-database growth.  SQLite file reuse
+        or unrelated writes can overestimate access-log usage, which is safe for
+        a hard quota; the bounded deletion path corrects that estimate without a
+        full b-tree walk.
+        """
+        row = db.execute(
+            "SELECT details FROM worker_health WHERE worker='access-log-compiler'"
+        ).fetchone()
+        try:
+            details = json.loads(row[0]) if row else {}
+        except (TypeError, json.JSONDecodeError):
+            details = {}
+        previous = max(0, int(details.get("storage_bytes") or 0))
+        previous_database = max(0, int(details.get("database_bytes") or 0))
+        database_bytes = self.path.stat().st_size if self.path.exists() else 0
+        growth = max(0, database_bytes - previous_database) if previous_database else 0
+        return previous + growth, database_bytes
 
     @staticmethod
     def _access_log_storage_bytes(db: sqlite3.Connection) -> int:
@@ -2652,11 +2685,20 @@ class Store:
             "access_log_daily": "day_ms,zone_id,panel_id,user_key,inbound_tag",
         }
         removed = 0
+        estimated_row_bytes = {
+            "access_log_minute": 512,
+            "access_log_hourly_dest": 512,
+            "access_log_hourly": 256,
+            "access_log_panel_hourly": 128,
+            "access_log_panel_user_hourly": 128,
+            "access_log_panel_source_hourly": 128,
+            "access_log_daily": 224,
+        }
         for table, columns in keys.items():
             order = columns.split(",", 1)[0]
             cursor = db.execute(
                 f"DELETE FROM {table} WHERE ({columns}) IN "
-                f"(SELECT {columns} FROM {table} ORDER BY {order} LIMIT 1000)"
+                f"(SELECT {columns} FROM {table} ORDER BY {order} LIMIT 5000)"
             )
             count = int(cursor.rowcount)
             if count:
@@ -2665,7 +2707,7 @@ class Store:
                 # worker schedules another bounded pass instead of trying to
                 # reclaim hundreds of thousands of rows while holding the
                 # controller's only SQLite writer slot.
-                return count, current
+                return count, max(0, current - count * estimated_row_bytes[table])
         return removed, current
 
     def access_log_status(self) -> dict[str, Any]:
