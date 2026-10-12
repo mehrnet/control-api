@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+import urllib.error
 from pathlib import Path
 from typing import Iterator
 
@@ -107,9 +108,32 @@ def probe_url(url: str, path: str, attempts: int = 30) -> dict:
     raise RuntimeError(f"health probe failed for {url}: {error}")
 
 
-def switch(slot: str) -> None:
+def render_upstreams(primary: str, standby: str | None = None) -> str:
+    upstreams = [f"http://127.0.0.1:{PORTS[primary]}"]
+    if standby and standby != primary:
+        upstreams.append(f"http://127.0.0.1:{PORTS[standby]}")
+    return (
+        "reverse_proxy " + " ".join(upstreams) + " {\n"
+        "\tlb_policy first\n"
+        "\thealth_uri /readyz\n"
+        "\thealth_interval 3s\n"
+        "\thealth_timeout 2s\n"
+        "\thealth_status 2xx\n"
+        "\tfail_duration 10s\n"
+        "\tmax_fails 1\n"
+        "\tunhealthy_status 5xx\n"
+        "\tlb_try_duration 2s\n"
+        "\tlb_try_interval 100ms\n"
+        "\tlb_retry_match {\n"
+        "\t\tmethod GET HEAD OPTIONS\n"
+        "\t}\n"
+        "}\n"
+    )
+
+
+def switch(slot: str, standby: str | None = None) -> None:
     previous = FRAGMENT.read_text() if FRAGMENT.exists() else ""
-    atomic_write(FRAGMENT, f"reverse_proxy http://127.0.0.1:{PORTS[slot]}\n")
+    atomic_write(FRAGMENT, render_upstreams(slot, standby))
     try:
         run("caddy", "validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile")
         run("systemctl", "reload", "caddy")
@@ -118,6 +142,49 @@ def switch(slot: str) -> None:
         atomic_write(FRAGMENT, previous)
         run("systemctl", "reload", "caddy", check=False)
         raise
+
+
+def deployment_token() -> str:
+    for key in ("O3_DEPLOY_TOKEN", "O3_ACCOUNT_SECRET"):
+        value = str(os.getenv(key) or "").strip()
+        if value:
+            return value
+    environment = ROOT / ".env.o3"
+    if environment.exists():
+        values = {}
+        for raw in environment.read_text().splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip().strip("'\"")
+        return str(values.get("O3_DEPLOY_TOKEN") or values.get("O3_ACCOUNT_SECRET") or "")
+    return ""
+
+
+def drain(slot: str, *, enabled: bool, required: bool = True) -> dict[str, object]:
+    token = deployment_token()
+    if not token:
+        if required:
+            raise RuntimeError("O3_DEPLOY_TOKEN or O3_ACCOUNT_SECRET is required for draining")
+        return {"supported": False, "reason": "token unavailable"}
+    url = (
+        f"http://127.0.0.1:{PORTS[slot]}/internal/deployment/drain"
+        f"?enabled={'true' if enabled else 'false'}&timeout_seconds=30"
+    )
+    request = urllib.request.Request(
+        url, method="POST", headers={"X-O3-Deploy-Token": token},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=35) as response:
+            value = json.load(response)
+    except urllib.error.HTTPError as exc:
+        if not required and exc.code in {404, 405}:
+            return {"supported": False, "status": exc.code}
+        raise RuntimeError(f"could not {'start' if enabled else 'stop'} drain for {slot}: {exc}") from exc
+    if enabled and not value.get("drained"):
+        raise RuntimeError(f"replica {slot} did not drain active requests")
+    return {"supported": True, **value}
 
 
 def compose_env(build_id: str | None = None) -> dict[str, str]:
@@ -221,6 +288,13 @@ def promote_worker(build_id: str) -> dict:
     return value
 
 
+def synchronize_replica(slot: str, build_id: str, *, first_rollout: bool = False) -> dict:
+    drain_report = drain(slot, enabled=True, required=not first_rollout)
+    compose(f"o3-web-{slot}", "up", "-d", "--no-deps", build_id=build_id)
+    health = smoke_test(slot, build_id)
+    return {"status": "ready", "drain": drain_report, "health": health["ready"]}
+
+
 def deploy(build_id: str, *, no_build: bool = False, dry_run: bool = False) -> dict[str, object]:
     check = preflight()
     current = state()
@@ -246,21 +320,33 @@ def deploy(build_id: str, *, no_build: bool = False, dry_run: bool = False) -> d
         raise
     switched = False
     try:
-        switch(candidate)
+        switch(candidate, active)
         switched = True
         promote_worker(build_id)
     except Exception:
         if switched:
-            switch(active)
+            switch(active, candidate)
             old_build = str(current.get("build_id") or "")
             if old_build and old_build != "unknown":
                 with contextlib.suppress(Exception):
                     promote_worker(old_build)
         raise
+    replica = {"status": "unknown"}
+    try:
+        replica = synchronize_replica(
+            active, build_id,
+            first_rollout=not bool(current.get("replicas_synchronized")),
+        )
+    except Exception as exc:
+        # The promoted primary remains healthy and Caddy excludes a failed
+        # standby. Surface degraded redundancy without rolling back service.
+        replica = {"status": "degraded", "error": str(exc)}
     value = {
         "active_slot": candidate, "previous_slot": active,
         "build_id": build_id, "previous_build_id": current.get("build_id", "unknown"),
         "deployed_at": int(time.time()), "source": str(SOURCE),
+        "replicas_synchronized": replica.get("status") == "ready",
+        "replica": replica,
     }
     atomic_write(STATE, json.dumps(value, separators=(",", ":")) + "\n")
     print(json.dumps(value))
@@ -272,8 +358,9 @@ def rollback(*, dry_run: bool = False) -> dict[str, object]:
     current = state()
     active = str(current["active_slot"])
     target = str(current.get("previous_slot") or ("green" if active == "blue" else "blue"))
-    target_health = probe(target)
-    target_build = str(target_health.get("build_id") or current.get("previous_build_id") or "unknown")
+    target_build = str(current.get("previous_build_id") or "unknown")
+    if target_build == "unknown":
+        raise RuntimeError("no rollback image is recorded")
     value = {
         "active_slot": target, "previous_slot": active,
         "build_id": target_build, "previous_build_id": current.get("build_id", "unknown"),
@@ -283,12 +370,21 @@ def rollback(*, dry_run: bool = False) -> dict[str, object]:
         value["dry_run"] = True
         print(json.dumps(value))
         return value
-    switch(target)
+    compose(f"o3-web-{target}", "up", "-d", "--no-deps", build_id=target_build)
+    smoke_test(target, target_build)
+    switch(target, active)
     try:
         promote_worker(target_build)
     except Exception:
-        switch(active)
+        switch(active, target)
         raise
+    replica = {"status": "unknown"}
+    try:
+        replica = synchronize_replica(active, target_build)
+    except Exception as exc:
+        replica = {"status": "degraded", "error": str(exc)}
+    value["replicas_synchronized"] = replica.get("status") == "ready"
+    value["replica"] = replica
     atomic_write(STATE, json.dumps(value, separators=(",", ":")) + "\n")
     print(json.dumps(value))
     return value

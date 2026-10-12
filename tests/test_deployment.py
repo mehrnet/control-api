@@ -29,7 +29,8 @@ def test_candidate_failure_never_switches_live_slot(monkeypatch):
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("bad candidate")),
     )
     monkeypatch.setattr(
-        blue_green, "switch", lambda slot: calls.append(("switch", slot))
+        blue_green, "switch",
+        lambda slot, standby=None: calls.append(("switch", slot, standby)),
     )
 
     with pytest.raises(RuntimeError, match="bad candidate"):
@@ -46,7 +47,8 @@ def test_worker_failure_restores_web_and_old_worker(monkeypatch):
     monkeypatch.setattr(blue_green, "compose", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(blue_green, "smoke_test", lambda *_args: {})
     monkeypatch.setattr(
-        blue_green, "switch", lambda slot: calls.append(("switch", slot))
+        blue_green, "switch",
+        lambda slot, standby=None: calls.append(("switch", slot, standby)),
     )
 
     def promote(build_id):
@@ -61,8 +63,8 @@ def test_worker_failure_restores_web_and_old_worker(monkeypatch):
         blue_green.deploy("new-build")
 
     assert calls == [
-        ("switch", "green"), ("worker", "new-build"),
-        ("switch", "blue"), ("worker", "old-build"),
+        ("switch", "green", "blue"), ("worker", "new-build"),
+        ("switch", "blue", "green"), ("worker", "old-build"),
     ]
 
 
@@ -84,6 +86,45 @@ def test_switch_validation_failure_restores_fragment(tmp_path, monkeypatch):
 
     assert fragment.read_text() == "reverse_proxy http://127.0.0.1:30001\n"
     assert any(args[:3] == ("systemctl", "reload", "caddy") for args in calls)
+
+
+def test_caddy_fragment_has_ordered_health_failover():
+    value = blue_green.render_upstreams("green", "blue")
+
+    assert value.startswith(
+        "reverse_proxy http://127.0.0.1:30002 http://127.0.0.1:30001"
+    )
+    assert "lb_policy first" in value
+    assert "health_uri /readyz" in value
+    assert "lb_retry_match" in value
+    assert "method GET HEAD OPTIONS" in value
+
+
+def test_secondary_sync_failure_keeps_promoted_primary(monkeypatch):
+    calls = []
+    monkeypatch.setattr(blue_green, "preflight", lambda: {"database_ok": True})
+    monkeypatch.setattr(blue_green, "state", _blue_green_state)
+    monkeypatch.setattr(blue_green, "compose", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(blue_green, "smoke_test", lambda *_args: {})
+    monkeypatch.setattr(
+        blue_green, "switch",
+        lambda slot, standby=None: calls.append((slot, standby)),
+    )
+    monkeypatch.setattr(blue_green, "promote_worker", lambda *_args: {})
+    monkeypatch.setattr(
+        blue_green, "synchronize_replica",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("standby failed")),
+    )
+    writes = []
+    monkeypatch.setattr(blue_green, "atomic_write", lambda path, value: writes.append(value))
+
+    result = blue_green.deploy("new-build")
+
+    assert calls == [("green", "blue")]
+    assert result["active_slot"] == "green"
+    assert result["replicas_synchronized"] is False
+    assert result["replica"]["status"] == "degraded"
+    assert writes
 
 
 def test_preflight_tolerates_one_worker_cadence(monkeypatch, tmp_path):

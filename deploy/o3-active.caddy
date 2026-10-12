@@ -1,1 +1,15 @@
-reverse_proxy http://127.0.0.1:30001
+reverse_proxy http://127.0.0.1:30001 http://127.0.0.1:30002 {
+	lb_policy first
+	health_uri /readyz
+	health_interval 3s
+	health_timeout 2s
+	health_status 2xx
+	fail_duration 10s
+	max_fails 1
+	unhealthy_status 5xx
+	lb_try_duration 2s
+	lb_try_interval 100ms
+	lb_retry_match {
+		method GET HEAD OPTIONS
+	}
+}

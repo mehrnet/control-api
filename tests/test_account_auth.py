@@ -28,7 +28,9 @@ def settings(tmp_path: Path) -> Settings:
 
 
 async def asgi_request(app, method: str, path: str, *, body: dict | None = None,
-                       headers: dict[str, str] | None = None):
+                       headers: dict[str, str] | None = None,
+                       client: tuple[str, int] = ("198.51.100.20", 4242)):
+    path, _, query = path.partition("?")
     encoded = json.dumps(body).encode() if body is not None else b""
     raw_headers = [(key.lower().encode(), value.encode()) for key, value in (headers or {}).items()]
     if body is not None:
@@ -36,8 +38,8 @@ async def asgi_request(app, method: str, path: str, *, body: dict | None = None,
     scope = {
         "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
         "method": method, "scheme": "https", "path": path, "raw_path": path.encode(),
-        "query_string": b"", "root_path": "", "headers": raw_headers,
-        "client": ("198.51.100.20", 4242), "server": ("o3.example.test", 443),
+        "query_string": query.encode(), "root_path": "", "headers": raw_headers,
+        "client": client, "server": ("o3.example.test", 443),
     }
     received = False
     messages = []
@@ -86,6 +88,32 @@ def test_root_renders_login_without_embedding_credentials(tmp_path: Path) -> Non
     assert b"Sign in to O\xc2\xb3" in body
     assert ACCOUNT_SECRET.encode() not in body
     assert header(headers, "cache-control") == "no-store"
+
+
+def test_local_authenticated_deployment_drain_controls_readiness(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    local = ("127.0.0.1", 43000)
+    status, _, _ = request(
+        app, "POST", "/internal/deployment/drain?enabled=true",
+        client=local, headers={"x-o3-deploy-token": "wrong"},
+    )
+    assert status == 401
+
+    status, _, body = request(
+        app, "POST", "/internal/deployment/drain?enabled=true",
+        client=local, headers={"x-o3-deploy-token": ACCOUNT_SECRET},
+    )
+    assert status == 200
+    assert json.loads(body)["drained"] is True
+    status, _, _ = request(app, "GET", "/")
+    assert status == 503
+
+    status, _, body = request(
+        app, "POST", "/internal/deployment/drain?enabled=false",
+        client=local, headers={"x-o3-deploy-token": ACCOUNT_SECRET},
+    )
+    assert status == 200
+    assert json.loads(body)["draining"] is False
 
 
 def test_login_issues_hardened_cookie_and_protects_app_alias(tmp_path: Path) -> None:

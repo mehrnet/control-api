@@ -187,12 +187,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.o3_ready = False
     app.state.o3_draining = False
+    app.state.o3_active_requests = 0
     app.state.o3_leadership = leadership
+    request_count_guard = threading.Lock()
     prefix = f"/{settings.root_uuid}"
     session_cookie = "o3_session"
     session_ttl_seconds = 12 * 60 * 60
     login_attempts: dict[str, list[float]] = {}
     login_attempt_guard = threading.Lock()
+
+    @app.middleware("http")
+    async def deployment_drain_middleware(request: Request, call_next):
+        exempt = request.url.path in {
+            "/livez", "/readyz", "/healthz", "/leaderz",
+            "/internal/deployment/drain",
+        }
+        with request_count_guard:
+            if app.state.o3_draining and not exempt:
+                return JSONResponse(
+                    {"detail": "controller replica is draining"},
+                    status_code=503,
+                    headers={"Retry-After": "1"},
+                )
+            if not exempt:
+                app.state.o3_active_requests += 1
+        try:
+            return await call_next(request)
+        finally:
+            if not exempt:
+                with request_count_guard:
+                    app.state.o3_active_requests = max(
+                        0, int(app.state.o3_active_requests) - 1
+                    )
 
     def account_credentials_valid(account_id: str, account_secret: str) -> bool:
         if not settings.account_id or not settings.account_secret:
@@ -1933,6 +1959,34 @@ echo
     def healthz() -> JSONResponse:
         value, status = runtime_health(detailed=True)
         return JSONResponse(value, status_code=status)
+
+    @app.post("/internal/deployment/drain")
+    async def deployment_drain(request: Request, enabled: bool = True,
+                               timeout_seconds: float = 30.0) -> JSONResponse:
+        client_host = request.client.host if request.client else ""
+        if client_host not in {"127.0.0.1", "::1"}:
+            raise HTTPException(status_code=404, detail="Not found")
+        configured = settings.deployment_token or settings.account_secret
+        supplied = request.headers.get("x-o3-deploy-token", "")
+        if not configured or not secrets.compare_digest(supplied, configured):
+            raise HTTPException(status_code=401, detail="invalid deployment token")
+        app.state.o3_draining = bool(enabled)
+        if not enabled:
+            return JSONResponse({
+                "draining": False,
+                "active_requests": int(app.state.o3_active_requests),
+            })
+        deadline = time.monotonic() + max(0.0, min(float(timeout_seconds), 30.0))
+        while True:
+            with request_count_guard:
+                active = int(app.state.o3_active_requests)
+            if active == 0 or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.05)
+        return JSONResponse({
+            "draining": True, "active_requests": active,
+            "drained": active == 0,
+        }, status_code=200 if active == 0 else 202)
 
     @app.get("/agent/install", response_class=PlainTextResponse)
     def account_install() -> str:

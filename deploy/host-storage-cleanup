@@ -130,10 +130,11 @@ elif systemctl is-active --quiet docker.service; then
   remove_obsolete_o3_images
   run docker builder prune --all --force --filter "until=${O3_BUILD_CACHE_RETENTION}"
 
-  # Untagged intermediate images have no rollback identity and accumulate after
-  # both successful and failed legacy-builder runs. Deployment overlap is
-  # excluded above, so they can be reclaimed immediately.
-  run docker image prune --force
+  # Untagged intermediate images have no rollback identity, but fresh layers
+  # are the legacy builder's only reusable dependency cache. Give them the
+  # same bounded grace period as BuildKit cache so hourly cleanup does not
+  # turn every deployment into a cold pip/image build.
+  run docker image prune --force --filter "until=${O3_BUILD_CACHE_RETENTION}"
 
   # Docker itself verifies that no running or stopped container references an
   # image. This removes aged unused images but never volumes/application data.

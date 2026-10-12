@@ -40,6 +40,7 @@ class Settings:
     inventory_archive_days: int = 30
     account_id: str = ""
     account_secret: str = ""
+    deployment_token: str = ""
     process_role: str = "all"
     process_slot: str = "legacy"
     build_id: str = "development"
@@ -135,6 +136,9 @@ def load_settings(path: str | Path | None = None) -> Settings:
         ))),
         account_id=account_id,
         account_secret=account_secret,
+        deployment_token=str(os.getenv(
+            "O3_DEPLOY_TOKEN", server.get("deployment_token", "")
+        )).strip(),
         process_role=process_role,
         process_slot=str(os.getenv("O3_SLOT", server.get("slot", "legacy"))),
         build_id=str(os.getenv("O3_BUILD_ID", server.get("build_id", "development"))),
