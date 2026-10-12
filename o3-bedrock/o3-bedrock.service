@@ -17,7 +17,7 @@ NoNewPrivileges=no
 PrivateTmp=true
 ProtectHome=false
 ProtectSystem=false
-RestrictAddressFamilies=AF_INET AF_INET6
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target
