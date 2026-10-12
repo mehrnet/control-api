@@ -488,9 +488,24 @@ def download_controller_artifact(revision: str) -> None:
                  "Accept": "application/vnd.github+json",
                  "X-GitHub-Api-Version": "2022-11-28"},
     )
+    class PrivateArtifactRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, request, fp, code, message, headers, new_url):
+            redirected = super().redirect_request(
+                request, fp, code, message, headers, new_url
+            )
+            if (redirected is not None
+                    and urllib.parse.urlsplit(request.full_url).netloc
+                    != urllib.parse.urlsplit(new_url).netloc):
+                # GitHub returns a short-lived signed Azure Blob URL. Forwarding
+                # GitHub's OAuth bearer header makes Azure reject the otherwise
+                # valid signature with HTTP 401.
+                redirected.remove_header("Authorization")
+            return redirected
+
+    opener = urllib.request.build_opener(PrivateArtifactRedirect())
     with tempfile.TemporaryDirectory(prefix="o3-image-") as temporary:
         archive = Path(temporary) / "artifact.zip"
-        with urllib.request.urlopen(archive_request, timeout=120) as response, archive.open("wb") as output:
+        with opener.open(archive_request, timeout=120) as response, archive.open("wb") as output:
             shutil.copyfileobj(response, output, length=1024 * 1024)
         with zipfile.ZipFile(archive) as bundle:
             members = [item for item in bundle.infolist()
