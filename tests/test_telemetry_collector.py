@@ -16,6 +16,19 @@ def test_public_zone_never_contains_control_plane_secrets() -> None:
     assert value == {"zone_id": "sv1", "bedrock_id": "public-identity"}
 
 
+def test_persisted_zone_snapshot_never_contains_bedrock_secret(tmp_path: Path) -> None:
+    store = Store(tmp_path / "o3.sqlite3")
+    store.save_current_zones([{
+        "zone_id": "sv1", "status": "connected", "api_token": "agent-secret",
+        "bedrock_secret": "recovery-secret", "bedrock_id": "public-identity",
+    }], 1000)
+    assert store.current_zones() == [{
+        "zone_id": "sv1", "status": "connected", "bedrock_id": "public-identity",
+        "_collected_at_ms": 1000, "_metering_present": False,
+        "_observability_sampled_at_ms": None,
+    }]
+
+
 def add_zone(store: Store, zone_id: str) -> None:
     store.upsert_zone({
         "id": zone_id, "node_number": int(zone_id[-1]), "name": zone_id,

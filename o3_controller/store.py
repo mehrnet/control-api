@@ -1336,6 +1336,15 @@ class Store:
                     "UPDATE o3_zones SET bedrock_id=?,bedrock_secret=? WHERE zone_id=?",
                     (_new_ulid(), _new_base62_secret(54), row[0]),
                 )
+            for row in db.execute(
+                "SELECT zone_id,payload_json FROM controller_zone_current"
+            ).fetchall():
+                payload = json.loads(row["payload_json"])
+                if payload.pop("bedrock_secret", None) is not None:
+                    db.execute(
+                        "UPDATE controller_zone_current SET payload_json=? WHERE zone_id=?",
+                        (json.dumps(payload, separators=(",", ":")), row["zone_id"]),
+                    )
             panel_columns = {row[1] for row in db.execute("PRAGMA table_info(panel_registry)")}
 
             # Route-aware traffic metering was added after the initial aggregate
@@ -1853,7 +1862,7 @@ class Store:
                     continue
                 public = {
                     key: value for key, value in zone.items()
-                    if key not in {"api_token", "metering"}
+                    if key not in {"api_token", "bedrock_secret", "metering"}
                 }
                 observability = public.get("observability") or {}
                 host = observability.get("host") or {}

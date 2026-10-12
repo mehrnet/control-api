@@ -305,6 +305,8 @@ class TelemetryCollector:
             return self.detailed_zones()
         zones = self.latest_zones()
         for zone in zones:
+            for field in PRIVATE_ZONE_FIELDS:
+                zone.pop(field, None)
             zone.pop("metering", None)
             observability = zone.get("observability")
             if isinstance(observability, dict):
@@ -348,6 +350,8 @@ class TelemetryCollector:
                 for zone_id, value, error in executor.map(detail, zones):
                     results[zone_id] = (value, error)
         for zone in zones:
+            for field in PRIVATE_ZONE_FIELDS:
+                zone.pop(field, None)
             zone.pop("metering", None)
             zone_id = str(zone.get("zone_id") or zone.get("id") or "")
             value, error = results.get(zone_id, (None, None))
