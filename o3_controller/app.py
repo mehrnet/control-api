@@ -3524,7 +3524,10 @@ exec sudo "$tmp"
         # when its mapped customer ports no longer terminate at Xray.
         latest_plan_id = await run_in_threadpool(store.latest_route_plan_id)
         reported_plan_id = int(control.get("plan_id") or 0)
-        stale_plan = bool(latest_plan_id and reported_plan_id and
+        # Presence, rather than a non-zero value, is the rolling capability
+        # signal. A newly upgraded agent initially reports plan_id=0 from its
+        # legacy persisted state and must be reconciled immediately.
+        stale_plan = bool(latest_plan_id and "plan_id" in control and
                           reported_plan_id != int(latest_plan_id))
         data_plane_failed = control.get("data_plane_health") is False
         if not result.get("duplicate") and (stale_plan or data_plane_failed):
