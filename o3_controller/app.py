@@ -1949,7 +1949,7 @@ echo
             row["age_seconds"] = age
             row["max_age_seconds"] = maximum
             row["fresh"] = age is not None and age <= maximum
-            if str(row.get("worker")) in cadence and not row["fresh"]:
+            if str(row.get("worker")) in required_workers and not row["fresh"]:
                 worker_fresh = False
         missing_workers = sorted(required_workers - observed_workers)
         if missing_workers:
