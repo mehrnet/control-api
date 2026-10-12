@@ -4,4 +4,4 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /opt/o3-controller/scripts/maintain_o3_db.py --database /opt/o3-controller/data/o3.sqlite3 --database /opt/o3-controller/data/o3-hop.sqlite3
+ExecStart=/usr/bin/python3 /opt/o3-controller/scripts/maintain_o3_db.py --database /opt/o3-controller/data/o3.sqlite3 --database /opt/o3-controller/data/o3-hop.sqlite3 --backup-root /var/backups/o3-controller

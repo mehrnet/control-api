@@ -362,16 +362,23 @@ class TelemetryCollector:
                 self._cache = copy.deepcopy(zones)
             if collected_at_ms - self._last_prune_ms >= 60 * 60 * 1000:
                 cutoff = collected_at_ms - self.retention_days * 24 * 60 * 60 * 1000
-                self.store.prune_zone_telemetry(cutoff)
-                self.store.prune_traffic(
+                telemetry_removed = self.store.prune_zone_telemetry(cutoff)
+                raw_removed, rollup_removed = self.store.prune_traffic(
                     collected_at_ms - 24 * 60 * 60 * 1000,
                     collected_at_ms - 30 * 24 * 60 * 60 * 1000,
                 )
-                self.store.prune_inventory(
+                inventory_removed = self.store.prune_inventory(
                     detailed_hours=self.inventory_detailed_hours,
                     archive_days=self.inventory_archive_days,
-                    batch_size=1,
+                    batch_size=20,
                 )
+                self.store.record_storage_retention({
+                    "main.zone_telemetry_samples": telemetry_removed,
+                    "main.traffic_meter_raw": raw_removed,
+                    "main.traffic_meter_5m": rollup_removed,
+                    "main.scans": inventory_removed["scans"],
+                    "main.inventory_resources": inventory_removed["inventory_rows"],
+                })
                 self._last_prune_ms = collected_at_ms
             # Return the same enriched representation exposed by the API so a
             # caller never observes a different shape from latest_zones().

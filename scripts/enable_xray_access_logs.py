@@ -76,7 +76,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--panel", action="append", default=[])
-    parser.add_argument("--backup-root", default="/app/data/core-backups/access-logs")
+    parser.add_argument("--backup-root", default="/app/backups/ad-hoc/access-logs")
     args = parser.parse_args()
 
     settings = load_settings()

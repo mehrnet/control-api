@@ -28,7 +28,7 @@ def main() -> int:
     selected = [r for r in overview["assignments"]
                 if (r["panel_id"], str(r["host_id"])) in managed]
     stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
-    backup = Path("/app/data/core-backups/reality-decoys") / stamp
+    backup = Path("/app/backups/ad-hoc/reality-decoys") / stamp
     report = []
 
     for cfg in store.panel_configs():

@@ -57,7 +57,7 @@ def main() -> int:
                 ORDER BY i.panel_id,i.core_id,i.inbound_number"""
         ).fetchall()]
     stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
-    backup = Path("/app/data/core-backups/freedom-routing") / stamp
+    backup = Path("/app/backups/ad-hoc/freedom-routing") / stamp
     report = []
     for cfg in store.panel_configs():
         if args.panel and cfg.id not in args.panel: continue

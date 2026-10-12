@@ -43,8 +43,11 @@ def main():
     parser.add_argument('--panel', action='append')
     args = parser.parse_args()
     store = Store(Path('/app/data/o3.sqlite3'))
-    root = Path('/app/data/core-backups/xhttp-migration')
-    backup = Path('/app/data/core-backups/reality-restore-' + dt.datetime.now(dt.UTC).strftime('%Y%m%dT%H%M%SZ'))
+    root = Path('/app/backups/ad-hoc/xhttp-migration')
+    legacy_root = Path('/app/data/core-backups/xhttp-migration')
+    if not root.exists() and legacy_root.exists():
+        root = legacy_root
+    backup = Path('/app/backups/ad-hoc/reality-restore-' + dt.datetime.now(dt.UTC).strftime('%Y%m%dT%H%M%SZ'))
     originals = {}
     for path in sorted(root.glob('*/*.json')):
         panel, core = path.stem.split('-', 1)

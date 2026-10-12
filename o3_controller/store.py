@@ -295,6 +295,8 @@ class Store:
                     status TEXT NOT NULL,
                     error TEXT
                 );
+                CREATE INDEX IF NOT EXISTS scans_by_started_at
+                    ON scans(started_at,id);
                 CREATE TABLE IF NOT EXISTS panel_snapshots (
                     scan_id INTEGER NOT NULL,
                     panel_id TEXT NOT NULL,
@@ -517,6 +519,8 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS notification_logs_by_panel
                     ON notification_delivery_logs(panel_id,id DESC);
+                CREATE INDEX IF NOT EXISTS notification_logs_by_created_at
+                    ON notification_delivery_logs(created_at,id);
                 CREATE TABLE IF NOT EXISTS reconciliation_jobs (
                     work_key TEXT PRIMARY KEY,
                     kind TEXT NOT NULL,
@@ -548,6 +552,8 @@ class Store:
                     ON reconciliation_jobs(status,available_at_ms,priority DESC,updated_at);
                 CREATE INDEX IF NOT EXISTS reconciliation_jobs_scope
                     ON reconciliation_jobs(scope_type,scope_id,updated_at DESC);
+                CREATE INDEX IF NOT EXISTS reconciliation_jobs_retention
+                    ON reconciliation_jobs(status,updated_at);
                 CREATE TABLE IF NOT EXISTS controller_operations (
                     id TEXT PRIMARY KEY,
                     kind TEXT NOT NULL,
@@ -570,6 +576,8 @@ class Store:
                     ON controller_operations(updated_at DESC);
                 CREATE INDEX IF NOT EXISTS controller_operations_panel
                     ON controller_operations(panel_id,updated_at DESC);
+                CREATE INDEX IF NOT EXISTS controller_operations_retention
+                    ON controller_operations(status,requested_at);
                 CREATE TABLE IF NOT EXISTS controller_operation_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     operation_id TEXT NOT NULL,
@@ -585,6 +593,8 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS controller_operation_events_recent
                     ON controller_operation_events(operation_id,id);
+                CREATE INDEX IF NOT EXISTS controller_operation_events_by_created_at
+                    ON controller_operation_events(created_at,id);
                 CREATE TABLE IF NOT EXISTS managed_certificates (
                     panel_id TEXT NOT NULL,
                     domain TEXT NOT NULL,
@@ -623,6 +633,8 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS certificate_events_by_domain
                     ON certificate_events(panel_id,domain,id DESC);
+                CREATE INDEX IF NOT EXISTS certificate_events_by_created_at
+                    ON certificate_events(created_at,id);
                 CREATE TABLE IF NOT EXISTS o3_zones (
                     zone_id TEXT PRIMARY KEY,
                     node_number INTEGER UNIQUE,
@@ -998,6 +1010,19 @@ class Store:
                     value_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS storage_table_stats (
+                    database_name TEXT NOT NULL,
+                    table_name TEXT NOT NULL,
+                    row_count INTEGER NOT NULL DEFAULT 0,
+                    row_count_estimated INTEGER NOT NULL DEFAULT 1,
+                    oldest_value TEXT,
+                    newest_value TEXT,
+                    retention_deleted_total INTEGER NOT NULL DEFAULT 0,
+                    retention_deleted_last INTEGER NOT NULL DEFAULT 0,
+                    measured_at TEXT,
+                    retention_at TEXT,
+                    PRIMARY KEY (database_name,table_name)
+                ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS access_log_ingest_cursors (
                     zone_id TEXT NOT NULL,
                     instance_id TEXT NOT NULL,
@@ -1139,6 +1164,8 @@ class Store:
                     ON changes(scan_id,kind);
                 CREATE INDEX IF NOT EXISTS changes_by_panel_scan_kind
                     ON changes(panel_id,scan_id,kind,id);
+                CREATE INDEX IF NOT EXISTS changes_by_created_at
+                    ON changes(created_at,id);
                 CREATE INDEX IF NOT EXISTS hosts_by_panel_scan
                     ON hosts(panel_id,scan_id DESC);
                 CREATE INDEX IF NOT EXISTS inbounds_by_panel_scan
@@ -1819,6 +1846,176 @@ class Store:
                 (str(key), json.dumps(value, separators=(",", ":")), utc_now()),
             )
 
+    _STORAGE_TABLES = {
+        "main": (
+            ("scans", "started_at"),
+            ("panel_snapshots", None),
+            ("nodes", None),
+            ("inbounds", None),
+            ("hosts", None),
+            ("changes", "created_at"),
+            ("zone_telemetry_samples", "collected_at_ms"),
+            ("traffic_meter_raw", "collected_at_ms"),
+            ("traffic_meter_5m", "bucket_ms"),
+            ("traffic_meter_anomalies", "collected_at_ms"),
+            ("access_log_minute", "minute_ms"),
+            ("access_log_hourly", "hour_ms"),
+            ("access_log_hourly_dest", "hour_ms"),
+            ("access_log_daily", "day_ms"),
+            ("notification_delivery_logs", "created_at"),
+            ("certificate_events", "created_at"),
+            ("controller_operations", "requested_at"),
+            ("controller_operation_events", "created_at"),
+            ("reconciliation_jobs", "updated_at"),
+        ),
+        "hop": (("access_log_hop_5s", "bucket_ms"),),
+    }
+
+    def refresh_storage_accounting(self) -> dict[str, Any]:
+        """Refresh table counters outside request-time health checks.
+
+        This uses planner row estimates and indexed MIN/MAX queries instead of
+        ``dbstat`` or full-table counts. The result is cached in a tiny table
+        so /healthz remains constant-time even when the database is several
+        GiB. Small fresh databases use exact counts until ANALYZE has run.
+        """
+        measured_at = utc_now()
+        measurements: list[tuple[str, str, int, int, str | None, str | None]] = []
+        for database_name, specs in self._STORAGE_TABLES.items():
+            connector = self.connect_hop if database_name == "hop" else self.connect
+            path = self.hop_path if database_name == "hop" else self.path
+            with connector() as source:
+                statistics: dict[str, int] = {}
+                try:
+                    for row in source.execute("SELECT tbl,stat FROM sqlite_stat1"):
+                        try:
+                            estimate = int(str(row[1]).split()[0])
+                        except (TypeError, ValueError, IndexError):
+                            continue
+                        statistics[str(row[0])] = max(
+                            estimate, statistics.get(str(row[0]), 0)
+                        )
+                except sqlite3.OperationalError:
+                    pass
+                for table_name, time_column in specs:
+                    if time_column:
+                        row = source.execute(
+                            f"SELECT min({time_column}),max({time_column}) "
+                            f"FROM {table_name}"
+                        ).fetchone()
+                        oldest = None if row[0] is None else str(row[0])
+                        newest = None if row[1] is None else str(row[1])
+                    else:
+                        oldest = newest = None
+                    if table_name in statistics:
+                        row_count, estimated = statistics[table_name], 1
+                    elif path.exists() and path.stat().st_size <= 64 * 1024 * 1024:
+                        row_count = int(source.execute(
+                            f"SELECT count(*) FROM {table_name}"
+                        ).fetchone()[0])
+                        estimated = 0
+                    else:
+                        # Never turn hourly accounting into a full-table scan
+                        # merely because ANALYZE has not sampled a new table.
+                        row_count, estimated = -1, 1
+                    measurements.append(
+                        (database_name, table_name, row_count, estimated, oldest, newest)
+                    )
+        with self.connect() as db:
+            db.executemany(
+                """INSERT INTO storage_table_stats
+                   (database_name,table_name,row_count,row_count_estimated,
+                    oldest_value,newest_value,measured_at)
+                   VALUES (?,?,?,?,?,?,?)
+                   ON CONFLICT(database_name,table_name) DO UPDATE SET
+                     row_count=excluded.row_count,
+                     row_count_estimated=excluded.row_count_estimated,
+                     oldest_value=excluded.oldest_value,
+                     newest_value=excluded.newest_value,
+                     measured_at=excluded.measured_at""",
+                [(*row, measured_at) for row in measurements],
+            )
+        return self.storage_accounting()
+
+    def record_storage_retention(self, deletions: dict[str, int]) -> None:
+        """Accumulate bounded-retention work without rescanning large tables."""
+        now = utc_now()
+        clean: list[tuple[str, str, int]] = []
+        for identity, count in deletions.items():
+            database_name, separator, table_name = str(identity).partition(".")
+            value = max(0, int(count or 0))
+            if separator and database_name in {"main", "hop"} and table_name:
+                clean.append((database_name, table_name, value))
+        with self.connect() as db:
+            db.executemany(
+                """INSERT INTO storage_table_stats
+                   (database_name,table_name,row_count,retention_deleted_total,
+                    retention_deleted_last,retention_at)
+                   VALUES (?,?,0,?,?,?)
+                   ON CONFLICT(database_name,table_name) DO UPDATE SET
+                     retention_deleted_total=storage_table_stats.retention_deleted_total+
+                                             excluded.retention_deleted_total,
+                     retention_deleted_last=excluded.retention_deleted_last,
+                     retention_at=excluded.retention_at""",
+                [(database_name, table_name, count, count, now)
+                 for database_name, table_name, count in clean],
+            )
+
+    def storage_accounting(self) -> dict[str, Any]:
+        with self.connect() as db:
+            rows = [dict(row) for row in db.execute(
+                """SELECT database_name,table_name,row_count,row_count_estimated,
+                          oldest_value,newest_value,
+                          retention_deleted_total,retention_deleted_last,measured_at,retention_at
+                   FROM storage_table_stats ORDER BY database_name,table_name"""
+            )]
+        files = {}
+        for name, path in (("main", self.path), ("hop", self.hop_path)):
+            wal = Path(f"{path}-wal")
+            files[name] = {
+                "database_bytes": path.stat().st_size if path.exists() else 0,
+                "wal_bytes": wal.stat().st_size if wal.exists() else 0,
+            }
+        measured = max(
+            (str(row["measured_at"]) for row in rows if row.get("measured_at")),
+            default=None,
+        )
+        return {"measured_at": measured, "files": files, "tables": rows}
+
+    def prune_event_journals(self, *, notification_days: int = 30,
+                             certificate_days: int = 90,
+                             keep_latest: int = 1000,
+                             batch_size: int = 1000) -> dict[str, int]:
+        """Bound append-only operator journals while retaining recent context."""
+        now = datetime.now(timezone.utc)
+        notification_cutoff = (now - timedelta(days=max(1, notification_days))).isoformat()
+        certificate_cutoff = (now - timedelta(days=max(1, certificate_days))).isoformat()
+        keep = max(100, int(keep_latest))
+        limit = max(1, min(int(batch_size), 5000))
+        with self.connect() as db:
+            notifications = db.execute(
+                """DELETE FROM notification_delivery_logs WHERE id IN (
+                     SELECT id FROM notification_delivery_logs
+                     WHERE created_at<? AND id NOT IN (
+                       SELECT id FROM notification_delivery_logs ORDER BY id DESC LIMIT ?
+                     ) ORDER BY created_at,id LIMIT ?
+                   )""",
+                (notification_cutoff, keep, limit),
+            ).rowcount
+            certificates = db.execute(
+                """DELETE FROM certificate_events WHERE id IN (
+                     SELECT id FROM certificate_events
+                     WHERE created_at<? AND id NOT IN (
+                       SELECT id FROM certificate_events ORDER BY id DESC LIMIT ?
+                     ) ORDER BY created_at,id LIMIT ?
+                   )""",
+                (certificate_cutoff, keep, limit),
+            ).rowcount
+        return {
+            "notification_delivery_logs": int(notifications),
+            "certificate_events": int(certificates),
+        }
+
     def prune_inventory(self, *, detailed_hours: int = 72, archive_days: int = 30,
                         batch_size: int = 50) -> dict[str, int]:
         """Bound full inventory history while retaining daily and recent change points."""
@@ -1851,7 +2048,7 @@ class Store:
             removed = 0
             for table in (
                 "panel_snapshots", "nodes", "inbounds", "hosts", "egress_outbounds",
-                "egress_targets", "inbound_egress_bindings",
+                "egress_targets", "inbound_egress_bindings", "changes",
             ):
                 removed += db.execute(
                     f"DELETE FROM {table} WHERE scan_id IN ({placeholders})", ids
@@ -5432,15 +5629,29 @@ class Store:
             datetime.now(timezone.utc) - timedelta(days=max(1, retention_days))
         ).isoformat()
         with self.connect() as db:
-            cursor = db.execute(
-                """DELETE FROM controller_operations
+            rows = db.execute(
+                """SELECT id FROM controller_operations
                    WHERE status!='running' AND requested_at<? AND id NOT IN (
                        SELECT id FROM controller_operations
                        ORDER BY requested_at DESC LIMIT ?
-                   )""",
+                   ) ORDER BY requested_at LIMIT 1000""",
                 (cutoff, max(100, int(keep_latest))),
+            ).fetchall()
+            ids = [str(row[0]) for row in rows]
+            if not ids:
+                return 0
+            placeholders = ",".join("?" for _ in ids)
+            # SQLite foreign keys were historically disabled on controller
+            # connections. Delete children explicitly so old event payloads
+            # cannot become an invisible storage leak.
+            db.execute(
+                f"DELETE FROM controller_operation_events "
+                f"WHERE operation_id IN ({placeholders})", ids,
             )
-            return int(cursor.rowcount)
+            db.execute(
+                f"DELETE FROM controller_operations WHERE id IN ({placeholders})", ids,
+            )
+            return len(ids)
 
     def notification_destinations(self, panel_id: str,
                                   event_type: str | None = None,

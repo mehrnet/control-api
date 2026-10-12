@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -51,7 +52,11 @@ class RealityMutationService:
 
     def __init__(self, store: Store, backup_root: Path | None = None):
         self.store = store
-        self.backup_root = backup_root or store.path.parent / "core-backups" / "reality-mutations"
+        configured = os.getenv("O3_ADHOC_BACKUP_ROOT")
+        self.backup_root = backup_root or (
+            Path(configured) / "reality-mutations" if configured
+            else store.path.parent / "core-backups" / "reality-mutations"
+        )
 
     def _enabled(self, panel_id: str) -> dict[str, set[str]]:
         with self.store.connect() as db:

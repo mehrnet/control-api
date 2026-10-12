@@ -60,7 +60,7 @@ def main() -> int:
                 host["fingerprint"] = host.get("fingerprint") or "chrome"
 
     stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
-    backup = Path("/app/data/core-backups/reality-decoy") / stamp
+    backup = Path("/app/backups/ad-hoc/reality-decoy") / stamp
     if args.apply and changed_tags:
         backup.mkdir(parents=True, exist_ok=False, mode=0o700)
         for name, value in (("core.json", core), ("hosts.json", hosts)):

@@ -103,7 +103,7 @@ def update_managed_host(value: dict[str, Any], path: str, *, list_fields: bool,
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", default="/app/data/o3.sqlite3")
-    parser.add_argument("--backup-root", default="/app/data/core-backups/xhttp-migration")
+    parser.add_argument("--backup-root", default="/app/backups/ad-hoc/xhttp-migration")
     parser.add_argument("--panel", action="append", default=[])
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import json
 import shutil
 import sqlite3
 import tarfile
@@ -39,6 +40,16 @@ def main() -> None:
         shutil.copyfileobj(raw, compressed, length=1024 * 1024)
     temporary.unlink()
     output.chmod(0o600)
+    manifest = output.with_suffix(output.suffix + ".verified.json")
+    manifest.write_text(json.dumps({
+        "backup": output.name,
+        "source": str(args.database.resolve()),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "integrity_check": "ok",
+        "source_bytes": args.database.stat().st_size,
+        "backup_bytes": output.stat().st_size,
+    }, separators=(",", ":")) + "\n")
+    manifest.chmod(0o600)
 
     certificate_output = None
     if args.certificates and args.certificates.is_dir():
@@ -64,6 +75,7 @@ def main() -> None:
     backups = sorted(args.destination.glob("o3-*.sqlite3.gz"), reverse=True)
     for stale in backups[max(args.retain, 1):]:
         stale.unlink()
+        stale.with_suffix(stale.suffix + ".verified.json").unlink(missing_ok=True)
     certificate_backups = sorted(
         args.destination.glob("o3-certificates-*.tar.gz"), reverse=True
     )

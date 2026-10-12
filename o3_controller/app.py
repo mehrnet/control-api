@@ -1077,6 +1077,32 @@ echo
             report["reconciliation_jobs_pruned"] = store.prune_reconciliation_jobs(
                 retention_days=7, keep_latest=500
             )
+            report["inventory_pruned"] = store.prune_inventory(
+                detailed_hours=settings.inventory_detailed_hours,
+                archive_days=settings.inventory_archive_days,
+                batch_size=20,
+            )
+            report["event_journals_pruned"] = store.prune_event_journals()
+            retention_deletions = {
+                "main.controller_operations": report["operations_pruned"],
+                "main.reconciliation_jobs": report["reconciliation_jobs_pruned"],
+                "main.scans": report["inventory_pruned"]["scans"],
+                "main.inventory_resources": report["inventory_pruned"]["inventory_rows"],
+                "main.notification_delivery_logs":
+                    report["event_journals_pruned"]["notification_delivery_logs"],
+                "main.certificate_events":
+                    report["event_journals_pruned"]["certificate_events"],
+            }
+            store.record_storage_retention(retention_deletions)
+            now_ms = int(time.time() * 1000)
+            last_accounting_ms = int(
+                store.controller_setting("storage_accounting_last_ms", 0) or 0
+            )
+            if now_ms - last_accounting_ms >= 60 * 60 * 1000:
+                report["storage_accounting"] = store.refresh_storage_accounting()
+                store.save_controller_setting("storage_accounting_last_ms", now_ms)
+            else:
+                report["storage_accounting"] = {"status": "cached"}
             # Event-triggered jobs own normal convergence. Between safety
             # audits, maintenance performs local housekeeping only; it must
             # not repeatedly walk every agent, panel and DNS zone while the
@@ -1654,6 +1680,13 @@ echo
             try:
                 quota_check = time.monotonic() >= next_quota_check
                 report = store.compile_access_logs(check_quota=quota_check)
+                access_removed = int(report.get("removed_rows") or 0) + int(
+                    report.get("quota_removed_rows") or 0
+                )
+                if access_removed:
+                    store.record_storage_retention({
+                        "main.access_logs": access_removed,
+                    })
                 if quota_check:
                     next_quota_check = time.monotonic() + (
                         60 if int(report.get("quota_removed_rows") or 0) else 10 * 60
@@ -1818,6 +1851,7 @@ echo
                     "free_page_ratio": round(free_pages / page_count, 4)
                     if page_count else 0,
                 }
+                storage["accounting"] = store.storage_accounting()
         except Exception as exc:
             storage = None
             error = str(exc)

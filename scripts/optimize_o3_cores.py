@@ -121,7 +121,7 @@ def enabled_registry(database: Path) -> dict[str, dict[str, Any]]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--backup-root", default="/app/data/core-backups")
+    parser.add_argument("--backup-root", default="/app/backups/ad-hoc/core-optimization")
     args = parser.parse_args()
 
     settings = load_settings()
