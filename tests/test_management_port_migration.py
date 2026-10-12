@@ -3,6 +3,9 @@ from __future__ import annotations
 import importlib.util
 import sqlite3
 from pathlib import Path
+from datetime import datetime, timezone
+
+from o3_controller import management_ports
 
 
 ROOT = Path(__file__).parents[1]
@@ -54,3 +57,14 @@ def test_registration_endpoint_comparison_includes_marzban_xray_api():
     assert not module.endpoint_matches(
         {"address": "192.0.2.4", "port": 60000, "api_port": 21991}, body,
     )
+
+
+def test_node_health_rejects_reconnecting_and_accepts_legacy_api_without_state():
+    assert management_ports._node_health({"status": "connected"}) == (True, "connected")
+    assert management_ports._node_health({"status": "reconnecting"}) == (False, "reconnecting")
+    assert management_ports._node_health({"id": 12}) == (True, "endpoint-retained")
+
+
+def test_sqlite_timestamp_parser_uses_utc():
+    parsed = management_ports._timestamp("2026-10-12 06:00:00")
+    assert parsed == datetime(2026, 10, 12, 6, 0, tzinfo=timezone.utc)
