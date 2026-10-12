@@ -258,9 +258,10 @@ def checkout_release(revision: str) -> Path:
 
 
 def agent_source_release(revision: str) -> str:
+    repository = REPOSITORY if (REPOSITORY / ".git").exists() else Path.cwd()
     listing = run(
         "git", "ls-tree", "-r", "--full-tree", revision, "o3-agent",
-        cwd=REPOSITORY, capture=True,
+        cwd=repository, capture=True,
     ).stdout.splitlines()
     relevant = [line for line in listing if "\to3-agent/dist/" not in line]
     if not relevant:

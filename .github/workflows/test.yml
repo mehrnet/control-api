@@ -51,6 +51,21 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: o3-agent/go.mod
+          cache-dependency-path: o3-agent/go.mod
+      - name: Build immutable agent artifacts into the release image
+        env:
+          O3_GIT_DEPLOY_HOME: ${{ runner.temp }}/o3-deploy
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from scripts.deploy_o3_from_git import prepare_agent_release
+          manifest = prepare_agent_release(Path.cwd(), os.environ["GITHUB_SHA"])
+          print("agent release", manifest["release"])
+          PY
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
