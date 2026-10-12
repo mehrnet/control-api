@@ -1899,12 +1899,17 @@ class Store:
                     pass
                 for table_name, time_column in specs:
                     if time_column:
-                        row = source.execute(
-                            f"SELECT min({time_column}),max({time_column}) "
-                            f"FROM {table_name}"
+                        # SQLite's MIN/MAX endpoint optimization applies to
+                        # one aggregate at a time. Combining both can scan the
+                        # complete multi-million-row index.
+                        oldest_row = source.execute(
+                            f"SELECT min({time_column}) FROM {table_name}"
                         ).fetchone()
-                        oldest = None if row[0] is None else str(row[0])
-                        newest = None if row[1] is None else str(row[1])
+                        newest_row = source.execute(
+                            f"SELECT max({time_column}) FROM {table_name}"
+                        ).fetchone()
+                        oldest = None if oldest_row[0] is None else str(oldest_row[0])
+                        newest = None if newest_row[0] is None else str(newest_row[0])
                     else:
                         oldest = newest = None
                     if table_name in statistics:
