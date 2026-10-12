@@ -6,13 +6,13 @@ the build, tests, health checks, Caddy promotion, and rollback.
 
 ## Release flow
 
-1. Merge reviewed work into `main`.
-2. Fast-forward the protected `production` branch to the approved commit and
-   push it.
-3. After both test jobs pass, GitHub Actions pushes that exact commit to a
-   bare repository owned by a non-shell `git-shell` account on production.
-4. `o3-git-deploy.timer` fetches the local production inbox within about one
-   minute. Actions has no root shell and cannot operate Docker or Caddy.
+1. Push one or more reviewed commits to `main`. One Git push creates one CI
+   run, regardless of how many commits are included in that push.
+2. After both test jobs pass, GitHub Actions fast-forwards `production` to
+   that exact tested commit. It does not build production artifacts or log in
+   to the controller host.
+3. `o3-git-deploy.timer` fetches the private GitHub `production` branch within
+   about one minute using the host's restricted `MehrWizard` SSH identity.
 5. The host checks the commit out into an immutable worktree under
    `/opt/o3-deploy/releases/<full-sha>`.
 6. Docker independently rebuilds the `test` target and runs the complete
@@ -20,7 +20,14 @@ the build, tests, health checks, Caddy promotion, and rollback.
 7. The existing blue/green deployer validates production, builds the inactive
    web slot, performs direct smoke tests, atomically reloads Caddy, and then
    promotes the worker.
-8. The prior web slot and image stay warm for rollback. The three newest
+8. If the O3 agent source tree changed, the host cross-compiles amd64 and
+   arm64 exactly once and caches them by source hash. Controller-only releases
+   reuse the previous immutable agent release.
+9. The worker durably queues an authenticated update webhook for every active
+   agent. Current agents safely self-update; legacy agents bootstrap once via
+   Bedrock. Heartbeats also carry the desired release, so missed webhooks and
+   temporarily offline nodes converge without SSH.
+10. The prior web slot and image stay warm for rollback. The three newest
    release worktrees are retained.
 
 The mutable database, configuration, environment file, and deployment state
@@ -42,24 +49,13 @@ remain under `/opt/o3-controller`; no Git operation can overwrite them.
 
 ## Initial host setup
 
-The Mehrnet organization currently disables repository deploy keys. Create a
-dedicated account with `git-shell`, a bare receive-only repository, and an SSH
-key used only by the protected production GitHub environment:
-
-```bash
-useradd --create-home --shell /usr/bin/git-shell o3deploy
-install -d -o o3deploy -g o3deploy /opt/o3-deploy/incoming.git
-sudo -u o3deploy git init --bare /opt/o3-deploy/incoming.git
-git config --global --add safe.directory /opt/o3-deploy/incoming.git
-```
-
-Store the restricted key, verified SSH host key, and host address as the
-`O3_PRODUCTION_SSH_KEY`, `O3_PRODUCTION_KNOWN_HOSTS`, and
-`O3_PRODUCTION_HOST` secrets on the protected GitHub `production`
-environment. Install `scripts/deploy_o3_from_git.py` at
+Grant the production host's dedicated read-only SSH identity access to the
+private `mehrnet/o3-controller` repository through `MehrWizard`. Install
+`scripts/deploy_o3_from_git.py` at
 `/opt/o3-git-runner/deploy_o3_from_git.py`, install the service/timer from
 `deploy/`, copy `deploy/o3-git-deploy.env.example` to
-`/etc/o3-git-deploy.env`, and enable the timer:
+`/etc/o3-git-deploy.env`, set the remote to
+`git@github.com:mehrnet/o3-controller.git`, and enable the timer:
 
 ```bash
 systemctl daemon-reload
@@ -77,6 +73,6 @@ python3 /opt/o3-deploy/current/scripts/deploy_o3_blue_green.py rollback
 ```
 
 The `production` branch should disallow force pushes. The server-side test gate
-remains mandatory even when GitHub checks have passed. A compromised Actions
-job can publish a commit to the inbox, but it cannot bypass the host's tests,
-health gates, Caddy validation, deployment locks, or automatic rollback.
+remains mandatory even when GitHub checks have passed. GitHub Actions can only
+publish a Git revision; it cannot bypass the host's tests, health gates, Caddy
+validation, deployment locks, or automatic rollback.
