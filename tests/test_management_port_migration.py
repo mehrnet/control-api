@@ -74,3 +74,10 @@ def test_management_range_does_not_overlap_customer_clusters():
     customer = set(range(10000, 60000))
     management = set(range(60000, 63000))
     assert customer.isdisjoint(management)
+
+
+def test_management_verifier_uses_direct_agent_address():
+    assert management_ports._management_address({
+        "address": "sv2.o3.w4r.app",
+        "api_url": "http://65.109.183.146:30000",
+    }) == "65.109.183.146"

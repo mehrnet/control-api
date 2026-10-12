@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import socket
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 from .client import panel_client
 from .config import Settings, load_settings
@@ -36,6 +38,20 @@ def _tcp_reachable(address: str, port: int, timeout: float = 3.0) -> bool:
             return True
     except OSError:
         return False
+
+
+def _management_address(zone: dict[str, Any]) -> str:
+    """Use the same direct IPv4 that node registration generation uses."""
+    hostname = urlsplit(str(zone.get("api_url") or "")).hostname
+    if not hostname:
+        raise RuntimeError("zone API URL has no hostname")
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        address = ipaddress.ip_address(socket.gethostbyname(hostname))
+    if address.version != 4:
+        raise RuntimeError("panel node connections require a direct IPv4 address")
+    return str(address)
 
 
 def _nodes(value: Any) -> list[dict[str, Any]]:
@@ -70,9 +86,7 @@ def migration_status(settings: Settings, store: Store, zone_id: str, *,
     zone = store.zone_connection(zone_id)
     if zone is None:
         raise KeyError(f"zone not found: {zone_id}")
-    address = str(zone.get("address") or "").strip()
-    if not address:
-        raise RuntimeError(f"zone has no public address: {zone_id}")
+    address = _management_address(zone)
 
     with store.connect() as db:
         allocations = [dict(row) for row in db.execute(
