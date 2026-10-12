@@ -428,7 +428,8 @@ def validate_release(release: Path, revision: str) -> None:
     missing = [item for item in required if not (release / item).is_file()]
     if missing:
         raise RuntimeError("release is incomplete: " + ", ".join(missing))
-    if not OCI_IMAGE:
+    artifact_delivery = bool(os.getenv("O3_GITHUB_STATUS_TOKEN", "").strip())
+    if not OCI_IMAGE and not artifact_delivery:
         # Compatibility fallback for installations which have not enrolled in
         # immutable CI artifacts yet. New production deployments pull the
         # exact image already tested by GitHub Actions.
