@@ -119,6 +119,13 @@ type Collector struct {
 	pending                                     []Event
 	edgeProvider                                EdgeProvider
 	edgeCounters                                map[string]uint64
+	done                                        chan struct{}
+	runOnce                                     sync.Once
+}
+
+type uploadAck struct {
+	Status      string `json:"status"`
+	AckSequence uint64 `json:"ack_sequence"`
 }
 
 var accessPattern = regexp.MustCompile(`\bfrom\s+(\S+)\s+(accepted|rejected)\s+(tcp|udp):([^\s]+)(?:\s+\[([^\]]+)\])?`)
@@ -175,6 +182,7 @@ func New(nodeID, instanceID, bootID, token, stateDir string, provider SourceProv
 		stateDir: stateDir, provider: provider, client: &http.Client{Timeout: 15 * time.Second},
 		config:  Config{RetentionHours: 24, MaxSpoolBytes: 128 << 20, BatchEvents: 500},
 		cursors: map[string]cursor{}, tails: map[string]*tail{}, edgeCounters: map[string]uint64{},
+		done: make(chan struct{}),
 	}
 	collector.loadState()
 	collector.loadConfig()
@@ -238,6 +246,11 @@ func (c *Collector) Snapshot() Status {
 }
 
 func (c *Collector) Run(ctx context.Context) {
+	c.runOnce.Do(func() { c.run(ctx) })
+}
+
+func (c *Collector) run(ctx context.Context) {
+	defer close(c.done)
 	spool := filepath.Join(c.stateDir, "access-spool")
 	if err := os.MkdirAll(spool, 0700); err != nil {
 		c.setError(err)
@@ -257,9 +270,19 @@ func (c *Collector) Run(ctx context.Context) {
 	defer upload.Stop()
 	defer edge.Stop()
 	c.refreshSources(ctx)
+	// Close the restart window on both sides: consume access lines and sample
+	// the still-persisted nftables/conntrack state immediately on startup.
+	c.readSources()
+	c.readEdge(ctx)
 	for {
 		select {
 		case <-ctx.Done():
+			// Docker keeps writing while the agent is upgraded. Seal everything that
+			// is readable now and take one final edge snapshot before exiting.
+			c.readSources()
+			finalCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			c.readEdge(finalCtx)
+			cancel()
 			c.flush(spool)
 			return
 		case <-discover.C:
@@ -278,6 +301,25 @@ func (c *Collector) Run(ctx context.Context) {
 		case <-edge.C:
 			c.readEdge(ctx)
 		}
+	}
+}
+
+// Wait blocks until Run has sealed its final batch and durably persisted its
+// source/NAT cursors. It lets service upgrades stop without leaving the final
+// in-memory access events behind. A hard kill can still only cause replay: the
+// source cursor is advanced on disk after the batch itself is durable.
+func (c *Collector) Wait(timeout time.Duration) bool {
+	if timeout <= 0 {
+		<-c.done
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-c.done:
+		return true
+	case <-timer.C:
+		return false
 	}
 }
 
@@ -555,10 +597,25 @@ func (c *Collector) uploadOne(ctx context.Context, spool string) {
 		c.setError(fmt.Errorf("access-log upload returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(message))))
 		return
 	}
+	var ack uploadAck
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&ack); err != nil {
+		c.setError(fmt.Errorf("access-log upload returned an invalid acknowledgement: %w", err))
+		return
+	}
+	value, err := readBatchBytes(data)
+	if err != nil {
+		c.setError(fmt.Errorf("read uploaded access-log batch: %w", err))
+		return
+	}
+	if ack.AckSequence < value.LastSequence {
+		c.setError(fmt.Errorf("access-log acknowledgement is behind batch: ack=%d batch=%d", ack.AckSequence, value.LastSequence))
+		return
+	}
 	if err := os.Remove(files[0]); err != nil && !errors.Is(err, os.ErrNotExist) {
 		c.setError(err)
 		return
 	}
+	syncDirectory(spool)
 	c.mu.Lock()
 	c.status.LastUploadAt = time.Now().UTC()
 	c.status.LastError = ""
@@ -586,6 +643,7 @@ func (c *Collector) enforceSpool(spool string) {
 		}
 	}
 	cutoff := time.Now().Add(-time.Duration(config.RetentionHours) * time.Hour)
+	dropped := false
 	for len(entries) > 0 && (total > config.MaxSpoolBytes || entries[0].mod.Before(cutoff)) {
 		item := entries[0]
 		entries = entries[1:]
@@ -596,7 +654,12 @@ func (c *Collector) enforceSpool(spool string) {
 			c.status.DroppedBatches++
 			c.status.DroppedEvents += uint64(count)
 			c.mu.Unlock()
+			dropped = true
 		}
+	}
+	if dropped {
+		c.saveState()
+		syncDirectory(spool)
 	}
 	c.updateSpoolStatus(spool)
 }
@@ -649,9 +712,11 @@ func (c *Collector) loadState() {
 	data, err := os.ReadFile(filepath.Join(c.stateDir, "access-state.json"))
 	if err == nil {
 		var value struct {
-			Sequence     uint64            `json:"sequence"`
-			Cursors      map[string]cursor `json:"cursors"`
-			EdgeCounters map[string]uint64 `json:"edge_counters"`
+			Sequence       uint64            `json:"sequence"`
+			Cursors        map[string]cursor `json:"cursors"`
+			EdgeCounters   map[string]uint64 `json:"edge_counters"`
+			DroppedBatches uint64            `json:"dropped_batches"`
+			DroppedEvents  uint64            `json:"dropped_events"`
 		}
 		if json.Unmarshal(data, &value) == nil {
 			c.sequence = value.Sequence
@@ -662,6 +727,8 @@ func (c *Collector) loadState() {
 			if value.EdgeCounters != nil {
 				c.edgeCounters = value.EdgeCounters
 			}
+			c.status.DroppedBatches = value.DroppedBatches
+			c.status.DroppedEvents = value.DroppedEvents
 		}
 	}
 	c.recoverSpoolState()
@@ -694,10 +761,12 @@ func (c *Collector) saveState() {
 		return
 	}
 	value := struct {
-		Sequence     uint64            `json:"sequence"`
-		Cursors      map[string]cursor `json:"cursors"`
-		EdgeCounters map[string]uint64 `json:"edge_counters,omitempty"`
-	}{c.sequence, c.cursors, c.edgeCounters}
+		Sequence       uint64            `json:"sequence"`
+		Cursors        map[string]cursor `json:"cursors"`
+		EdgeCounters   map[string]uint64 `json:"edge_counters,omitempty"`
+		DroppedBatches uint64            `json:"dropped_batches,omitempty"`
+		DroppedEvents  uint64            `json:"dropped_events,omitempty"`
+	}{c.sequence, c.cursors, c.edgeCounters, c.status.DroppedBatches, c.status.DroppedEvents}
 	data, err := json.Marshal(value)
 	if err != nil {
 		c.setError(err)
@@ -722,6 +791,17 @@ func readBatch(path string) (batch, error) {
 	}
 	defer file.Close()
 	reader, err := gzip.NewReader(file)
+	if err != nil {
+		return batch{}, err
+	}
+	defer reader.Close()
+	var value batch
+	err = json.NewDecoder(reader).Decode(&value)
+	return value, err
+}
+
+func readBatchBytes(data []byte) (batch, error) {
+	reader, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return batch{}, err
 	}

@@ -93,9 +93,16 @@ else
   fi
 fi
 before_node=$(string_field "$before" node_id)
+before_instance=$(string_field "$before" instance_id)
 before_generation=$(number_field "$before" generation)
+before_dropped_events=$(number_field "$before" dropped_events)
 if [ "$persisted_baseline" = true ]; then
-  before_hash=$(string_field "$before" hash)
+	[ -r /var/lib/o3-agent/identity.json ] || {
+		echo "persisted agent identity is missing; refusing upgrade" >&2
+		exit 4
+	}
+	before_instance=$(string_field "$(cat /var/lib/o3-agent/identity.json)" instance_id)
+	before_hash=$(string_field "$before" hash)
   before_routes=$(printf '%s' "$before" | grep -o '"public_port"' | wc -l | tr -d ' ')
 else
   before_hash=$(string_field "$before" state_hash)
@@ -105,7 +112,7 @@ fi
   echo "node identity mismatch: expected $O3_EXPECTED_NODE_ID, got $before_node" >&2
   exit 4
 }
-[ -n "$before_generation" ] && [ -n "$before_hash" ] && [ -n "$before_routes" ] || {
+[ -n "$before_instance" ] && [ -n "$before_generation" ] && [ -n "$before_hash" ] && [ -n "$before_routes" ] || {
   echo "current agent returned an incomplete status" >&2
   exit 4
 }
@@ -139,14 +146,18 @@ done
 [ -n "$after" ] || rollback
 
 after_node=$(string_field "$after" node_id)
+after_instance=$(string_field "$after" instance_id)
 after_generation=$(number_field "$after" generation)
+after_dropped_events=$(number_field "$after" dropped_events)
 after_hash=$(string_field "$after" state_hash)
 after_routes=$(number_field "$after" routes)
 after_version=$(string_field "$after" version)
 [ "$after_node" = "$before_node" ] || rollback
+[ "$after_instance" = "$before_instance" ] || rollback
 [ "$after_generation" = "$before_generation" ] || rollback
 [ "$after_hash" = "$before_hash" ] || rollback
 [ "$after_routes" = "$before_routes" ] || rollback
 [ "$after_version" = "$candidate_version" ] || rollback
+[ "${after_dropped_events:-0}" -le "${before_dropped_events:-0}" ] || rollback
 
 echo "o3-agent upgraded safely: node=$after_node version=$after_version generation=$after_generation routes=$after_routes"

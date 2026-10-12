@@ -75,6 +75,20 @@ The previous executable is retained at
 `/var/lib/o3-agent/bin/o3-agent.previous` and is restored automatically when
 verification fails.
 
+Access and sampled NAT events use an acknowledgement-based disk spool under
+`/var/lib/o3-agent/access-spool`. A batch is removed only after the controller
+acknowledges its final sequence. Controller failovers, timeouts, duplicate
+uploads, and routine agent upgrades therefore replay safely instead of losing
+accepted events. Agent shutdown takes a final Docker-log and edge snapshot,
+seals it with `fsync`, and waits for that flush before systemd replaces the
+process. The persisted installation identity, source cursors, NAT counters,
+and lifetime drop counters remain under `/var/lib/o3-agent` across upgrades.
+
+This guarantee is bounded by the configured spool retention and size (24 hours
+and 128 MiB by default). If a controller remains unavailable beyond either
+limit, the oldest batches are deliberately pruned and the resulting event loss
+is exposed through `access_logs.dropped_events` and `dropped_batches`.
+
 Do not use `install.sh` for routine updates. It is the bootstrap/repair path
 and may install host packages, apply sysctls, or repair Docker networking.
 Restarting the agent itself does not remove nftables or conntrack state, so the

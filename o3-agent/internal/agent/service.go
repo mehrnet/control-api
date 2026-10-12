@@ -354,7 +354,14 @@ func (s *Service) allowController(next http.Handler) http.Handler {
 func (s *Service) Run(ctx context.Context) error {
 	s.runCtx, s.runCancel = context.WithCancel(context.Background())
 	go s.host.Run(ctx)
-	go s.access.Run(ctx)
+	accessCtx, stopAccess := context.WithCancel(context.Background())
+	go s.access.Run(accessCtx)
+	defer func() {
+		stopAccess()
+		if !s.access.Wait(10 * time.Second) {
+			slog.Error("access-log collector drain deadline reached; unsealed events will be replayed from source logs on restart")
+		}
+	}()
 	if s.cfg.ControllerURL != "" {
 		go s.heartbeat(ctx)
 	}
@@ -584,7 +591,7 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 	s.statusMu.RLock()
 	shuttingDown := s.shuttingDown
 	s.statusMu.RUnlock()
-	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1"}}
+	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1", "durable-access-spool-v2"}}
 	response["configuration_match"] = applied.Generation > 0 && !reconciling && lastError == ""
 	response["service_health"] = dockerAvailable
 	response["routing_map_health"] = nftAvailable && s.nft.TableExists()

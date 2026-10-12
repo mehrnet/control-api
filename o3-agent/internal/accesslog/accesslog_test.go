@@ -5,11 +5,29 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func sealTestBatch(t *testing.T, collector *Collector) string {
+	t.Helper()
+	spool := filepath.Join(collector.stateDir, "access-spool")
+	if err := os.MkdirAll(spool, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	collector.sequence++
+	collector.pending = append(collector.pending, Event{
+		Sequence: collector.sequence, ObservedAtMS: time.Now().UnixMilli(),
+		PanelID: "panel-a", SourceIP: "198.51.100.7", Destination: "example.test",
+		DestinationPort: 443, Network: "tcp", Outcome: "accepted",
+	})
+	collector.flush(spool)
+	return spool
+}
 
 func TestParseAcceptedTCPWithIdentity(t *testing.T) {
 	observed := time.Date(2026, 10, 11, 10, 30, 0, 0, time.UTC)
@@ -118,6 +136,20 @@ func TestCollectorRestoresPersistedConfigAfterRestart(t *testing.T) {
 	}
 }
 
+func TestCollectorRestoresLifetimeDropCountersAfterRestart(t *testing.T) {
+	stateDir := t.TempDir()
+	first := New("zone-a", "instance-a", "boot-a", "token", stateDir, nil)
+	first.status.DroppedBatches = 2
+	first.status.DroppedEvents = 700
+	first.saveState()
+
+	restarted := New("zone-a", "instance-a", "boot-a", "token", stateDir, nil)
+	status := restarted.Snapshot()
+	if status.DroppedBatches != 2 || status.DroppedEvents != 700 {
+		t.Fatalf("drop counters were not durable: %+v", status)
+	}
+}
+
 func TestEdgeSamplesBecomeDurableUnknownCounterDeltas(t *testing.T) {
 	collector := New("zone-a", "instance-a", "boot-a", "token", t.TempDir(), nil)
 	collector.UpdateConfig(Config{Enabled: true, RetentionHours: 24, MaxSpoolBytes: 16 << 20, BatchEvents: 50})
@@ -137,5 +169,67 @@ func TestEdgeSamplesBecomeDurableUnknownCounterDeltas(t *testing.T) {
 	collector.readEdge(context.Background())
 	if len(collector.pending) != 1 || collector.pending[0].Count != 3 {
 		t.Fatalf("expected monotonic delta: %+v", collector.pending)
+	}
+}
+
+func TestUploadRetainsBatchUntilSequenceIsAcknowledged(t *testing.T) {
+	responses := make(chan string, 2)
+	responses <- `{"status":"accepted","ack_sequence":0}`
+	responses <- `{"status":"accepted","ack_sequence":1}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(<-responses))
+	}))
+	defer server.Close()
+
+	collector := New("zone-a", "instance-a", "boot-a", "token", t.TempDir(), nil)
+	collector.UpdateConfig(Config{Enabled: true, RetentionHours: 24, MaxSpoolBytes: 16 << 20, BatchEvents: 50, UploadURL: server.URL})
+	spool := sealTestBatch(t, collector)
+
+	collector.uploadOne(context.Background(), spool)
+	files, _ := filepath.Glob(filepath.Join(spool, "*.json.gz"))
+	if len(files) != 1 {
+		t.Fatalf("batch was deleted before its sequence was acknowledged: %v", files)
+	}
+	collector.uploadOne(context.Background(), spool)
+	files, _ = filepath.Glob(filepath.Join(spool, "*.json.gz"))
+	if len(files) != 0 {
+		t.Fatalf("acknowledged batch was not removed: %v", files)
+	}
+}
+
+func TestUploadRetainsBatchOnMalformedSuccessfulResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`not-json`))
+	}))
+	defer server.Close()
+
+	collector := New("zone-a", "instance-a", "boot-a", "token", t.TempDir(), nil)
+	collector.UpdateConfig(Config{Enabled: true, RetentionHours: 24, MaxSpoolBytes: 16 << 20, BatchEvents: 50, UploadURL: server.URL})
+	spool := sealTestBatch(t, collector)
+	collector.uploadOne(context.Background(), spool)
+	files, _ := filepath.Glob(filepath.Join(spool, "*.json.gz"))
+	if len(files) != 1 {
+		t.Fatal("batch was deleted after a malformed controller response")
+	}
+}
+
+func TestShutdownSealsPendingBatchBeforeCollectorStops(t *testing.T) {
+	collector := New("zone-a", "instance-a", "boot-a", "token", t.TempDir(), func(context.Context) ([]Source, error) {
+		return nil, nil
+	})
+	collector.UpdateConfig(Config{Enabled: true, RetentionHours: 24, MaxSpoolBytes: 16 << 20, BatchEvents: 50})
+	collector.sequence = 1
+	collector.pending = []Event{{Sequence: 1, ObservedAtMS: time.Now().UnixMilli(), PanelID: "panel-a"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	go collector.Run(ctx)
+	cancel()
+	if !collector.Wait(2 * time.Second) {
+		t.Fatal("collector did not finish its shutdown flush")
+	}
+	files, _ := filepath.Glob(filepath.Join(collector.stateDir, "access-spool", "*.json.gz"))
+	if len(files) != 1 {
+		t.Fatalf("pending shutdown batch was not sealed: %v", files)
 	}
 }
