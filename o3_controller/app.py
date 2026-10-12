@@ -173,6 +173,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     access_ingest_lock = asyncio.Lock()
     stop_event = threading.Event()
     background_workers: list[threading.Thread] = []
+    worker_supervisor: threading.Thread | None = None
     persisted_audit_ms = int(store.controller_setting("last_deep_audit_ms", 0) or 0)
     persisted_audit_age = max(0.0, time.time() - persisted_audit_ms / 1000)
     last_deep_audit = (
@@ -189,6 +190,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.o3_draining = False
     app.state.o3_active_requests = 0
     app.state.o3_leadership = leadership
+    app.state.o3_worker_state = "starting" if settings.process_role in {"all", "worker"} else "web"
     request_count_guard = threading.Lock()
     prefix = f"/{settings.root_uuid}"
     session_cookie = "o3_session"
@@ -1779,7 +1781,7 @@ echo
             worker = start_worker("maintenance", maintenance_loop)
             app.state.o3_maintenance = worker
 
-    def stop_scanner() -> None:
+    def stop_scanner() -> bool:
         app.state.o3_draining = True
         app.state.o3_ready = False
         leadership.write_state("draining")
@@ -1796,6 +1798,40 @@ echo
                 if remaining <= 0:
                     break
                 worker.join(remaining)
+        return all(not worker.is_alive() for worker in background_workers)
+
+    def leadership_loop() -> None:
+        """Keep a warm worker contender and promote it after flock is released."""
+        app.state.o3_worker_state = "standby"
+        if not leadership.wait_for_acquire(stop_event):
+            app.state.o3_worker_state = "stopped"
+            return
+        if stop_event.is_set():
+            leadership.release()
+            app.state.o3_worker_state = "stopped"
+            return
+        app.state.o3_worker_state = "recovering"
+        store.recover_interrupted_scans()
+        store.recover_interrupted_operations()
+        store.recover_reconciliation_jobs()
+        start_scanner()
+        app.state.o3_worker_state = "active"
+        app.state.o3_ready = True
+        failed_since: float | None = None
+        while not stop_event.wait(2):
+            leadership.write_state("active")
+            critical_ok = bool(background_workers) and all(
+                worker.is_alive() for worker in background_workers
+            )
+            if critical_ok:
+                failed_since = None
+            elif failed_since is None:
+                failed_since = time.monotonic()
+            elif time.monotonic() - failed_since >= 10:
+                # The kernel releases flock when the process exits, allowing
+                # the warm contender to recover durable work immediately.
+                logger.critical("critical worker threads stayed dead; exiting leader")
+                os._exit(70)
 
     @app.get("/", response_class=HTMLResponse)
     def account_login(request: Request):
@@ -1893,7 +1929,17 @@ echo
             "maintenance": max(300, settings.maintenance_interval_seconds * 3),
         }
         worker_fresh = True
+        required_workers = {
+            "telemetry", "reconciliation", "versioning", "certificates",
+            "access-log-compiler",
+        }
+        if settings.scan_interval_seconds > 0:
+            required_workers.add("panel-fingerprints")
+        if settings.maintenance_interval_seconds > 0:
+            required_workers.add("maintenance")
+        observed_workers: set[str] = set()
         for row in worker_rows:
+            observed_workers.add(str(row.get("worker")))
             stamp = row.get("last_started_at") or row.get("last_success_at")
             try:
                 age = max(0.0, (now - datetime.fromisoformat(str(stamp))).total_seconds())
@@ -1905,14 +1951,16 @@ echo
             row["fresh"] = age is not None and age <= maximum
             if str(row.get("worker")) in cadence and not row["fresh"]:
                 worker_fresh = False
+        missing_workers = sorted(required_workers - observed_workers)
+        if missing_workers:
+            worker_fresh = False
         leader_required = settings.process_role in {"all", "worker"}
         threads_ok = not leader_required or bool(thread_rows) and all(
             item["alive"] for item in thread_rows
         )
         ready = bool(
             app.state.o3_ready and not app.state.o3_draining and database_ok
-            and (not leader_required or leadership.owned and threads_ok
-                 and (time.time() - process_started_at < 180 or worker_fresh))
+            and (not leader_required or leadership.owned and threads_ok and worker_fresh)
         )
         value = {
             "status": "ok" if ready else "degraded", "ready": ready,
@@ -1921,12 +1969,14 @@ echo
             "slot": settings.process_slot, "build_id": settings.build_id,
             "uptime_seconds": round(time.time() - process_started_at, 3),
             "draining": bool(app.state.o3_draining),
-            "leader": leadership.owned, "threads": thread_rows,
+            "leader": leadership.owned, "worker_state": app.state.o3_worker_state,
+            "threads": thread_rows,
         }
         if detailed:
             value.update({
                 "workers": worker_rows,
                 "workers_fresh": worker_fresh,
+                "missing_workers": missing_workers,
                 "storage": storage,
                 "last_maintenance": getattr(app.state, "o3_last_maintenance", None),
             })
@@ -1939,6 +1989,8 @@ echo
         return {
             "status": "alive", "role": settings.process_role,
             "slot": settings.process_slot, "build_id": settings.build_id,
+            "worker_state": app.state.o3_worker_state,
+            "leader": leadership.owned,
             "uptime_seconds": round(time.time() - process_started_at, 3),
         }
 
@@ -1952,6 +2004,7 @@ echo
         value = {
             "leader": leadership.owned, "role": settings.process_role,
             "slot": settings.process_slot, "build_id": settings.build_id,
+            "worker_state": app.state.o3_worker_state,
         }
         return JSONResponse(value, status_code=200 if leadership.owned else 503)
 
@@ -3572,25 +3625,34 @@ O3_CONTROLLER_URL={shlex.quote(f"{settings.public_url}{prefix}/agent/heartbeat/{
     app.state.o3_scan = scan_all
     @asynccontextmanager
     async def lifespan_context(_: FastAPI):
+        nonlocal worker_supervisor
         app.state.o3_draining = False
         if settings.process_role in {"all", "worker"}:
-            if not leadership.acquire():
-                app.state.o3_ready = False
-                yield
-                return
-            store.recover_interrupted_scans()
-            store.recover_interrupted_operations()
-            store.recover_reconciliation_jobs()
-            start_scanner()
-        app.state.o3_ready = True
+            worker_supervisor = threading.Thread(
+                target=leadership_loop, name="o3-leadership", daemon=True,
+            )
+            worker_supervisor.start()
+        else:
+            app.state.o3_ready = True
         try:
             yield
         finally:
             app.state.o3_draining = True
             app.state.o3_ready = False
-            if settings.process_role in {"all", "worker"} and leadership.owned:
-                stop_scanner()
-                leadership.release()
+            if settings.process_role in {"all", "worker"}:
+                app.state.o3_worker_state = "draining"
+                stop_event.set()
+                drained = True
+                if leadership.owned:
+                    drained = stop_scanner()
+                if worker_supervisor and worker_supervisor is not threading.current_thread():
+                    worker_supervisor.join(2)
+                if leadership.owned and drained:
+                    leadership.release()
+                elif leadership.owned:
+                    logger.critical("worker drain deadline expired; terminating process")
+                    os._exit(70)
+                app.state.o3_worker_state = "stopped"
 
     app.router.lifespan_context = lifespan_context
     return app

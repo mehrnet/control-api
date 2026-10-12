@@ -3,6 +3,8 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import random
+import threading
 import time
 from pathlib import Path
 from typing import IO, Any
@@ -42,6 +44,21 @@ class WorkerLeadership:
         self.write_state("active")
         return True
 
+    def wait_for_acquire(
+        self, stop_event: threading.Event, *, minimum_delay: float = 0.5,
+        maximum_delay: float = 3.0,
+    ) -> bool:
+        """Contend for leadership until acquired or shutdown is requested."""
+        delay = max(0.05, float(minimum_delay))
+        ceiling = max(delay, float(maximum_delay))
+        while not stop_event.is_set():
+            if self.acquire():
+                return True
+            if stop_event.wait(random.uniform(delay, min(ceiling, delay * 1.5))):
+                return False
+            delay = min(ceiling, delay * 1.5)
+        return False
+
     def write_state(self, state: str) -> None:
         if not self.owned:
             return
@@ -61,4 +78,3 @@ class WorkerLeadership:
         fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
         self.handle.close()
         self.handle = None
-

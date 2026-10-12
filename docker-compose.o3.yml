@@ -67,8 +67,10 @@ services:
       timeout: 5s
       retries: 3
 
+  # Historical singleton retained only for the first warm-standby migration.
   o3-worker:
     <<: *o3-common
+    profiles: [legacy-worker]
     container_name: o3-worker
     environment:
       O3_PROCESS_ROLE: worker
@@ -81,4 +83,36 @@ services:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:30003/readyz', timeout=5)"]
       interval: 15s
       timeout: 6s
+      retries: 3
+
+  o3-worker-blue:
+    <<: *o3-common
+    container_name: o3-worker-blue
+    environment:
+      O3_PROCESS_ROLE: worker
+      O3_SLOT: worker-blue
+      O3_BUILD_ID: ${O3_BUILD_ID:-local}
+      O3_LISTEN_HOST: 127.0.0.1
+      O3_LISTEN_PORT: 30003
+    command: ["uvicorn", "o3_controller.app:app", "--host", "127.0.0.1", "--port", "30003", "--timeout-graceful-shutdown", "40"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:30003/livez', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  o3-worker-green:
+    <<: *o3-common
+    container_name: o3-worker-green
+    environment:
+      O3_PROCESS_ROLE: worker
+      O3_SLOT: worker-green
+      O3_BUILD_ID: ${O3_BUILD_ID:-local}
+      O3_LISTEN_HOST: 127.0.0.1
+      O3_LISTEN_PORT: 30004
+    command: ["uvicorn", "o3_controller.app:app", "--host", "127.0.0.1", "--port", "30004", "--timeout-graceful-shutdown", "40"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:30004/livez', timeout=5)"]
+      interval: 10s
+      timeout: 5s
       retries: 3

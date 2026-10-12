@@ -30,6 +30,7 @@ DATABASE = Path(os.getenv("O3_DATABASE", ROOT / "data/o3.sqlite3"))
 BACKUP_DIR = Path(os.getenv("O3_BACKUP_DIR", "/var/backups/o3-controller"))
 BACKUP_MAX_AGE_SECONDS = int(os.getenv("O3_BACKUP_MAX_AGE_SECONDS", "129600"))
 PORTS = {"blue": 30001, "green": 30002}
+WORKER_PORTS = {"blue": 30003, "green": 30004, "legacy": 30003}
 PROJECT = os.getenv("O3_COMPOSE_PROJECT", "o3-controller")
 
 
@@ -255,7 +256,11 @@ def preflight(*, require_runtime: bool = True) -> dict[str, object]:
         # permanently. Keep the check strict, but allow one worker cadence for
         # the existing leader to become ready again.
         probe(str(current["active_slot"]), attempts=5)
-        worker = probe_url("http://127.0.0.1:30003/readyz", "/readyz", attempts=15)
+        worker_slot = str(current.get("worker_active_slot") or "legacy")
+        worker = probe_url(
+            f"http://127.0.0.1:{WORKER_PORTS[worker_slot]}/readyz",
+            "/readyz", attempts=15,
+        )
         if not worker.get("leader"):
             raise RuntimeError("the current worker is not leader-ready")
     return {
@@ -278,14 +283,50 @@ def smoke_test(slot: str, build_id: str) -> dict[str, object]:
     return {"ready": ready, "live": live}
 
 
-def promote_worker(build_id: str) -> dict:
-    compose("o3-worker", "up", "-d", "--no-deps", build_id=build_id)
-    value = probe_url("http://127.0.0.1:30003/readyz", "/readyz", attempts=60)
+def promote_worker(build_id: str, *, current: dict[str, object] | None = None) -> dict:
+    """Warm a contender, drain the leader, then restore same-version standby."""
+    current = current or state()
+    active = str(current.get("worker_active_slot") or "legacy")
+    candidate = "green" if active in {"legacy", "blue"} else "blue"
+    candidate_service = f"o3-worker-{candidate}"
+    compose(candidate_service, "up", "-d", "--no-deps", build_id=build_id)
+    contender = probe_url(
+        f"http://127.0.0.1:{WORKER_PORTS[candidate]}/livez", "/livez", attempts=30,
+    )
+    if contender.get("build_id") != build_id:
+        raise RuntimeError("worker contender reports the wrong build id")
+    if contender.get("leader") and active != "legacy":
+        raise RuntimeError("worker contender acquired leadership before incumbent drain")
+    # A healthy incumbent keeps flock while the candidate warms. If it died
+    # between preflight and here, accepting an already-promoted contender is
+    # safer than trying to steal or demote the lock.
+    if active == "legacy":
+        compose("o3-worker", "stop", build_id=build_id)
+        standby = "blue"
+    else:
+        compose(f"o3-worker-{active}", "stop", build_id=build_id)
+        standby = active
+    value = probe_url(
+        f"http://127.0.0.1:{WORKER_PORTS[candidate]}/readyz",
+        "/readyz", attempts=90,
+    )
     if value.get("build_id") != build_id:
         raise RuntimeError("worker reports the wrong build id")
     if not value.get("leader"):
         raise RuntimeError("worker did not acquire leadership")
-    return value
+    compose(f"o3-worker-{standby}", "up", "-d", "--no-deps", build_id=build_id)
+    standby_health = probe_url(
+        f"http://127.0.0.1:{WORKER_PORTS[standby]}/livez",
+        "/livez", attempts=30,
+    )
+    if standby_health.get("build_id") != build_id:
+        raise RuntimeError("worker standby reports the wrong build id")
+    if standby_health.get("leader"):
+        raise RuntimeError("both worker replicas report leadership")
+    return {
+        "active_slot": candidate, "standby_slot": standby,
+        "leader": value, "standby": standby_health,
+    }
 
 
 def synchronize_replica(slot: str, build_id: str, *, first_rollout: bool = False) -> dict:
@@ -322,14 +363,17 @@ def deploy(build_id: str, *, no_build: bool = False, dry_run: bool = False) -> d
     try:
         switch(candidate, active)
         switched = True
-        promote_worker(build_id)
+        worker = promote_worker(build_id, current=current)
     except Exception:
         if switched:
             switch(active, candidate)
             old_build = str(current.get("build_id") or "")
             if old_build and old_build != "unknown":
                 with contextlib.suppress(Exception):
-                    promote_worker(old_build)
+                    promote_worker(old_build, current={
+                        **current, "worker_active_slot": worker.get("active_slot")
+                        if "worker" in locals() else current.get("worker_active_slot"),
+                    })
         raise
     replica = {"status": "unknown"}
     try:
@@ -347,6 +391,9 @@ def deploy(build_id: str, *, no_build: bool = False, dry_run: bool = False) -> d
         "deployed_at": int(time.time()), "source": str(SOURCE),
         "replicas_synchronized": replica.get("status") == "ready",
         "replica": replica,
+        "worker_active_slot": worker["active_slot"],
+        "worker_standby_slot": worker["standby_slot"],
+        "workers_synchronized": True,
     }
     atomic_write(STATE, json.dumps(value, separators=(",", ":")) + "\n")
     print(json.dumps(value))
@@ -374,7 +421,7 @@ def rollback(*, dry_run: bool = False) -> dict[str, object]:
     smoke_test(target, target_build)
     switch(target, active)
     try:
-        promote_worker(target_build)
+        worker = promote_worker(target_build, current=current)
     except Exception:
         switch(active, target)
         raise
@@ -385,6 +432,9 @@ def rollback(*, dry_run: bool = False) -> dict[str, object]:
         replica = {"status": "degraded", "error": str(exc)}
     value["replicas_synchronized"] = replica.get("status") == "ready"
     value["replica"] = replica
+    value["worker_active_slot"] = worker["active_slot"]
+    value["worker_standby_slot"] = worker["standby_slot"]
+    value["workers_synchronized"] = True
     atomic_write(STATE, json.dumps(value, separators=(",", ":")) + "\n")
     print(json.dumps(value))
     return value
@@ -399,12 +449,14 @@ def status() -> dict[str, object]:
             value["health"][slot] = probe(slot, attempts=1)
         except Exception as exc:
             value["health"][slot] = {"ready": False, "error": str(exc)}
-    try:
-        value["worker"] = probe_url(
-            "http://127.0.0.1:30003/readyz", "/readyz", attempts=1
-        )
-    except Exception as exc:
-        value["worker"] = {"ready": False, "error": str(exc)}
+    value["workers"] = {}
+    for worker_slot, port in (("blue", 30003), ("green", 30004)):
+        try:
+            value["workers"][worker_slot] = probe_url(
+                f"http://127.0.0.1:{port}/livez", "/livez", attempts=1
+            )
+        except Exception as exc:
+            value["workers"][worker_slot] = {"ready": False, "error": str(exc)}
     return value
 
 

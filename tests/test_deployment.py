@@ -13,6 +13,7 @@ def _blue_green_state():
     return {
         "active_slot": "blue", "previous_slot": "green",
         "build_id": "old-build", "previous_build_id": "older-build",
+        "worker_active_slot": "blue", "worker_standby_slot": "green",
     }
 
 
@@ -51,11 +52,11 @@ def test_worker_failure_restores_web_and_old_worker(monkeypatch):
         lambda slot, standby=None: calls.append(("switch", slot, standby)),
     )
 
-    def promote(build_id):
+    def promote(build_id, **_kwargs):
         calls.append(("worker", build_id))
         if build_id == "new-build":
             raise RuntimeError("worker failed")
-        return {"ready": True}
+        return {"active_slot": "green", "standby_slot": "blue"}
 
     monkeypatch.setattr(blue_green, "promote_worker", promote)
 
@@ -110,7 +111,10 @@ def test_secondary_sync_failure_keeps_promoted_primary(monkeypatch):
         blue_green, "switch",
         lambda slot, standby=None: calls.append((slot, standby)),
     )
-    monkeypatch.setattr(blue_green, "promote_worker", lambda *_args: {})
+    monkeypatch.setattr(
+        blue_green, "promote_worker",
+        lambda *_args, **_kwargs: {"active_slot": "green", "standby_slot": "blue"},
+    )
     monkeypatch.setattr(
         blue_green, "synchronize_replica",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("standby failed")),
@@ -159,6 +163,34 @@ def test_preflight_tolerates_one_worker_cadence(monkeypatch, tmp_path):
     assert probes == [
         ("blue", "/readyz", 5),
         ("http://127.0.0.1:30003/readyz", "/readyz", 15),
+    ]
+
+
+def test_worker_promotion_warms_contender_before_stopping_leader(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        blue_green, "compose",
+        lambda service, *args, **kwargs: calls.append(("compose", service, args)),
+    )
+
+    def probe(url, path, attempts=30):
+        calls.append(("probe", url, path))
+        if path == "/readyz":
+            return {"build_id": "new", "leader": True, "worker_state": "active"}
+        return {"build_id": "new", "leader": False, "worker_state": "standby"}
+
+    monkeypatch.setattr(blue_green, "probe_url", probe)
+
+    result = blue_green.promote_worker(
+        "new", current={"worker_active_slot": "blue"},
+    )
+
+    assert result["active_slot"] == "green"
+    assert result["standby_slot"] == "blue"
+    assert calls[:3] == [
+        ("compose", "o3-worker-green", ("up", "-d", "--no-deps")),
+        ("probe", "http://127.0.0.1:30004/livez", "/livez"),
+        ("compose", "o3-worker-blue", ("stop",)),
     ]
 
 
