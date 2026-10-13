@@ -8,6 +8,18 @@ def test_qmark_translation_preserves_quoted_question_marks():
     assert returning is False
 
 
+def test_qmark_translation_escapes_literal_percent_signs_for_psycopg():
+    sql, returning = translate_sql(
+        "SELECT * FROM routes WHERE name NOT LIKE 'external:%' "
+        "AND id=? AND port % 10=0"
+    )
+    assert sql == (
+        "SELECT * FROM routes WHERE name NOT LIKE 'external:%%' "
+        "AND id=%s AND port %% 10=0"
+    )
+    assert returning is False
+
+
 def test_ignore_translation_uses_postgres_conflict_clause():
     sql, returning = translate_sql(
         "INSERT OR IGNORE INTO o3_cells(cell_id,name) VALUES (?,?)"

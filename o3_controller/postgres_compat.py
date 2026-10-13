@@ -99,7 +99,7 @@ def _qmarks(sql: str) -> str:
     while index < len(sql):
         char = sql[index]
         if quote:
-            output.append(char)
+            output.append("%%" if char == "%" else char)
             if char == quote:
                 if index + 1 < len(sql) and sql[index + 1] == quote:
                     output.append(sql[index + 1])
@@ -111,6 +111,12 @@ def _qmarks(sql: str) -> str:
             output.append(char)
         elif char == "?":
             output.append("%s")
+        elif char == "%":
+            # Statements entering this adapter use SQLite's qmark style, so
+            # any pre-existing percent sign is SQL text rather than a Psycopg
+            # placeholder. Escape LIKE patterns and modulo operators before
+            # introducing our own ``%s`` placeholders above.
+            output.append("%%")
         else:
             output.append(char)
         index += 1
