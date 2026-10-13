@@ -243,6 +243,14 @@ class HetznerCloudAdapter:
 class OpenStackAdapter:
     """Keystone v3 + Nova adapter with regional service-catalog discovery."""
 
+    # OpenStack region and availability-zone names are intentionally opaque;
+    # neither API guarantees a geographic country.  Provider-owned identity
+    # endpoints are a stronger signal than guessing from a VM address and do
+    # not introduce a third-party lookup dependency on the inventory path.
+    _PROVIDER_COUNTRIES = {
+        "infomaniak.cloud": "CH",
+    }
+
     def __init__(self, config: dict[str, Any], credentials: dict[str, Any],
                  request: Callable[..., Any] = _json_request, *, proxy_url: str = ""):
         self.config, self.credentials = config, credentials
@@ -352,6 +360,14 @@ class OpenStackAdapter:
                     found.append({"region": region, "url": str(endpoint.get("url") or "").rstrip("/")})
         return found
 
+    def _provider_country(self, endpoint_url: str = "") -> str:
+        for value in (self.config.get("auth_url"), endpoint_url):
+            hostname = (urllib.parse.urlsplit(str(value or "")).hostname or "").lower()
+            for suffix, country in self._PROVIDER_COUNTRIES.items():
+                if hostname == suffix or hostname.endswith("." + suffix):
+                    return country
+        return ""
+
     def _compute_servers(self, token: str, endpoint: dict[str, str], project: dict[str, Any],
                          flavors: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         payload = self.request(endpoint["url"] + "/servers/detail", headers={"X-Auth-Token": token},
@@ -380,12 +396,27 @@ class OpenStackAdapter:
                     memory_gb = int(memory_gb)
             except (TypeError, ValueError):
                 memory_gb = None
+            region = str(endpoint.get("region") or "default")
+            availability_zone = str(
+                item.get("OS-EXT-AZ:availability_zone")
+                or item.get("availability_zone")
+                or item.get("availabilityZone")
+                or ""
+            ).strip()
+            # The conventional `nova` AZ is not a useful physical location;
+            # retain it as metadata while keeping the service-catalog region
+            # as the operator-facing location.
+            location = availability_zone if availability_zone and availability_zone.lower() != "nova" else region
+            country = str(item.get("country") or item.get("country_code") or "").strip().upper()
+            if not country:
+                country = self._provider_country(endpoint.get("url") or "")
             normalized.append({
-                "id": f"{endpoint['region']}:{project.get('id') or 'project'}:{item.get('id')}",
+                "id": f"{region}:{project.get('id') or 'project'}:{item.get('id')}",
                 "provider_id": str(item.get("id") or ""), "name": item.get("name") or str(item.get("id")),
                 "status": str(item.get("status") or "unknown").lower(),
-                "project_id": f"{endpoint['region']}:{project.get('id') or 'project'}",
-                "region": endpoint["region"], "location": endpoint["region"], "addresses": addresses,
+                "project_id": f"{region}:{project.get('id') or 'project'}",
+                "region": region, "location": location, "country": country,
+                "availability_zone": availability_zone, "addresses": addresses,
                 "type": flavor.get("original_name") or flavor.get("name") or flavor_id,
                 "cpu": flavor.get("vcpus") if flavor.get("vcpus") is not None else flavor.get("cores"),
                 "memory_gb": memory_gb,

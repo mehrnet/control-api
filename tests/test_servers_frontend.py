@@ -92,3 +92,19 @@ def test_server_ledger_is_primary_and_supports_contract_actions():
     assert ".cloud-row-action-popover" in styles
     assert ".cloud-action-menu-layer" in styles
     assert ".server-ledger-row" in styles
+
+
+def test_server_locations_use_local_accessible_country_flags():
+    script = (ROOT / "web/assets/app.js").read_text()
+    styles = (ROOT / "web/assets/app.css").read_text()
+
+    assert "function cloudCountryCode(row,provider=null)" in script
+    assert "function cloudFlagSvg(code)" in script
+    assert "data-country=\"${code}\"" in script
+    assert 'aria-label="${esc(name)} flag"' in script
+    assert 'aria-label="Unknown server country"' in script
+    assert "Unknown country" in script
+    assert "infomaniak" in script
+    for code in ("CH", "DE", "FI", "NL", "FR", "US", "CA", "GB", "SG", "SE", "NO", "DK", "PL", "AU", "TR", "AZ"):
+        assert f"{code}:" in script or f"case'{code}'" in script
+    assert ".server-location-flag.is-unknown" in styles

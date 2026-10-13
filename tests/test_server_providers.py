@@ -513,6 +513,42 @@ def test_openstack_uses_embedded_flavor_dimensions_when_catalog_is_unavailable()
     )
 
 
+def test_openstack_preserves_availability_zone_and_resolves_provider_country():
+    def request(url, **kwargs):
+        return {"servers": [{
+            "id": "vm-ch", "name": "geneva", "status": "ACTIVE",
+            "OS-EXT-AZ:availability_zone": "dc4-a", "addresses": {},
+        }]}
+
+    adapter = OpenStackAdapter(
+        {"auth_url": "https://api.pub2.infomaniak.cloud/v3"}, {}, request,
+    )
+    server = adapter._compute_servers(
+        "token", {"region": "dc4-a", "url": "https://nova.pub2.infomaniak.cloud/v2.1"},
+        {"id": "project"},
+    )[0]
+    assert server["region"] == "dc4-a"
+    assert server["availability_zone"] == "dc4-a"
+    assert server["location"] == "dc4-a"
+    assert server["country"] == "CH"
+
+
+def test_openstack_keeps_region_as_location_for_default_nova_zone():
+    def request(url, **kwargs):
+        return {"servers": [{
+            "id": "vm-default", "status": "ACTIVE",
+            "OS-EXT-AZ:availability_zone": "nova", "addresses": {},
+        }]}
+
+    server = OpenStackAdapter({}, {}, request)._compute_servers(
+        "token", {"region": "RegionOne", "url": "https://compute.example/v2.1"},
+        {"id": "project"},
+    )[0]
+    assert server["availability_zone"] == "nova"
+    assert server["location"] == "RegionOne"
+    assert server["country"] == ""
+
+
 def test_openstack_password_auth_and_region_allowlist():
     seen = {"urls": []}
 

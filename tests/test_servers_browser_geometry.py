@@ -51,7 +51,7 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
             {"id": "ssh_keys", "label": "SSH keys", "icon": "key"},
         ], "metrics": {"supported": True, "reason": "Requires a Keystone-advertised metric service"},
     }
-    resources = {"resources": [{"id": f"vm-{index}", "name": f"edge-{index:02d}", "status": "ACTIVE", "region": "RegionOne", "location": "fsn1", "country": "DE", "type": "ccx23", "cpu": 4, "memory_gb": 16, "disk_gb": 160, "addresses": [f"192.0.2.{index}", f"2001:db8::{index}"]} for index in range(1, 9)], "pagination": {"total": 8}}
+    resources = {"resources": [{"id": f"vm-{index}", "name": f"edge-{index:02d}", "status": "ACTIVE", "region": "RegionOne", "location": "dc4-a" if index == 1 else "fsn1", "country": "CH" if index == 1 else "DE", "type": "ccx23", "cpu": 4, "memory_gb": 16, "disk_gb": 160, "addresses": [f"192.0.2.{index}", f"2001:db8::{index}"]} for index in range(1, 9)], "pagination": {"total": 8}}
     hetzner_catalog = {"provider": {"projects_count": 1, "servers_count": 1, "capabilities": {"metrics": True}}, "categories": [
         {"id": "servers", "label": "Servers", "icon": "server"},
         {"id": "locations", "label": "Locations", "icon": "globe"},
@@ -115,6 +115,11 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
     assert len(browser.find_elements(By.CSS_SELECTOR, "[data-copy-server-address]")) == 16
     assert len(browser.find_elements(By.CSS_SELECTOR, ".cloud-row-actions > .cloud-row-action")) == 8
     assert len(browser.find_elements(By.CSS_SELECTOR, ".cloud-row-action-menu-trigger")) == 8
+    first_location = browser.find_element(By.CSS_SELECTOR, ".server-ledger-row .server-location")
+    assert "dc4-a" in first_location.text
+    assert "CH" in first_location.text
+    assert first_location.find_element(By.CSS_SELECTOR, '[data-country="CH"]').get_attribute("aria-label") == "Switzerland flag"
+    assert browser.execute_script("return [cloudCountryCode({country:'FR',country_code:'CH'}),cloudCountryCode({location:'dc3-a'}),cloudCountryCode({location:'unmapped'}),cloudCountryCode({location:'RegionOne'},{name:'Infomaniak Cloud'})]") == ["FR", "", "", "CH"]
 
     expand = browser.find_element(By.CSS_SELECTOR, ".server-ledger-expand")
     expand.click()
