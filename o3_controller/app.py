@@ -3187,10 +3187,11 @@ exec sudo "$tmp"
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.get(prefix + "/api/v1/server-providers/{provider_id}/catalog")
-    def server_provider_catalog(provider_id: str, request: Request) -> dict[str, Any]:
+    def server_provider_catalog(provider_id: str, request: Request,
+                                provisioning: bool = False) -> dict[str, Any]:
         require_account_session(request)
         try:
-            return server_providers.catalog(provider_id)
+            return server_providers.catalog(provider_id, provisioning=provisioning)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ServerProviderError as exc:

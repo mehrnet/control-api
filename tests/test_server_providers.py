@@ -1,4 +1,7 @@
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -356,10 +359,140 @@ def test_openstack_failed_flavor_refresh_preserves_last_good_cache(tmp_path):
     registry._adapter_for_row = lambda row: FailingOpenStack({}, {})
     report = registry.refresh_due_openstack_flavors(force=True)
     assert report["failures"][0]["provider_id"] == provider["id"]
-    cached = registry.resources(provider["id"], "flavors")
-    assert cached["resources"] == [{"id": "f1", "vcpus": 4, "region": "dc4-a"}]
-    assert cached["cache"]["stale"] is True
-    assert cached["cache"]["last_error"] == "temporary flavor outage"
+    cached = registry._resource_cache(provider["id"], "openstack.flavors")
+    assert cached["payload"] == {"regions": {"dc4-a": [{"id": "f1", "vcpus": 4}]}}
+    assert cached["stale"] is True
+    assert cached["last_error"] == "temporary flavor outage"
+
+
+def test_provisioning_resources_are_demand_cached_for_one_minute(tmp_path):
+    class CatalogAdapter:
+        resource_calls = 0
+        catalog_calls = 0
+
+        def __init__(self, token, *, proxy_url=""):
+            pass
+
+        def inventory(self):
+            return {"projects": [], "servers": []}
+
+        def catalog(self):
+            type(self).catalog_calls += 1
+            return {"categories": [{"id": "plans", "label": "Plans"}]}
+
+        def resources(self, category):
+            type(self).resource_calls += 1
+            return [{"id": "plan-1", "name": "Plan 1"}]
+
+    registry = ServerProviderRegistry(Store(tmp_path / "demand.sqlite3"), {"hostkey": CatalogAdapter})
+    provider = registry.create({"name": "Cloud", "type": "hostkey", "api_token": "secret"})
+
+    first_catalog = registry.catalog(provider["id"], provisioning=True)
+    second_catalog = registry.catalog(provider["id"], provisioning=True)
+    first_plans = registry.resources(provider["id"], "plans")
+    second_plans = registry.resources(provider["id"], "plans")
+    assert first_catalog["categories"] == second_catalog["categories"]
+    assert first_plans["resources"] == second_plans["resources"]
+    assert CatalogAdapter.catalog_calls == 1
+    assert CatalogAdapter.resource_calls == 1
+    assert first_plans["cache"]["stale"] is False
+    with registry.store.connect() as db:
+        db.execute("""UPDATE server_provider_resource_cache SET expires_at=?
+            WHERE provider_id=? AND resource_type='provisioning.resource.plans'""",
+            ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), provider["id"]))
+    registry.resources(provider["id"], "plans")
+    assert CatalogAdapter.resource_calls == 2
+
+
+def test_failed_provisioning_refresh_retains_payload_but_refuses_stale_order_data(tmp_path):
+    class CatalogAdapter:
+        fail = False
+
+        def __init__(self, token, *, proxy_url=""):
+            pass
+
+        def inventory(self):
+            return {"projects": [], "servers": []}
+
+        def catalog(self):
+            if self.fail:
+                raise ServerProviderError("provider unavailable")
+            return {"categories": [{"id": "plans", "label": "Plans"}]}
+
+        def resources(self, category):
+            if self.fail:
+                raise ServerProviderError("provider unavailable")
+            return [{"id": "plan-1", "name": "Plan 1"}]
+
+    registry = ServerProviderRegistry(Store(tmp_path / "retained.sqlite3"), {"hostkey": CatalogAdapter})
+    provider = registry.create({"name": "Cloud", "type": "hostkey", "api_token": "secret"})
+    registry.resources(provider["id"], "plans")
+    registry.catalog(provider["id"], provisioning=True)
+    with registry.store.connect() as db:
+        db.execute("UPDATE server_provider_resource_cache SET expires_at=? WHERE provider_id=?",
+                   ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), provider["id"]))
+    CatalogAdapter.fail = True
+
+    with pytest.raises(ServerProviderError, match="provider unavailable"):
+        registry.resources(provider["id"], "plans")
+    with pytest.raises(ServerProviderError, match="provider unavailable"):
+        registry.catalog(provider["id"], provisioning=True)
+    retained = registry._resource_cache(provider["id"], "provisioning.resource.plans")
+    assert registry._cache_value(retained) == [{"id": "plan-1", "name": "Plan 1"}]
+    assert retained["last_error"] == "provider unavailable"
+    # Ordinary provider browsing retains its last contract even though it is
+    # too old to authorize a new order.
+    assert registry.catalog(provider["id"])["categories"][0]["id"] == "plans"
+
+
+def test_concurrent_provisioning_requests_share_one_refresh(tmp_path):
+    class SlowAdapter:
+        calls = 0
+        guard = threading.Lock()
+
+        def __init__(self, token, *, proxy_url=""):
+            pass
+
+        def inventory(self):
+            return {"projects": [], "servers": []}
+
+        def resources(self, category):
+            with self.guard:
+                type(self).calls += 1
+            time.sleep(0.2)
+            return [{"id": "shared-plan"}]
+
+    registry = ServerProviderRegistry(Store(tmp_path / "single-flight.sqlite3"), {"hostkey": SlowAdapter})
+    provider = registry.create({"name": "Cloud", "type": "hostkey", "api_token": "secret"})
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(
+            lambda _: registry.resources(provider["id"], "presets"), range(6),
+        ))
+    assert SlowAdapter.calls == 1
+    assert all(result["resources"] == [{"id": "shared-plan"}] for result in results)
+
+
+def test_hostkey_catalog_resources_use_documented_list_endpoints():
+    calls = []
+
+    def request(url, **kwargs):
+        calls.append((url, kwargs.get("form") or {}))
+        if url.endswith("/auth.php"):
+            return {"result": {"token": "session"}}
+        if url.endswith("/locations.php"):
+            return {"locations": [{"id": 1, "name": "Amsterdam", "code": "NL"}]}
+        if url.endswith("/presets.php"):
+            return {"presets": [{"id": 2, "name": "vm.v3-pico", "available": 5}]}
+        if url.endswith("/os.php"):
+            return {"os_list": [{"id": 3, "name": "Ubuntu 24.04"}]}
+        raise AssertionError(url)
+
+    adapter = HostkeyAdapter("key", request)
+    assert adapter.resources("locations")[0]["code"] == "NL"
+    assert adapter.resources("presets")[0]["available"] == 5
+    assert adapter.resources("operating_systems")[0]["name"] == "Ubuntu 24.04"
+    list_calls = [form for url, form in calls if not url.endswith("/auth.php")]
+    assert all(form == {"action": "list", "token": "session"} for form in list_calls)
 
 
 def test_openstack_uses_embedded_flavor_dimensions_when_catalog_is_unavailable():

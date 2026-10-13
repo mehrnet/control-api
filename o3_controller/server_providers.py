@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -495,7 +496,7 @@ class OpenStackAdapter:
             "networks": ("network", "/v2.0/networks", "networks"),
         }.get(category, (None, None, None))
         if category == "flavors":
-            raise ServerProviderError("OpenStack flavors are served from the controller cache")
+            service, suffix, key = "compute", "/flavors/detail", "flavors"
         if not service:
             raise ServerProviderError(f"Unsupported OpenStack resource category: {category}")
         for endpoint in self._endpoints(token_data, service):
@@ -847,7 +848,32 @@ class HostkeyAdapter:
                  {"id": "server.reboot", "label": "Reboot", "scope": "resource", "tone": "warning"},
                  {"id": "server.reset", "label": "Hard power off", "scope": "resource", "tone": "danger"},
              ]},
+            {"id": "locations", "label": "Locations", "icon": "globe"},
+            {"id": "presets", "label": "Server plans", "icon": "cpu"},
+            {"id": "operating_systems", "label": "Operating systems", "icon": "box"},
         ], "metrics": {"supported": False, "reason": "HOSTKEY inventory API does not expose time-series metrics"}}
+
+    def resources(self, category: str) -> list[dict[str, Any]]:
+        endpoint, key = {
+            "locations": ("locations.php", "locations"),
+            "presets": ("presets.php", "presets"),
+            "operating_systems": ("os.php", "os_list"),
+        }.get(category, (None, None))
+        if not endpoint:
+            raise ServerProviderError(f"Unsupported HOSTKEY resource category: {category}")
+        payload = self.request(
+            self.base + "/" + endpoint,
+            form={"action": "list", "token": self._session()},
+            proxy_url=self.proxy_url,
+        )
+        if not isinstance(payload, dict):
+            raise ServerProviderError("HOSTKEY returned an invalid catalog response")
+        if payload.get("code") not in (None, 0, "0"):
+            raise ServerProviderError(str(payload.get("message") or "HOSTKEY catalog request failed"))
+        values = payload.get(key)
+        if not isinstance(values, list):
+            raise ServerProviderError(f"HOSTKEY did not return {category}")
+        return [dict(value) for value in values if isinstance(value, dict)]
 
     def action(self, action: str, data: dict[str, Any]) -> dict[str, Any]:
         server_id = str(data.get("resource_id") or data.get("server_id") or "").strip()
@@ -870,6 +896,9 @@ class ServerProviderRegistry:
     kinds = {"hetzner", "gcore", "hostkey", "openstack"}
     OPENSTACK_FLAVOR_TTL_SECONDS = 600
     OPENSTACK_FLAVOR_RETRY_SECONDS = 60
+    PROVISIONING_CACHE_TTL_SECONDS = 60
+    PROVISIONING_REFRESH_LEASE_SECONDS = 30
+    PROVISIONING_FAILURE_COOLDOWN_SECONDS = 5
 
     def __init__(self, store: Store, adapters: dict[str, type] | None = None):
         self.store = store
@@ -891,6 +920,7 @@ class ServerProviderRegistry:
                     provider_id TEXT NOT NULL, resource_type TEXT NOT NULL,
                     payload_json TEXT NOT NULL DEFAULT '{}', fetched_at TEXT,
                     expires_at TEXT, last_attempt_at TEXT, last_error TEXT,
+                    refreshing_until TEXT,
                     PRIMARY KEY(provider_id,resource_type)
                 );
             """)
@@ -901,6 +931,11 @@ class ServerProviderRegistry:
                 db.execute("ALTER TABLE server_providers ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'")
             if "credentials_json" not in columns:
                 db.execute("ALTER TABLE server_providers ADD COLUMN credentials_json TEXT NOT NULL DEFAULT '{}'")
+            cache_columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(server_provider_resource_cache)")
+            }
+            if "refreshing_until" not in cache_columns:
+                db.execute("ALTER TABLE server_provider_resource_cache ADD COLUMN refreshing_until TEXT")
 
     @staticmethod
     def identity(kind: str, token: str, project_id: str, config: dict[str, Any] | None = None,
@@ -1077,6 +1112,13 @@ class ServerProviderRegistry:
                 db.execute("""UPDATE server_provider_resource_cache
                     SET expires_at=NULL,last_attempt_at=NULL
                     WHERE provider_id=? AND resource_type='openstack.flavors'""", (provider_id,))
+            if digest != old["credential_digest"] or configured_proxy != str(old["proxy_url"] or ""):
+                # Provisioning catalogs describe current availability. Keep
+                # their payload for audit/debugging but force the next user
+                # request to obtain a fresh value with the new connection.
+                db.execute("""UPDATE server_provider_resource_cache
+                    SET expires_at=NULL,last_attempt_at=NULL
+                    WHERE provider_id=? AND resource_type LIKE 'provisioning.%'""", (provider_id,))
         return self._public(self._row(provider_id))
 
     def delete(self, provider_id: str) -> None:
@@ -1127,12 +1169,97 @@ class ServerProviderRegistry:
             ).fetchone()
         if not row:
             return {"payload": {}, "fetched_at": None, "expires_at": None,
-                    "last_attempt_at": None, "last_error": None, "stale": True}
+                    "last_attempt_at": None, "last_error": None,
+                    "refreshing_until": None, "stale": True}
         value = dict(row)
         value["payload"] = self._json_dict(value.pop("payload_json", "{}"))
         expires = self._parse_time(value.get("expires_at"))
         value["stale"] = expires is None or expires <= datetime.now(timezone.utc)
         return value
+
+    @staticmethod
+    def _cache_value(cached: dict[str, Any]) -> Any:
+        payload = cached.get("payload")
+        return payload.get("value") if isinstance(payload, dict) and "value" in payload else None
+
+    def _claim_resource_refresh(self, provider_id: str, resource_type: str) -> bool:
+        now = datetime.now(timezone.utc)
+        now_text = now.isoformat()
+        lease = (now + timedelta(seconds=self.PROVISIONING_REFRESH_LEASE_SECONDS)).isoformat()
+        with self.store.connect() as db:
+            db.execute("""INSERT INTO server_provider_resource_cache
+                (provider_id,resource_type,payload_json) VALUES (?,?,?)
+                ON CONFLICT(provider_id,resource_type) DO NOTHING""",
+                (provider_id, resource_type, "{}"))
+            cursor = db.execute("""UPDATE server_provider_resource_cache
+                SET refreshing_until=?,last_attempt_at=?
+                WHERE provider_id=? AND resource_type=?
+                  AND (refreshing_until IS NULL OR refreshing_until<=?)""",
+                (lease, now_text, provider_id, resource_type, now_text))
+            return cursor.rowcount == 1
+
+    def _demand_cached(self, provider_id: str, resource_type: str,
+                       loader: Callable[[], Any]) -> tuple[Any, dict[str, Any]]:
+        """Return a <=60s provisioning value, coalescing refreshes in PostgreSQL.
+
+        Failed refreshes never overwrite the previous payload. They are still
+        raised to provisioning callers because stale availability is unsafe
+        for a new order.
+        """
+        cached = self._resource_cache(provider_id, resource_type)
+        expires = self._parse_time(cached.get("expires_at"))
+        value = self._cache_value(cached)
+        if expires is not None and expires > datetime.now(timezone.utc) and value is not None:
+            return value, cached
+
+        deadline = time.monotonic() + self.PROVISIONING_REFRESH_LEASE_SECONDS + 2
+        baseline = cached.get("fetched_at")
+        while True:
+            current = self._resource_cache(provider_id, resource_type)
+            current_expires = self._parse_time(current.get("expires_at"))
+            current_value = self._cache_value(current)
+            if (current.get("fetched_at") != baseline and current_expires is not None
+                    and current_expires > datetime.now(timezone.utc) and current_value is not None):
+                return current_value, current
+            attempted = self._parse_time(current.get("last_attempt_at"))
+            if (current.get("last_error") and attempted is not None
+                    and (datetime.now(timezone.utc) - attempted).total_seconds()
+                    < self.PROVISIONING_FAILURE_COOLDOWN_SECONDS):
+                raise ServerProviderError(str(current["last_error"]))
+            if self._claim_resource_refresh(provider_id, resource_type):
+                break
+            if time.monotonic() >= deadline:
+                raise ServerProviderError("Provider catalog refresh is still in progress")
+            time.sleep(0.1)
+
+        attempted_at = utc_now()
+        try:
+            loaded = loader()
+            if not isinstance(loaded, (dict, list)):
+                raise ServerProviderError("Provider returned an invalid catalog response")
+            fetched_at = utc_now()
+            expires_at = (datetime.now(timezone.utc) + timedelta(
+                seconds=self.PROVISIONING_CACHE_TTL_SECONDS
+            )).isoformat()
+            serialized = json.dumps({"value": loaded}, separators=(",", ":"))
+            with self.store.connect() as db:
+                db.execute("""UPDATE server_provider_resource_cache SET
+                    payload_json=?,fetched_at=?,expires_at=?,last_attempt_at=?,
+                    last_error=NULL,refreshing_until=NULL
+                    WHERE provider_id=? AND resource_type=?""",
+                    (serialized, fetched_at, expires_at, attempted_at,
+                     provider_id, resource_type))
+            return loaded, self._resource_cache(provider_id, resource_type)
+        except Exception as exc:
+            message = str(exc)[:2000]
+            with self.store.connect() as db:
+                db.execute("""UPDATE server_provider_resource_cache SET
+                    last_attempt_at=?,last_error=?,refreshing_until=NULL
+                    WHERE provider_id=? AND resource_type=?""",
+                    (attempted_at, message, provider_id, resource_type))
+            if isinstance(exc, ServerProviderError):
+                raise
+            raise ServerProviderError(message) from exc
 
     @staticmethod
     def _flavor_regions(payload: Any) -> dict[str, list[dict[str, Any]]]:
@@ -1186,10 +1313,24 @@ class ServerProviderRegistry:
             "servers": len(inventory.get("servers") or []),
         }, "inventory": inventory, "catalog": catalog}
 
-    def catalog(self, provider_id: str) -> dict[str, Any]:
+    def catalog(self, provider_id: str, *, provisioning: bool = False) -> dict[str, Any]:
         row = self._row(provider_id)
         adapter = self._adapter_for_row(row)
-        result = adapter.catalog() if hasattr(adapter, "catalog") else {"categories": []}
+        key = "provisioning.catalog"
+        cached = self._resource_cache(provider_id, key)
+        retained = self._cache_value(cached)
+        if provisioning or retained is None:
+            result, cached = self._demand_cached(
+                provider_id, key,
+                lambda: adapter.catalog() if hasattr(adapter, "catalog") else {"categories": []},
+            )
+        else:
+            # Ordinary browsing always prefers the last-known-good contract,
+            # even after its provisioning freshness window has elapsed.
+            result = retained
+        if not isinstance(result, dict):
+            raise ServerProviderError("Provider returned an invalid catalog response")
+        result = json.loads(json.dumps(result))
         categories = result.setdefault("categories", [])
         inventory = self._json_dict(row["inventory_json"])
         counts = {"projects": len(inventory.get("projects") or []),
@@ -1200,7 +1341,11 @@ class ServerProviderRegistry:
                 category["count"] = counts[category["id"]]
         public = self._public(row)
         public["capabilities"] = {"metrics": bool((result.get("metrics") or {}).get("supported"))}
-        return {**result, "provider": public}
+        return {**result, "provider": public, "cache": {
+            key: cached.get(key) for key in (
+                "fetched_at", "expires_at", "last_attempt_at", "last_error", "stale",
+            )
+        }}
 
     def resources(self, provider_id: str, category: str) -> dict[str, Any]:
         row = self._row(provider_id)
@@ -1210,25 +1355,57 @@ class ServerProviderRegistry:
             if category == "regions":
                 values = [{"id": value, "name": value, "status": "available"} if not isinstance(value, dict) else value
                           for value in values]
-        elif row["type"] == "openstack" and category == "flavors":
-            cached = self._resource_cache(provider_id, "openstack.flavors")
-            values = [
-                {**item, "region": region}
-                for region, items in self._flavor_regions(cached["payload"]).items()
-                for item in items
-            ]
+        else:
+            adapter = self._adapter_for_row(row)
+            if not hasattr(adapter, "resources"):
+                raise ServerProviderError(f"{row['type']} does not support {category} discovery")
+            if category == "metrics":
+                values = adapter.resources(category)
+                return {"category": category, "resources": values, "count": len(values),
+                        "cache": {"mode": "live"}}
+            cache_key = f"provisioning.resource.{category}"
+            values, cached = self._demand_cached(
+                provider_id, cache_key, lambda: adapter.resources(category),
+            )
+            if row["type"] == "openstack" and category == "flavors" and values:
+                self._retain_openstack_flavors(provider_id, values)
             return {
                 "category": category, "resources": values, "count": len(values),
                 "cache": {key: cached.get(key) for key in (
                     "fetched_at", "expires_at", "last_attempt_at", "last_error", "stale",
                 )},
             }
-        else:
-            adapter = self._adapter_for_row(row)
-            if not hasattr(adapter, "resources"):
-                raise ServerProviderError(f"{row['type']} does not support {category} discovery")
-            values = adapter.resources(category)
-        return {"category": category, "resources": values, "count": len(values)}
+        return {"category": category, "resources": values, "count": len(values),
+                "cache": {"mode": "retained"}}
+
+    def _retain_openstack_flavors(self, provider_id: str, values: list[dict[str, Any]]) -> None:
+        """Promote a fresh provisioning catalog into last-known hardware data."""
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for value in values:
+            if not isinstance(value, dict):
+                continue
+            region = str(value.get("region") or "default")
+            grouped.setdefault(region, []).append({key: item for key, item in value.items() if key != "region"})
+        if not grouped:
+            return
+        cached = self._resource_cache(provider_id, "openstack.flavors")
+        merged = {**self._flavor_regions(cached["payload"]), **grouped}
+        fetched_at = utc_now()
+        expires_at = (datetime.now(timezone.utc) + timedelta(
+            seconds=self.OPENSTACK_FLAVOR_TTL_SECONDS
+        )).isoformat()
+        with self.store.connect() as db:
+            db.execute("""INSERT INTO server_provider_resource_cache
+                (provider_id,resource_type,payload_json,fetched_at,expires_at,last_attempt_at,last_error)
+                VALUES (?,?,?,?,?,?,NULL)
+                ON CONFLICT(provider_id,resource_type) DO UPDATE SET
+                payload_json=excluded.payload_json,fetched_at=excluded.fetched_at,
+                expires_at=excluded.expires_at,last_attempt_at=excluded.last_attempt_at,
+                last_error=NULL""", (
+                    provider_id, "openstack.flavors",
+                    json.dumps({"regions": merged}, separators=(",", ":")),
+                    fetched_at, expires_at, fetched_at,
+                ))
 
     def refresh_due_openstack_flavors(self, *, force: bool = False) -> dict[str, Any]:
         """Refresh due catalogs without ever removing the last good payload."""
@@ -1257,8 +1434,13 @@ class ServerProviderRegistry:
                     continue
                 discovered = adapter.refresh_flavors()
                 existing = self._flavor_regions(cached["payload"])
-                incoming = discovered.get("regions") or {}
+                incoming = {
+                    region: values for region, values in (discovered.get("regions") or {}).items()
+                    if isinstance(values, list) and values
+                }
                 merged = {**existing, **incoming}
+                if not merged:
+                    raise ServerProviderError("OpenStack returned no flavor data")
                 fetched_at = utc_now()
                 expires_at = (datetime.now(timezone.utc) + timedelta(
                     seconds=self.OPENSTACK_FLAVOR_TTL_SECONDS
@@ -1297,7 +1479,10 @@ class ServerProviderRegistry:
     def action(self, provider_id: str, action: str, data: dict[str, Any]) -> dict[str, Any]:
         row = self._row(provider_id)
         adapter = self._adapter_for_row(row)
-        catalog = adapter.catalog() if hasattr(adapter, "catalog") else {"categories": []}
+        # Creation depends on current availability, so validate it against the
+        # demand-fresh contract. Existing-resource actions can safely use the
+        # retained provider contract.
+        catalog = self.catalog(provider_id, provisioning=action == "server.create")
         allowed = {item.get("id") for category in catalog.get("categories") or []
                    for item in category.get("actions") or []}
         if action not in allowed or not hasattr(adapter, "action"):
