@@ -354,9 +354,12 @@ def promote_worker(build_id: str, *, current: dict[str, object] | None = None) -
     # inventory. Promotion safety depends on the contender owning leadership,
     # reaching PostgreSQL, serving HTTP, and running every worker thread—not on
     # old operational warnings becoming green during the deployment window.
-    value = probe_url(
-        f"http://127.0.0.1:{WORKER_PORTS[candidate]}/healthz",
-        "/healthz", attempts=90,
+    probe_url(
+        f"http://127.0.0.1:{WORKER_PORTS[candidate]}/leaderz",
+        "/leaderz", attempts=90,
+    )
+    _, value = fetch_json_allow_error(
+        f"http://127.0.0.1:{WORKER_PORTS[candidate]}/healthz"
     )
     if value.get("build_id") != build_id:
         raise RuntimeError("worker reports the wrong build id")

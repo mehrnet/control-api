@@ -177,15 +177,25 @@ def test_worker_promotion_warms_contender_before_stopping_leader(monkeypatch):
 
     def probe(url, path, attempts=30):
         calls.append(("probe", url, path))
-        if path == "/healthz":
+        if path == "/leaderz":
+            blue_stopped = ("compose", "o3-worker-blue", ("stop",)) in calls
+            is_green = str(blue_green.WORKER_PORTS["green"]) in url
+            leader = blue_stopped if is_green else not blue_stopped
             return {
-                "build_id": "new", "leader": True, "worker_state": "active",
-                "http_ready": True, "ready": False,
-                "threads": [{"name": "telemetry", "alive": True}],
+                "build_id": "new", "leader": leader,
+                "worker_state": "active" if leader else "standby",
             }
         return {"build_id": "new", "leader": False, "worker_state": "standby"}
 
     monkeypatch.setattr(blue_green, "probe_url", probe)
+    monkeypatch.setattr(
+        blue_green, "fetch_json_allow_error",
+        lambda _url: (503, {
+            "build_id": "new", "leader": True, "worker_state": "active",
+            "http_ready": True, "ready": False,
+            "threads": [{"name": "telemetry", "alive": True}],
+        }),
+    )
 
     result = blue_green.promote_worker(
         "new", current={"worker_active_slot": "blue"},
