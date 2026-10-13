@@ -33,7 +33,10 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
             "id": "cloud-2", "name": "Hetzner · Production", "type": "hetzner",
             "token_configured": True, "last_test_status": "ok",
             "last_test_at": "2026-10-13T08:00:00Z", "last_synced_at": "2026-10-13T08:01:00Z",
-            "inventory": {"projects": [{"id": "project", "name": "Token project", "servers": []}]},
+            "inventory": {"projects": [{"id": "project", "name": "Token project", "servers": []}],
+                          "pricing": {"currency": "USD", "vat_rate": "20.000000",
+                                      "source": "hetzner_pricing_api", "price_scope": "current_catalog",
+                                      "legacy_price_available": False, "available": True}},
         }]
     }
     catalog = {
@@ -52,7 +55,10 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
         ], "metrics": {"supported": True, "reason": "Requires a Keystone-advertised metric service"},
     }
     resources = {"resources": [{"id": f"vm-{index}", "name": f"edge-{index:02d}", "status": "ACTIVE", "region": "RegionOne", "location": "dc4-a" if index == 1 else "fsn1", "country": "CH" if index == 1 else "DE", "type": "ccx23", "cpu": 4, "memory_gb": 16, "disk_gb": 160, "addresses": [f"192.0.2.{index}", f"2001:db8::{index}"]} for index in range(1, 9)], "pagination": {"total": 8}}
-    hetzner_catalog = {"provider": {"projects_count": 1, "servers_count": 1, "capabilities": {"metrics": True}}, "categories": [
+    hetzner_catalog = {"provider": {"projects_count": 1, "servers_count": 1, "capabilities": {"metrics": True},
+        "inventory": {"pricing": {"currency": "USD", "vat_rate": "20.000000",
+        "source": "hetzner_pricing_api", "price_scope": "current_catalog",
+        "legacy_price_available": False, "available": True}}}, "categories": [
         {"id": "servers", "label": "Servers", "icon": "server"},
         {"id": "locations", "label": "Locations", "icon": "globe"},
         {"id": "server_types", "label": "Server types", "icon": "cpu"},
@@ -61,10 +67,18 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
         {"id": "ssh_keys", "label": "SSH keys", "icon": "key"},
         {"id": "metrics", "label": "Metrics", "icon": "activity", "resource": "server"},
     ], "metrics": {"supported": True, "resource": "server"}}
+    hetzner_resources = {"resources": [{
+        "id": "111779400", "name": "legacy-edge", "status": "running", "location": "fsn1", "country": "DE",
+        "type": "cx23", "cpu": 2, "memory_gb": 4, "disk_gb": 40, "addresses": ["138.199.236.120"],
+        "price_monthly": "7.788", "price_hourly": "0.0125", "price_net_monthly": "6.49",
+        "price_gross_monthly": "7.788", "price_net_hourly": "0.0104", "price_gross_hourly": "0.0125",
+        "currency": "USD", "vat_rate": "20.000000", "price_source": "current_catalog",
+        "legacy_price_available": False,
+    }], "pagination": {"total": 1}}
     metric_resources = {"resources": [{"id": "h-1", "name": "core-01", "status": "running", "series": {
         "cpu": {"points": [10, 18, 14, 27]}, "network.0.pps.in": {"points": [1024, 4096, 2048, 8192], "format": "bytes"},
     }}]}
-    payload = json.dumps({"provider": provider, "catalog": catalog, "resources": resources, "hetzner_catalog": hetzner_catalog, "metric_resources": metric_resources}).replace("</", "<\\/")
+    payload = json.dumps({"provider": provider, "catalog": catalog, "resources": resources, "hetzner_catalog": hetzner_catalog, "hetzner_resources": hetzner_resources, "metric_resources": metric_resources}).replace("</", "<\\/")
     mock = f"""<script>
     const __serversFixture={payload};
     window.fetch=async function(input,options={{}}){{
@@ -74,6 +88,7 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
       else if(url.includes('/server-providers/cloud-1/resources/servers')) value=__serversFixture.resources;
       else if(url.includes('/server-providers/cloud-1/resources/ssh_keys')) value={{resources:[{{id:'key-1',name:'operator'}}]}};
       else if(url.endsWith('/server-providers/cloud-2/catalog')) value=__serversFixture.hetzner_catalog;
+      else if(url.includes('/server-providers/cloud-2/resources/servers')) value=__serversFixture.hetzner_resources;
       else if(url.includes('/server-providers/cloud-2/resources/metrics')) value=__serversFixture.metric_resources;
       else if(url.includes('/server-providers/cloud-2/resources/')) value={{resources:[]}};
       else if(url.endsWith('/server-providers/test-connection')) value={{summary:{{regions:2,projects:1,servers:1}}}};
@@ -235,4 +250,48 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
     assert metrics["documentWidth"] <= metrics["innerWidth"]
     assert metrics["workspace"]["left"] >= 0
     assert metrics["workspace"]["right"] <= metrics["innerWidth"] + 1
+    assert not [entry for entry in browser.get_log("browser") if entry["level"] == "SEVERE"]
+
+
+def test_hetzner_billing_context_and_catalog_price_are_unambiguous(browser, servers_url: str) -> None:
+    browser.set_window_size(1280, 800)
+    browser.get(servers_url.replace("#servers", "?pricing=1#servers"))
+    WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".server-provider-card")) == 2)
+
+    hetzner_card = browser.find_element(By.CSS_SELECTOR, '[data-server-provider-card="cloud-2"]')
+    assert "USD" in hetzner_card.find_element(By.CSS_SELECTOR, ".server-billing-meta").text
+    assert "VAT 20%" in hetzner_card.find_element(By.CSS_SELECTOR, ".server-billing-meta").text
+    assert "Current catalog" in hetzner_card.find_element(By.CSS_SELECTOR, ".server-billing-meta").text
+
+    browser.find_element(By.CSS_SELECTOR, '[data-server-provider-card-open="cloud-2"]').click()
+    WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".server-ledger-row")) == 1)
+    account = browser.find_element(By.CSS_SELECTOR, ".server-account-head .server-billing-meta")
+    assert account.text == "USD\nVAT 20%\nCurrent catalog"
+    assert "Legacy billed prices are not exposed" in account.get_attribute("title")
+
+    row = browser.find_element(By.CSS_SELECTOR, '[data-server-ledger-id="111779400"]')
+    price = row.find_element(By.CSS_SELECTOR, ".server-price")
+    assert "USD 7.788/mo" in price.text
+    assert "Current catalog" in price.text
+    assert "EUR" not in price.text
+
+    row.find_element(By.CSS_SELECTOR, ".server-ledger-expand").click()
+    details = row.find_element(By.CSS_SELECTOR, ".server-ledger-details")
+    assert "NET CATALOG PRICE\nUSD 6.49 / month" in details.text
+    assert "GROSS CATALOG PRICE\nUSD 7.788 / month" in details.text
+    assert "VAT\n20%" in details.text
+    assert "CURRENCY\nUSD" in details.text
+    assert "PRICE SOURCE\nCurrent catalog" in details.text
+    assert "LEGACY BILLED PRICE\nNot exposed by Hetzner Cloud API" in details.text
+
+    browser.set_window_size(375, 812)
+    geometry = browser.execute_script("""
+      const head=document.querySelector('.server-account-head').getBoundingClientRect();
+      const detail=document.querySelector('.server-ledger-details').getBoundingClientRect();
+      return {documentWidth:document.documentElement.scrollWidth,innerWidth,
+        head:{left:head.left,right:head.right},detail:{left:detail.left,right:detail.right}};
+    """)
+    assert geometry["documentWidth"] <= geometry["innerWidth"]
+    assert geometry["head"]["left"] >= 0 and geometry["head"]["right"] <= geometry["innerWidth"] + 1
+    assert geometry["detail"]["left"] >= 0 and geometry["detail"]["right"] <= geometry["innerWidth"] + 1
     assert not [entry for entry in browser.get_log("browser") if entry["level"] == "SEVERE"]

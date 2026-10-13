@@ -109,7 +109,7 @@ def test_hetzner_adapter_paginates_and_normalizes():
         return {"servers": [], "meta": {"pagination": {"next_page": None}}}
     inventory = HetznerCloudAdapter("token", request).inventory()
     assert len(calls) == 3
-    assert calls[-1][0].endswith("/server_types?per_page=50")
+    assert calls[-1][0].endswith("/pricing")
     assert calls[0][1]["headers"]["Authorization"] == "Bearer token"
     assert inventory["servers"][0]["addresses"] == ["192.0.2.2"]
 
@@ -635,28 +635,40 @@ def test_openstack_registry_stores_structured_credentials_and_tests_without_pers
 
 def test_hetzner_inventory_enriches_servers_with_location_price():
     def request(url, **kwargs):
-        if "/server_types" in url:
-            return {"server_types": [{"name": "ccx23", "prices": [{
-                "location": "fsn1", "currency": "EUR",
+        if "/pricing" in url:
+            return {"pricing": {"currency": "USD", "vat_rate": "20.000000",
+                "server_types": [{"name": "ccx23", "prices": [{
+                "location": "fsn1",
                 "price_hourly": {"gross": "0.1378"},
-                "price_monthly": {"gross": "85.99"},
-            }]}]}
+                "price_monthly": {"net": "71.66", "gross": "85.99"},
+            }]}]}}
         return {"servers": [{"id": 42, "name": "edge", "status": "running",
                  "datacenter": {"location": {"name": "fsn1", "country": "DE"}},
                  "server_type": {"name": "ccx23", "cores": 4, "memory": 16, "disk": 160},
                  "public_net": {"ipv4": {"ip": "192.0.2.42"}}}],
                 "meta": {"pagination": {"next_page": None}}}
 
-    server = HetznerCloudAdapter("token", request).inventory()["servers"][0]
+    inventory = HetznerCloudAdapter("token", request).inventory()
+    server = inventory["servers"][0]
     assert server["price_hourly"] == "0.1378"
     assert server["price_monthly"] == "85.99"
-    assert server["currency"] == "EUR"
+    assert server["price_net_monthly"] == "71.66"
+    assert server["price_gross_monthly"] == "85.99"
+    assert server["currency"] == "USD"
+    assert server["vat_rate"] == "20.000000"
+    assert server["price_source"] == "current_catalog"
+    assert server["legacy_price_available"] is False
     assert server["country"] == "DE"
+    assert inventory["pricing"] == {
+        "currency": "USD", "vat_rate": "20.000000",
+        "source": "hetzner_pricing_api", "price_scope": "current_catalog",
+        "legacy_price_available": False, "available": True,
+    }
 
 
 def test_hetzner_inventory_supports_top_level_location_and_embedded_price_fallback():
     def request(url, **kwargs):
-        if "/server_types" in url:
+        if "/pricing" in url:
             raise ServerProviderError("temporary pricing failure")
         return {"servers": [{"id": 43, "name": "edge-new", "status": "running",
                  "location": {"name": "nbg1", "country": "DE"}, "datacenter": None,
@@ -673,6 +685,26 @@ def test_hetzner_inventory_supports_top_level_location_and_embedded_price_fallba
     assert server["price_hourly"] == "0.0100"
     assert server["price_monthly"] == "6.00"
     assert server["currency"] == "EUR"
+    assert server["vat_rate"] is None
+    assert server["price_source"] == "current_catalog"
+
+
+def test_hetzner_missing_pricing_does_not_guess_currency():
+    def request(url, **kwargs):
+        if "/pricing" in url:
+            raise ServerProviderError("pricing unavailable")
+        return {"servers": [{
+            "id": 44, "name": "edge-no-price", "status": "running",
+            "location": {"name": "fsn1", "country": "DE"},
+            "server_type": {"name": "cx23", "cores": 2, "memory": 4, "disk": 40},
+            "public_net": {},
+        }], "meta": {"pagination": {"next_page": None}}}
+
+    inventory = HetznerCloudAdapter("token", request).inventory()
+    server = inventory["servers"][0]
+    assert server["price_monthly"] is None
+    assert server["currency"] is None
+    assert inventory["pricing"]["available"] is False
 
 
 def test_hostkey_actions_login_for_each_operation_and_use_eq_contract():

@@ -108,3 +108,21 @@ def test_server_locations_use_local_accessible_country_flags():
     for code in ("CH", "DE", "FI", "NL", "FR", "US", "CA", "GB", "SG", "SE", "NO", "DK", "PL", "AU", "TR", "AZ"):
         assert f"{code}:" in script or f"case'{code}'" in script
     assert ".server-location-flag.is-unknown" in styles
+
+
+def test_hetzner_pricing_uses_api_currency_and_explains_catalog_scope():
+    script = (ROOT / "web/assets/app.js").read_text()
+    styles = (ROOT / "web/assets/app.css").read_text()
+
+    assert "function cloudAccountPricing(provider,catalog=null)" in script
+    assert "function cloudVatLabel(value)" in script
+    assert "function cloudBillingSummary(provider,catalog=null)" in script
+    assert "function cloudServerPricingDetails(row,pricing={})" in script
+    assert "row.currency||pricing.currency||''" in script
+    assert "row.currency||'EUR'" not in script
+    assert "Current catalog" in script
+    assert "Legacy billed price" in script
+    assert "Not exposed by Hetzner Cloud API" in script
+    assert "Catalog price" in script
+    assert ".server-billing-meta" in styles
+    assert ".server-legacy-price-note" in styles

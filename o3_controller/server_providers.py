@@ -98,15 +98,20 @@ class HetznerCloudAdapter:
                 break
             page = int(next_page)
         # Pricing is intentionally best-effort: a temporary pricing endpoint
-        # failure must never hide otherwise healthy server inventory.
+        # failure must never hide otherwise healthy server inventory.  The
+        # dedicated endpoint is authoritative for the project owner's
+        # currency and VAT; individual server-type rows do not repeat those
+        # account-level fields.
         prices: dict[tuple[str, str], dict[str, Any]] = {}
+        pricing: dict[str, Any] = {}
         try:
-            type_payload = self.request(
-                "https://api.hetzner.cloud/v1/server_types?per_page=50",
+            pricing_payload = self.request(
+                "https://api.hetzner.cloud/v1/pricing",
                 headers={"Authorization": f"Bearer {self.token}"},
                 proxy_url=self.proxy_url,
             )
-            for server_type in type_payload.get("server_types") or []:
+            pricing = pricing_payload.get("pricing") or pricing_payload
+            for server_type in pricing.get("server_types") or []:
                 type_name = str(server_type.get("name") or "")
                 for price in server_type.get("prices") or []:
                     location = str(price.get("location") or "")
@@ -115,6 +120,8 @@ class HetznerCloudAdapter:
         except Exception:
             prices = {}
         normalized = []
+        currency = str(pricing.get("currency") or "").strip().upper()
+        vat_rate = str(pricing.get("vat_rate") or "").strip()
         for item in servers:
             public_net = item.get("public_net") or {}
             addresses = _addresses([public_net.get("ipv4") or {}, public_net.get("ipv6") or {}])
@@ -134,6 +141,7 @@ class HetznerCloudAdapter:
             )
             hourly = price.get("price_hourly") or {}
             monthly = price.get("price_monthly") or {}
+            row_currency = str(price.get("currency") or currency or "").strip().upper()
             normalized.append({
                 "id": str(item.get("id") or ""), "name": item.get("name") or str(item.get("id") or "Server"),
                 "status": item.get("status") or "unknown", "project_id": "project",
@@ -145,9 +153,27 @@ class HetznerCloudAdapter:
                 "addresses": addresses,
                 "price_hourly": hourly.get("gross") or hourly.get("net"),
                 "price_monthly": monthly.get("gross") or monthly.get("net"),
-                "currency": price.get("currency") or "EUR",
+                "price_net_hourly": hourly.get("net"),
+                "price_gross_hourly": hourly.get("gross"),
+                "price_net_monthly": monthly.get("net"),
+                "price_gross_monthly": monthly.get("gross"),
+                "currency": row_currency or None,
+                "vat_rate": vat_rate or None,
+                "price_source": "current_catalog" if price else None,
+                "legacy_price_available": False,
             })
-        return {"projects": [{"id": "project", "name": "Token project", "status": "active"}], "servers": normalized}
+        return {
+            "projects": [{"id": "project", "name": "Token project", "status": "active"}],
+            "servers": normalized,
+            "pricing": {
+                "currency": currency or None,
+                "vat_rate": vat_rate or None,
+                "source": "hetzner_pricing_api",
+                "price_scope": "current_catalog",
+                "legacy_price_available": False,
+                "available": bool(pricing),
+            },
+        }
 
     @staticmethod
     def catalog() -> dict[str, Any]:
