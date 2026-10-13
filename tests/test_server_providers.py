@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -254,7 +255,10 @@ def test_openstack_application_credentials_discover_multiple_regions():
 
 
 def test_openstack_resolves_flavor_reference_into_common_hardware_fields():
+    calls = []
+
     def request(url, **kwargs):
+        calls.append(url)
         if url.endswith("/auth/tokens"):
             return ({"token": {"project": {"id": "p1", "name": "Primary"}, "catalog": [{
                 "type": "compute", "endpoints": [{"interface": "public", "region_id": "dc4-a",
@@ -270,11 +274,92 @@ def test_openstack_resolves_flavor_reference_into_common_hardware_fields():
         {"auth_url": "https://identity.example/v3", "auth_type": "application_credential",
          "application_credential_id": "app-id", "interface": "public"},
         {"application_credential_secret": "secret"}, request,
-    ).inventory()["servers"][0]
+    ).inventory(flavor_cache={"dc4-a": [{
+        "id": "flavor-2", "name": "a2-ram4-disk20-perf1",
+        "vcpus": 2, "ram": 4096, "disk": 20,
+    }]})["servers"][0]
     assert server["type"] == "a2-ram4-disk20-perf1"
     assert server["cpu"] == 2
     assert server["memory_gb"] == 4
     assert server["disk_gb"] == 20
+    assert not any(url.endswith("/flavors/detail") for url in calls)
+
+
+def test_openstack_flavors_are_refreshed_in_background_and_served_from_cache(tmp_path):
+    calls = []
+    flavor = {"id": "flavor-2", "name": "a2-ram4-disk20-perf1", "vcpus": 2,
+              "ram": 4096, "disk": 20, "extra_specs": {"performance": "1"}}
+
+    def request(url, **kwargs):
+        calls.append(url)
+        if url.endswith("/auth/tokens"):
+            return ({"token": {"project": {"id": "p1", "name": "Primary"}, "catalog": [{
+                "type": "compute", "endpoints": [{"interface": "public", "region_id": "dc4-a",
+                                                     "url": "https://compute.example/v2.1/p1"}],
+            }]}}, {"X-Subject-Token": "subject-token"})
+        if url.endswith("/flavors/detail"):
+            return {"flavors": [flavor]}
+        if url.endswith("/servers/detail"):
+            return {"servers": [{"id": "vm-1", "name": "worker", "status": "ACTIVE",
+                                  "flavor": {"id": "flavor-2"}, "addresses": {}}]}
+        raise AssertionError(url)
+
+    registry = ServerProviderRegistry(Store(tmp_path / "cache.sqlite3"))
+    provider = registry.create({
+        "name": "Cloud", "type": "openstack", "auth_url": "https://identity.example/v3",
+        "auth_type": "application_credential", "application_credential_id": "id",
+        "application_credential_secret": "secret",
+    })
+    adapter = OpenStackAdapter(
+        {"auth_url": "https://identity.example/v3", "auth_type": "application_credential",
+         "application_credential_id": "id", "interface": "public"},
+        {"application_credential_secret": "secret"}, request,
+    )
+    registry._adapter_for_row = lambda row: adapter
+
+    report = registry.refresh_due_openstack_flavors(force=True)
+    assert report["refreshed"] == [provider["id"]]
+    assert sum(url.endswith("/flavors/detail") for url in calls) == 1
+    cached = registry.resources(provider["id"], "flavors")
+    assert cached["resources"] == [{**flavor, "region": "dc4-a"}]
+    assert cached["cache"]["stale"] is False
+    assert registry.list()[0]["inventory"]["servers"][0]["memory_gb"] == 4
+
+    before = list(calls)
+    second = registry.refresh_due_openstack_flavors()
+    assert second["skipped"] == [provider["id"]]
+    assert registry.resources(provider["id"], "flavors")["resources"] == [{**flavor, "region": "dc4-a"}]
+    assert calls == before
+
+
+def test_openstack_failed_flavor_refresh_preserves_last_good_cache(tmp_path):
+    registry = ServerProviderRegistry(Store(tmp_path / "stale.sqlite3"))
+    provider = registry.create({
+        "name": "Cloud", "type": "openstack", "auth_url": "https://identity.example/v3",
+        "auth_type": "application_credential", "application_credential_id": "id",
+        "application_credential_secret": "secret",
+    })
+    now = datetime.now(timezone.utc)
+    with registry.store.connect() as db:
+        db.execute("""INSERT INTO server_provider_resource_cache
+            (provider_id,resource_type,payload_json,fetched_at,expires_at)
+            VALUES (?,?,?,?,?)""", (
+                provider["id"], "openstack.flavors",
+                json.dumps({"regions": {"dc4-a": [{"id": "f1", "vcpus": 4}]}}),
+                now.isoformat(), (now - timedelta(seconds=1)).isoformat(),
+            ))
+
+    class FailingOpenStack(OpenStackAdapter):
+        def refresh_flavors(self):
+            raise ServerProviderError("temporary flavor outage")
+
+    registry._adapter_for_row = lambda row: FailingOpenStack({}, {})
+    report = registry.refresh_due_openstack_flavors(force=True)
+    assert report["failures"][0]["provider_id"] == provider["id"]
+    cached = registry.resources(provider["id"], "flavors")
+    assert cached["resources"] == [{"id": "f1", "vcpus": 4, "region": "dc4-a"}]
+    assert cached["cache"]["stale"] is True
+    assert cached["cache"]["last_error"] == "temporary flavor outage"
 
 
 def test_openstack_uses_embedded_flavor_dimensions_when_catalog_is_unavailable():

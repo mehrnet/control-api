@@ -351,27 +351,15 @@ class OpenStackAdapter:
                     found.append({"region": region, "url": str(endpoint.get("url") or "").rstrip("/")})
         return found
 
-    def _compute_servers(self, token: str, endpoint: dict[str, str], project: dict[str, Any]) -> list[dict[str, Any]]:
+    def _compute_servers(self, token: str, endpoint: dict[str, str], project: dict[str, Any],
+                         flavors: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         payload = self.request(endpoint["url"] + "/servers/detail", headers={"X-Auth-Token": token},
                                proxy_url=self.proxy_url)
-        # Older Nova microversions only return a flavor reference on the
-        # server. Resolve the regional flavor collection once so the common
-        # server ledger can still show truthful hardware dimensions. A flavor
-        # lookup failure must not hide otherwise valid server inventory.
-        flavors: dict[str, dict[str, Any]] = {}
-        try:
-            flavor_payload = self.request(
-                endpoint["url"] + "/flavors/detail",
-                headers={"X-Auth-Token": token},
-                proxy_url=self.proxy_url,
-            )
-            flavors = {
-                str(flavor.get("id")): flavor
-                for flavor in flavor_payload.get("flavors") or []
-                if isinstance(flavor, dict) and flavor.get("id") not in (None, "")
-            }
-        except Exception:
-            flavors = {}
+        # Flavor discovery is deliberately never performed on this request
+        # path. The controller supplies a persistent, asynchronously refreshed
+        # regional catalog. A missing cache degrades enrichment instead of
+        # turning a user inventory request into another OpenStack round trip.
+        flavors = flavors or {}
         normalized = []
         for item in payload.get("servers") or []:
             addresses = []
@@ -405,7 +393,7 @@ class OpenStackAdapter:
             })
         return normalized
 
-    def inventory(self) -> dict[str, Any]:
+    def inventory(self, *, flavor_cache: dict[str, list[dict[str, Any]]] | None = None) -> dict[str, Any]:
         token, token_data = self._auth()
         endpoints = self._endpoints(token_data, "compute")
         if not endpoints:
@@ -413,7 +401,16 @@ class OpenStackAdapter:
         project = token_data.get("project") or {"id": "project", "name": "Scoped project"}
         servers, errors = [], []
         with ThreadPoolExecutor(max_workers=min(8, len(endpoints))) as pool:
-            futures = [(endpoint, pool.submit(self._compute_servers, token, endpoint, project)) for endpoint in endpoints]
+            futures = []
+            for endpoint in endpoints:
+                regional = {
+                    str(flavor.get("id")): flavor
+                    for flavor in (flavor_cache or {}).get(endpoint["region"], [])
+                    if isinstance(flavor, dict) and flavor.get("id") not in (None, "")
+                }
+                futures.append((endpoint, pool.submit(
+                    self._compute_servers, token, endpoint, project, regional,
+                )))
             for endpoint, future in futures:
                 try:
                     servers.extend(future.result())
@@ -426,6 +423,33 @@ class OpenStackAdapter:
                      "region": endpoint["region"], "status": "active"} for endpoint in endpoints]
         return {"regions": sorted({endpoint["region"] for endpoint in endpoints}), "projects": projects,
                 "servers": servers, "partial_errors": errors}
+
+    def refresh_flavors(self) -> dict[str, Any]:
+        """Fetch exact regional flavor payloads for the background cache worker."""
+        token, token_data = self._auth()
+        endpoints = self._endpoints(token_data, "compute")
+        if not endpoints:
+            raise ServerProviderError("OpenStack service catalog has no matching Compute endpoints")
+
+        def load(endpoint: dict[str, str]) -> list[dict[str, Any]]:
+            payload = self.request(
+                endpoint["url"] + "/flavors/detail",
+                headers={"X-Auth-Token": token}, proxy_url=self.proxy_url,
+            )
+            return [dict(item) for item in payload.get("flavors") or [] if isinstance(item, dict)]
+
+        regions: dict[str, list[dict[str, Any]]] = {}
+        errors: list[dict[str, str]] = []
+        with ThreadPoolExecutor(max_workers=min(8, len(endpoints))) as pool:
+            futures = [(endpoint, pool.submit(load, endpoint)) for endpoint in endpoints]
+            for endpoint, future in futures:
+                try:
+                    regions[endpoint["region"]] = future.result()
+                except Exception as exc:
+                    errors.append({"region": endpoint["region"], "error": str(exc)[:500]})
+        if errors and len(errors) == len(endpoints):
+            raise ServerProviderError("All OpenStack regions failed flavor discovery")
+        return {"regions": regions, "partial_errors": errors}
 
     def catalog(self) -> dict[str, Any]:
         _, token_data = self._auth()
@@ -466,11 +490,12 @@ class OpenStackAdapter:
         token, token_data = self._auth()
         results = []
         service, suffix, key = {
-            "flavors": ("compute", "/flavors/detail", "flavors"),
             "keypairs": ("compute", "/os-keypairs", "keypairs"),
             "images": ("image", "/v2/images", "images"),
             "networks": ("network", "/v2.0/networks", "networks"),
         }.get(category, (None, None, None))
+        if category == "flavors":
+            raise ServerProviderError("OpenStack flavors are served from the controller cache")
         if not service:
             raise ServerProviderError(f"Unsupported OpenStack resource category: {category}")
         for endpoint in self._endpoints(token_data, service):
@@ -843,6 +868,8 @@ class HostkeyAdapter:
 
 class ServerProviderRegistry:
     kinds = {"hetzner", "gcore", "hostkey", "openstack"}
+    OPENSTACK_FLAVOR_TTL_SECONDS = 600
+    OPENSTACK_FLAVOR_RETRY_SECONDS = 60
 
     def __init__(self, store: Store, adapters: dict[str, type] | None = None):
         self.store = store
@@ -859,6 +886,12 @@ class ServerProviderRegistry:
                     inventory_json TEXT NOT NULL DEFAULT '{}',
                     last_test_status TEXT, last_test_error TEXT, last_test_at TEXT,
                     last_synced_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS server_provider_resource_cache (
+                    provider_id TEXT NOT NULL, resource_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}', fetched_at TEXT,
+                    expires_at TEXT, last_attempt_at TEXT, last_error TEXT,
+                    PRIMARY KEY(provider_id,resource_type)
                 );
             """)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(server_providers)")}
@@ -1035,11 +1068,21 @@ class ServerProviderRegistry:
                 (name, token, project_id, configured_proxy, enabled,
                  json.dumps(config, separators=(",", ":")), json.dumps(credentials, separators=(",", ":")),
                  digest, utc_now(), provider_id))
+            if old["type"] == "openstack" and (
+                digest != old["credential_digest"] or configured_proxy != str(old["proxy_url"] or "")
+            ):
+                # Preserve the last good catalog for stale reads while making
+                # the new credentials/configuration immediately due for the
+                # background worker.
+                db.execute("""UPDATE server_provider_resource_cache
+                    SET expires_at=NULL,last_attempt_at=NULL
+                    WHERE provider_id=? AND resource_type='openstack.flavors'""", (provider_id,))
         return self._public(self._row(provider_id))
 
     def delete(self, provider_id: str) -> None:
         self._row(provider_id)
         with self.store.connect() as db:
+            db.execute("DELETE FROM server_provider_resource_cache WHERE provider_id=?", (provider_id,))
             db.execute("DELETE FROM server_providers WHERE id=?", (provider_id,))
 
     def token(self, provider_id: str) -> str:
@@ -1068,9 +1111,50 @@ class ServerProviderRegistry:
                              config=self._json_dict(row["config_json"]),
                              credentials=self._json_dict(row["credentials_json"]))
 
+    @staticmethod
+    def _parse_time(value: Any) -> datetime | None:
+        try:
+            parsed = datetime.fromisoformat(str(value))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            return None
+
+    def _resource_cache(self, provider_id: str, resource_type: str) -> dict[str, Any]:
+        with self.store.connect() as db:
+            row = db.execute(
+                "SELECT * FROM server_provider_resource_cache WHERE provider_id=? AND resource_type=?",
+                (provider_id, resource_type),
+            ).fetchone()
+        if not row:
+            return {"payload": {}, "fetched_at": None, "expires_at": None,
+                    "last_attempt_at": None, "last_error": None, "stale": True}
+        value = dict(row)
+        value["payload"] = self._json_dict(value.pop("payload_json", "{}"))
+        expires = self._parse_time(value.get("expires_at"))
+        value["stale"] = expires is None or expires <= datetime.now(timezone.utc)
+        return value
+
+    @staticmethod
+    def _flavor_regions(payload: Any) -> dict[str, list[dict[str, Any]]]:
+        regions = payload.get("regions") if isinstance(payload, dict) else None
+        if not isinstance(regions, dict):
+            return {}
+        return {
+            str(region): [dict(item) for item in values if isinstance(item, dict)]
+            for region, values in regions.items() if isinstance(values, list)
+        }
+
+    def _openstack_flavor_regions(self, provider_id: str) -> dict[str, list[dict[str, Any]]]:
+        return self._flavor_regions(
+            self._resource_cache(provider_id, "openstack.flavors")["payload"]
+        )
+
     def _inventory(self, row: Any) -> dict[str, Any]:
         adapter = self._adapter_for_row(row)
-        result = adapter.inventory()
+        if isinstance(adapter, OpenStackAdapter):
+            result = adapter.inventory(flavor_cache=self._openstack_flavor_regions(str(row["id"])))
+        else:
+            result = adapter.inventory()
         if not isinstance(result, dict) or not isinstance(result.get("projects", []), list) or not isinstance(result.get("servers", []), list):
             raise ServerProviderError("Provider returned an invalid inventory response")
         return result
@@ -1092,7 +1176,10 @@ class ServerProviderRegistry:
             raise ValueError("Provider credential is required")
         adapter = self._adapter(kind=kind, token=token, project_id=project_id, proxy_url=proxy_url,
                                 config=config, credentials=credentials)
-        inventory = adapter.inventory()
+        # Unsaved OpenStack credentials intentionally do not trigger flavor
+        # discovery. Hardware enrichment starts after the background cache
+        # worker sees the persisted provider.
+        inventory = adapter.inventory(flavor_cache={}) if isinstance(adapter, OpenStackAdapter) else adapter.inventory()
         catalog = adapter.catalog() if hasattr(adapter, "catalog") else {"categories": []}
         return {"status": "ok", "summary": {
             "regions": len(inventory.get("regions") or []), "projects": len(inventory.get("projects") or []),
@@ -1123,12 +1210,89 @@ class ServerProviderRegistry:
             if category == "regions":
                 values = [{"id": value, "name": value, "status": "available"} if not isinstance(value, dict) else value
                           for value in values]
+        elif row["type"] == "openstack" and category == "flavors":
+            cached = self._resource_cache(provider_id, "openstack.flavors")
+            values = [
+                {**item, "region": region}
+                for region, items in self._flavor_regions(cached["payload"]).items()
+                for item in items
+            ]
+            return {
+                "category": category, "resources": values, "count": len(values),
+                "cache": {key: cached.get(key) for key in (
+                    "fetched_at", "expires_at", "last_attempt_at", "last_error", "stale",
+                )},
+            }
         else:
             adapter = self._adapter_for_row(row)
             if not hasattr(adapter, "resources"):
                 raise ServerProviderError(f"{row['type']} does not support {category} discovery")
             values = adapter.resources(category)
         return {"category": category, "resources": values, "count": len(values)}
+
+    def refresh_due_openstack_flavors(self, *, force: bool = False) -> dict[str, Any]:
+        """Refresh due catalogs without ever removing the last good payload."""
+        now = datetime.now(timezone.utc)
+        with self.store.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM server_providers WHERE type='openstack' AND enabled=1 ORDER BY id"
+            ).fetchall()
+        refreshed, skipped, failures = [], [], []
+        for row in rows:
+            provider_id = str(row["id"])
+            cached = self._resource_cache(provider_id, "openstack.flavors")
+            expires = self._parse_time(cached.get("expires_at"))
+            attempted = self._parse_time(cached.get("last_attempt_at"))
+            retry_due = attempted is None or (now - attempted).total_seconds() >= self.OPENSTACK_FLAVOR_RETRY_SECONDS
+            if not force and expires is not None and expires > now:
+                skipped.append(provider_id)
+                continue
+            if not force and not retry_due:
+                skipped.append(provider_id)
+                continue
+            try:
+                adapter = self._adapter_for_row(row)
+                if not isinstance(adapter, OpenStackAdapter):
+                    skipped.append(provider_id)
+                    continue
+                discovered = adapter.refresh_flavors()
+                existing = self._flavor_regions(cached["payload"])
+                incoming = discovered.get("regions") or {}
+                merged = {**existing, **incoming}
+                fetched_at = utc_now()
+                expires_at = (datetime.now(timezone.utc) + timedelta(
+                    seconds=self.OPENSTACK_FLAVOR_TTL_SECONDS
+                )).isoformat()
+                partial = discovered.get("partial_errors") or []
+                error = json.dumps(partial, separators=(",", ":"))[:2000] if partial else None
+                payload = json.dumps({"regions": merged}, separators=(",", ":"))
+                with self.store.connect() as db:
+                    db.execute("""INSERT INTO server_provider_resource_cache
+                        (provider_id,resource_type,payload_json,fetched_at,expires_at,last_attempt_at,last_error)
+                        VALUES (?,?,?,?,?,?,?)
+                        ON CONFLICT(provider_id,resource_type) DO UPDATE SET
+                        payload_json=excluded.payload_json,fetched_at=excluded.fetched_at,
+                        expires_at=excluded.expires_at,last_attempt_at=excluded.last_attempt_at,
+                        last_error=excluded.last_error""",
+                        (provider_id, "openstack.flavors", payload, fetched_at, expires_at,
+                         fetched_at, error))
+                # Rebuild the persisted server ledger with the fresh catalog.
+                # This remains background work and never blocks an API read.
+                self.sync(provider_id)
+                refreshed.append(provider_id)
+            except Exception as exc:
+                message = str(exc)[:2000]
+                with self.store.connect() as db:
+                    db.execute("""INSERT INTO server_provider_resource_cache
+                        (provider_id,resource_type,payload_json,last_attempt_at,last_error)
+                        VALUES (?,?,?,?,?)
+                        ON CONFLICT(provider_id,resource_type) DO UPDATE SET
+                        last_attempt_at=excluded.last_attempt_at,last_error=excluded.last_error""",
+                        (provider_id, "openstack.flavors",
+                         json.dumps(cached.get("payload") or {}, separators=(",", ":")),
+                         utc_now(), message))
+                failures.append({"provider_id": provider_id, "error": message})
+        return {"refreshed": refreshed, "skipped": skipped, "failures": failures}
 
     def action(self, provider_id: str, action: str, data: dict[str, Any]) -> dict[str, Any]:
         row = self._row(provider_id)

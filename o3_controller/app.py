@@ -2112,6 +2112,31 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             if stop_event.wait(settings.maintenance_interval_seconds):
                 return
 
+    def server_provider_cache_loop() -> None:
+        # Flavor catalogs are never fetched by user-facing requests. Poll for
+        # due persistent cache entries frequently; each entry itself has a
+        # ten-minute TTL and failed refreshes retain the last good payload.
+        while not stop_event.is_set():
+            started = time.monotonic()
+            store.record_worker_health(
+                "server-provider-cache", started_at=datetime.now(timezone.utc).isoformat()
+            )
+            try:
+                report = server_providers.refresh_due_openstack_flavors()
+                failures = report.get("failures") or []
+                store.record_worker_health(
+                    "server-provider-cache", success=not failures,
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                    error=json.dumps(failures, separators=(",", ":"))[:2000] if failures else None,
+                )
+            except Exception as exc:
+                store.record_worker_health(
+                    "server-provider-cache", success=False,
+                    duration_ms=round((time.monotonic() - started) * 1000), error=str(exc),
+                )
+            if stop_event.wait(30):
+                return
+
     def version_loop() -> None:
         # Durable claims in SQLite make this safe across controller restarts.
         next_backend_observation = 0.0
@@ -2264,6 +2289,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         app.state.o3_access_log_compiler = worker
         worker = start_worker("reconciliation", reconciliation_loop)
         app.state.o3_reconciliation = worker
+        worker = start_worker("server-provider-cache", server_provider_cache_loop)
+        app.state.o3_server_provider_cache = worker
         if settings.scan_interval_seconds > 0:
             worker = start_worker("scanner", scan_loop)
             app.state.o3_scanner = worker
@@ -2417,6 +2444,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "versioning": 30,
             "certificates": 180,
             "access-log-compiler": 60,
+            "server-provider-cache": 120,
             "inventory": max(900, settings.scan_interval_seconds * 3),
             "panel-fingerprints": max(300, settings.scan_interval_seconds * 3),
             "maintenance": max(300, settings.maintenance_interval_seconds * 3),
@@ -2425,6 +2453,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         required_workers = {
             "telemetry", "reconciliation", "versioning", "certificates",
             "access-log-compiler",
+            "server-provider-cache",
         }
         if settings.scan_interval_seconds > 0:
             required_workers.add("panel-fingerprints")
