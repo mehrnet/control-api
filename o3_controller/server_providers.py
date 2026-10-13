@@ -7,6 +7,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 from .proxy import build_proxy_opener, proxy_hint, proxy_value
@@ -50,7 +51,7 @@ def _addresses(values: Any) -> list[str]:
             if isinstance(value, str) and value:
                 found.append(value)
             elif isinstance(value, dict):
-                address = value.get("ip") or value.get("address") or value.get("addr")
+                address = value.get("ip") or value.get("IP") or value.get("address") or value.get("addr")
                 if address:
                     found.append(str(address))
     return list(dict.fromkeys(found))
@@ -122,29 +123,69 @@ class HostkeyAdapter:
     def __init__(self, token: str, request: Callable[..., Any] = _json_request, *, proxy_url: str = ""):
         self.api_key, self.proxy_url, self.request = token, proxy_url, request
 
+    @staticmethod
+    def _auth_result(payload: Any) -> dict[str, Any]:
+        """Support both HOSTKEY's current wrapped login and its legacy flat response."""
+        if not isinstance(payload, dict):
+            return {}
+        result = payload.get("result")
+        return result if isinstance(result, dict) else payload
+
+    def _server_details(self, session: str, server_id: Any) -> dict[str, Any]:
+        payload = self.request(
+            self.base + "/eq.php",
+            form={"action": "show", "token": session, "id": server_id},
+            proxy_url=self.proxy_url,
+        )
+        server = payload.get("server_data") or {}
+        location = payload.get("location") or {}
+        return {
+            "id": str(server.get("id") or server_id or ""),
+            "name": server.get("name_server") or server.get("hostname") or f"Server {server_id}",
+            "status": server.get("status") or "unknown",
+            "project_ids": [str(value) for value in server.get("project_ids") or []],
+            "location": location.get("dc_location") if isinstance(location, dict) else str(location),
+            "type": server.get("type") or "",
+            "addresses": _addresses(payload.get("IP") or server.get("ip") or []),
+        }
+
     def inventory(self) -> dict[str, Any]:
         login = self.request(self.base + "/auth.php", form={"action": "login", "key": self.api_key, "ttl": 300},
                              proxy_url=self.proxy_url)
-        session = login.get("token")
+        auth = self._auth_result(login)
+        session = auth.get("token")
         if not session:
-            raise ServerProviderError(login.get("message") or "HOSTKEY did not return a session token")
+            raise ServerProviderError(auth.get("message") or login.get("message") or
+                                      "HOSTKEY did not return a session token")
         project_payload = self.request(self.base + "/projects.php", form={"action": "list", "token": session},
                                        proxy_url=self.proxy_url)
         projects = project_payload.get("data") or []
-        server_ids = [str(item) for item in login.get("servers") or [] if str(item)]
-        servers: list[dict[str, Any]] = []
+        inventory = self.request(self.base + "/eq.php", form={"action": "list", "token": session},
+                                 proxy_url=self.proxy_url)
+        listed = inventory.get("servers") or []
+        expanded = [item for item in listed if isinstance(item, dict)]
+        server_ids = list(dict.fromkeys(
+            item for item in listed if not isinstance(item, dict) and str(item)
+        ))
         if server_ids:
-            inventory = self.request(self.base + "/eq.php", form={"action": "list", "token": session, "id[]": server_ids},
-                                     proxy_url=self.proxy_url)
-            for item in inventory.get("servers") or []:
-                servers.append({
-                    "id": str(item.get("id") or ""),
-                    "name": item.get("name_server") or str(item.get("id") or "Server"),
-                    "status": item.get("status") or "unknown",
-                    "project_ids": [str(value) for value in item.get("project_ids") or []],
-                    "location": item.get("location") or "", "type": item.get("type") or "",
-                    "addresses": _addresses(item.get("ip") or []),
-                })
+            with ThreadPoolExecutor(max_workers=min(8, len(server_ids))) as pool:
+                expanded.extend(pool.map(lambda value: self._server_details(session, value), server_ids))
+        servers: list[dict[str, Any]] = []
+        for item in expanded:
+            if "addresses" in item:
+                servers.append(item)
+                continue
+            location = item.get("location") or ""
+            if isinstance(location, dict):
+                location = location.get("dc_location") or location.get("name") or ""
+            servers.append({
+                "id": str(item.get("id") or ""),
+                "name": item.get("name_server") or item.get("hostname") or str(item.get("id") or "Server"),
+                "status": item.get("status") or "unknown",
+                "project_ids": [str(value) for value in item.get("project_ids") or []],
+                "location": location, "type": item.get("type") or "",
+                "addresses": _addresses(item.get("ip") or item.get("IP") or []),
+            })
         return {
             "projects": [{"id": str(item.get("id") or ""), "name": item.get("name") or str(item.get("id")),
                           "status": "active"} for item in projects],

@@ -122,11 +122,30 @@ def test_hostkey_exchanges_key_and_uses_session_token():
     def request(url, **kwargs):
         calls.append((url, kwargs.get("form")))
         if url.endswith("auth.php"):
-            return {"token": "session", "servers": [12]}
+            return {"result": {"token": "session", "servers": [12]}}
         if url.endswith("projects.php"):
             return {"data": [{"id": 4, "name": "P"}]}
-        return {"servers": [{"id": 12, "name_server": "hk", "status": "rent", "project_ids": [4], "ip": [{"ip": "192.0.2.3"}]}]}
+        if kwargs["form"]["action"] == "list":
+            return {"result": "OK", "servers": [12]}
+        return {"result": "OK", "server_data": {"id": 12, "status": "rent", "project_ids": [4], "type": "VPS"},
+                "location": {"dc_location": "NL"}, "IP": [{"IP": "192.0.2.3"}]}
     inventory = HostkeyAdapter("api-key", request).inventory()
     assert calls[0][1]["key"] == "api-key"
     assert calls[1][1]["token"] == "session"
+    assert calls[2][1] == {"action": "list", "token": "session"}
+    assert calls[3][1]["action"] == "show"
+    assert inventory["servers"][0]["addresses"] == ["192.0.2.3"]
+
+
+def test_hostkey_retains_legacy_flat_expanded_response_support():
+    def request(url, **kwargs):
+        if url.endswith("auth.php"):
+            return {"token": "session"}
+        if url.endswith("projects.php"):
+            return {"data": []}
+        return {"servers": [{"id": 12, "name_server": "hk", "status": "rent",
+                             "project_ids": [], "ip": [{"ip": "192.0.2.3"}]}]}
+
+    inventory = HostkeyAdapter("api-key", request).inventory()
+    assert inventory["servers"][0]["name"] == "hk"
     assert inventory["servers"][0]["addresses"] == ["192.0.2.3"]
