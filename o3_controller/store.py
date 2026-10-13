@@ -353,8 +353,81 @@ class Store:
                     "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name=?",
                     (table,),
                 ).fetchone()]
-            if missing:
-                raise RuntimeError("PostgreSQL O3 schema is incomplete: " + ", ".join(missing))
+                if missing:
+                    raise RuntimeError(
+                        "PostgreSQL O3 schema is incomplete: " + ", ".join(missing)
+                    )
+                # PostgreSQL is authoritative after cutover, but Store.init()
+                # historically only validated its bootstrap tables. Keep
+                # additive online migrations here so a blue/green promotion
+                # cannot start code before its schema exists.
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS managed_endpoint_leases (
+                           panel_id TEXT NOT NULL,
+                           host_id TEXT NOT NULL,
+                           public_names TEXT NOT NULL,
+                           public_port INTEGER NOT NULL,
+                           rendered_fingerprint TEXT,
+                           created_at TEXT NOT NULL,
+                           updated_at TEXT NOT NULL,
+                           PRIMARY KEY (panel_id,host_id)
+                       )"""
+                )
+                active_plan = db.execute(
+                    """SELECT id FROM route_plans
+                       WHERE status='active' ORDER BY id DESC LIMIT 1"""
+                ).fetchone()
+                if active_plan is None:
+                    latest_plan = db.execute(
+                        """SELECT id FROM route_plans
+                           WHERE status!='failed' ORDER BY id DESC LIMIT 1"""
+                    ).fetchone()
+                    if latest_plan is not None:
+                        db.execute(
+                            """UPDATE route_plans SET status='superseded'
+                               WHERE id!=? AND status IN ('ok','preview')""",
+                            (int(latest_plan[0]),),
+                        )
+                        db.execute(
+                            "UPDATE route_plans SET status='active' WHERE id=?",
+                            (int(latest_plan[0]),),
+                        )
+                for managed_row in db.execute(
+                    """SELECT panel_id,host_id,managed_payload,dns_snapshots,
+                              created_at,updated_at FROM managed_hosts"""
+                ).fetchall():
+                    try:
+                        payload = json.loads(managed_row["managed_payload"] or "{}")
+                        snapshots = json.loads(managed_row["dns_snapshots"] or "[]")
+                        names = sorted({
+                            str(row.get("public_name") or "").strip().rstrip(".").lower()
+                            for row in snapshots
+                            if str(row.get("public_name") or "").strip()
+                        })
+                        port = int(payload.get("port") or 0)
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        continue
+                    if not names or not port:
+                        continue
+                    rendered = {
+                        key: payload.get(key) for key in sorted(HOST_CLIENT_FIELDS)
+                        if key in payload
+                    }
+                    rendered.update({"address": names, "port": port})
+                    fingerprint = hashlib.sha256(json.dumps(
+                        rendered, sort_keys=True, separators=(",", ":"),
+                        ensure_ascii=False,
+                    ).encode()).hexdigest()
+                    db.execute(
+                        """INSERT INTO managed_endpoint_leases
+                           (panel_id,host_id,public_names,public_port,
+                            rendered_fingerprint,created_at,updated_at)
+                           VALUES (?,?,?,?,?,?,?)
+                           ON CONFLICT(panel_id,host_id) DO NOTHING""",
+                        (managed_row["panel_id"], managed_row["host_id"],
+                         json.dumps(names), port, fingerprint,
+                         managed_row["created_at"], managed_row["updated_at"]),
+                    )
             return
         with self.connect() as db:
             db.executescript(
