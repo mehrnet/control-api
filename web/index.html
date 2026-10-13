@@ -201,6 +201,9 @@
             ><a data-page="domains"
               ><svg class="icon"><use href="#hosts" /></svg
               ><span class="nav-label">Domains</span></a
+            ><a data-page="servers"
+              ><svg class="icon"><use href="#nodes" /></svg
+              ><span class="nav-label">Servers</span></a
             ><a data-page="infrastructure"
               ><svg class="icon"><use href="#nodes" /></svg
               ><span class="nav-label">Infrastructure</span></a
@@ -301,6 +304,21 @@
           </div>
           <div id="domainContent" class="domain-content">
             <div class="domain-state loading"><span class="domain-spinner"></span><strong>Loading provider connections</strong><span>Preparing domain inventory…</span></div>
+          </div>
+        </section>
+        <section id="serverWorkspace" class="server-workspace hidden" aria-live="polite">
+          <header class="provider-bar server-provider-bar">
+            <div id="serverProviderTabs" class="provider-tabs" role="tablist" aria-label="Cloud infrastructure provider connections"></div>
+            <button id="addServerProvider" class="primary" type="button">
+              <svg class="icon"><use href="#plus" /></svg>Add provider
+            </button>
+          </header>
+          <div id="serverNotice" class="domain-notice server-notice">
+            <svg class="icon"><use href="#info" /></svg>
+            <div><strong>Cloud inventory</strong><span>Connections discover upstream projects and servers. Adding or removing a provider does not provision, alter, or delete cloud resources.</span></div>
+          </div>
+          <div id="serverContent" class="server-content">
+            <div class="domain-state loading"><span class="domain-spinner"></span><strong>Loading cloud connections</strong><span>Preparing server inventory…</span></div>
           </div>
         </section>
         <section id="nodeObservability" class="observability hidden">
@@ -1118,6 +1136,23 @@
           <label id="recordProxyRow" class="check-row"><input id="recordProxied" type="checkbox" />Proxy through Cloudflare</label>
           <div id="recordFormError" class="provider-form-error wide hidden" role="alert"></div>
           <div class="modal-actions wide"><button id="cancelRecord" class="ghost" type="button">Cancel</button><button id="saveRecord" class="primary" type="submit">Create record</button></div>
+        </form>
+      </section>
+    </div>
+    <div id="serverProviderOverlay" class="overlay">
+      <section class="modal provider-modal server-provider-modal" role="dialog" aria-modal="true" aria-labelledby="serverProviderModalTitle">
+        <header class="modal-head">
+          <div><h2 id="serverProviderModalTitle">Add cloud provider</h2><p>Connect an infrastructure account for read-only project and server inventory.</p></div>
+          <button id="closeServerProvider" class="icon-btn" type="button" aria-label="Close cloud provider settings"><svg class="icon"><use href="#x" /></svg></button>
+        </header>
+        <form id="serverProviderForm" class="provider-form server-provider-form">
+          <div class="group"><label for="serverProviderName">Connection name</label><input id="serverProviderName" class="field" autocomplete="off" placeholder="Hetzner · Production" required /></div>
+          <div class="group"><label for="serverProviderType">Provider</label><select id="serverProviderType" class="field"><option value="hetzner">Hetzner Cloud</option><option value="gcore">Gcore Cloud</option><option value="hostkey">HOSTKEY</option></select></div>
+          <div id="serverProviderProjectGroup" class="group wide hidden"><label for="serverProviderProject">Project ID filter <small>optional</small></label><input id="serverProviderProject" class="field mono" autocomplete="off" placeholder="Show all accessible projects" /><small>Limit Gcore inventory to one project. Leave blank to discover every accessible project.</small></div>
+          <div class="group wide"><label id="serverProviderTokenLabel" for="serverProviderToken">API token</label><div class="secret-field"><input id="serverProviderToken" class="field mono" type="password" autocomplete="new-password" placeholder="Provider credential" /><button id="revealServerProviderToken" class="icon-btn" type="button" aria-label="Reveal provider credential" title="Reveal credential"><svg class="icon"><use href="#eye" /></svg></button></div><small id="serverProviderTokenHint">Required for a new connection. A blank credential preserves the existing value.</small></div>
+          <div class="server-provider-scope wide"><svg class="icon"><use href="#info" /></svg><span id="serverProviderScopeText">Use a project-scoped Hetzner Cloud API token with read access.</span></div>
+          <div id="serverProviderFormError" class="provider-form-error wide hidden" role="alert"></div>
+          <div class="modal-actions wide"><button id="deleteServerProvider" class="danger-button hidden" type="button"><svg class="icon"><use href="#trash" /></svg>Forget connection</button><button id="testServerProvider" class="ghost hidden" type="button"><svg class="icon"><use href="#bolt" /></svg>Test</button><button id="syncServerProvider" class="ghost hidden" type="button"><svg class="icon"><use href="#refresh" /></svg>Sync</button><span class="modal-spacer"></span><button id="cancelServerProvider" class="ghost" type="button">Cancel</button><button id="saveServerProvider" class="primary" type="submit">Save provider</button></div>
         </form>
       </section>
     </div>

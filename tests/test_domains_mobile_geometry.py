@@ -116,9 +116,9 @@ def test_mobile_navigation_and_expanded_records_are_viewport_contained(
         links,wrap:{left:wrapRect.left,right:wrapRect.right,clientWidth:wrap.clientWidth,
           scrollWidth:wrap.scrollWidth},boxes};
     """)
-    assert len(measured["links"]) == 5
+    assert len(measured["links"]) == 6
     assert [item["label"] for item in measured["links"]] == [
-        "Overview", "Panels", "Domains", "Infrastructure", "Operations",
+        "Overview", "Panels", "Domains", "Servers", "Infrastructure", "Operations",
     ]
     assert measured["nav"]["top"] > measured["innerHeight"] / 2
     assert measured["nav"]["bottom"] <= measured["innerHeight"] + 1

@@ -328,3 +328,25 @@ def test_provider_credentials_require_session_and_explicit_reveal(tmp_path):
     assert status == 200
     assert json.loads(body)['routing_integration'] == 'legacy'
     assert b'token_ciphertext' not in body
+
+
+def test_server_provider_credentials_require_session_and_explicit_reveal(tmp_path):
+    app = create_app(settings(tmp_path))
+    path = '/app/api/v1/server-providers'
+    assert request(app, 'GET', f'/{ROOT_UUID}/api/v1/server-providers')[0] == 401
+    session = sign_in(app)
+    headers = {'cookie': f'o3_session={session}'}
+    status, _, body = request(app, 'POST', path, headers=headers, body={
+        'name': 'Hetzner project', 'type': 'hetzner', 'api_token': 'server-provider-secret'})
+    assert status == 200
+    assert b'server-provider-secret' not in body
+    provider_id = json.loads(body)['id']
+    reveal = f'/app/api/v1/server-providers/{provider_id}/reveal-token'
+    assert request(app, 'POST', reveal)[0] == 401
+    status, response_headers, body = request(app, 'POST', reveal, headers=headers)
+    assert status == 200
+    assert json.loads(body)['api_token'] == 'server-provider-secret'
+    assert header(response_headers, 'cache-control') == 'no-store'
+    status, _, body = request(app, 'GET', path, headers=headers)
+    assert status == 200
+    assert b'server-provider-secret' not in body

@@ -52,6 +52,7 @@ from .backend_versioning import BackendVersionService
 from .certificates import CertificateError, CertificateService
 from .zone_dns import ZoneDNSError, ZoneDNSManager
 from .providers import ProviderRegistry
+from .server_providers import ServerProviderError, ServerProviderRegistry
 from .reality import RealityMutationError, RealityMutationService
 from .runtime import WorkerLeadership
 from .ports import AGENT_API_PORT, LEGACY_AGENT_API_PORT, agent_api_url
@@ -77,6 +78,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     controller_host = ControllerHostSampler(settings.database_path.parent)
     providers = ProviderRegistry(store)
+    server_providers = ServerProviderRegistry(store)
     routing = RoutingOrchestrator(store)
     dns_preview = DNSPreviewService(store)
     job_context = threading.local()
@@ -3085,6 +3087,65 @@ exec sudo "$tmp"
             return {"connected": data["connected"], "routing_changed": False}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get(prefix + "/api/v1/server-providers")
+    def list_server_providers(request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        return {"providers": server_providers.list()}
+
+    @app.post(prefix + "/api/v1/server-providers")
+    def create_server_provider(data: dict[str, Any], request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        try:
+            return server_providers.create(data)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch(prefix + "/api/v1/server-providers/{provider_id}")
+    def update_server_provider(provider_id: str, data: dict[str, Any], request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        try:
+            return server_providers.update(provider_id, data)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete(prefix + "/api/v1/server-providers/{provider_id}")
+    def delete_server_provider(provider_id: str, request: Request) -> dict[str, bool]:
+        require_account_session(request)
+        try:
+            server_providers.delete(provider_id)
+            return {"deleted": True}
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post(prefix + "/api/v1/server-providers/{provider_id}/reveal-token")
+    def reveal_server_provider_token(provider_id: str, request: Request) -> JSONResponse:
+        require_account_session(request)
+        try:
+            token = server_providers.token(provider_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return JSONResponse({"api_token": token}, headers={"Cache-Control": "no-store"})
+
+    @app.post(prefix + "/api/v1/server-providers/{provider_id}/test")
+    def test_server_provider(provider_id: str, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        try:
+            return server_providers.test(provider_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ServerProviderError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post(prefix + "/api/v1/server-providers/{provider_id}/sync")
+    def sync_server_provider(provider_id: str, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        try:
+            return {"provider": server_providers.sync(provider_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ServerProviderError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post(prefix + "/api/v1/routing/probe")
     def routing_probe(data: dict[str, Any]) -> dict[str, Any]:
