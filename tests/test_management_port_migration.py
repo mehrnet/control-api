@@ -81,3 +81,16 @@ def test_management_verifier_uses_direct_agent_address():
         "address": "sv2.o3.w4r.app",
         "api_url": "http://65.109.183.146:30000",
     }) == "65.109.183.146"
+
+
+def test_preserved_customer_port_wins_after_inbound_id_migration():
+    module = load(
+        "o3_build_physical_state_customer_ports",
+        ROOT / "o3-agent" / "tools" / "build_physical_state.py",
+    )
+    # The PasarGuard inbound is now #31, but existing subscriptions still use
+    # port 39203 from its former Marzban identity. Another formula listener
+    # must not shadow an authoritative assignment.
+    assert module.customer_route_ports(
+        {30231, 31231, 32231}, {39203}, {30231, 39203},
+    ) == [31231, 32231, 39203]

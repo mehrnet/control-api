@@ -36,6 +36,23 @@ def write_private(path: Path, value: str) -> None:
     path.chmod(0o600)
 
 
+def customer_route_ports(
+    formula_ports: set[int], assigned_ports: set[int], authoritative_ports: set[int],
+) -> list[int]:
+    """Return local listeners without shadowing an authoritative route plan.
+
+    Inbound registry numbers normally derive the customer port.  A panel type
+    migration may assign new registry numbers while deliberately preserving
+    the already-published customer ports.  Those plan ports are authoritative:
+    install them for the matching inbound and do not let another formula alias
+    on this backend claim the same socket.
+    """
+    return sorted(
+        {port for port in formula_ports if port not in authoritative_ports}
+        | assigned_ports
+    )
+
+
 def authenticate(panel: Any) -> str:
     if panel["api_token"]:
         return panel["api_token"]
@@ -241,6 +258,29 @@ def main() -> None:
                 (int(latest_plan["id"]), args.node_id),
             )
         }
+
+    # The latest desired plan can still be in preview while physical servers
+    # are staged.  Preserve its published ports even when an inventory change
+    # (notably Marzban -> PasarGuard) gave the same inbound a new numeric ID.
+    desired_plan = db.execute(
+        "SELECT id FROM route_plans ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assigned_by_inbound: dict[tuple[str, str, str], set[int]] = {}
+    authoritative_ports: set[int] = set()
+    if desired_plan:
+        for row in db.execute(
+            """SELECT panel_id,core_id,inbound_tag,public_port
+               FROM route_assignments
+               WHERE plan_id=? AND physical_zone=?
+                 AND coalesce(destination_type,'physical')='physical'""",
+            (int(desired_plan["id"]), args.node_id),
+        ):
+            port = int(row["public_port"])
+            authoritative_ports.add(port)
+            assigned_by_inbound.setdefault(
+                (str(row["panel_id"]), str(row["core_id"]), str(row["inbound_tag"])),
+                set(),
+            ).add(port)
 
     def is_edge(panel_id: str, inbound_number: int, public_port: int) -> bool:
         return (panel_id, f"{inbound_number:02d}", public_port) in edge_assignments
@@ -694,12 +734,22 @@ def main() -> None:
             protocol = "both"
             # The second digit is meaningful only to a relay. A client may
             # connect directly to any physical server with any 3Yppii port,
-            # so install all ten aliases for the same local inbound.
-            for route_digit in range(10):
-                public_port = (
+            # so install all ten aliases for the same local inbound. Also
+            # install preserved ports from the desired plan: panel migrations
+            # can change the inbound ID without changing customer endpoints.
+            formula_ports = {
+                (
                     cluster_digit * 10000 + route_digit * 1000
                     + panel_number * 100 + inbound_number
                 )
+                for route_digit in range(10)
+            }
+            assigned_ports = assigned_by_inbound.get(
+                (str(panel_id), str(core_id), str(inbound["tag"])), set()
+            )
+            for public_port in customer_route_ports(
+                formula_ports, assigned_ports, authoritative_ports,
+            ):
                 if public_port == 30000 and legacy_agent_port:
                     # A stale/legacy agent still owns this local socket.
                     continue
