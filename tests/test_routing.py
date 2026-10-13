@@ -78,6 +78,33 @@ def test_route_movement_policy_never_blocks_emergency_evacuation(tmp_path):
     assert proposed[0]["relay_zone"] == "r1"
 
 
+def test_direct_fallback_to_relay_is_not_rate_limited(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    planner = RoutingOrchestrator(store)
+    previous = {}
+    proposed = []
+    for index in range(20):
+        key = ("panel", str(index))
+        previous[key] = {
+            "panel_id": "panel", "host_id": str(index),
+            "relay_zone": "sv1", "route_host": "direct.example",
+            "physical_zone": "sv1", "public_port": 31000 + index,
+            "path_mode": "direct", "destination_type": "physical",
+            "destination_address": None, "destination_port": 8000 + index,
+            "latency_ms": 0, "loss_pct": 0, "score": 0,
+        }
+        proposed.append({
+            **previous[key], "relay_zone": "r1", "route_host": "relay.example",
+            "path_mode": "relay", "score": 10,
+        })
+    report = planner._apply_movement_policy(
+        proposed, previous, {"r1": {}}, {"sv1": {}}
+    )
+    assert report["emergency_moves"] == 20
+    assert report["moves_suppressed"] == 0
+    assert all(row["path_mode"] == "relay" for row in proposed)
+
+
 def test_stale_physical_zone_is_removed_from_new_plan(tmp_path):
     store, run_id = seed(tmp_path)
     before = RoutingOrchestrator(store).build_plan(run_id)["assignments"]

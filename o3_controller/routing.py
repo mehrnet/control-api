@@ -243,6 +243,7 @@ class RoutingOrchestrator:
             old_relay = str(old.get("relay_zone") or "")
             old_physical = str(old.get("physical_zone") or "")
             old_path = str(old.get("path_mode") or "relay")
+            new_path = str(current.get("path_mode") or "relay")
             ingress_healthy = (
                 old_relay in physical_zones if old_path == "direct"
                 else old_relay in relay_zones
@@ -250,7 +251,13 @@ class RoutingOrchestrator:
             backend_healthy = (
                 old_physical.startswith("external:") or old_physical in physical_zones
             )
-            if not compatible or not ingress_healthy or not backend_healthy:
+            # Restoring the relay fabric after direct fallback is an outage
+            # recovery, not routine balancing.  Throttling this transition
+            # leaves the fleet split across plan generations and makes panel
+            # nodes appear connected while their route maps are stale.
+            emergency_path_recovery = old_path == "direct" and new_path == "relay"
+            if (not compatible or not ingress_healthy or not backend_healthy
+                    or emergency_path_recovery):
                 emergency += 1
                 continue
             candidates.append((current, old, f"{key[0]}|{key[1]}"))
