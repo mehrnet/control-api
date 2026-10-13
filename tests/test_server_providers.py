@@ -208,6 +208,36 @@ def test_openstack_password_auth_and_region_allowlist():
     assert seen["auth"]["scope"]["project"]["name"] == "service"
 
 
+def test_openstack_password_auth_discovers_single_project_after_bad_scope():
+    calls = []
+
+    def request(url, **kwargs):
+        calls.append((url, kwargs))
+        if url.endswith("/servers/detail"):
+            return {"servers": []}
+        if url.endswith("/auth/projects"):
+            return {"projects": [{"id": "real-project", "name": "PCP-REAL"}]}
+        auth = kwargs["json_body"]["auth"]
+        if "scope" not in auth:
+            return ({"token": {}}, {"X-Subject-Token": "unscoped"})
+        if auth["scope"]["project"].get("id") == "real-project":
+            return ({"token": {"project": {"id": "real-project", "name": "PCP-REAL"},
+                     "catalog": [{"type": "compute", "endpoints": [{"interface": "public",
+                     "region_id": "dc4-a", "url": "https://compute.example/v2.1/real-project"}]}]}},
+                    {"X-Subject-Token": "scoped"})
+        raise ServerProviderError("The request you have made requires authentication.")
+
+    adapter = OpenStackAdapter(
+        {"auth_url": "https://identity.example/identity/v3", "auth_type": "password",
+         "username": "PCU-USER", "user_domain": "Default", "project_name": "PCU-USER",
+         "project_domain": "Default", "interface": "public"}, {"password": "private"}, request,
+    )
+    inventory = adapter.inventory()
+    assert inventory["projects"] == [{"id": "dc4-a:real-project", "project_id": "real-project",
+                                      "name": "PCP-REAL", "region": "dc4-a", "status": "active"}]
+    assert any(url.endswith("/auth/projects") for url, _ in calls)
+
+
 def test_openstack_registry_stores_structured_credentials_and_tests_without_persisting(tmp_path):
     class OpenStackFake:
         def __init__(self, config, credentials, *, proxy_url=""):

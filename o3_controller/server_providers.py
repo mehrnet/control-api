@@ -249,23 +249,58 @@ class OpenStackAdapter:
             auth = {"identity": identity, "scope": {"project": project}}
         else:
             raise ServerProviderError("OpenStack auth type must be application_credential or password")
-        response = None
-        errors: list[str] = []
-        for auth_url in self._auth_urls():
-            try:
-                response = self.request(auth_url + "/auth/tokens", json_body={"auth": auth}, method="POST",
-                                        proxy_url=self.proxy_url, return_headers=True)
-                break
-            except ServerProviderError as exc:
-                errors.append(f"{auth_url}: {exc}")
-        if response is None:
+
+        def authenticate(candidate_auth: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
+            errors: list[str] = []
+            for auth_url in self._auth_urls():
+                try:
+                    response = self.request(auth_url + "/auth/tokens", json_body={"auth": candidate_auth},
+                                            method="POST", proxy_url=self.proxy_url, return_headers=True)
+                    payload, headers = response if isinstance(response, tuple) else (response, {})
+                    token = next((value for key, value in headers.items()
+                                  if key.lower() == "x-subject-token"), "")
+                    if not token:
+                        raise ServerProviderError("OpenStack did not return X-Subject-Token")
+                    return token, payload.get("token") or {}, auth_url
+                except ServerProviderError as exc:
+                    errors.append(f"{auth_url}: {exc}")
             raise ServerProviderError("OpenStack authentication failed at all candidate endpoints: "
                                       + "; ".join(errors))
-        payload, headers = response if isinstance(response, tuple) else (response, {})
-        token = next((value for key, value in headers.items() if key.lower() == "x-subject-token"), "")
-        if not token:
-            raise ServerProviderError("OpenStack did not return X-Subject-Token")
-        return token, payload.get("token") or {}
+
+        try:
+            token, token_data, _ = authenticate(auth)
+            return token, token_data
+        except ServerProviderError as scoped_error:
+            if auth_type != "password":
+                raise
+
+        # Password credentials may be valid while the supplied project name is
+        # stale or mistaken (for example an account/user identifier). Discover
+        # projects with an unscoped token and retry only when the target can be
+        # selected without ambiguity.
+        unscoped = {"identity": auth["identity"]}
+        try:
+            unscoped_token, _, auth_url = authenticate(unscoped)
+            project_payload = self.request(auth_url + "/auth/projects",
+                                           headers={"X-Auth-Token": unscoped_token},
+                                           proxy_url=self.proxy_url)
+        except ServerProviderError:
+            raise scoped_error
+        projects = [item for item in project_payload.get("projects") or [] if isinstance(item, dict)]
+        requested = str(self.config.get("project_id") or self.config.get("project_name") or "").strip()
+        matches = [item for item in projects if requested and requested in {
+            str(item.get("id") or ""), str(item.get("name") or "")
+        }]
+        selected = matches[0] if len(matches) == 1 else projects[0] if len(projects) == 1 else None
+        if selected is None:
+            names = ", ".join(str(item.get("name") or item.get("id") or "unknown") for item in projects[:10])
+            suffix = f" Available projects: {names}." if names else " No accessible projects were found."
+            raise ServerProviderError("OpenStack credentials are valid, but the project scope is invalid or ambiguous."
+                                      + suffix) from scoped_error
+        discovered_auth = dict(unscoped)
+        discovered_auth["scope"] = {"project": {"id": str(selected.get("id") or "")}}
+        token, token_data, _ = authenticate(discovered_auth)
+        return token, token_data
 
     def _endpoints(self, token_data: dict[str, Any], service_type: str) -> list[dict[str, str]]:
         interface = str(self.config.get("interface") or "public")
