@@ -5,11 +5,17 @@ import argparse
 import ipaddress
 import json
 import socket
-import sqlite3
+import sys
 import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
+
+SOURCE_ROOT = Path(__file__).resolve().parents[2]
+if str(SOURCE_ROOT) not in sys.path:
+    sys.path.insert(0, str(SOURCE_ROOT))
+from o3_controller.tool_store import open_controller_store
 
 
 def ipv4_for(value: str) -> str:
@@ -25,7 +31,7 @@ def ipv4_for(value: str) -> str:
         return answers[0][4][0]
 
 
-def observability(zone: sqlite3.Row) -> dict:
+def observability(zone: Any) -> dict:
     request = urllib.request.Request(
         zone["api_url"].rstrip("/") + "/v1/observability",
         headers={"Authorization": "Bearer " + zone["api_token"]},
@@ -34,7 +40,7 @@ def observability(zone: sqlite3.Row) -> dict:
         return json.load(response)
 
 
-def acknowledged_desired(db: sqlite3.Connection, desired_root: Path,
+def acknowledged_desired(db: Any, desired_root: Path,
                          zone_id: str) -> dict | None:
     """Load the exact physical generation already acknowledged by its agent.
 
@@ -74,8 +80,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    db = sqlite3.connect(args.db)
-    db.row_factory = sqlite3.Row
+    store, db = open_controller_store(args.db)
     scan = db.execute(
         "SELECT id FROM scans WHERE status IN ('ok','degraded','partial') ORDER BY id DESC LIMIT 1"
     ).fetchone()
@@ -123,7 +128,7 @@ def main() -> None:
     source_mode_by_zone: dict[str, str] = {}
     desired_root = Path(args.desired_root) if args.desired_root else Path(args.output).parent
 
-    def target_ip(zone: sqlite3.Row) -> str:
+    def target_ip(zone: Any) -> str:
         try:
             return ipv4_for(zone["address"])
         except (OSError, RuntimeError, ValueError):
@@ -235,6 +240,7 @@ def main() -> None:
     summary = {"node_id": args.node_id, "routes": len(routes), "sources": sources}
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary))
+    db.close()
 
 
 if __name__ == "__main__":

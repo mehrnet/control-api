@@ -240,10 +240,14 @@ class Store:
         self.init()
         self.init_hop()
 
-    def connect(self) -> sqlite3.Connection:
+    def connect(self, *, autocommit: bool = False) -> sqlite3.Connection:
         if self.is_postgres:
-            return PostgresConnection(self._postgres_pool)  # type: ignore[arg-type,return-value]
-        connection = sqlite3.connect(self.path)
+            return PostgresConnection(  # type: ignore[arg-type,return-value]
+                self._postgres_pool, autocommit=autocommit,
+            )
+        connection = sqlite3.connect(
+            self.path, isolation_level=None if autocommit else "",
+        )
         connection.row_factory = sqlite3.Row
         # Agents retry durable uploads. A short wait preserves API/event-loop
         # capacity when a maintenance writer is busy; a 30s wait allowed a

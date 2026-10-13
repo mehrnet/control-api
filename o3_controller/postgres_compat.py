@@ -36,6 +36,7 @@ _REPLACE_KEYS = {
     "inbound_egress_bindings": ("scan_id", "panel_id", "core_id", "inbound_tag"),
     "inbounds": ("scan_id", "panel_id", "core_id", "tag"),
     "hosts": ("scan_id", "panel_id", "host_id"),
+    "o3_panel_node_registrations": ("zone_id", "panel_id", "container_name"),
 }
 
 _TABLE_COLUMNS = {
@@ -254,9 +255,11 @@ class PostgresCursor:
 
 
 class PostgresConnection:
-    def __init__(self, pool: "ConnectionPool[Any]"):
+    def __init__(self, pool: "ConnectionPool[Any]", *, autocommit: bool = False):
         self._pool = pool
         self._connection = pool.getconn(timeout=5)
+        self._autocommit = autocommit
+        self._connection.autocommit = autocommit
         self._closed = False
 
     def __enter__(self) -> "PostgresConnection":
@@ -312,6 +315,10 @@ class PostgresConnection:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
+            if not self._autocommit:
+                self._connection.rollback()
+            if self._autocommit:
+                self._connection.autocommit = False
             self._pool.putconn(self._connection)
 
 

@@ -3,13 +3,19 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 import ssl
 import socket
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
+
+SOURCE_ROOT = Path(__file__).resolve().parents[2]
+if str(SOURCE_ROOT) not in sys.path:
+    sys.path.insert(0, str(SOURCE_ROOT))
+from o3_controller.tool_store import open_controller_store
 
 
 PANEL_USER_AGENT = "O3-Controller/1.0"
@@ -32,7 +38,7 @@ def request(base: str, token: str, path: str, method: str = "GET", value=None):
         return json.loads(body) if body else {}
 
 
-def authenticate(panel: sqlite3.Row) -> str:
+def authenticate(panel: Any) -> str:
     if panel["api_token"]:
         return panel["api_token"]
     data = urllib.parse.urlencode(
@@ -82,7 +88,7 @@ def probe_management_ports(address: str, registration: dict) -> None:
 
 
 def mark_management_switched(
-    db: sqlite3.Connection, zone_id: str, registration: dict,
+    db: Any, zone_id: str, registration: dict,
 ) -> None:
     for mapping in registration.get("management_ports") or []:
         db.execute(
@@ -111,7 +117,7 @@ def endpoint_matches(node: dict, body: dict) -> bool:
     return True
 
 
-def reconnect_if_needed(panel: sqlite3.Row, token: str, registration: dict,
+def reconnect_if_needed(panel: Any, token: str, registration: dict,
                         node_id: str) -> None:
     """Make PasarGuard reload credentials and start Xray after registration.
 
@@ -150,9 +156,7 @@ def main() -> None:
     # Never hold SQLite's single writer lock across panel API requests. Each
     # ledger mutation is independent and safe to autocommit; the remote panel
     # remains the source of truth and the next reconcile repairs interruption.
-    db = sqlite3.connect(args.db, isolation_level=None)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA busy_timeout=30000")
+    store, db = open_controller_store(args.db, autocommit=True)
     db.execute(
         """CREATE TABLE IF NOT EXISTS o3_panel_node_registrations (
                zone_id TEXT NOT NULL,panel_id TEXT NOT NULL,container_name TEXT NOT NULL,
@@ -403,6 +407,7 @@ def main() -> None:
             results.append({"panel_id": panel["panel_id"], "container": "",
                             "status": "orphan-retired", "node_id": node_id})
     db.commit()
+    db.close()
     print(json.dumps(results, ensure_ascii=False, indent=2))
     if any(result["status"] == "error" for result in results):
         raise SystemExit(1)

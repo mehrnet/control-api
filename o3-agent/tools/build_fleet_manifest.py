@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 import ssl
+import sys
 import urllib.parse
 import urllib.request
+from typing import Any
 from pathlib import Path
 
+SOURCE_ROOT = Path(__file__).resolve().parents[2]
+if str(SOURCE_ROOT) not in sys.path:
+    sys.path.insert(0, str(SOURCE_ROOT))
+from o3_controller.tool_store import open_controller_store
 
-def authenticate(panel: sqlite3.Row) -> str:
+
+def authenticate(panel: Any) -> str:
     if panel["api_token"]:
         return str(panel["api_token"])
     form = urllib.parse.urlencode(
@@ -34,8 +40,7 @@ def main() -> None:
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
 
-    db = sqlite3.connect(args.db)
-    db.row_factory = sqlite3.Row
+    store, db = open_controller_store(args.db)
     scan = db.execute(
         "SELECT max(id) FROM scans WHERE status IN ('ok','degraded','partial')"
     ).fetchone()[0]
@@ -80,6 +85,7 @@ def main() -> None:
     temporary.replace(output)
     output.chmod(0o600)
     print(json.dumps({"scan_id": scan, "panels": len(entries)}))
+    db.close()
 
 
 if __name__ == "__main__":

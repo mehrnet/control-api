@@ -10,14 +10,20 @@ import os
 import re
 import shutil
 import socket
-import sqlite3
 import ssl
 import subprocess
+import sys
 import time
 import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+from typing import Any
+
+SOURCE_ROOT = Path(__file__).resolve().parents[2]
+if str(SOURCE_ROOT) not in sys.path:
+    sys.path.insert(0, str(SOURCE_ROOT))
+from o3_controller.tool_store import open_controller_store
 
 
 def slug(value: str) -> str:
@@ -30,7 +36,7 @@ def write_private(path: Path, value: str) -> None:
     path.chmod(0o600)
 
 
-def authenticate(panel: sqlite3.Row) -> str:
+def authenticate(panel: Any) -> str:
     if panel["api_token"]:
         return panel["api_token"]
     form = urllib.parse.urlencode(
@@ -45,7 +51,7 @@ def authenticate(panel: sqlite3.Row) -> str:
         return json.load(response)["access_token"]
 
 
-def panel_get(panel: sqlite3.Row, token: str, path: str) -> dict:
+def panel_get(panel: Any, token: str, path: str) -> dict:
     req = urllib.request.Request(
         panel["base_url"].rstrip("/") + path,
         headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
@@ -109,7 +115,7 @@ def ensure_pasarguard_material(directory: Path, domain: str, address: str) -> tu
     return cert.read_text(), api_key.read_text().strip()
 
 
-def ensure_management_port_schema(db: sqlite3.Connection) -> None:
+def ensure_management_port_schema(db: Any) -> None:
     db.executescript(
         """
         CREATE TABLE IF NOT EXISTS o3_management_port_allocations (
@@ -135,7 +141,7 @@ def ensure_management_port_schema(db: sqlite3.Connection) -> None:
 
 
 def allocate_management_ports(
-    db: sqlite3.Connection, zone_id: str, panel_id: str, container_name: str,
+    db: Any, zone_id: str, panel_id: str, container_name: str,
     legacy_ports: dict[str, int],
 ) -> dict[str, dict[str, int | str]]:
     """Allocate stable per-server management ports without renumbering."""
@@ -216,8 +222,7 @@ def main() -> None:
         shutil.rmtree(materials)
     materials.mkdir(exist_ok=True)
 
-    db = sqlite3.connect(args.db)
-    db.row_factory = sqlite3.Row
+    store, db = open_controller_store(args.db)
     ensure_management_port_schema(db)
 
     # Only customer-facing assignments for this zone are traffic-accounting
@@ -751,6 +756,7 @@ def main() -> None:
     }
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     db.commit()
+    db.close()
     print(json.dumps(summary))
 
 
