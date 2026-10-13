@@ -1,7 +1,8 @@
 [Unit]
-Description=Online O3 transient SQLite WAL maintenance
+Description=Online O3 PostgreSQL hop-table maintenance
 After=local-fs.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /opt/o3-deploy/current/scripts/maintain_o3_db.py --database /opt/o3-controller/data/o3-hop.sqlite3 --backup-root /var/backups/o3-controller
+EnvironmentFile=/opt/o3-controller/.env.o3
+ExecStart=/usr/bin/python3 /opt/o3-deploy/current/scripts/maintain_o3_postgres.py

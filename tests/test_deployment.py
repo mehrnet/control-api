@@ -177,8 +177,12 @@ def test_worker_promotion_warms_contender_before_stopping_leader(monkeypatch):
 
     def probe(url, path, attempts=30):
         calls.append(("probe", url, path))
-        if path == "/readyz":
-            return {"build_id": "new", "leader": True, "worker_state": "active"}
+        if path == "/healthz":
+            return {
+                "build_id": "new", "leader": True, "worker_state": "active",
+                "http_ready": True, "ready": False,
+                "threads": [{"name": "telemetry", "alive": True}],
+            }
         return {"build_id": "new", "leader": False, "worker_state": "standby"}
 
     monkeypatch.setattr(blue_green, "probe_url", probe)

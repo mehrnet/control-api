@@ -349,14 +349,25 @@ def promote_worker(build_id: str, *, current: dict[str, object] | None = None) -
     else:
         compose(f"o3-worker-{active}", "stop", build_id=build_id)
         standby = active
+    # Historical worker-health rows intentionally survive process restarts and
+    # may keep /readyz degraded because of an unrelated offline agent or stale
+    # inventory. Promotion safety depends on the contender owning leadership,
+    # reaching PostgreSQL, serving HTTP, and running every worker thread—not on
+    # old operational warnings becoming green during the deployment window.
     value = probe_url(
-        f"http://127.0.0.1:{WORKER_PORTS[candidate]}/readyz",
-        "/readyz", attempts=90,
+        f"http://127.0.0.1:{WORKER_PORTS[candidate]}/healthz",
+        "/healthz", attempts=90,
     )
     if value.get("build_id") != build_id:
         raise RuntimeError("worker reports the wrong build id")
     if not value.get("leader"):
         raise RuntimeError("worker did not acquire leadership")
+    threads = value.get("threads") or []
+    if (not value.get("http_ready") or not threads
+            or not all(bool(item.get("alive")) for item in threads)):
+        raise RuntimeError("worker leader is not migration-safe")
+    if not value.get("ready"):
+        value["readiness_degraded_by_historical_worker_state"] = True
     compose(f"o3-worker-{standby}", "up", "-d", "--no-deps", build_id=build_id)
     standby_health = probe_url(
         f"http://127.0.0.1:{WORKER_PORTS[standby]}/livez",

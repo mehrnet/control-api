@@ -1,4 +1,5 @@
 from o3_controller.postgres_compat import CompatRow, translate_sql
+from o3_controller.store import Store
 
 
 def test_qmark_translation_preserves_quoted_question_marks():
@@ -59,3 +60,11 @@ def test_compat_row_supports_numeric_named_and_dict_access():
     assert row[0] == 7
     assert row["name"] == "zone"
     assert dict(row) == {"id": 7, "name": "zone"}
+
+
+def test_postgres_hop_connection_uses_authoritative_pool():
+    store = Store.__new__(Store)
+    store.is_postgres = True
+    sentinel = object()
+    store.connect = lambda: sentinel
+    assert store.connect_hop() is sentinel

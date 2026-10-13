@@ -258,6 +258,8 @@ class Store:
         return connection
 
     def connect_hop(self) -> sqlite3.Connection:
+        if self.is_postgres:
+            return self.connect()
         connection = sqlite3.connect(self.hop_path)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout=5000")
@@ -299,11 +301,11 @@ class Store:
         }
 
     def init_hop(self) -> None:
-        """Initialize the disposable hop-correlation database.
+        """Initialize the disposable hop-correlation store.
 
-        Keeping this high-churn, ten-minute buffer outside the controller
-        database prevents tuple ingestion and retention from owning the main
-        SQLite writer used by heartbeats, inventory, and panel APIs.
+        PostgreSQL keeps this high-churn, ten-minute buffer in the authoritative
+        database. Legacy SQLite deployments retain the separate file so tuple
+        ingestion cannot own the main database's single writer.
         """
         with self.connect_hop() as db:
             db.executescript(
@@ -2341,17 +2343,25 @@ class Store:
             path = self.hop_path if database_name == "hop" else self.path
             with connector() as source:
                 statistics: dict[str, int] = {}
-                try:
-                    for row in source.execute("SELECT tbl,stat FROM sqlite_stat1"):
-                        try:
-                            estimate = int(str(row[1]).split()[0])
-                        except (TypeError, ValueError, IndexError):
-                            continue
-                        statistics[str(row[0])] = max(
-                            estimate, statistics.get(str(row[0]), 0)
+                if self.is_postgres:
+                    statistics = {
+                        str(row[0]): max(0, int(row[1] or 0))
+                        for row in source.execute(
+                            "SELECT relname,n_live_tup FROM pg_stat_user_tables"
                         )
-                except sqlite3.OperationalError:
-                    pass
+                    }
+                else:
+                    try:
+                        for row in source.execute("SELECT tbl,stat FROM sqlite_stat1"):
+                            try:
+                                estimate = int(str(row[1]).split()[0])
+                            except (TypeError, ValueError, IndexError):
+                                continue
+                            statistics[str(row[0])] = max(
+                                estimate, statistics.get(str(row[0]), 0)
+                            )
+                    except sqlite3.OperationalError:
+                        pass
                 for table_name, time_column in specs:
                     if time_column:
                         # SQLite's MIN/MAX endpoint optimization applies to
@@ -2832,7 +2842,7 @@ class Store:
                              last_seen_ms=max(last_seen_ms,excluded.last_seen_ms)""",
                         [key + tuple(value) for key, value in hop_counters.items()],
                     )
-            except sqlite3.Error:
+            except Exception:
                 pass
         return {"accepted": accepted, "duplicate": False,
                 "ack_sequence": last_sequence, "gap": gap}
@@ -3197,7 +3207,7 @@ class Store:
             counts["access_log_hop_5s"] = int(
                 hop.execute("SELECT count(*) FROM access_log_hop_5s").fetchone()[0]
             )
-        hop_storage_bytes = sum(
+        hop_storage_bytes = 0 if self.is_postgres else sum(
             path.stat().st_size for path in (
                 self.hop_path, Path(str(self.hop_path) + "-wal"),
                 Path(str(self.hop_path) + "-shm"),
