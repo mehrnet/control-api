@@ -292,7 +292,7 @@ class RoutingOrchestrator:
             raise ValueError("samples must be between 3 and 20")
         if not 100 <= timeout_ms <= 5000:
             raise ValueError("timeout_ms must be between 100 and 5000")
-        zones = [zone for zone in self.store.zone_connections() if _zone_is_routable(zone)]
+        zones = [zone for zone in self.store.routable_zone_connections() if _zone_is_routable(zone)]
         reachability = self.store.reachability()
         relays = [zone for zone in zones if zone["role"] == "relay" and _node_host(zone)
                   and _relay_is_reachable(zone, reachability.get(str(zone["zone_id"])))]
@@ -381,7 +381,7 @@ class RoutingOrchestrator:
             (row["source_zone"], row["target_zone"]): row
             for row in probes if row["received"] > 0 and row["median_ms"] is not None
         }
-        zones = [zone for zone in self.store.zone_connections() if _zone_is_routable(zone)]
+        zones = [zone for zone in self.store.routable_zone_connections() if _zone_is_routable(zone)]
         zones_by_id = {str(zone["zone_id"]): zone for zone in zones}
         route_bindings = self.store.route_bindings()
         direct_bindings = [

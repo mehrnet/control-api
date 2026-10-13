@@ -398,6 +398,20 @@ class Store:
                            UNIQUE(plan_id,zone_id,config_sha256)
                        )"""
                 )
+                for statement in (
+                    "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS lifecycle_state TEXT NOT NULL DEFAULT 'active'",
+                    "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS lifecycle_detail TEXT",
+                    "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS drain_started_at TEXT",
+                    "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS drained_at TEXT",
+                    "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS retire_started_at TEXT",
+                    "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS retired_at TEXT",
+                ):
+                    db.execute(statement)
+                db.execute(
+                    """UPDATE o3_zones SET lifecycle_state='retired',
+                       retired_at=coalesce(retired_at,updated_at)
+                       WHERE enabled=0 AND lifecycle_state='active'"""
+                )
                 active_plan = db.execute(
                     """SELECT id FROM route_plans
                        WHERE status='active' ORDER BY id DESC LIMIT 1"""
@@ -1498,9 +1512,20 @@ class Store:
                 "bedrock_secret": "TEXT",
                 "bedrock_last_seen_at": "TEXT",
                 "bedrock_last_error": "TEXT",
+                "lifecycle_state": "TEXT NOT NULL DEFAULT 'active'",
+                "lifecycle_detail": "TEXT",
+                "drain_started_at": "TEXT",
+                "drained_at": "TEXT",
+                "retire_started_at": "TEXT",
+                "retired_at": "TEXT",
             }.items():
                 if column not in zone_columns:
                     db.execute(f"ALTER TABLE o3_zones ADD COLUMN {column} {declaration}")
+            db.execute(
+                """UPDATE o3_zones SET lifecycle_state='retired',
+                   retired_at=coalesce(retired_at,updated_at)
+                   WHERE enabled=0 AND lifecycle_state='active'"""
+            )
             zone_plan_columns = {
                 row[1] for row in db.execute("PRAGMA table_info(zone_plan_state)")
             }
@@ -4445,10 +4470,12 @@ class Store:
             rows = db.execute(
                 "SELECT zone_id,node_number,node_alias,name,role,role_mode,provision_state,"
                 "classification_reason,address,api_url,enabled,"
+                "lifecycle_state,lifecycle_detail,drain_started_at,drained_at,"
+                "retire_started_at,retired_at,"
                 "identity_state,observed_ipv4,last_heartbeat_at,bedrock_last_seen_at,"
                 "bedrock_last_error,agent_version,agent_update_state,agent_update_error,"
                 "agent_version_observed_at,created_at,updated_at "
-                "FROM o3_zones WHERE enabled=1 ORDER BY node_number IS NULL,node_number,zone_id"
+                "FROM o3_zones ORDER BY enabled DESC,node_number IS NULL,node_number,zone_id"
             ).fetchall()
         return [{**dict(row), "node_fqdn": f"n-{row['node_alias']}.o3.w4r.app"} for row in rows]
 
@@ -4544,6 +4571,15 @@ class Store:
         with self.connect() as db:
             return [dict(row) for row in db.execute(
                 "SELECT * FROM o3_zones WHERE enabled=1 ORDER BY node_number IS NULL,node_number,zone_id"
+            )]
+
+    def routable_zone_connections(self) -> list[dict[str, Any]]:
+        """Zones eligible for new assignments; draining zones remain manageable."""
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT * FROM o3_zones
+                   WHERE enabled=1 AND coalesce(lifecycle_state,'active')='active'
+                   ORDER BY node_number IS NULL,node_number,zone_id"""
             )]
 
     def zone_connection(self, zone_id: str) -> dict[str, Any] | None:
@@ -4926,9 +4962,80 @@ class Store:
         """Hide an absent node while preserving its identity, history, and DNS aliases."""
         with self.connect() as db:
             db.execute(
-                "UPDATE o3_zones SET enabled=0,identity_state='retired',updated_at=? WHERE zone_id=?",
-                (utc_now(), zone_id),
+                """UPDATE o3_zones SET enabled=0,identity_state='retired',
+                   lifecycle_state='retired',retired_at=coalesce(retired_at,?),updated_at=?
+                   WHERE zone_id=?""",
+                (utc_now(), utc_now(), zone_id),
             )
+
+    def set_zone_lifecycle(self, zone_id: str, state: str,
+                           detail: str | None = None) -> dict[str, Any]:
+        allowed = {"active", "draining", "drained", "retiring", "retired"}
+        if state not in allowed:
+            raise ValueError(f"invalid zone lifecycle state: {state}")
+        now = utc_now()
+        with self.connect() as db:
+            row = db.execute("SELECT 1 FROM o3_zones WHERE zone_id=?", (zone_id,)).fetchone()
+            if row is None:
+                raise KeyError(zone_id)
+            db.execute(
+                """UPDATE o3_zones SET lifecycle_state=?,lifecycle_detail=?,
+                   drain_started_at=CASE WHEN ?='draining' THEN coalesce(drain_started_at,?) ELSE drain_started_at END,
+                   drained_at=CASE WHEN ?='drained' THEN coalesce(drained_at,?) ELSE drained_at END,
+                   retire_started_at=CASE WHEN ?='retiring' THEN coalesce(retire_started_at,?) ELSE retire_started_at END,
+                   retired_at=CASE WHEN ?='retired' THEN ? ELSE retired_at END,
+                   enabled=CASE WHEN ? IN ('retiring','retired') THEN 0 ELSE enabled END,
+                   identity_state=CASE WHEN ?='retired' THEN 'retired' ELSE identity_state END,
+                   updated_at=? WHERE zone_id=?""",
+                (state, str(detail)[:2000] if detail else None,
+                 state, now, state, now, state, now, state, now,
+                 state, state, now, zone_id),
+            )
+            result = db.execute("SELECT * FROM o3_zones WHERE zone_id=?", (zone_id,)).fetchone()
+        return dict(result)
+
+    def active_zone_dependencies(self, zone_id: str) -> dict[str, Any]:
+        with self.connect() as db:
+            active = db.execute(
+                "SELECT id FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            assignments = [] if active is None else [dict(row) for row in db.execute(
+                """SELECT panel_id,host_id,route_host,public_port,relay_zone,physical_zone
+                   FROM route_assignments WHERE plan_id=?
+                     AND (relay_zone=? OR physical_zone=?)
+                   ORDER BY panel_id,host_id""",
+                (int(active["id"]), zone_id, zone_id),
+            ).fetchall()]
+            routes = [dict(row) for row in db.execute(
+                "SELECT * FROM o3_route_bindings WHERE target_zone=? ORDER BY route_number",
+                (zone_id,),
+            ).fetchall()]
+            registrations = [dict(row) for row in db.execute(
+                """SELECT panel_id,container_name,remote_node_id,management_port
+                   FROM o3_panel_node_registrations WHERE zone_id=?
+                   ORDER BY panel_id,container_name""",
+                (zone_id,),
+            ).fetchall()]
+        return {
+            "active_plan_id": int(active["id"]) if active else None,
+            "assignments": assignments,
+            "route_bindings": routes,
+            "registrations": registrations,
+            "safe_to_retire": not assignments and not routes,
+            "safe_to_delete": not assignments and not routes and not registrations,
+        }
+
+    def delete_zone_operational_state(self, zone_id: str) -> None:
+        """Remove current control-plane state while retaining historical plans/telemetry."""
+        with self.connect() as db:
+            for table in (
+                "o3_panel_node_registrations", "o3_management_port_allocations",
+                "zone_plan_state", "controller_zone_current", "agent_release_rollouts",
+                "zone_reachability", "traffic_meter_state", "traffic_meter_catalog",
+                "agent_telemetry_ingest_cursors",
+            ):
+                db.execute(f"DELETE FROM {table} WHERE zone_id=?", (zone_id,))
+            db.execute("DELETE FROM o3_zones WHERE zone_id=?", (zone_id,))
 
     def desired_panel_node_ids(self) -> dict[str, set[str]]:
         """Remote node IDs that belong to currently enabled O3 zones."""
@@ -4976,7 +5083,8 @@ class Store:
             raise ValueError("route number must be between 0 and 9")
         with self.connect() as db:
             zone = db.execute(
-                "SELECT 1 FROM o3_zones WHERE zone_id=? AND enabled=1", (target_zone,)
+                """SELECT 1 FROM o3_zones WHERE zone_id=? AND enabled=1
+                   AND coalesce(lifecycle_state,'active')='active'""", (target_zone,)
             ).fetchone()
             if not zone:
                 raise ValueError("route target zone does not exist")

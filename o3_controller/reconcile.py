@@ -259,6 +259,62 @@ def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *
     }
 
 
+def suspend_zone_runtime(settings: Settings, store: Store, zone_id: str) -> dict[str, Any]:
+    """Atomically remove ingress routes and stop managed containers on one agent.
+
+    Volumes, material files and credentials remain on the server so an operator
+    can still recover the retired machine before hard deletion.
+    """
+    zone = store.zone_connection(zone_id)
+    if zone is None:
+        raise KeyError("zone not found or already disabled")
+    state_dir = settings.database_path.parent / "desired" / zone_id
+    desired_path = state_dir / "desired.json"
+    previous: dict[str, Any] = {}
+    if desired_path.is_file():
+        store.archive_rendered_route_config(desired_path, zone_id)
+        try:
+            previous = json.loads(desired_path.read_text())
+        except (OSError, TypeError, ValueError):
+            previous = {}
+    status = _agent_request(zone, "/v1/status?verify_runtime=1", timeout=10)
+    plan_id = int(store.active_route_plan_id() or previous.get("plan_id") or 0)
+    desired = {
+        "version": 1,
+        "generation": max(time.time_ns(), int(status.get("generation") or 0) + 1),
+        "plan_id": plan_id,
+        "node_id": zone_id,
+        # A relay state with no routes removes nftables ingress. Transitioning
+        # from physical to relay also asks the agent to stop every old managed
+        # container while preserving its durable files and volumes.
+        "role": "relay",
+        "network": previous.get("network") or {},
+        "containers": [],
+        "retire_containers": [],
+        "materials": [],
+        "routes": [],
+    }
+    capabilities = {str(value) for value in status.get("capabilities") or []}
+    if "route-plan-revision-v1" not in capabilities:
+        desired.pop("plan_id", None)
+    accepted = _agent_request(zone, "/v1/state", "PUT", desired)
+    converged = _wait_for_agent_convergence(
+        zone, int(desired["generation"]), int(desired.get("plan_id") or 0), timeout=180,
+    )
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    desired_path.write_text(json.dumps(desired, ensure_ascii=False, indent=2) + "\n")
+    desired_path.chmod(0o600)
+    if plan_id > 0:
+        store.save_route_plan_config_snapshot(plan_id, zone_id, desired)
+    return {
+        "zone_id": zone_id,
+        "agent_status": str(accepted.get("status") or "accepted"),
+        "generation": int(converged.get("generation") or desired["generation"]),
+        "routes": int(converged.get("routes") or 0),
+        "containers": int(converged.get("containers") or 0),
+    }
+
+
 def _wait_for_agent_convergence(zone: dict[str, Any], expected_generation: int,
                                 expected_plan_id: int, timeout: float = 150) -> dict[str, Any]:
     deadline = time.monotonic() + timeout

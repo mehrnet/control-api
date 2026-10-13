@@ -7,7 +7,7 @@ import json
 from o3_controller import reconcile
 from o3_controller.reconcile import (
     _node_connect_ipv4, _physical_build_command, desired_state_fingerprint,
-    verify_zone_current,
+    suspend_zone_runtime, verify_zone_current,
 )
 
 
@@ -195,3 +195,57 @@ def test_verified_unchanged_zone_skips_put_poll_and_registration(tmp_path, monke
     assert result["registration_action"] == "skipped"
     assert not any(method == "PUT" for method, _ in calls if method != "run")
     assert store.marked[1]["desired_hash"] == desired_hash
+
+
+def test_suspend_zone_runtime_removes_routes_and_containers_atomically(tmp_path, monkeypatch):
+    class Store:
+        def zone_connection(self, zone_id):
+            assert zone_id == "sv2"
+            return {
+                "zone_id": "sv2", "role": "physical",
+                "api_url": "http://192.0.2.2:63003", "api_token": "secret",
+            }
+
+        def active_route_plan_id(self):
+            return 44
+
+        def save_route_plan_config_snapshot(self, plan_id, zone_id, desired):
+            self.snapshot = (plan_id, zone_id, desired)
+
+    store = Store()
+    settings = SimpleNamespace(database_path=tmp_path / "o3.sqlite3")
+    requests = []
+
+    def fake_request(zone, path, method="GET", value=None, **kwargs):
+        requests.append((method, path, value))
+        if method == "PUT":
+            assert value["role"] == "relay"
+            assert value["routes"] == []
+            assert value["containers"] == []
+            return {"status": "accepted"}
+        if len(requests) == 1:
+            return {
+                "generation": 9,
+                "capabilities": ["route-plan-revision-v1"],
+            }
+        return {
+            "generation": requests[1][2]["generation"],
+            "plan_id": 44,
+            "routes": 0,
+            "containers": 0,
+            "runtime_verified": True,
+            "data_plane_health": True,
+            "service_health": True,
+            "routing_map_health": True,
+            "capabilities": ["route-plan-revision-v1"],
+        }
+
+    monkeypatch.setattr(reconcile, "_agent_request", fake_request)
+    result = suspend_zone_runtime(settings, store, "sv2")
+
+    assert result["routes"] == 0
+    assert result["containers"] == 0
+    desired = json.loads((tmp_path / "desired" / "sv2" / "desired.json").read_text())
+    assert desired["role"] == "relay"
+    assert desired["routes"] == []
+    assert store.snapshot[:2] == (44, "sv2")

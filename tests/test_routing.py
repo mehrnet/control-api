@@ -250,6 +250,33 @@ def test_store_backfills_rendered_route_configs_without_secret_materials(tmp_pat
     assert len(reopened.route_plan_archive(plan_id)["configs"]) == 1
 
 
+def test_draining_zone_is_manageable_but_excluded_from_new_routes(tmp_path):
+    store, _ = seed(tmp_path)
+    assert {row["zone_id"] for row in store.routable_zone_connections()} >= {"sv1", "sv2"}
+
+    zone = store.set_zone_lifecycle("sv1", "draining", "operator requested drain")
+
+    assert zone["enabled"] == 1
+    assert zone["lifecycle_state"] == "draining"
+    assert store.zone_connection("sv1") is not None
+    assert "sv1" not in {row["zone_id"] for row in store.routable_zone_connections()}
+    assert store.zone_record("sv1")["drain_started_at"]
+
+
+def test_retired_zone_requires_dependency_cleanup_before_hard_delete(tmp_path):
+    store, run_id = seed(tmp_path)
+    plan = RoutingOrchestrator(store).build_plan(run_id)
+    assert store.active_zone_dependencies("sv1")["assignments"]
+    store.set_zone_lifecycle("sv1", "draining")
+    store.set_zone_lifecycle("sv1", "drained")
+    retired = store.set_zone_lifecycle("sv1", "retired")
+
+    assert retired["enabled"] == 0
+    assert store.zone_connection("sv1") is None
+    assert store.zone_record("sv1")["lifecycle_state"] == "retired"
+    assert store.active_zone_dependencies("sv1")["safe_to_delete"] is False
+
+
 def seed(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     now = utc_now()

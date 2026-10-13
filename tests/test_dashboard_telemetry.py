@@ -152,7 +152,10 @@ def test_complete_zone_lifecycle_actions_remain_wired() -> None:
     assert "/api/v1/zones/" in html
     assert "Safe upgrade" in html
     assert "Reinstall" in html
-    assert "Remote workloads survive unregister" in html
+    assert "Customer endpoints stay fixed" in html
+    assert "Start drain" in html
+    assert "Retire zone" in html
+    assert "Delete permanently" in html
 
 
 def test_overview_and_infrastructure_have_distinct_compositions() -> None:
@@ -199,8 +202,10 @@ def test_zone_state_is_synchronized_across_cards_charts_and_flow() -> None:
 def test_zone_cards_and_mobile_hosts_surface_primary_actions() -> None:
     html = dashboard_html()
 
-    for label in ("Reconcile", "Bootstrap", "Safe upgrade", "Edit", "Reinstall agent", "Unregister"):
+    for label in ("Reconcile", "Bootstrap", "Safe upgrade", "Edit"):
         assert f">{label}<" in html
+    assert "label:'Drain'" in html
+    assert "label:'Retire'" in html
     assert 'body[data-section="hosts"] #standardTable' in html
     assert 'content:attr(data-label)' in html
     assert "scrollPositions.set(workspaceKey()" in html

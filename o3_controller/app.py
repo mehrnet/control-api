@@ -40,7 +40,7 @@ from .notifications import (
 )
 from .reconcile import (
     _node_connect_ipv4, ensure_fleet_manifest_current, reconcile_zone, refresh_fleet_manifest,
-    refresh_node_registrations, verify_zone_current,
+    refresh_node_registrations, suspend_zone_runtime, verify_zone_current,
 )
 from .routing import RoutingOrchestrator
 from .store import Store
@@ -1017,6 +1017,131 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 {"plan_id": (plan.get("plan") or {}).get("id")},
             )
             return {"plan": plan, "hosts": hosts}
+        if kind == "zone.drain":
+            zone_id = str(payload.get("zone_id") or job.get("scope_id") or "")
+            zone = store.zone_record(zone_id)
+            if zone is None:
+                raise RuntimeError(f"zone {zone_id} no longer exists")
+            try:
+                store.set_zone_lifecycle(zone_id, "draining", "Moving active routes to healthy zones")
+                candidates = [
+                    item for item in store.routable_zone_connections()
+                    if str(item["zone_id"]) != zone_id and item["role"] == zone["role"]
+                ]
+                reachability = store.reachability()
+                candidates = [
+                    item for item in candidates
+                    if int((reachability.get(str(item["zone_id"])) or {}).get(
+                        "consecutive_failures"
+                    ) or 0) < 3
+                ]
+                bindings = store.routes_targeting_zone(zone_id)
+                if bindings and not candidates:
+                    raise RuntimeError(
+                        f"no healthy {zone['role']} zone can receive route bindings"
+                    )
+                load = {str(item["zone_id"]): 0 for item in candidates}
+                for binding in store.route_bindings():
+                    target = str(binding.get("target_zone") or "")
+                    if target in load:
+                        load[target] += 1
+                moved_routes: list[dict[str, Any]] = list(
+                    (job.get("checkpoint") or {}).get("moved_routes") or []
+                )
+                for binding in bindings:
+                    replacement = min(
+                        candidates,
+                        key=lambda item: (
+                            load[str(item["zone_id"])],
+                            item.get("node_number") is None,
+                            int(item.get("node_number") or 99),
+                            str(item["zone_id"]),
+                        ),
+                    )
+                    target = str(replacement["zone_id"])
+                    moved_routes.append(store.set_route_binding(
+                        int(binding["route_number"]), target,
+                    ))
+                    load[target] += 1
+                store.checkpoint_reconciliation_job(
+                    job["work_key"], "route-plan",
+                    {"zone_id": zone_id, "moved_routes": moved_routes},
+                )
+                with routing_lock:
+                    plan = routing.build_plan()
+                job_context.work_key = str(job["work_key"])
+                try:
+                    with host_management_lock:
+                        hosts = managed_hosts.reconcile_diversity(
+                            plan_id=int((plan.get("plan") or {})["id"])
+                        )
+                finally:
+                    job_context.work_key = None
+                    job_context.phase = None
+                route_numbers = [int(row["route_number"]) for row in moved_routes]
+                if route_numbers:
+                    replacement_ids = sorted({str(row["target_zone"]) for row in moved_routes})
+                    replacement_zones = [
+                        item for item in store.zone_connections()
+                        if str(item["zone_id"]) in replacement_ids
+                    ]
+                    dns = zone_dns.sync_many(replacement_zones, route_numbers, workers=4)
+                    if dns.get("failures"):
+                        raise RuntimeError(f"route DNS update failed: {dns['failures']}")
+                dependencies = store.active_zone_dependencies(zone_id)
+                if dependencies["assignments"] or dependencies["route_bindings"]:
+                    raise RuntimeError("zone still has active route dependencies after drain")
+                drained = store.set_zone_lifecycle(
+                    zone_id, "drained", "No active customer routes remain",
+                )
+                return {
+                    "zone": drained, "plan_id": (plan.get("plan") or {}).get("id"),
+                    "moved_routes": moved_routes, "hosts": hosts,
+                    "dependencies": dependencies,
+                }
+            except Exception as exc:
+                store.set_zone_lifecycle(zone_id, "draining", str(exc))
+                raise
+        if kind == "zone.retire":
+            zone_id = str(payload.get("zone_id") or job.get("scope_id") or "")
+            zone = store.zone_record(zone_id)
+            if zone is None:
+                raise RuntimeError(f"zone {zone_id} no longer exists")
+            state = str(zone.get("lifecycle_state") or "active")
+            try:
+                dependencies = store.active_zone_dependencies(zone_id)
+                if dependencies["assignments"] or dependencies["route_bindings"]:
+                    raise RuntimeError("zone must be fully drained before retirement")
+                runtime = None
+                if state != "retiring":
+                    if state != "drained":
+                        raise RuntimeError("only a drained zone can be retired")
+                    runtime = suspend_zone_runtime(settings, store, zone_id)
+                    store.set_zone_lifecycle(
+                        zone_id, "retiring", "Removing managed panel registrations",
+                    )
+                panel_ids = {
+                    str(row["panel_id"]) for row in dependencies["registrations"]
+                }
+                cleanup = cleanup_orphan_panel_nodes(store, panel_ids)
+                remaining = store.active_zone_dependencies(zone_id)
+                if cleanup.get("failures") or remaining["registrations"]:
+                    raise RuntimeError(
+                        "panel-node cleanup incomplete; retry retirement after panel access recovers"
+                    )
+                retired = store.set_zone_lifecycle(
+                    zone_id, "retired", "Runtime stopped and panel registrations removed",
+                )
+                return {
+                    "zone": retired, "runtime": runtime, "cleanup": cleanup,
+                    "dependencies": remaining,
+                }
+            except Exception as exc:
+                current = store.zone_record(zone_id)
+                failure_state = "retiring" if str((current or {}).get(
+                    "lifecycle_state") or "") == "retiring" else "drained"
+                store.set_zone_lifecycle(zone_id, failure_state, str(exc))
+                raise
         if kind == "provider.dns":
             zone_ids = {
                 str(value) for value in payload.get("zone_ids") or [] if str(value)
@@ -3056,6 +3181,11 @@ exec sudo "$tmp"
         data["provision_state"] = "pending" if data["role"] == "auto" else "ready"
         data["node_number"] = routing_digit(data, data["role"])
         old = store.zone_record(str(data["id"]))
+        if old and str(old.get("lifecycle_state") or "active") != "active":
+            raise HTTPException(
+                status_code=409,
+                detail="a draining or retired zone already uses this ID; finish or delete it first",
+            )
         data["api_url"] = data.get("api_url") or agent_api_url(data["address"])
         data["api_token"] = data.get("api_token") or (old["api_token"] if old else secrets.token_hex(32))
         try:
@@ -3081,6 +3211,8 @@ exec sudo "$tmp"
         old = store.zone_connection(zone_id)
         if old is None:
             raise HTTPException(status_code=404, detail="zone not found")
+        if str(old.get("lifecycle_state") or "active") != "active":
+            raise HTTPException(status_code=409, detail="draining or retired zones cannot be edited")
         requested_role = data.get("role", "auto" if old.get("role_mode") == "auto" else old["role"])
         if requested_role not in {"physical", "relay", "auto"}:
             raise HTTPException(status_code=400, detail="role must be auto, server, or relay")
@@ -3150,6 +3282,8 @@ exec sudo "$tmp"
         old = store.zone_connection(zone_id)
         if old is None:
             raise HTTPException(status_code=404, detail="zone not found")
+        if str(old.get("lifecycle_state") or "active") != "active":
+            raise HTTPException(status_code=409, detail="draining or retired zones cannot change roles")
         data = await request.json()
         role = str(data.get("role") or "")
         if role not in {"physical", "relay"}:
@@ -3219,21 +3353,110 @@ exec sudo "$tmp"
             host_management_lock.release()
             routing_lock.release()
 
-    @app.delete(prefix + "/api/v1/zones/{zone_id}")
-    def remove_zone(zone_id: str) -> dict[str, Any]:
-        if store.zone_connection(zone_id) is None:
+    @app.get(prefix + "/api/v1/zones/{zone_id}/lifecycle")
+    def zone_lifecycle(zone_id: str, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        zone = store.zone_record(zone_id)
+        if zone is None:
             raise HTTPException(status_code=404, detail="zone not found")
-        routes = store.routes_targeting_zone(zone_id)
-        if routes:
-            names = ", ".join(f"route{row['route_number']}" for row in routes)
-            raise HTTPException(status_code=409, detail=f"zone is targeted by {names}; move the routes first")
+        return {"zone": {key: value for key, value in zone.items() if key not in {
+            "api_token", "bedrock_secret",
+        }}, "dependencies": store.active_zone_dependencies(zone_id)}
+
+    @app.post(prefix + "/api/v1/zones/{zone_id}/drain")
+    def drain_zone(zone_id: str, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        zone = store.zone_record(zone_id)
+        if zone is None:
+            raise HTTPException(status_code=404, detail="zone not found")
+        state = str(zone.get("lifecycle_state") or "active")
+        if state not in {"active", "draining"}:
+            raise HTTPException(
+                status_code=409, detail=f"zone is {state}; only active zones can drain",
+            )
+        alternatives = [
+            item for item in store.routable_zone_connections()
+            if str(item["zone_id"]) != zone_id and item["role"] == zone["role"]
+        ]
+        dependencies = store.active_zone_dependencies(zone_id)
+        if (dependencies["assignments"] or dependencies["route_bindings"]) and not alternatives:
+            raise HTTPException(
+                status_code=409,
+                detail=f"no active {zone['role']} zone can receive this zone's traffic",
+            )
+        zone = store.set_zone_lifecycle(
+            zone_id, "draining", "Drain queued; existing paths remain available",
+        )
+        job = store.enqueue_reconciliation(
+            f"zone-lifecycle:{zone_id}", "zone.drain", scope_type="zone",
+            scope_id=zone_id, trigger="operator.zone.drain", priority=95,
+            payload={"zone_id": zone_id}, reason=f"drain zone {zone_id}",
+        )
+        return {"status": "queued", "zone": zone, "job": job}
+
+    @app.post(prefix + "/api/v1/zones/{zone_id}/retire")
+    def retire_drained_zone(zone_id: str, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        zone = store.zone_record(zone_id)
+        if zone is None:
+            raise HTTPException(status_code=404, detail="zone not found")
+        state = str(zone.get("lifecycle_state") or "active")
+        if state not in {"drained", "retiring"}:
+            raise HTTPException(
+                status_code=409,
+                detail=f"zone is {state}; it must finish draining before retirement",
+            )
+        dependencies = store.active_zone_dependencies(zone_id)
+        if dependencies["assignments"] or dependencies["route_bindings"]:
+            raise HTTPException(status_code=409, detail="zone still has active route dependencies")
+        if state == "drained" and zone.get("drained_at"):
+            try:
+                drained_for = time.time() - datetime.fromisoformat(
+                    str(zone["drained_at"]).replace("Z", "+00:00")
+                ).timestamp()
+            except (TypeError, ValueError):
+                drained_for = 0
+            if drained_for < 120:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"zone drain grace period has {max(1, round(120 - drained_for))} seconds remaining",
+                )
+        zone = store.set_zone_lifecycle(
+            zone_id, state, "Retirement queued; runtime cleanup has not completed",
+        )
+        job = store.enqueue_reconciliation(
+            f"zone-lifecycle:{zone_id}", "zone.retire", scope_type="zone",
+            scope_id=zone_id, trigger="operator.zone.retire", priority=95,
+            payload={"zone_id": zone_id}, reason=f"retire zone {zone_id}",
+        )
+        return {"status": "queued", "zone": zone, "job": job}
+
+    @app.delete(prefix + "/api/v1/zones/{zone_id}")
+    def remove_zone(zone_id: str, request: Request, confirm: str = "") -> dict[str, Any]:
+        require_account_session(request)
+        zone = store.zone_record(zone_id)
+        if zone is None:
+            raise HTTPException(status_code=404, detail="zone not found")
+        if confirm != zone_id:
+            raise HTTPException(status_code=400, detail="confirm must exactly match the zone ID")
+        state = str(zone.get("lifecycle_state") or "active")
+        if state != "retired":
+            raise HTTPException(
+                status_code=409, detail=f"zone is {state}; drain and retire it before deletion",
+            )
+        dependencies = store.active_zone_dependencies(zone_id)
+        if not dependencies["safe_to_delete"]:
+            raise HTTPException(
+                status_code=409,
+                detail="zone still has active assignments, route bindings, or panel registrations",
+            )
         try:
             deleted_records = zone_dns.delete(zone_id)
-            store.delete_zone(zone_id)
+            store.delete_zone_operational_state(zone_id)
         except ZoneDNSError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {"deleted": True, "dns_records_deleted": deleted_records,
-                "remote_state_preserved": True}
+                "historical_plans_preserved": True, "remote_state_preserved": True}
 
     @app.get(prefix + "/api/v1/zones/{zone_id}/bootstrap")
     def zone_bootstrap(zone_id: str) -> dict[str, str]:

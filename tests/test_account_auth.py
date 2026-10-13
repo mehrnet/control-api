@@ -267,6 +267,44 @@ def test_route_plan_archive_and_rollback_require_account_session(tmp_path: Path)
     assert json.loads(body)["detail"] == "route plan not found"
 
 
+def test_zone_lifecycle_actions_are_guarded_and_durable(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    for number in (1, 2):
+        store.upsert_zone({
+            "id": f"sv{number}", "node_number": number,
+            "name": f"Server {number}", "role": "physical",
+            "address": f"192.0.2.{number}",
+            "api_url": f"http://192.0.2.{number}:63003", "api_token": "token",
+        })
+    store.set_route_binding(9, "sv1")
+    assert request(app, "POST", f"/{ROOT_UUID}/api/v1/zones/sv1/drain")[0] == 401
+
+    session = sign_in(app)
+    headers = {"cookie": f"o3_session={session}"}
+    status, _, body = request(
+        app, "POST", "/app/api/v1/zones/sv1/drain", headers=headers,
+    )
+    assert status == 200
+    result = json.loads(body)
+    assert result["zone"]["lifecycle_state"] == "draining"
+    assert result["job"]["kind"] == "zone.drain"
+    assert "sv1" not in {row["zone_id"] for row in store.routable_zone_connections()}
+
+    status, _, body = request(
+        app, "DELETE", "/app/api/v1/zones/sv1?confirm=sv1", headers=headers,
+    )
+    assert status == 409
+    assert "drain and retire" in json.loads(body)["detail"]
+
+    store.set_zone_lifecycle("sv1", "drained")
+    status, _, body = request(
+        app, "POST", "/app/api/v1/zones/sv1/retire", headers=headers,
+    )
+    assert status == 409  # route9 remains until the drain worker moves it
+    assert "active route dependencies" in json.loads(body)["detail"]
+
+
 def test_provider_credentials_require_session_and_explicit_reveal(tmp_path):
     app = create_app(settings(tmp_path))
     status, _, _ = request(app, 'GET', f'/{ROOT_UUID}/api/v1/domain-providers')

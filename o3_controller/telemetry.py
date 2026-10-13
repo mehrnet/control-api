@@ -251,9 +251,29 @@ class TelemetryCollector:
         else:
             with self._cache_lock:
                 zones = copy.deepcopy(self._cache) if self._cache else self.store.current_zones()
-        if not zones:
-            zones = [{**_public_zone(zone),
-                      "status": "pending"} for zone in self.store.zone_connections()]
+        registry = {
+            str(zone["zone_id"]): zone for zone in self.store.zones()
+        }
+        current = {
+            str(zone.get("zone_id") or zone.get("id")): zone for zone in zones
+        }
+        lifecycle_fields = (
+            "enabled", "lifecycle_state", "lifecycle_detail", "drain_started_at",
+            "drained_at", "retire_started_at", "retired_at",
+        )
+        for zone_id, record in registry.items():
+            if zone_id not in current:
+                state = str(record.get("lifecycle_state") or "active")
+                current[zone_id] = {
+                    **_public_zone(record),
+                    "status": "retired" if state == "retired" else "pending",
+                }
+            else:
+                for field in lifecycle_fields:
+                    current[zone_id][field] = record.get(field)
+                if str(record.get("lifecycle_state") or "active") == "retired":
+                    current[zone_id]["status"] = "retired"
+        zones = [current[key] for key in sorted(current)]
         reachability = self.store.reachability()
         now_ms = int(time.time() * 1000)
         stale_after_ms = max(90_000, self.interval_seconds * 3_000)
