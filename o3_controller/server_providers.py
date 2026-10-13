@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -353,18 +354,53 @@ class OpenStackAdapter:
     def _compute_servers(self, token: str, endpoint: dict[str, str], project: dict[str, Any]) -> list[dict[str, Any]]:
         payload = self.request(endpoint["url"] + "/servers/detail", headers={"X-Auth-Token": token},
                                proxy_url=self.proxy_url)
+        # Older Nova microversions only return a flavor reference on the
+        # server. Resolve the regional flavor collection once so the common
+        # server ledger can still show truthful hardware dimensions. A flavor
+        # lookup failure must not hide otherwise valid server inventory.
+        flavors: dict[str, dict[str, Any]] = {}
+        try:
+            flavor_payload = self.request(
+                endpoint["url"] + "/flavors/detail",
+                headers={"X-Auth-Token": token},
+                proxy_url=self.proxy_url,
+            )
+            flavors = {
+                str(flavor.get("id")): flavor
+                for flavor in flavor_payload.get("flavors") or []
+                if isinstance(flavor, dict) and flavor.get("id") not in (None, "")
+            }
+        except Exception:
+            flavors = {}
         normalized = []
         for item in payload.get("servers") or []:
             addresses = []
             for values in (item.get("addresses") or {}).values():
                 addresses.extend(_addresses(values))
-            flavor = item.get("flavor") or {}
+            flavor_ref = item.get("flavor") or {}
+            if not isinstance(flavor_ref, dict):
+                flavor_ref = {"id": flavor_ref}
+            flavor_id = str(flavor_ref.get("id") or item.get("flavorRef") or "")
+            # Embedded values describe the server as provisioned and therefore
+            # take precedence over a mutable flavor catalog entry.
+            flavor = {**flavors.get(flavor_id, {}), **flavor_ref}
+            ram_mb = flavor.get("ram")
+            try:
+                memory_gb = float(ram_mb) / 1024 if ram_mb not in (None, "") else None
+                if memory_gb is not None and memory_gb.is_integer():
+                    memory_gb = int(memory_gb)
+            except (TypeError, ValueError):
+                memory_gb = None
             normalized.append({
                 "id": f"{endpoint['region']}:{project.get('id') or 'project'}:{item.get('id')}",
                 "provider_id": str(item.get("id") or ""), "name": item.get("name") or str(item.get("id")),
                 "status": str(item.get("status") or "unknown").lower(),
                 "project_id": f"{endpoint['region']}:{project.get('id') or 'project'}",
                 "region": endpoint["region"], "location": endpoint["region"], "addresses": addresses,
+                "type": flavor.get("original_name") or flavor.get("name") or flavor_id,
+                "cpu": flavor.get("vcpus") if flavor.get("vcpus") is not None else flavor.get("cores"),
+                "memory_gb": memory_gb,
+                "disk_gb": flavor.get("disk"),
                 "flavor": flavor, "created": item.get("created"), "updated": item.get("updated"),
             })
         return normalized
@@ -511,6 +547,198 @@ class HostkeyAdapter:
     def __init__(self, token: str, request: Callable[..., Any] = _json_request, *, proxy_url: str = ""):
         self.api_key, self.proxy_url, self.request = token, proxy_url, request
 
+    _status_groups = {
+        "running": {"active", "on", "online", "power_on", "powered_on", "rent", "rented", "running"},
+        "stopped": {"off", "power_off", "powered_off", "hard_off", "shutoff", "stopped"},
+        "suspended": {"blocked", "disabled", "locked", "suspend", "suspended"},
+        "provisioning": {"deploying", "install", "installing", "ordered", "pending", "provisioning", "rebooting"},
+        "error": {"error", "failed", "failure"},
+        "terminated": {"cancelled", "canceled", "deleted", "expired", "terminated"},
+    }
+
+    @classmethod
+    def _status(cls, value: Any) -> tuple[str, str]:
+        raw = str(value if value not in (None, "") else "unknown").strip()
+        # HOSTKEY has returned numeric/internal codes in some list responses.
+        # They are not stable lifecycle states and must not leak into the UI.
+        key = re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_")
+        for normalized, values in cls._status_groups.items():
+            if key in values:
+                return normalized, raw
+        return "unknown", raw
+
+    @staticmethod
+    def _number(value: Any) -> float | int | None:
+        if isinstance(value, bool) or value in (None, ""):
+            return None
+        if isinstance(value, (int, float)):
+            return value
+        match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*", str(value))
+        return float(match.group(1)) if match else None
+
+    @classmethod
+    def _cpu_count(cls, value: Any) -> float | int | None:
+        if isinstance(value, dict):
+            for key in ("vcpus", "cpu_count", "core_count", "cores", "count", "quantity"):
+                found = cls._cpu_count(value.get(key))
+                if found is not None:
+                    return found
+            return None
+        if isinstance(value, (list, tuple)):
+            found = [cls._cpu_count(item) for item in value]
+            values = [item for item in found if item is not None]
+            return sum(values) if values else None
+        direct = cls._number(value)
+        if direct is not None:
+            return int(direct) if float(direct).is_integer() else direct
+        text = str(value or "").strip().lower()
+        multiplied = re.fullmatch(r"(\d+)\s*[x×]\s*(\d+)\s*(?:v?cores?|v?cpus?)", text)
+        if multiplied:
+            return int(multiplied.group(1)) * int(multiplied.group(2))
+        count = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:v?cores?|v?cpus?)", text)
+        if count:
+            number = float(count.group(1))
+            return int(number) if number.is_integer() else number
+        return None
+
+    @classmethod
+    def _storage_gb(cls, value: Any, *, unlabelled_mb: bool = False) -> float | int | None:
+        if isinstance(value, dict):
+            aliases = (("memory_gb", "ram_gb", "disk_gb", "hdd_gb", "size_gb") if not unlabelled_mb else
+                       ("memory_mb", "ram_mb", "size_mb", "memory", "ram", "size"))
+            for key in aliases:
+                if key in value:
+                    found = cls._storage_gb(value.get(key), unlabelled_mb=unlabelled_mb)
+                    if found is not None:
+                        return found
+            for key in ("value", "capacity", "size", "total"):
+                if key in value:
+                    found = cls._storage_gb(value.get(key), unlabelled_mb=unlabelled_mb)
+                    if found is not None:
+                        return found
+            return None
+        if isinstance(value, (list, tuple)):
+            found = [cls._storage_gb(item, unlabelled_mb=unlabelled_mb) for item in value]
+            values = [item for item in found if item is not None]
+            total = sum(values) if values else None
+            return int(total) if total is not None and float(total).is_integer() else total
+        number = cls._number(value)
+        if number is not None:
+            result = float(number) / 1024 if unlabelled_mb else float(number)
+            return int(result) if result.is_integer() else result
+        match = re.fullmatch(
+            r"\s*(\d+(?:\.\d+)?)\s*(ki?b|mi?b|gi?b|ti?b|kb|mb|gb|tb)"
+            r"(?:\s+(?:nvme|ssd|hdd|disk).*)?\s*",
+            str(value), re.I,
+        )
+        if not match:
+            return None
+        number, unit = float(match.group(1)), match.group(2).lower()
+        if unit in {"kib", "kb"}:
+            result = number / (1024 * 1024)
+        elif unit in {"mib", "mb"}:
+            result = number / 1024
+        elif unit in {"tib", "tb"}:
+            result = number * 1024
+        else:
+            result = number
+        return int(result) if result.is_integer() else round(result, 3)
+
+    @staticmethod
+    def _hwconfig_values(value: Any) -> dict[str, str]:
+        """Extract only explicitly-unit-labelled values from HOSTKEY hwconfig."""
+        text = str(value or "")
+        parts = [part.strip() for part in text.split("/") if part.strip()]
+        result: dict[str, str] = {}
+        for part in parts:
+            lowered = part.lower()
+            if "core" in lowered or "cpu" in lowered:
+                result.setdefault("cpu", part)
+            elif re.search(r"\b(?:ram|memory)\b", lowered):
+                result.setdefault("memory", part)
+            elif any(label in lowered for label in ("nvme", "ssd", "hdd", "disk")):
+                result.setdefault("disk", part)
+            elif "memory" not in result and re.fullmatch(
+                    r"\d+(?:\.\d+)?\s*(?:ki?b|mi?b|gi?b|ti?b|kb|mb|gb|tb)", lowered):
+                # HOSTKEY's compact form is CPU/RAM/disk, so the first bare
+                # capacity is memory and subsequent capacities are storage.
+                result["memory"] = part
+            elif re.fullmatch(r"\d+(?:\.\d+)?\s*(?:ki?b|mi?b|gi?b|ti?b|kb|mb|gb|tb).*", lowered):
+                result.setdefault("disk", part)
+        return result
+
+    @classmethod
+    def _normalized_server(cls, payload: dict[str, Any], server_id: Any = None) -> dict[str, Any]:
+        server = payload.get("server_data") if isinstance(payload.get("server_data"), dict) else payload
+        hardware = payload.get("hardware") or server.get("hardware") or {}
+        location = payload.get("location") or server.get("location") or ""
+        location_name = (location.get("dc_location") or location.get("dc_name") or location.get("name") or ""
+                         if isinstance(location, dict) else str(location))
+        raw_status = server.get("status")
+        status, raw_status = cls._status(raw_status)
+
+        hwconfig = server.get("hwconfig") or (hardware.get("config") if isinstance(hardware, dict) else "")
+        compact = cls._hwconfig_values(hwconfig)
+
+        cpu_source = (server.get("cpu") if server.get("cpu") not in (None, "") else
+                      server.get("cpu_count") if server.get("cpu_count") not in (None, "") else
+                      server.get("cores") if server.get("cores") not in (None, "") else
+                      hardware.get("cpu_count") if isinstance(hardware, dict) and hardware.get("cpu_count") not in (None, "") else
+                      hardware.get("cpu_cores") if isinstance(hardware, dict) and hardware.get("cpu_cores") not in (None, "") else
+                      hardware.get("cpu") if isinstance(hardware, dict) and hardware.get("cpu") not in (None, "") else
+                      compact.get("cpu") or (hardware if not isinstance(hardware, dict) else None))
+        memory_source, memory_is_mb = None, False
+        for source, is_mb in (
+            (server.get("memory_gb"), False), (server.get("ram_gb"), False),
+            (server.get("memory_mb"), True), (server.get("ram_mb"), True),
+            (server.get("ram"), False),
+            (hardware.get("memory_gb") if isinstance(hardware, dict) else None, False),
+            (hardware.get("ram_gb") if isinstance(hardware, dict) else None, False),
+            (hardware.get("memory_mb") if isinstance(hardware, dict) else None, True),
+            (hardware.get("ram_mb") if isinstance(hardware, dict) else None, True),
+            (compact.get("memory"), False),
+        ):
+            if source not in (None, ""):
+                memory_source, memory_is_mb = source, is_mb
+                break
+        if memory_source in (None, "") and isinstance(hardware, dict) and hardware.get("ram") not in (None, ""):
+            memory_source = hardware.get("ram")
+            # Production detail responses use small values as GiB while the
+            # published legacy schema uses values such as 8192 MiB. Prefer an
+            # explicit hwconfig unit above; only use this compatibility split
+            # for otherwise unlabelled numeric values.
+            raw_memory = cls._number(memory_source)
+            memory_is_mb = bool(raw_memory is not None and raw_memory >= 1024)
+        disk_source = next((source for source in (
+            server.get("disk_gb"), server.get("disk"),
+            hardware.get("disk_gb") if isinstance(hardware, dict) else None,
+            hardware.get("hdd") if isinstance(hardware, dict) else None,
+            hardware.get("disk") if isinstance(hardware, dict) else None,
+            hardware.get("disks") if isinstance(hardware, dict) else None,
+            compact.get("disk"),
+        ) if source not in (None, "")), None)
+        metadata = {key: value for key, value in {
+            "raw_status": raw_status,
+            "hardware_config": hwconfig,
+            "owner": server.get("owner"), "serial": server.get("serialNumber"),
+            "os": server.get("os") or payload.get("OS"), "rack": server.get("rack"),
+        }.items() if value not in (None, "")}
+        return {
+            "id": str(server.get("id") or server_id or ""),
+            "name": server.get("name_server") or server.get("hostname") or server.get("name") or
+                    f"Server {server_id}",
+            "status": status,
+            "project_ids": [str(value) for value in server.get("project_ids") or []],
+            "location": location_name,
+            "country": str(location_name).upper() if len(str(location_name)) == 2 else "",
+            "type": server.get("type") or "",
+            "cpu": cls._cpu_count(cpu_source),
+            "memory_gb": cls._storage_gb(memory_source, unlabelled_mb=memory_is_mb),
+            "disk_gb": cls._storage_gb(disk_source),
+            "addresses": _addresses(payload.get("IP") or server.get("ip") or server.get("IP") or []),
+            "metadata": metadata,
+        }
+
     @staticmethod
     def _auth_result(payload: Any) -> dict[str, Any]:
         """Support both HOSTKEY's current wrapped login and its legacy flat response."""
@@ -525,29 +753,7 @@ class HostkeyAdapter:
             form={"action": "show", "token": session, "id": server_id},
             proxy_url=self.proxy_url,
         )
-        server = payload.get("server_data") or {}
-        location = payload.get("location") or {}
-        hardware = server.get("hardware") or payload.get("hardware") or {}
-        cpu = (server.get("cpu") or hardware.get("cpu") or server.get("cpu_count") or
-               server.get("cores") or hardware.get("cores"))
-        memory = (server.get("memory_gb") or server.get("ram_gb") or hardware.get("memory_gb") or
-                  hardware.get("ram_gb") or server.get("ram"))
-        disk = (server.get("disk_gb") or hardware.get("disk_gb") or server.get("disk") or
-                hardware.get("disk"))
-        return {
-            "id": str(server.get("id") or server_id or ""),
-            "name": server.get("name_server") or server.get("hostname") or f"Server {server_id}",
-            "status": server.get("status") or "unknown",
-            "project_ids": [str(value) for value in server.get("project_ids") or []],
-            "location": location.get("dc_location") if isinstance(location, dict) else str(location),
-            "type": server.get("type") or "",
-            "cpu": cpu, "memory_gb": memory, "disk_gb": disk,
-            "addresses": _addresses(payload.get("IP") or server.get("ip") or []),
-            "metadata": {key: value for key, value in {
-                "owner": server.get("owner"), "serial": server.get("serialNumber"),
-                "os": server.get("os"), "rack": server.get("rack"),
-            }.items() if value not in (None, "")},
-        }
+        return self._normalized_server(payload, server_id)
 
     def _session(self) -> str:
         login = self.request(self.base + "/auth.php",
@@ -568,32 +774,34 @@ class HostkeyAdapter:
         inventory = self.request(self.base + "/eq.php", form={"action": "list", "token": session},
                                  proxy_url=self.proxy_url)
         listed = inventory.get("servers") or []
-        expanded = [item for item in listed if isinstance(item, dict)]
+        fallbacks: dict[str, dict[str, Any]] = {
+            str(item.get("id")): item for item in listed
+            if isinstance(item, dict) and item.get("id") not in (None, "")
+        }
         server_ids = list(dict.fromkeys(
-            item for item in listed if not isinstance(item, dict) and str(item)
+            item.get("id") if isinstance(item, dict) else item
+            for item in listed
+            if (item.get("id") if isinstance(item, dict) else item) not in (None, "")
         ))
+
+        def load(value: Any) -> dict[str, Any]:
+            try:
+                return self._server_details(session, value)
+            except ServerProviderError:
+                fallback = fallbacks.get(str(value))
+                if fallback is None:
+                    raise
+                return self._normalized_server(fallback, value)
+
+        servers: list[dict[str, Any]] = []
         if server_ids:
             with ThreadPoolExecutor(max_workers=min(8, len(server_ids))) as pool:
-                expanded.extend(pool.map(lambda value: self._server_details(session, value), server_ids))
-        servers: list[dict[str, Any]] = []
-        for item in expanded:
-            if "addresses" in item:
-                servers.append(item)
-                continue
-            location = item.get("location") or ""
-            if isinstance(location, dict):
-                location = location.get("dc_location") or location.get("name") or ""
-            servers.append({
-                "id": str(item.get("id") or ""),
-                "name": item.get("name_server") or item.get("hostname") or str(item.get("id") or "Server"),
-                "status": item.get("status") or "unknown",
-                "project_ids": [str(value) for value in item.get("project_ids") or []],
-                "location": location, "type": item.get("type") or "",
-                "cpu": item.get("cpu") or item.get("cores"),
-                "memory_gb": item.get("memory_gb") or item.get("ram_gb") or item.get("ram"),
-                "disk_gb": item.get("disk_gb") or item.get("disk"),
-                "addresses": _addresses(item.get("ip") or item.get("IP") or []),
-            })
+                servers.extend(pool.map(load, server_ids))
+        servers.extend(
+            self._normalized_server(item)
+            for item in listed
+            if isinstance(item, dict) and item.get("id") in (None, "")
+        )
         return {
             "projects": [{"id": str(item.get("id") or ""), "name": item.get("name") or str(item.get("id")),
                           "status": "active"} for item in projects],

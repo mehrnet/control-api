@@ -136,6 +136,8 @@ def test_hostkey_exchanges_key_and_uses_session_token():
     assert calls[2][1] == {"action": "list", "token": "session"}
     assert calls[3][1]["action"] == "show"
     assert inventory["servers"][0]["addresses"] == ["192.0.2.3"]
+    assert inventory["servers"][0]["status"] == "running"
+    assert inventory["servers"][0]["metadata"]["raw_status"] == "rent"
 
 
 def test_hostkey_retains_legacy_flat_expanded_response_support():
@@ -144,12 +146,81 @@ def test_hostkey_retains_legacy_flat_expanded_response_support():
             return {"token": "session"}
         if url.endswith("projects.php"):
             return {"data": []}
+        if kwargs["form"]["action"] == "show":
+            raise ServerProviderError("detail unavailable")
         return {"servers": [{"id": 12, "name_server": "hk", "status": "rent",
                              "project_ids": [], "ip": [{"ip": "192.0.2.3"}]}]}
 
     inventory = HostkeyAdapter("api-key", request).inventory()
     assert inventory["servers"][0]["name"] == "hk"
     assert inventory["servers"][0]["addresses"] == ["192.0.2.3"]
+
+
+def test_hostkey_normalizes_documented_hardware_and_vendor_status():
+    def request(url, **kwargs):
+        if url.endswith("auth.php"):
+            return {"result": {"token": "session"}}
+        if url.endswith("projects.php"):
+            return {"data": []}
+        if kwargs["form"]["action"] == "list":
+            return {"servers": [{"id": 12, "status": 7}]}
+        return {
+            "server_data": {"id": 12, "hostname": "edge-12", "status": "rent", "type": "VPS"},
+            "hardware": {"cpu": 4, "ram": 8192, "hdd": 500},
+            "location": {"dc_name": "Amsterdam", "dc_location": "NL"},
+            "IP": [{"IP": "192.0.2.12"}],
+        }
+
+    server = HostkeyAdapter("api-key", request).inventory()["servers"][0]
+    assert server == {
+        "id": "12", "name": "edge-12", "status": "running", "project_ids": [],
+        "location": "NL", "country": "NL", "type": "VPS", "cpu": 4,
+        "memory_gb": 8, "disk_gb": 500, "addresses": ["192.0.2.12"],
+        "metadata": {"raw_status": "rent"},
+    }
+
+
+def test_hostkey_normalizes_exact_production_detail_shape():
+    server = HostkeyAdapter._normalized_server({
+        "server_data": {
+            "id": 27, "hostname": "hostkey-edge", "status": "rent",
+            "hwconfig": "2 vCore/4GB/60GB NVMe", "is_owner": "Rent",
+            "emergency": {"active": False},
+        },
+        "hardware": {
+            "cpu_count": 2, "cpu_cores": 2, "ram": 4, "hdd": 60,
+            "config": "2 vCore/4GB/60GB NVMe", "components": [],
+        },
+    })
+    assert server["status"] == "running"
+    assert server["cpu"] == 2
+    assert server["memory_gb"] == 4
+    assert server["disk_gb"] == 60
+    assert server["metadata"]["raw_status"] == "rent"
+    assert server["metadata"]["hardware_config"] == "2 vCore/4GB/60GB NVMe"
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("power_off", "stopped"), ("suspended", "suspended"),
+    ("installing", "provisioning"), ("failed", "error"),
+    (42, "unknown"), ("vendor-internal-state", "unknown"),
+])
+def test_hostkey_status_mapping_is_stable_and_retains_raw_value(raw, expected):
+    server = HostkeyAdapter._normalized_server({"id": 9, "status": raw})
+    assert server["status"] == expected
+    assert server["metadata"]["raw_status"] == str(raw)
+
+
+def test_hostkey_normalizes_nested_and_string_hardware_forms():
+    server = HostkeyAdapter._normalized_server({
+        "server_data": {"id": 14, "status": "online", "hardware": {
+            "cpu": {"cores": "8"}, "ram_gb": "32 GB",
+            "disks": [{"size": "500 GB"}, {"size": "500 GB"}],
+        }},
+    })
+    assert server["cpu"] == 8
+    assert server["memory_gb"] == 32
+    assert server["disk_gb"] == 1000
 
 
 def test_openstack_application_credentials_discover_multiple_regions():
@@ -180,6 +251,48 @@ def test_openstack_application_credentials_discover_multiple_regions():
     assert {server["project_id"] for server in inventory["servers"]} == {"DE:p1", "FI:p1"}
     credential = auth_calls[0]["auth"]["identity"]["application_credential"]
     assert credential == {"id": "app-id", "secret": "secret"}
+
+
+def test_openstack_resolves_flavor_reference_into_common_hardware_fields():
+    def request(url, **kwargs):
+        if url.endswith("/auth/tokens"):
+            return ({"token": {"project": {"id": "p1", "name": "Primary"}, "catalog": [{
+                "type": "compute", "endpoints": [{"interface": "public", "region_id": "dc4-a",
+                                                    "url": "https://compute.example/v2.1/p1"}],
+            }]}}, {"X-Subject-Token": "subject-token"})
+        if url.endswith("/flavors/detail"):
+            return {"flavors": [{"id": "flavor-2", "name": "a2-ram4-disk20-perf1",
+                                  "vcpus": 2, "ram": 4096, "disk": 20}]}
+        return {"servers": [{"id": "vm-1", "name": "worker", "status": "ACTIVE",
+                             "flavor": {"id": "flavor-2"}, "addresses": {}}]}
+
+    server = OpenStackAdapter(
+        {"auth_url": "https://identity.example/v3", "auth_type": "application_credential",
+         "application_credential_id": "app-id", "interface": "public"},
+        {"application_credential_secret": "secret"}, request,
+    ).inventory()["servers"][0]
+    assert server["type"] == "a2-ram4-disk20-perf1"
+    assert server["cpu"] == 2
+    assert server["memory_gb"] == 4
+    assert server["disk_gb"] == 20
+
+
+def test_openstack_uses_embedded_flavor_dimensions_when_catalog_is_unavailable():
+    adapter = OpenStackAdapter({}, {}, lambda *args, **kwargs: {})
+
+    def request(url, **kwargs):
+        if url.endswith("/flavors/detail"):
+            raise ServerProviderError("flavor policy denied")
+        return {"servers": [{"id": "vm-2", "name": "worker", "status": "ACTIVE",
+                             "flavor": {"original_name": "historic-medium", "vcpus": 4,
+                                        "ram": 8192, "disk": 80}, "addresses": {}}]}
+
+    adapter.request = request
+    server = adapter._compute_servers("token", {"region": "RegionOne", "url": "https://compute"},
+                                      {"id": "p1"})[0]
+    assert (server["type"], server["cpu"], server["memory_gb"], server["disk_gb"]) == (
+        "historic-medium", 4, 8, 80,
+    )
 
 
 def test_openstack_password_auth_and_region_allowlist():
