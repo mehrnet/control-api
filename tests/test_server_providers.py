@@ -104,7 +104,8 @@ def test_hetzner_adapter_paginates_and_normalizes():
                     "meta": {"pagination": {"next_page": 2}}}
         return {"servers": [], "meta": {"pagination": {"next_page": None}}}
     inventory = HetznerCloudAdapter("token", request).inventory()
-    assert len(calls) == 2
+    assert len(calls) == 3
+    assert calls[-1][0].endswith("/server_types?per_page=50")
     assert calls[0][1]["headers"]["Authorization"] == "Bearer token"
     assert inventory["servers"][0]["addresses"] == ["192.0.2.2"]
 
@@ -262,7 +263,45 @@ def test_openstack_registry_stores_structured_credentials_and_tests_without_pers
     assert saved["auth_type"] == "application_credential"
     assert "secret" not in json.dumps(saved)
     assert registry.secrets(saved["id"])["application_credential_secret"] == "secret"
-    assert registry.catalog(saved["id"])["categories"][0]["id"] == "overview"
+    assert registry.catalog(saved["id"])["categories"][0]["id"] == "servers"
+
+
+def test_hetzner_inventory_enriches_servers_with_location_price():
+    def request(url, **kwargs):
+        if "/server_types" in url:
+            return {"server_types": [{"name": "ccx23", "prices": [{
+                "location": "fsn1", "currency": "EUR",
+                "price_hourly": {"gross": "0.1378"},
+                "price_monthly": {"gross": "85.99"},
+            }]}]}
+        return {"servers": [{"id": 42, "name": "edge", "status": "running",
+                 "datacenter": {"location": {"name": "fsn1", "country": "DE"}},
+                 "server_type": {"name": "ccx23", "cores": 4, "memory": 16, "disk": 160},
+                 "public_net": {"ipv4": {"ip": "192.0.2.42"}}}],
+                "meta": {"pagination": {"next_page": None}}}
+
+    server = HetznerCloudAdapter("token", request).inventory()["servers"][0]
+    assert server["price_hourly"] == "0.1378"
+    assert server["price_monthly"] == "85.99"
+    assert server["currency"] == "EUR"
+    assert server["country"] == "DE"
+
+
+def test_hostkey_actions_login_for_each_operation_and_use_eq_contract():
+    calls = []
+
+    def request(url, **kwargs):
+        calls.append((url, kwargs.get("form") or {}))
+        if url.endswith("/auth.php"):
+            return {"result": {"token": "short-session"}}
+        return {"result": "OK", "callback": "job"}
+
+    adapter = HostkeyAdapter("key", request)
+    adapter.action("server.reboot", {"resource_id": "19"})
+    adapter.action("server.rename", {"resource_id": "19", "name": "edge-19"})
+    assert [form["action"] for url, form in calls if url.endswith("/auth.php")] == ["login", "login"]
+    assert calls[1][1] == {"action": "reboot", "token": "short-session", "id": "19"}
+    assert calls[3][1] == {"action": "rename_server", "token": "short-session", "id": "19", "server_name": "edge-19"}
 
 
 def test_hetzner_capability_actions_are_whitelisted():

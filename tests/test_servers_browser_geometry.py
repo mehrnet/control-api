@@ -48,9 +48,10 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
                          {"id": "server.reboot", "label": "Reboot", "scope": "resource", "fields": []},
                          {"id": "server.rebuild", "label": "Rebuild", "scope": "resource", "tone": "danger", "fields": []},
                          {"id": "server.delete", "label": "Delete", "scope": "resource", "tone": "danger", "fields": []}]},
+            {"id": "ssh_keys", "label": "SSH keys", "icon": "key"},
         ], "metrics": {"supported": True, "reason": "Requires a Keystone-advertised metric service"},
     }
-    resources = {"resources": [{"id": f"vm-{index}", "name": f"edge-{index:02d}", "status": "ACTIVE", "region": "RegionOne"} for index in range(1, 9)], "pagination": {"total": 8}}
+    resources = {"resources": [{"id": f"vm-{index}", "name": f"edge-{index:02d}", "status": "ACTIVE", "region": "RegionOne", "location": "fsn1", "country": "DE", "type": "ccx23", "cpu": 4, "memory_gb": 16, "disk_gb": 160, "addresses": [f"192.0.2.{index}", f"2001:db8::{index}"]} for index in range(1, 9)], "pagination": {"total": 8}}
     hetzner_catalog = {"provider": {"projects_count": 1, "servers_count": 1, "capabilities": {"metrics": True}}, "categories": [
         {"id": "servers", "label": "Servers", "icon": "server"},
         {"id": "locations", "label": "Locations", "icon": "globe"},
@@ -71,6 +72,7 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
       if(url.endsWith('/server-providers')) value=__serversFixture.provider;
       else if(url.endsWith('/server-providers/cloud-1/catalog')) value=__serversFixture.catalog;
       else if(url.includes('/server-providers/cloud-1/resources/servers')) value=__serversFixture.resources;
+      else if(url.includes('/server-providers/cloud-1/resources/ssh_keys')) value={{resources:[{{id:'key-1',name:'operator'}}]}};
       else if(url.endsWith('/server-providers/cloud-2/catalog')) value=__serversFixture.hetzner_catalog;
       else if(url.includes('/server-providers/cloud-2/resources/metrics')) value=__serversFixture.metric_resources;
       else if(url.includes('/server-providers/cloud-2/resources/')) value={{resources:[]}};
@@ -106,13 +108,18 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
     browser.get(servers_url)
     WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".server-provider-card")) == 2)
     browser.find_element(By.CSS_SELECTOR, '[data-server-provider-card-open="cloud-1"]').click()
-    WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".cloud-category-tab")) == 3)
-    assert browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="overview"]').get_attribute("aria-selected") == "true"
-    assert browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="metrics"]').is_displayed()
-    browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="servers"]').click()
-    WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".cloud-resource-table tbody tr")) == 8)
+    WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".server-ledger-row")) == 8)
+    assert not browser.find_elements(By.CSS_SELECTOR, ".cloud-category-rail")
+    assert "Overview" not in browser.find_element(By.ID, "serverContent").text
+    assert browser.find_element(By.CSS_SELECTOR, '[data-cloud-action="server.create"]').text == "New server"
+    assert len(browser.find_elements(By.CSS_SELECTOR, "[data-copy-server-address]")) == 16
     assert len(browser.find_elements(By.CSS_SELECTOR, ".cloud-row-actions > .cloud-row-action")) == 8
     assert len(browser.find_elements(By.CSS_SELECTOR, ".cloud-row-action-menu-trigger")) == 8
+
+    expand = browser.find_element(By.CSS_SELECTOR, ".server-ledger-expand")
+    expand.click()
+    assert expand.get_attribute("aria-expanded") == "true"
+    assert browser.find_element(By.CSS_SELECTOR, ".server-ledger-details").is_displayed()
 
     triggers = browser.find_elements(By.CSS_SELECTOR, ".cloud-row-action-menu-trigger")
     triggers[0].click()
@@ -142,12 +149,12 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
     assert last_menu["right"] <= 1280 and last_menu["bottom"] <= 800
     browser.switch_to.active_element.send_keys(Keys.ESCAPE)
 
-    active_tab = browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="servers"]')
-    active_tab.send_keys(Keys.END)
-    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.CSS_SELECTOR, '[data-cloud-category="metrics"]').get_attribute("aria-selected") == "true")
-    assert browser.find_element(By.CSS_SELECTOR, ".cloud-unavailable strong").text == "Metrics are not available"
-    browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="metrics"]').send_keys(Keys.HOME)
-    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.CSS_SELECTOR, '[data-cloud-category="overview"]').get_attribute("aria-selected") == "true")
+    browser.find_element(By.CSS_SELECTOR, ".server-secondary-menu summary").click()
+    browser.find_element(By.CSS_SELECTOR, '[data-server-collection="ssh_keys"]').click()
+    WebDriverWait(browser, 5).until(lambda page: "open" in page.find_element(By.ID, "serverCollectionOverlay").get_attribute("class"))
+    assert browser.find_element(By.ID, "serverCollectionTitle").text == "SSH keys"
+    WebDriverWait(browser, 5).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, "#serverCollectionBody tbody tr")) == 1)
+    browser.switch_to.active_element.send_keys(Keys.ESCAPE)
 
     browser.find_element(By.ID, "addServerProvider").click()
     browser.find_element(By.ID, "serverProviderType").send_keys("OpenStack")
@@ -189,7 +196,6 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
     assert all(item["left"] >= edit_geometry["left"] - 1 and item["right"] <= edit_geometry["right"] + 1 for item in edit_geometry["buttons"])
     browser.find_element(By.ID, "closeServerProvider").click()
 
-    browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="servers"]').click()
     WebDriverWait(browser, 5).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".cloud-row-actions > .cloud-row-action")) == 8)
     primary_action = browser.find_element(By.CSS_SELECTOR, ".cloud-row-actions > .cloud-row-action")
     primary_action.click()
@@ -202,16 +208,7 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
     WebDriverWait(browser, 5).until(lambda page: "open" not in page.find_element(By.ID, "serverResourceOverlay").get_attribute("class"))
     assert browser.switch_to.active_element.get_attribute("data-cloud-resource") == "vm-1"
 
-    browser.find_element(By.CSS_SELECTOR, '[data-server-provider-tab="cloud-2"]').click()
-    WebDriverWait(browser, 5).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, '[data-cloud-category="metrics"]')) == 1)
-    browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="metrics"]').click()
-    WebDriverWait(browser, 5).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".cloud-metric-sparkline")) == 2)
-    assert browser.find_element(By.CSS_SELECTOR, ".cloud-metric-card strong").text == "core-01"
-
     browser.set_window_size(375, 812)
-    browser.find_element(By.CSS_SELECTOR, '[data-server-provider-tab="cloud-1"]').click()
-    WebDriverWait(browser, 5).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, '[data-cloud-category="servers"]')) == 1)
-    browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="servers"]').click()
     WebDriverWait(browser, 5).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".cloud-row-action-menu-trigger")) == 8)
     mobile_trigger = browser.find_elements(By.CSS_SELECTOR, ".cloud-row-action-menu-trigger")[-1]
     browser.execute_script("arguments[0].scrollIntoView({block:'center'})", mobile_trigger)
@@ -227,13 +224,10 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
     browser.switch_to.active_element.send_keys(Keys.ESCAPE)
     metrics = browser.execute_script("""
       const workspace=document.querySelector('.server-workspace').getBoundingClientRect();
-      const rail=document.querySelector('.cloud-category-rail').getBoundingClientRect();
       return {innerWidth,documentWidth:document.documentElement.scrollWidth,
-        workspace:{left:workspace.left,right:workspace.right},rail:{left:rail.left,right:rail.right}};
+        workspace:{left:workspace.left,right:workspace.right}};
     """)
     assert metrics["documentWidth"] <= metrics["innerWidth"]
     assert metrics["workspace"]["left"] >= 0
     assert metrics["workspace"]["right"] <= metrics["innerWidth"] + 1
-    assert metrics["rail"]["left"] >= 0
-    assert metrics["rail"]["right"] <= metrics["innerWidth"] + 1
     assert not [entry for entry in browser.get_log("browser") if entry["level"] == "SEVERE"]

@@ -21,6 +21,7 @@ def test_servers_workspace_is_wired_to_provider_api():
     assert 'value="password"' in html
     assert 'id="serverProviderTestResult"' in html
     assert 'id="serverResourceOverlay"' in html
+    assert 'id="serverCollectionOverlay"' in html
     assert "'/api/v1/server-providers'" in script
     assert "function loadServerProviders" in script
     assert "function syncServerProviderFields" in script
@@ -32,8 +33,8 @@ def test_servers_workspace_is_wired_to_provider_api():
     assert "'/actions/'" in script
     assert "function openServerResourceAction" in script
     assert ".server-provider-grid" in styles
-    assert ".cloud-category-rail" in styles
-    assert ".cloud-resource-table" in styles
+    assert ".server-ledger" in styles
+    assert ".server-collection-modal" in styles
     assert ".provider-logo.cloud-openstack" in styles
     assert "@media(max-width:42rem)" in styles
 
@@ -67,12 +68,17 @@ def test_cloud_actions_require_confirmation_when_destructive():
     assert "O³ will never fabricate provider graphs" in script
 
 
-def test_cloud_console_synthesizes_core_categories_and_supports_dense_controls():
+def test_server_ledger_is_primary_and_supports_contract_actions():
     script = (ROOT / "web/assets/app.js").read_text()
     styles = (ROOT / "web/assets/app.css").read_text()
 
-    assert "categories.unshift({id:'overview'" in script
-    assert "categories.push({id:'metrics'" in script
+    assert "item.id&&item.id!=='overview'" in script
+    assert "categories.find(item=>item.id==='servers')" in script
+    assert "function cloudServerLedger" in script
+    assert "function cloudLedgerServerRow" in script
+    assert "function cloudServerPrice" in script
+    assert "data-copy-server-address" in script
+    assert "function openServerCollection" in script
     assert "function cloudMetricSparkline" in script
     assert 'class="cloud-metric-sparkline' in script
     assert "function cloudResourceActions" in script
@@ -80,10 +86,9 @@ def test_cloud_console_synthesizes_core_categories_and_supports_dense_controls()
     assert "function openCloudActionMenu" in script
     assert "function positionCloudActionMenu" in script
     assert "metricsContract=source.metrics" in script
-    assert "function handleTablistKeyboard" in script
-    assert 'aria-controls="${esc(panelId)}"' in script
     assert "payload={provider_id:serverProviderId(current?.provider)}" in script
     assert "payload.resource_id=current.resource.id??current.resource.uuid" in script
     assert ".cloud-metric-sparkline" in styles
     assert ".cloud-row-action-popover" in styles
     assert ".cloud-action-menu-layer" in styles
+    assert ".server-ledger-row" in styles

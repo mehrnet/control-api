@@ -95,20 +95,45 @@ class HetznerCloudAdapter:
             if not next_page or page >= 100:
                 break
             page = int(next_page)
+        # Pricing is intentionally best-effort: a temporary pricing endpoint
+        # failure must never hide otherwise healthy server inventory.
+        prices: dict[tuple[str, str], dict[str, Any]] = {}
+        try:
+            type_payload = self.request(
+                "https://api.hetzner.cloud/v1/server_types?per_page=50",
+                headers={"Authorization": f"Bearer {self.token}"},
+                proxy_url=self.proxy_url,
+            )
+            for server_type in type_payload.get("server_types") or []:
+                type_name = str(server_type.get("name") or "")
+                for price in server_type.get("prices") or []:
+                    location = str(price.get("location") or "")
+                    if type_name and location:
+                        prices[(type_name, location)] = price
+        except Exception:
+            prices = {}
         normalized = []
         for item in servers:
             public_net = item.get("public_net") or {}
             addresses = _addresses([public_net.get("ipv4") or {}, public_net.get("ipv6") or {}])
+            server_type = item.get("server_type") or {}
+            location_data = (item.get("datacenter") or {}).get("location") or {}
+            location = location_data.get("name") or (item.get("datacenter") or {}).get("name") or ""
+            price = prices.get((str(server_type.get("name") or ""), str(location))) or {}
+            hourly = price.get("price_hourly") or {}
+            monthly = price.get("price_monthly") or {}
             normalized.append({
                 "id": str(item.get("id") or ""), "name": item.get("name") or str(item.get("id") or "Server"),
                 "status": item.get("status") or "unknown", "project_id": "project",
-                "location": (item.get("datacenter") or {}).get("location", {}).get("name")
-                            or (item.get("datacenter") or {}).get("name") or "",
-                "type": (item.get("server_type") or {}).get("name") or "",
-                "cpu": (item.get("server_type") or {}).get("cores"),
-                "memory_gb": (item.get("server_type") or {}).get("memory"),
-                "disk_gb": (item.get("server_type") or {}).get("disk"),
+                "location": location, "country": location_data.get("country") or "",
+                "type": server_type.get("name") or "",
+                "cpu": server_type.get("cores"),
+                "memory_gb": server_type.get("memory"),
+                "disk_gb": server_type.get("disk"),
                 "addresses": addresses,
+                "price_hourly": hourly.get("gross") or hourly.get("net"),
+                "price_monthly": monthly.get("gross") or monthly.get("net"),
+                "currency": price.get("currency") or "EUR",
             })
         return {"projects": [{"id": "project", "name": "Token project", "status": "active"}], "servers": normalized}
 
@@ -492,6 +517,13 @@ class HostkeyAdapter:
         )
         server = payload.get("server_data") or {}
         location = payload.get("location") or {}
+        hardware = server.get("hardware") or payload.get("hardware") or {}
+        cpu = (server.get("cpu") or hardware.get("cpu") or server.get("cpu_count") or
+               server.get("cores") or hardware.get("cores"))
+        memory = (server.get("memory_gb") or server.get("ram_gb") or hardware.get("memory_gb") or
+                  hardware.get("ram_gb") or server.get("ram"))
+        disk = (server.get("disk_gb") or hardware.get("disk_gb") or server.get("disk") or
+                hardware.get("disk"))
         return {
             "id": str(server.get("id") or server_id or ""),
             "name": server.get("name_server") or server.get("hostname") or f"Server {server_id}",
@@ -499,17 +531,27 @@ class HostkeyAdapter:
             "project_ids": [str(value) for value in server.get("project_ids") or []],
             "location": location.get("dc_location") if isinstance(location, dict) else str(location),
             "type": server.get("type") or "",
+            "cpu": cpu, "memory_gb": memory, "disk_gb": disk,
             "addresses": _addresses(payload.get("IP") or server.get("ip") or []),
+            "metadata": {key: value for key, value in {
+                "owner": server.get("owner"), "serial": server.get("serialNumber"),
+                "os": server.get("os"), "rack": server.get("rack"),
+            }.items() if value not in (None, "")},
         }
 
-    def inventory(self) -> dict[str, Any]:
-        login = self.request(self.base + "/auth.php", form={"action": "login", "key": self.api_key, "ttl": 300},
+    def _session(self) -> str:
+        login = self.request(self.base + "/auth.php",
+                             form={"action": "login", "key": self.api_key, "ttl": 300},
                              proxy_url=self.proxy_url)
         auth = self._auth_result(login)
         session = auth.get("token")
         if not session:
             raise ServerProviderError(auth.get("message") or login.get("message") or
                                       "HOSTKEY did not return a session token")
+        return str(session)
+
+    def inventory(self) -> dict[str, Any]:
+        session = self._session()
         project_payload = self.request(self.base + "/projects.php", form={"action": "list", "token": session},
                                        proxy_url=self.proxy_url)
         projects = project_payload.get("data") or []
@@ -537,6 +579,9 @@ class HostkeyAdapter:
                 "status": item.get("status") or "unknown",
                 "project_ids": [str(value) for value in item.get("project_ids") or []],
                 "location": location, "type": item.get("type") or "",
+                "cpu": item.get("cpu") or item.get("cores"),
+                "memory_gb": item.get("memory_gb") or item.get("ram_gb") or item.get("ram"),
+                "disk_gb": item.get("disk_gb") or item.get("disk"),
                 "addresses": _addresses(item.get("ip") or item.get("IP") or []),
             })
         return {
@@ -549,8 +594,32 @@ class HostkeyAdapter:
     def catalog() -> dict[str, Any]:
         return {"categories": [
             {"id": "projects", "label": "Projects", "icon": "box", "source": "inventory"},
-            {"id": "servers", "label": "Servers", "icon": "server", "source": "inventory"},
+            {"id": "servers", "label": "Servers", "icon": "server", "source": "inventory",
+             "actions": [
+                 {"id": "server.rename", "label": "Rename", "scope": "resource", "fields": [
+                     {"key": "name", "label": "New name", "type": "text", "required": True}]},
+                 {"id": "server.poweron", "label": "Power on", "scope": "resource"},
+                 {"id": "server.poweroff", "label": "Power off", "scope": "resource", "tone": "warning"},
+                 {"id": "server.reboot", "label": "Reboot", "scope": "resource", "tone": "warning"},
+                 {"id": "server.reset", "label": "Hard power off", "scope": "resource", "tone": "danger"},
+             ]},
         ], "metrics": {"supported": False, "reason": "HOSTKEY inventory API does not expose time-series metrics"}}
+
+    def action(self, action: str, data: dict[str, Any]) -> dict[str, Any]:
+        server_id = str(data.get("resource_id") or data.get("server_id") or "").strip()
+        if not server_id:
+            raise ServerProviderError("Server ID is required")
+        upstream = {"server.poweron": "on", "server.poweroff": "off", "server.reboot": "reboot",
+                    "server.reset": "hard_off", "server.rename": "rename_server"}.get(action)
+        if not upstream:
+            raise ServerProviderError(f"Unsupported HOSTKEY action: {action}")
+        form: dict[str, Any] = {"action": upstream, "token": self._session(), "id": server_id}
+        if action == "server.rename":
+            name = str(data.get("name") or "").strip()
+            if not name:
+                raise ServerProviderError("New server name is required")
+            form["server_name"] = name
+        return self.request(self.base + "/eq.php", form=form, proxy_url=self.proxy_url)
 
 
 class ServerProviderRegistry:
@@ -816,8 +885,6 @@ class ServerProviderRegistry:
         adapter = self._adapter_for_row(row)
         result = adapter.catalog() if hasattr(adapter, "catalog") else {"categories": []}
         categories = result.setdefault("categories", [])
-        if not any(category.get("id") == "overview" for category in categories):
-            categories.insert(0, {"id": "overview", "label": "Overview", "icon": "overview"})
         inventory = self._json_dict(row["inventory_json"])
         counts = {"projects": len(inventory.get("projects") or []),
                   "servers": len(inventory.get("servers") or []),

@@ -38,6 +38,11 @@
         <symbol id="changes" viewBox="0 0 24 24">
           <path d="M7 3v12M4 12l3 3 3-3M17 21V9M14 12l3-3 3 3" />
         </symbol>
+        <symbol id="more" viewBox="0 0 24 24">
+          <circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+          <circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none" />
+        </symbol>
         <symbol id="scans" viewBox="0 0 24 24">
           <path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2" />
         </symbol>
@@ -1191,6 +1196,14 @@
       </section>
     </div>
     <div id="cloudActionMenuLayer" class="cloud-action-menu-layer" aria-live="off"></div>
+    <div id="serverCollectionOverlay" class="overlay" aria-hidden="true">
+      <section class="modal server-collection-modal" role="dialog" aria-modal="true" aria-labelledby="serverCollectionTitle">
+        <header class="modal-head"><div><span id="serverCollectionKicker" class="section-kicker">Provider resource</span><h2 id="serverCollectionTitle">Resources</h2><p id="serverCollectionDescription">Resources declared by this provider adapter.</p></div><button id="closeServerCollection" class="icon-btn" type="button" aria-label="Close provider resources"><svg class="icon"><use href="#x" /></svg></button></header>
+        <div class="server-collection-tools"><label class="search"><svg class="icon"><use href="#search" /></svg><input id="serverCollectionSearch" placeholder="Search resources" aria-label="Search provider resources" /></label><button id="refreshServerCollection" class="ghost" type="button"><svg class="icon"><use href="#refresh" /></svg>Refresh</button></div>
+        <div id="serverCollectionBody" class="server-collection-body" aria-live="polite"></div>
+        <footer class="modal-actions"><button id="cancelServerCollection" class="ghost" type="button">Close</button></footer>
+      </section>
+    </div>
     <div id="serverResourceOverlay" class="overlay">
       <section class="modal server-resource-modal" role="dialog" aria-modal="true" aria-labelledby="serverResourceTitle">
         <header class="modal-head"><div><span id="serverResourceKicker" class="section-kicker">Cloud action</span><h2 id="serverResourceTitle">Resource action</h2><p id="serverResourceDescription">Review the provider operation before continuing.</p></div><button id="closeServerResource" class="icon-btn" type="button" aria-label="Close cloud action"><svg class="icon"><use href="#x" /></svg></button></header>
