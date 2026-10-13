@@ -8,6 +8,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from .proxy import build_proxy_opener, proxy_hint, proxy_value
@@ -18,21 +19,40 @@ class ServerProviderError(RuntimeError):
     pass
 
 
+def _looks_like_uuid(value: Any) -> bool:
+    try:
+        uuid.UUID(str(value))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
 def _json_request(url: str, *, headers: dict[str, str] | None = None,
-                  form: dict[str, Any] | None = None, timeout: int = 20,
-                  proxy_url: str | None = None) -> Any:
-    body = urllib.parse.urlencode(form, doseq=True).encode() if form is not None else None
+                  form: dict[str, Any] | None = None, json_body: Any = None,
+                  method: str | None = None, timeout: int = 20,
+                  proxy_url: str | None = None, return_headers: bool = False) -> Any:
+    if form is not None and json_body is not None:
+        raise ValueError("form and json_body are mutually exclusive")
+    body = (urllib.parse.urlencode(form, doseq=True).encode() if form is not None else
+            json.dumps(json_body, separators=(",", ":")).encode() if json_body is not None else None)
+    request_headers = {"Accept": "application/json", "User-Agent": "o3-controller/1", **(headers or {})}
+    if json_body is not None:
+        request_headers.setdefault("Content-Type", "application/json")
     request = urllib.request.Request(
-        url, data=body, headers={"Accept": "application/json", "User-Agent": "o3-controller/1", **(headers or {})},
-        method="POST" if form is not None else "GET",
+        url, data=body, headers=request_headers,
+        method=method or ("POST" if body is not None else "GET"),
     )
     try:
         with build_proxy_opener(proxy_url).open(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
+            raw = response.read()
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+            return (payload, dict(response.headers.items())) if return_headers else payload
     except urllib.error.HTTPError as exc:
         try:
             payload = json.loads(exc.read().decode("utf-8"))
-            message = payload.get("error", {}).get("message") or payload.get("message")
+            error = payload.get("error") if isinstance(payload, dict) else None
+            message = ((error.get("message") if isinstance(error, dict) else str(error) if error else None)
+                       or (payload.get("message") if isinstance(payload, dict) else None))
         except Exception:
             message = None
         raise ServerProviderError(message or f"Provider returned HTTP {exc.code}") from exc
@@ -92,6 +112,279 @@ class HetznerCloudAdapter:
             })
         return {"projects": [{"id": "project", "name": "Token project", "status": "active"}], "servers": normalized}
 
+    @staticmethod
+    def catalog() -> dict[str, Any]:
+        return {"categories": [
+            {"id": "servers", "label": "Servers", "icon": "server", "source": "inventory",
+             "actions": [
+                 {"id": "server.create", "label": "Create server", "scope": "collection", "tone": "primary",
+                  "fields": [
+                      {"key": "name", "label": "Name", "type": "text", "required": True},
+                      {"key": "server_type", "label": "Server type", "type": "text", "required": True},
+                      {"key": "image", "label": "Image", "type": "text", "required": True},
+                      {"key": "location", "label": "Location", "type": "text"},
+                      {"key": "ssh_keys", "label": "SSH key IDs", "type": "text"},
+                  ]},
+                 {"id": "server.rename", "label": "Rename", "scope": "resource", "fields": [
+                     {"key": "name", "label": "New name", "type": "text", "required": True}]},
+                 {"id": "server.poweron", "label": "Power on", "scope": "resource"},
+                 {"id": "server.poweroff", "label": "Power off", "scope": "resource", "tone": "warning"},
+                 {"id": "server.reboot", "label": "Reboot", "scope": "resource", "tone": "warning"},
+                 {"id": "server.reset", "label": "Hard reset", "scope": "resource", "tone": "danger"},
+                 {"id": "server.delete", "label": "Delete", "scope": "resource", "tone": "danger"},
+             ]},
+            {"id": "locations", "label": "Locations", "icon": "globe"},
+            {"id": "server_types", "label": "Server types", "icon": "cpu"},
+            {"id": "images", "label": "Images", "icon": "box"},
+            {"id": "networks", "label": "Networks", "icon": "network"},
+            {"id": "ssh_keys", "label": "SSH keys", "icon": "key"},
+            {"id": "metrics", "label": "Metrics", "icon": "activity", "resource": "server"},
+        ], "metrics": {"supported": True, "resource": "server"}}
+
+    def resources(self, category: str) -> list[dict[str, Any]]:
+        if category == "metrics":
+            inventory = self.inventory()
+            servers = inventory.get("servers") or []
+            end = datetime.now(timezone.utc)
+            start = end - timedelta(hours=24)
+            query = urllib.parse.urlencode({"type": "cpu,disk,network", "start": start.isoformat(),
+                                            "end": end.isoformat(), "step": 300})
+
+            def load(server: dict[str, Any]) -> dict[str, Any]:
+                payload = self.request(
+                    f"https://api.hetzner.cloud/v1/servers/{server['id']}/metrics?{query}",
+                    headers={"Authorization": f"Bearer {self.token}"}, proxy_url=self.proxy_url,
+                )
+                return {"id": server["id"], "name": server["name"], "status": server["status"],
+                        "series": (payload.get("metrics") or {}).get("time_series") or {}}
+
+            if not servers:
+                return []
+            with ThreadPoolExecutor(max_workers=min(6, len(servers))) as pool:
+                return list(pool.map(load, servers))
+        endpoints = {
+            "locations": ("locations", "locations"),
+            "server_types": ("server_types?per_page=50", "server_types"),
+            "images": ("images?type=system&per_page=50", "images"),
+            "networks": ("networks?per_page=50", "networks"),
+            "ssh_keys": ("ssh_keys?per_page=50", "ssh_keys"),
+        }
+        if category not in endpoints:
+            raise ServerProviderError(f"Unsupported Hetzner resource category: {category}")
+        endpoint, key = endpoints[category]
+        payload = self.request(
+            "https://api.hetzner.cloud/v1/" + endpoint,
+            headers={"Authorization": f"Bearer {self.token}"}, proxy_url=self.proxy_url,
+        )
+        return payload.get(key) or []
+
+    def action(self, action: str, data: dict[str, Any]) -> dict[str, Any]:
+        headers = {"Authorization": f"Bearer {self.token}"}
+        server_id = str(data.get("resource_id") or data.get("server_id") or "").strip()
+        payload = {key: value for key, value in data.items() if key not in {"resource_id", "server_id"}}
+        if action == "server.create":
+            if isinstance(payload.get("ssh_keys"), str):
+                payload["ssh_keys"] = [value.strip() for value in payload["ssh_keys"].split(",") if value.strip()]
+            return self.request("https://api.hetzner.cloud/v1/servers", headers=headers,
+                                json_body=payload, method="POST", proxy_url=self.proxy_url)
+        if not server_id:
+            raise ServerProviderError("Server ID is required")
+        base = "https://api.hetzner.cloud/v1/servers/" + urllib.parse.quote(server_id, safe="")
+        if action == "server.rename":
+            return self.request(base, headers=headers, json_body={"name": payload.get("name")},
+                                method="PUT", proxy_url=self.proxy_url)
+        if action == "server.delete":
+            return self.request(base, headers=headers, method="DELETE", proxy_url=self.proxy_url)
+        action_name = {"server.poweron": "poweron", "server.poweroff": "poweroff",
+                       "server.reboot": "reboot", "server.reset": "reset"}.get(action)
+        if not action_name:
+            raise ServerProviderError(f"Unsupported Hetzner action: {action}")
+        return self.request(base + "/actions/" + action_name, headers=headers, json_body={}, method="POST",
+                            proxy_url=self.proxy_url)
+
+
+class OpenStackAdapter:
+    """Keystone v3 + Nova adapter with regional service-catalog discovery."""
+
+    def __init__(self, config: dict[str, Any], credentials: dict[str, Any],
+                 request: Callable[..., Any] = _json_request, *, proxy_url: str = ""):
+        self.config, self.credentials = config, credentials
+        self.proxy_url, self.request = proxy_url, request
+
+    def _auth(self) -> tuple[str, dict[str, Any]]:
+        auth_url = str(self.config.get("auth_url") or "").strip().rstrip("/")
+        if not auth_url:
+            raise ServerProviderError("OpenStack Keystone URL is required")
+        if not auth_url.endswith("/v3"):
+            auth_url += "/v3"
+        auth_type = str(self.config.get("auth_type") or "application_credential")
+        if auth_type == "application_credential":
+            identity = {"methods": ["application_credential"], "application_credential": {
+                "id": self.config.get("application_credential_id"),
+                "secret": self.credentials.get("application_credential_secret"),
+            }}
+            auth: dict[str, Any] = {"identity": identity}
+        elif auth_type == "password":
+            user_domain = self.config.get("user_domain") or "Default"
+            project_domain = self.config.get("project_domain") or "Default"
+            identity = {"methods": ["password"], "password": {"user": {
+                "name": self.config.get("username"), "password": self.credentials.get("password"),
+                "domain": {"id" if _looks_like_uuid(user_domain) else "name": user_domain},
+            }}}
+            project: dict[str, Any] = {}
+            if self.config.get("project_id"):
+                project["id"] = self.config["project_id"]
+            else:
+                project.update({"name": self.config.get("project_name"),
+                                "domain": {"id" if _looks_like_uuid(project_domain) else "name": project_domain}})
+            auth = {"identity": identity, "scope": {"project": project}}
+        else:
+            raise ServerProviderError("OpenStack auth type must be application_credential or password")
+        response = self.request(auth_url + "/auth/tokens", json_body={"auth": auth}, method="POST",
+                                proxy_url=self.proxy_url, return_headers=True)
+        payload, headers = response if isinstance(response, tuple) else (response, {})
+        token = next((value for key, value in headers.items() if key.lower() == "x-subject-token"), "")
+        if not token:
+            raise ServerProviderError("OpenStack did not return X-Subject-Token")
+        return token, payload.get("token") or {}
+
+    def _endpoints(self, token_data: dict[str, Any], service_type: str) -> list[dict[str, str]]:
+        interface = str(self.config.get("interface") or "public")
+        allowed = {str(value).strip() for value in self.config.get("region_allowlist") or [] if str(value).strip()}
+        found = []
+        for service in token_data.get("catalog") or []:
+            if service.get("type") != service_type:
+                continue
+            for endpoint in service.get("endpoints") or []:
+                region = str(endpoint.get("region_id") or endpoint.get("region") or "default")
+                if endpoint.get("interface") == interface and (not allowed or region in allowed):
+                    found.append({"region": region, "url": str(endpoint.get("url") or "").rstrip("/")})
+        return found
+
+    def _compute_servers(self, token: str, endpoint: dict[str, str], project: dict[str, Any]) -> list[dict[str, Any]]:
+        payload = self.request(endpoint["url"] + "/servers/detail", headers={"X-Auth-Token": token},
+                               proxy_url=self.proxy_url)
+        normalized = []
+        for item in payload.get("servers") or []:
+            addresses = []
+            for values in (item.get("addresses") or {}).values():
+                addresses.extend(_addresses(values))
+            flavor = item.get("flavor") or {}
+            normalized.append({
+                "id": f"{endpoint['region']}:{project.get('id') or 'project'}:{item.get('id')}",
+                "provider_id": str(item.get("id") or ""), "name": item.get("name") or str(item.get("id")),
+                "status": str(item.get("status") or "unknown").lower(),
+                "project_id": f"{endpoint['region']}:{project.get('id') or 'project'}",
+                "region": endpoint["region"], "location": endpoint["region"], "addresses": addresses,
+                "flavor": flavor, "created": item.get("created"), "updated": item.get("updated"),
+            })
+        return normalized
+
+    def inventory(self) -> dict[str, Any]:
+        token, token_data = self._auth()
+        endpoints = self._endpoints(token_data, "compute")
+        if not endpoints:
+            raise ServerProviderError("OpenStack service catalog has no matching Compute endpoints")
+        project = token_data.get("project") or {"id": "project", "name": "Scoped project"}
+        servers, errors = [], []
+        with ThreadPoolExecutor(max_workers=min(8, len(endpoints))) as pool:
+            futures = [(endpoint, pool.submit(self._compute_servers, token, endpoint, project)) for endpoint in endpoints]
+            for endpoint, future in futures:
+                try:
+                    servers.extend(future.result())
+                except Exception as exc:
+                    errors.append({"region": endpoint["region"], "error": str(exc)[:500]})
+        if errors and len(errors) == len(endpoints):
+            raise ServerProviderError("All OpenStack regions failed inventory discovery")
+        projects = [{"id": f"{endpoint['region']}:{project.get('id') or 'project'}",
+                     "project_id": project.get("id") or "project", "name": project.get("name") or "Scoped project",
+                     "region": endpoint["region"], "status": "active"} for endpoint in endpoints]
+        return {"regions": sorted({endpoint["region"] for endpoint in endpoints}), "projects": projects,
+                "servers": servers, "partial_errors": errors}
+
+    def catalog(self) -> dict[str, Any]:
+        _, token_data = self._auth()
+        service_types = {service.get("type") for service in token_data.get("catalog") or []}
+        return {"categories": [
+            {"id": "regions", "label": "Regions", "icon": "globe", "source": "inventory"},
+            {"id": "projects", "label": "Projects", "icon": "box", "source": "inventory"},
+            {"id": "servers", "label": "Servers", "icon": "server", "source": "inventory",
+             "actions": [
+                 {"id": "server.create", "label": "Create server", "scope": "collection", "tone": "primary",
+                  "fields": [{"key": "region", "label": "Region", "type": "text", "required": True},
+                             {"key": "name", "label": "Name", "type": "text", "required": True},
+                             {"key": "imageRef", "label": "Image ID", "type": "text", "required": True},
+                             {"key": "flavorRef", "label": "Flavor ID", "type": "text", "required": True},
+                             {"key": "network", "label": "Network UUID", "type": "text"},
+                             {"key": "key_name", "label": "SSH key name", "type": "text"}]},
+                 {"id": "server.rename", "label": "Rename", "scope": "resource",
+                  "fields": [{"key": "name", "label": "New name", "type": "text", "required": True}]},
+                 {"id": "server.start", "label": "Start", "scope": "resource"},
+                 {"id": "server.stop", "label": "Stop", "scope": "resource", "tone": "warning"},
+                 {"id": "server.reboot", "label": "Reboot", "scope": "resource", "tone": "warning"},
+                 {"id": "server.delete", "label": "Delete", "scope": "resource", "tone": "danger"}]},
+            {"id": "flavors", "label": "Flavors", "icon": "cpu"},
+            *([{"id": "images", "label": "Images", "icon": "box"}] if "image" in service_types else []),
+            *([{"id": "networks", "label": "Networks", "icon": "network"}] if "network" in service_types else []),
+            {"id": "keypairs", "label": "SSH keys", "icon": "key"},
+        ], "metrics": {"supported": bool({"metric", "metering"} & service_types),
+                        "reason": "Requires a Keystone-advertised metric service"}}
+
+    def _regional_endpoint(self, token_data: dict[str, Any], service_type: str, region: str) -> str:
+        endpoints = self._endpoints(token_data, service_type)
+        match = next((item for item in endpoints if item["region"] == region), None)
+        if not match:
+            raise ServerProviderError(f"No {service_type} endpoint is available in region {region}")
+        return match["url"]
+
+    def resources(self, category: str) -> list[dict[str, Any]]:
+        token, token_data = self._auth()
+        results = []
+        service, suffix, key = {
+            "flavors": ("compute", "/flavors/detail", "flavors"),
+            "keypairs": ("compute", "/os-keypairs", "keypairs"),
+            "images": ("image", "/v2/images", "images"),
+            "networks": ("network", "/v2.0/networks", "networks"),
+        }.get(category, (None, None, None))
+        if not service:
+            raise ServerProviderError(f"Unsupported OpenStack resource category: {category}")
+        for endpoint in self._endpoints(token_data, service):
+            payload = self.request(endpoint["url"] + suffix, headers={"X-Auth-Token": token},
+                                   proxy_url=self.proxy_url)
+            for item in payload.get(key) or []:
+                value = item.get("keypair") if isinstance(item, dict) and isinstance(item.get("keypair"), dict) else item
+                if isinstance(value, dict):
+                    results.append({**value, "region": endpoint["region"]})
+        return results
+
+    def action(self, action: str, data: dict[str, Any]) -> dict[str, Any]:
+        token, token_data = self._auth()
+        region = str(data.get("region") or "").strip()
+        endpoint = self._regional_endpoint(token_data, "compute", region)
+        headers = {"X-Auth-Token": token, "OpenStack-API-Version": "compute 2.79"}
+        resource_id = str(data.get("resource_id") or data.get("server_id") or "").strip()
+        if action == "server.create":
+            server = {key: value for key, value in data.items()
+                      if key in {"name", "imageRef", "flavorRef", "key_name", "user_data"} and value not in (None, "")}
+            if data.get("network"):
+                server["networks"] = [{"uuid": data["network"]}]
+            return self.request(endpoint + "/servers", headers=headers, json_body={"server": server},
+                                method="POST", proxy_url=self.proxy_url)
+        if not resource_id:
+            raise ServerProviderError("Server ID is required")
+        base = endpoint + "/servers/" + urllib.parse.quote(resource_id, safe="")
+        if action == "server.rename":
+            return self.request(base, headers=headers, json_body={"server": {"name": data.get("name")}},
+                                method="PUT", proxy_url=self.proxy_url)
+        if action == "server.delete":
+            return self.request(base, headers=headers, method="DELETE", proxy_url=self.proxy_url)
+        body = {"server.start": {"os-start": None}, "server.stop": {"os-stop": None},
+                "server.reboot": {"reboot": {"type": "SOFT"}}}.get(action)
+        if body is None:
+            raise ServerProviderError(f"Unsupported OpenStack action: {action}")
+        return self.request(base + "/action", headers=headers, json_body=body, method="POST",
+                            proxy_url=self.proxy_url)
+
 
 class GcoreCloudAdapter:
     def __init__(self, token: str, project_id: str = "", request: Callable[..., Any] = _json_request, *,
@@ -115,6 +408,12 @@ class GcoreCloudAdapter:
             "servers": [],
             "note": "Project discovery is available; regional instance discovery is added after a project and region are selected.",
         }
+
+    @staticmethod
+    def catalog() -> dict[str, Any]:
+        return {"categories": [
+            {"id": "projects", "label": "Projects", "icon": "box", "source": "inventory"},
+        ], "metrics": {"supported": False, "reason": "Select a Gcore project and region first"}}
 
 
 class HostkeyAdapter:
@@ -192,19 +491,28 @@ class HostkeyAdapter:
             "servers": servers,
         }
 
+    @staticmethod
+    def catalog() -> dict[str, Any]:
+        return {"categories": [
+            {"id": "projects", "label": "Projects", "icon": "box", "source": "inventory"},
+            {"id": "servers", "label": "Servers", "icon": "server", "source": "inventory"},
+        ], "metrics": {"supported": False, "reason": "HOSTKEY inventory API does not expose time-series metrics"}}
+
 
 class ServerProviderRegistry:
-    kinds = {"hetzner", "gcore", "hostkey"}
+    kinds = {"hetzner", "gcore", "hostkey", "openstack"}
 
     def __init__(self, store: Store, adapters: dict[str, type] | None = None):
         self.store = store
-        self.adapters = adapters or {"hetzner": HetznerCloudAdapter, "gcore": GcoreCloudAdapter, "hostkey": HostkeyAdapter}
+        self.adapters = adapters or {"hetzner": HetznerCloudAdapter, "gcore": GcoreCloudAdapter,
+                                     "hostkey": HostkeyAdapter, "openstack": OpenStackAdapter}
         with store.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS server_providers (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL,
                     api_token TEXT NOT NULL, project_id TEXT NOT NULL DEFAULT '',
                     proxy_url TEXT NOT NULL DEFAULT '',
+                    config_json TEXT NOT NULL DEFAULT '{}', credentials_json TEXT NOT NULL DEFAULT '{}',
                     credential_digest TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1,
                     inventory_json TEXT NOT NULL DEFAULT '{}',
                     last_test_status TEXT, last_test_error TEXT, last_test_at TEXT,
@@ -214,10 +522,79 @@ class ServerProviderRegistry:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(server_providers)")}
             if "proxy_url" not in columns:
                 db.execute("ALTER TABLE server_providers ADD COLUMN proxy_url TEXT NOT NULL DEFAULT ''")
+            if "config_json" not in columns:
+                db.execute("ALTER TABLE server_providers ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'")
+            if "credentials_json" not in columns:
+                db.execute("ALTER TABLE server_providers ADD COLUMN credentials_json TEXT NOT NULL DEFAULT '{}'")
 
     @staticmethod
-    def identity(kind: str, token: str, project_id: str) -> str:
-        return hashlib.sha256(json.dumps([kind, token, project_id]).encode()).hexdigest()
+    def identity(kind: str, token: str, project_id: str, config: dict[str, Any] | None = None,
+                 credentials: dict[str, Any] | None = None) -> str:
+        # Preserve the legacy digest byte-for-byte for existing provider kinds,
+        # otherwise a deployment would briefly permit duplicate saved accounts.
+        identity = ([kind, token, project_id] if kind != "openstack" else
+                    [kind, token, project_id, config or {}, credentials or {}])
+        return hashlib.sha256(json.dumps(identity, sort_keys=kind == "openstack").encode()).hexdigest()
+
+    @staticmethod
+    def _json_dict(value: Any) -> dict[str, Any]:
+        if isinstance(value, dict):
+            return dict(value)
+        try:
+            parsed = json.loads(value or "{}")
+            return parsed if isinstance(parsed, dict) else {}
+        except (TypeError, json.JSONDecodeError):
+            return {}
+
+    @classmethod
+    def _openstack_values(cls, data: dict[str, Any], old_config: dict[str, Any] | None = None,
+                          old_credentials: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+        old_config, old_credentials = old_config or {}, old_credentials or {}
+        auth_type = str(data.get("auth_type", old_config.get("auth_type") or "application_credential")).strip()
+        allowlist = data.get("region_allowlist", data.get("regions", old_config.get("region_allowlist") or []))
+        if isinstance(allowlist, str):
+            allowlist = [value.strip() for value in allowlist.split(",") if value.strip()]
+        config = {
+            "auth_url": str(data.get("auth_url", old_config.get("auth_url") or "")).strip(),
+            "auth_type": auth_type,
+            "interface": str(data.get("interface", old_config.get("interface") or "public")).strip(),
+            "region_allowlist": list(dict.fromkeys(str(value).strip() for value in allowlist if str(value).strip())),
+            "application_credential_id": str(data.get(
+                "application_credential_id", old_config.get("application_credential_id") or "")).strip(),
+            "username": str(data.get("username", old_config.get("username") or "")).strip(),
+            "user_domain": str(data.get("user_domain", old_config.get("user_domain") or "Default")).strip(),
+            "project_id": str(data.get("openstack_project_id", data.get(
+                "project_id", old_config.get("project_id") or ""))).strip(),
+            "project_name": str(data.get("project_name", data.get(
+                "project", old_config.get("project_name") or ""))).strip(),
+            "project_domain": str(data.get("project_domain", old_config.get("project_domain") or "Default")).strip(),
+        }
+        if not config["project_id"] and _looks_like_uuid(config["project_name"]):
+            config["project_id"], config["project_name"] = config["project_name"], ""
+        credentials = dict(old_credentials)
+        if data.get("application_credential_secret"):
+            credentials["application_credential_secret"] = str(data["application_credential_secret"])
+        if data.get("password"):
+            credentials["password"] = str(data["password"])
+        if auth_type == "application_credential":
+            credentials.pop("password", None)
+        elif auth_type == "password":
+            credentials.pop("application_credential_secret", None)
+        if not config["auth_url"].startswith(("https://", "http://")):
+            raise ValueError("OpenStack Keystone URL must use HTTP or HTTPS")
+        if config["interface"] not in {"public", "internal", "admin"}:
+            raise ValueError("OpenStack endpoint interface must be public, internal, or admin")
+        if auth_type == "application_credential":
+            if not config["application_credential_id"] or not credentials.get("application_credential_secret"):
+                raise ValueError("OpenStack application credential ID and secret are required")
+        elif auth_type == "password":
+            if not config["username"] or not credentials.get("password"):
+                raise ValueError("OpenStack username and password are required")
+            if not config["project_id"] and not config["project_name"]:
+                raise ValueError("OpenStack project ID or project name is required")
+        else:
+            raise ValueError("OpenStack auth type must be application_credential or password")
+        return config, credentials
 
     def _row(self, provider_id: str) -> Any:
         with self.store.connect() as db:
@@ -231,13 +608,18 @@ class ServerProviderRegistry:
         value = dict(row)
         value.pop("api_token", None)
         value.pop("credential_digest", None)
+        value.pop("credentials_json", None)
         raw_proxy = value.pop("proxy_url", "")
+        config = ServerProviderRegistry._json_dict(value.pop("config_json", "{}"))
         try:
             inventory = json.loads(value.pop("inventory_json") or "{}")
         except json.JSONDecodeError:
             inventory = {}
         value["enabled"] = bool(value.get("enabled"))
         value["token_configured"] = True
+        if value.get("type") == "openstack":
+            value.update(config)
+            value["credential_kind"] = config.get("auth_type")
         value["proxy_configured"] = bool(raw_proxy)
         value["proxy_hint"] = proxy_hint(raw_proxy)
         value["inventory"] = inventory
@@ -257,21 +639,28 @@ class ServerProviderRegistry:
         project_id = str(data.get("project_id") or "").strip()
         configured_proxy = proxy_value(data)
         if kind not in self.kinds:
-            raise ValueError("Provider type must be hetzner, gcore, or hostkey")
-        if not name or not token:
+            raise ValueError("Provider type must be hetzner, gcore, hostkey, or openstack")
+        if not name or (kind != "openstack" and not token):
             raise ValueError("Connection name and API credential are required")
-        if kind != "gcore" and project_id:
+        config: dict[str, Any] = {}
+        credentials: dict[str, Any] = {}
+        if kind == "openstack":
+            config, credentials = self._openstack_values(data)
+            project_id = ""
+        elif kind != "gcore" and project_id:
             raise ValueError("Project ID is only supported for Gcore")
         if max(map(len, (name, token, project_id))) > 4096:
             raise ValueError("Provider field is too long")
         now, provider_id = utc_now(), uuid.uuid4().hex
-        digest = self.identity(kind, token, project_id)
+        digest = self.identity(kind, token, project_id, config, credentials)
         try:
             with self.store.connect() as db:
                 db.execute("""INSERT INTO server_providers
-                    (id,name,type,api_token,project_id,proxy_url,credential_digest,created_at,updated_at)
-                    VALUES (?,?,?,?,?,?,?,?,?)""", (provider_id, name, kind, token, project_id,
-                    configured_proxy, digest, now, now))
+                    (id,name,type,api_token,project_id,proxy_url,config_json,credentials_json,
+                     credential_digest,created_at,updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (provider_id, name, kind, token, project_id,
+                    configured_proxy, json.dumps(config, separators=(",", ":")),
+                    json.dumps(credentials, separators=(",", ":")), digest, now, now))
         except Exception as exc:
             if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
                 raise ValueError("These provider credentials are already configured") from exc
@@ -287,16 +676,23 @@ class ServerProviderRegistry:
         project_id = str(data.get("project_id", old["project_id"]) or "").strip()
         enabled = 1 if data.get("enabled", bool(old["enabled"])) is not False else 0
         configured_proxy = proxy_value(data, old["proxy_url"])
-        if not name or (old["type"] != "gcore" and project_id):
+        config = self._json_dict(old["config_json"])
+        credentials = self._json_dict(old["credentials_json"])
+        if old["type"] == "openstack":
+            config, credentials = self._openstack_values(data, config, credentials)
+            project_id = ""
+        if not name or (old["type"] not in {"gcore", "openstack"} and project_id):
             raise ValueError("Invalid server provider fields")
-        digest = self.identity(old["type"], token, project_id)
+        digest = self.identity(old["type"], token, project_id, config, credentials)
         with self.store.connect() as db:
             duplicate = db.execute("SELECT 1 FROM server_providers WHERE credential_digest=? AND id<>?", (digest, provider_id)).fetchone()
             if duplicate:
                 raise ValueError("These provider credentials are already configured")
             db.execute("""UPDATE server_providers SET name=?,api_token=?,project_id=?,proxy_url=?,enabled=?,
-                credential_digest=?,updated_at=? WHERE id=?""",
-                (name, token, project_id, configured_proxy, enabled, digest, utc_now(), provider_id))
+                config_json=?,credentials_json=?,credential_digest=?,updated_at=? WHERE id=?""",
+                (name, token, project_id, configured_proxy, enabled,
+                 json.dumps(config, separators=(",", ":")), json.dumps(credentials, separators=(",", ":")),
+                 digest, utc_now(), provider_id))
         return self._public(self._row(provider_id))
 
     def delete(self, provider_id: str) -> None:
@@ -307,22 +703,103 @@ class ServerProviderRegistry:
     def token(self, provider_id: str) -> str:
         return str(self._row(provider_id)["api_token"])
 
-    def secrets(self, provider_id: str) -> dict[str, str]:
+    def secrets(self, provider_id: str) -> dict[str, Any]:
         row = self._row(provider_id)
-        return {"api_token": str(row["api_token"]), "proxy_url": str(row["proxy_url"] or "")}
+        result: dict[str, Any] = {"api_token": str(row["api_token"]), "proxy_url": str(row["proxy_url"] or "")}
+        if row["type"] == "openstack":
+            result.update(self._json_dict(row["config_json"]))
+            result.update(self._json_dict(row["credentials_json"]))
+        return result
+
+    def _adapter(self, *, kind: str, token: str = "", project_id: str = "", proxy_url: str = "",
+                 config: dict[str, Any] | None = None, credentials: dict[str, Any] | None = None) -> Any:
+        adapter_type = self.adapters[kind]
+        if kind == "openstack":
+            return adapter_type(config or {}, credentials or {}, proxy_url=proxy_url)
+        if kind == "gcore":
+            return adapter_type(token, project_id, proxy_url=proxy_url) if proxy_url else adapter_type(token, project_id)
+        return adapter_type(token, proxy_url=proxy_url) if proxy_url else adapter_type(token)
+
+    def _adapter_for_row(self, row: Any) -> Any:
+        return self._adapter(kind=str(row["type"]), token=str(row["api_token"]),
+                             project_id=str(row["project_id"]), proxy_url=str(row["proxy_url"] or ""),
+                             config=self._json_dict(row["config_json"]),
+                             credentials=self._json_dict(row["credentials_json"]))
 
     def _inventory(self, row: Any) -> dict[str, Any]:
-        adapter_type = self.adapters[str(row["type"])]
-        if row["type"] == "gcore":
-            adapter = (adapter_type(row["api_token"], row["project_id"], proxy_url=row["proxy_url"])
-                       if row["proxy_url"] else adapter_type(row["api_token"], row["project_id"]))
-        else:
-            adapter = (adapter_type(row["api_token"], proxy_url=row["proxy_url"])
-                       if row["proxy_url"] else adapter_type(row["api_token"]))
+        adapter = self._adapter_for_row(row)
         result = adapter.inventory()
         if not isinstance(result, dict) or not isinstance(result.get("projects", []), list) or not isinstance(result.get("servers", []), list):
             raise ServerProviderError("Provider returned an invalid inventory response")
         return result
+
+    def test_config(self, data: dict[str, Any]) -> dict[str, Any]:
+        provider_id = str(data.get("provider_id") or "").strip()
+        old = self._row(provider_id) if provider_id else None
+        kind = str(data.get("type") or (old["type"] if old else "")).strip().lower()
+        if kind not in self.kinds:
+            raise ValueError("Unknown server provider type")
+        token = str(data.get("api_token") or (old["api_token"] if old else "")).strip()
+        project_id = str(data.get("project_id", old["project_id"] if old else "") or "").strip()
+        proxy_url = proxy_value(data, old["proxy_url"] if old else "")
+        config = self._json_dict(old["config_json"]) if old else {}
+        credentials = self._json_dict(old["credentials_json"]) if old else {}
+        if kind == "openstack":
+            config, credentials = self._openstack_values(data, config, credentials)
+        elif not token:
+            raise ValueError("Provider credential is required")
+        adapter = self._adapter(kind=kind, token=token, project_id=project_id, proxy_url=proxy_url,
+                                config=config, credentials=credentials)
+        inventory = adapter.inventory()
+        catalog = adapter.catalog() if hasattr(adapter, "catalog") else {"categories": []}
+        return {"status": "ok", "summary": {
+            "regions": len(inventory.get("regions") or []), "projects": len(inventory.get("projects") or []),
+            "servers": len(inventory.get("servers") or []),
+        }, "inventory": inventory, "catalog": catalog}
+
+    def catalog(self, provider_id: str) -> dict[str, Any]:
+        row = self._row(provider_id)
+        adapter = self._adapter_for_row(row)
+        result = adapter.catalog() if hasattr(adapter, "catalog") else {"categories": []}
+        categories = result.setdefault("categories", [])
+        if not any(category.get("id") == "overview" for category in categories):
+            categories.insert(0, {"id": "overview", "label": "Overview", "icon": "overview"})
+        inventory = self._json_dict(row["inventory_json"])
+        counts = {"projects": len(inventory.get("projects") or []),
+                  "servers": len(inventory.get("servers") or []),
+                  "regions": len(inventory.get("regions") or [])}
+        for category in result.get("categories") or []:
+            if category.get("id") in counts:
+                category["count"] = counts[category["id"]]
+        public = self._public(row)
+        public["capabilities"] = {"metrics": bool((result.get("metrics") or {}).get("supported"))}
+        return {**result, "provider": public}
+
+    def resources(self, provider_id: str, category: str) -> dict[str, Any]:
+        row = self._row(provider_id)
+        inventory = self._json_dict(row["inventory_json"])
+        if category in {"servers", "projects", "regions"}:
+            values = inventory.get(category) or []
+            if category == "regions":
+                values = [{"id": value, "name": value, "status": "available"} if not isinstance(value, dict) else value
+                          for value in values]
+        else:
+            adapter = self._adapter_for_row(row)
+            if not hasattr(adapter, "resources"):
+                raise ServerProviderError(f"{row['type']} does not support {category} discovery")
+            values = adapter.resources(category)
+        return {"category": category, "resources": values, "count": len(values)}
+
+    def action(self, provider_id: str, action: str, data: dict[str, Any]) -> dict[str, Any]:
+        row = self._row(provider_id)
+        adapter = self._adapter_for_row(row)
+        catalog = adapter.catalog() if hasattr(adapter, "catalog") else {"categories": []}
+        allowed = {item.get("id") for category in catalog.get("categories") or []
+                   for item in category.get("actions") or []}
+        if action not in allowed or not hasattr(adapter, "action"):
+            raise ServerProviderError(f"Action {action} is not supported by this provider")
+        result = adapter.action(action, data)
+        return {"status": "accepted", "action": action, "result": result}
 
     def test(self, provider_id: str) -> dict[str, Any]:
         row, now = self._row(provider_id), utc_now()

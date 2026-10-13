@@ -350,3 +350,15 @@ def test_server_provider_credentials_require_session_and_explicit_reveal(tmp_pat
     status, _, body = request(app, 'GET', path, headers=headers)
     assert status == 200
     assert b'server-provider-secret' not in body
+
+
+def test_server_provider_control_routes_require_account_session(tmp_path):
+    app = create_app(settings(tmp_path))
+    routes = (
+        ("POST", "/app/api/v1/server-providers/test-connection"),
+        ("GET", "/app/api/v1/server-providers/provider/catalog"),
+        ("GET", "/app/api/v1/server-providers/provider/resources/servers"),
+        ("POST", "/app/api/v1/server-providers/provider/actions/server.reboot"),
+    )
+    for method, path in routes:
+        assert request(app, method, path, body={} if method == "POST" else None)[0] == 401

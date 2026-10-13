@@ -15,10 +15,26 @@ def test_servers_workspace_is_wired_to_provider_api():
     assert 'value="hetzner"' in html
     assert 'value="gcore"' in html
     assert 'value="hostkey"' in html
+    assert 'value="openstack"' in html
+    assert 'id="openstackAuthType"' in html
+    assert 'value="application_credential"' in html
+    assert 'value="password"' in html
+    assert 'id="serverProviderTestResult"' in html
+    assert 'id="serverResourceOverlay"' in html
     assert "'/api/v1/server-providers'" in script
     assert "function loadServerProviders" in script
     assert "function syncServerProviderFields" in script
+    assert "function testServerProviderForm" in script
+    assert "'/test-connection'" in script
+    assert "function loadServerProviderCatalog" in script
+    assert "'/catalog'" in script
+    assert "'/resources/'" in script
+    assert "'/actions/'" in script
+    assert "function openServerResourceAction" in script
     assert ".server-provider-grid" in styles
+    assert ".cloud-category-rail" in styles
+    assert ".cloud-resource-table" in styles
+    assert ".provider-logo.cloud-openstack" in styles
     assert "@media(max-width:42rem)" in styles
 
 
@@ -27,3 +43,47 @@ def test_servers_workspace_does_not_embed_credentials():
         "web/index.html", "web/assets/app.js", "web/assets/app.css",
     ))
     assert "eOzJNK" not in assets
+
+
+def test_server_provider_test_is_available_before_save():
+    html = (ROOT / "web/index.html").read_text()
+    script = (ROOT / "web/assets/app.js").read_text()
+
+    assert '<button id="testServerProvider" class="ghost" type="button">' in html
+    assert "$('testServerProvider').classList.remove('hidden')" in script
+    assert "body:JSON.stringify(payload)" in script
+    assert "serverProviderState.editingId&&runServerProviderAction('test'" not in script
+    assert "if(serverProviderState.editingId)payload.provider_id=serverProviderState.editingId" in script
+    assert "payload.region_allowlist=" in script
+
+
+def test_cloud_actions_require_confirmation_when_destructive():
+    html = (ROOT / "web/index.html").read_text()
+    script = (ROOT / "web/assets/app.js").read_text()
+
+    assert 'id="serverResourceConfirm"' in html
+    assert "function cloudActionDestructive" in script
+    assert "destructive&&!$('serverResourceConfirm').checked" in script
+    assert "O³ will never fabricate provider graphs" in script
+
+
+def test_cloud_console_synthesizes_core_categories_and_supports_dense_controls():
+    script = (ROOT / "web/assets/app.js").read_text()
+    styles = (ROOT / "web/assets/app.css").read_text()
+
+    assert "categories.unshift({id:'overview'" in script
+    assert "categories.push({id:'metrics'" in script
+    assert "function cloudMetricSparkline" in script
+    assert 'class="cloud-metric-sparkline' in script
+    assert "function cloudResourceActions" in script
+    assert 'data-cloud-action-menu=' in script
+    assert "function openCloudActionMenu" in script
+    assert "function positionCloudActionMenu" in script
+    assert "metricsContract=source.metrics" in script
+    assert "function handleTablistKeyboard" in script
+    assert 'aria-controls="${esc(panelId)}"' in script
+    assert "payload={provider_id:serverProviderId(current?.provider)}" in script
+    assert "payload.resource_id=current.resource.id??current.resource.uuid" in script
+    assert ".cloud-metric-sparkline" in styles
+    assert ".cloud-row-action-popover" in styles
+    assert ".cloud-action-menu-layer" in styles

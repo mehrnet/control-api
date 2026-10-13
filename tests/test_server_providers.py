@@ -3,7 +3,7 @@ import json
 import pytest
 
 from o3_controller.server_providers import (
-    GcoreCloudAdapter, HetznerCloudAdapter, HostkeyAdapter,
+    GcoreCloudAdapter, HetznerCloudAdapter, HostkeyAdapter, OpenStackAdapter,
     ServerProviderError, ServerProviderRegistry,
 )
 from o3_controller.store import Store
@@ -149,3 +149,100 @@ def test_hostkey_retains_legacy_flat_expanded_response_support():
     inventory = HostkeyAdapter("api-key", request).inventory()
     assert inventory["servers"][0]["name"] == "hk"
     assert inventory["servers"][0]["addresses"] == ["192.0.2.3"]
+
+
+def test_openstack_application_credentials_discover_multiple_regions():
+    auth_calls = []
+
+    def request(url, **kwargs):
+        if url.endswith("/auth/tokens"):
+            auth_calls.append(kwargs["json_body"])
+            return ({"token": {"project": {"id": "p1", "name": "Primary"}, "catalog": [{
+                "type": "compute", "endpoints": [
+                    {"interface": "public", "region_id": "DE", "url": "https://de.compute/v2.1/p1"},
+                    {"interface": "public", "region_id": "FI", "url": "https://fi.compute/v2.1/p1"},
+                    {"interface": "internal", "region_id": "DE", "url": "https://internal.compute/v2.1/p1"},
+                ],
+            }]}}, {"X-Subject-Token": "subject-token"})
+        region = "DE" if url.startswith("https://de.") else "FI"
+        return {"servers": [{"id": "same-id", "name": region, "status": "ACTIVE",
+                             "addresses": {"public": [{"addr": f"192.0.2.{1 if region == 'DE' else 2}"}]}}]}
+
+    adapter = OpenStackAdapter(
+        {"auth_url": "https://identity.example/v3", "auth_type": "application_credential",
+         "application_credential_id": "app-id", "interface": "public", "region_allowlist": []},
+        {"application_credential_secret": "secret"}, request,
+    )
+    inventory = adapter.inventory()
+    assert inventory["regions"] == ["DE", "FI"]
+    assert len({server["id"] for server in inventory["servers"]}) == 2
+    assert {server["project_id"] for server in inventory["servers"]} == {"DE:p1", "FI:p1"}
+    credential = auth_calls[0]["auth"]["identity"]["application_credential"]
+    assert credential == {"id": "app-id", "secret": "secret"}
+
+
+def test_openstack_password_auth_and_region_allowlist():
+    seen = {}
+
+    def request(url, **kwargs):
+        if url.endswith("/auth/tokens"):
+            seen.update(kwargs["json_body"])
+            return ({"token": {"project": {"id": "p1", "name": "Primary"}, "catalog": [{
+                "type": "compute", "endpoints": [
+                    {"interface": "public", "region_id": "DE", "url": "https://de.compute/v2.1/p1"},
+                    {"interface": "public", "region_id": "FI", "url": "https://fi.compute/v2.1/p1"},
+                ],
+            }]}}, {"x-subject-token": "subject-token"})
+        assert url.startswith("https://fi.compute")
+        return {"servers": []}
+
+    inventory = OpenStackAdapter(
+        {"auth_url": "https://identity.example", "auth_type": "password", "username": "operator",
+         "user_domain": "Default", "project_name": "service", "project_domain": "Default",
+         "interface": "public", "region_allowlist": ["FI"]}, {"password": "private"}, request,
+    ).inventory()
+    assert inventory["regions"] == ["FI"]
+    assert seen["auth"]["identity"]["password"]["user"]["name"] == "operator"
+    assert seen["auth"]["scope"]["project"]["name"] == "service"
+
+
+def test_openstack_registry_stores_structured_credentials_and_tests_without_persisting(tmp_path):
+    class OpenStackFake:
+        def __init__(self, config, credentials, *, proxy_url=""):
+            assert config["auth_url"] == "https://identity.example/v3"
+            assert credentials["application_credential_secret"] == "secret"
+
+        def inventory(self):
+            return {"regions": ["DE", "FI"], "projects": [{"id": "p"}], "servers": [{"id": "s"}]}
+
+        def catalog(self):
+            return {"categories": [{"id": "servers", "label": "Servers"}],
+                    "metrics": {"supported": False}}
+
+    registry = ServerProviderRegistry(Store(tmp_path / "openstack.sqlite3"), {"openstack": OpenStackFake})
+    draft = {"name": "Cloud", "type": "openstack", "auth_url": "https://identity.example/v3",
+             "auth_type": "application_credential", "application_credential_id": "id",
+             "application_credential_secret": "secret", "regions": ["DE", "FI"]}
+    tested = registry.test_config(draft)
+    assert tested["summary"] == {"regions": 2, "projects": 1, "servers": 1}
+    assert registry.list() == []
+    saved = registry.create(draft)
+    assert saved["auth_type"] == "application_credential"
+    assert "secret" not in json.dumps(saved)
+    assert registry.secrets(saved["id"])["application_credential_secret"] == "secret"
+    assert registry.catalog(saved["id"])["categories"][0]["id"] == "overview"
+
+
+def test_hetzner_capability_actions_are_whitelisted():
+    calls = []
+
+    def request(url, **kwargs):
+        calls.append((url, kwargs))
+        return {"action": {"status": "running"}}
+
+    adapter = HetznerCloudAdapter("token", request)
+    adapter.action("server.reboot", {"resource_id": "42"})
+    assert calls[0][0].endswith("/servers/42/actions/reboot")
+    assert calls[0][1]["method"] == "POST"
+    with pytest.raises(ServerProviderError):
+        adapter.action("account.delete", {})

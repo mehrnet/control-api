@@ -315,9 +315,9 @@
           </header>
           <div id="serverNotice" class="domain-notice server-notice">
             <svg class="icon"><use href="#info" /></svg>
-            <div><strong>Cloud inventory</strong><span>Connections discover upstream projects and servers. Adding or removing a provider does not provision, alter, or delete cloud resources.</span></div>
+            <div><strong>Cloud control</strong><span>Browse provider-declared resources and run only the lifecycle actions exposed by each connected account.</span></div>
           </div>
-          <div id="serverContent" class="server-content">
+          <div id="serverContent" class="server-content" role="tabpanel" tabindex="-1" aria-labelledby="server-provider-tab-all">
             <div class="domain-state loading"><span class="domain-spinner"></span><strong>Loading cloud connections</strong><span>Preparing server inventory…</span></div>
           </div>
         </section>
@@ -1155,20 +1155,46 @@
     <div id="serverProviderOverlay" class="overlay">
       <section class="modal provider-modal server-provider-modal" role="dialog" aria-modal="true" aria-labelledby="serverProviderModalTitle">
         <header class="modal-head">
-          <div><h2 id="serverProviderModalTitle">Add cloud provider</h2><p>Connect an infrastructure account for read-only project and server inventory.</p></div>
+          <div><h2 id="serverProviderModalTitle">Add cloud provider</h2><p>Connect an infrastructure account for inventory and declared lifecycle actions.</p></div>
           <button id="closeServerProvider" class="icon-btn" type="button" aria-label="Close cloud provider settings"><svg class="icon"><use href="#x" /></svg></button>
         </header>
         <form id="serverProviderForm" class="provider-form server-provider-form">
           <div class="group"><label for="serverProviderName">Connection name</label><input id="serverProviderName" class="field" autocomplete="off" placeholder="Hetzner · Production" required /></div>
-          <div class="group"><label for="serverProviderType">Provider</label><select id="serverProviderType" class="field"><option value="hetzner">Hetzner Cloud</option><option value="gcore">Gcore Cloud</option><option value="hostkey">HOSTKEY</option></select></div>
+          <div class="group"><label for="serverProviderType">Provider</label><select id="serverProviderType" class="field"><option value="hetzner">Hetzner Cloud</option><option value="gcore">Gcore Cloud</option><option value="hostkey">HOSTKEY</option><option value="openstack">OpenStack</option></select></div>
           <div id="serverProviderProjectGroup" class="group wide hidden"><label for="serverProviderProject">Project ID filter <small>optional</small></label><input id="serverProviderProject" class="field mono" autocomplete="off" placeholder="Show all accessible projects" /><small>Limit Gcore inventory to one project. Leave blank to discover every accessible project.</small></div>
           <div class="group wide"><label id="serverProviderTokenLabel" for="serverProviderToken">API token</label><div class="secret-field"><input id="serverProviderToken" class="field mono" type="password" autocomplete="new-password" placeholder="Provider credential" /><button id="revealServerProviderToken" class="icon-btn" type="button" aria-label="Reveal provider credential" title="Reveal credential"><svg class="icon"><use href="#eye" /></svg></button></div><small id="serverProviderTokenHint">Required for a new connection. A blank credential preserves the existing value.</small></div>
+          <fieldset id="openstackFields" class="openstack-fields wide hidden">
+            <legend>OpenStack authentication</legend>
+            <div class="group wide"><label for="openstackAuthUrl">Keystone auth URL</label><input id="openstackAuthUrl" class="field mono" type="url" autocomplete="url" placeholder="https://identity.example.com/v3" /></div>
+            <div class="group"><label for="openstackAuthType">Login type</label><select id="openstackAuthType" class="field"><option value="application_credential">Application credential</option><option value="password">Username / password</option></select></div>
+            <div class="group"><label for="openstackInterface">Endpoint interface</label><select id="openstackInterface" class="field"><option value="public">Public</option><option value="internal">Internal</option><option value="admin">Admin</option></select></div>
+            <div class="group wide"><label for="openstackRegions">Region allowlist <small>optional</small></label><input id="openstackRegions" class="field mono" autocomplete="off" placeholder="RegionOne, fsn1, hel1" /><small>Leave blank to discover every region in the Keystone service catalog.</small></div>
+            <div id="openstackApplicationFields" class="openstack-auth-fields wide">
+              <div class="group"><label for="openstackApplicationId">Application credential ID</label><input id="openstackApplicationId" class="field mono" autocomplete="username" /></div>
+              <div class="group"><label for="openstackApplicationSecret">Application credential secret</label><input id="openstackApplicationSecret" class="field mono" type="password" autocomplete="new-password" /></div>
+            </div>
+            <div id="openstackPasswordFields" class="openstack-auth-fields wide hidden">
+              <div class="group"><label for="openstackUsername">Username</label><input id="openstackUsername" class="field" autocomplete="username" /></div>
+              <div class="group"><label for="openstackPassword">Password</label><input id="openstackPassword" class="field" type="password" autocomplete="new-password" /></div>
+              <div class="group"><label for="openstackProject">Project name or ID</label><input id="openstackProject" class="field" autocomplete="off" /></div>
+              <div class="group"><label for="openstackUserDomain">User domain</label><input id="openstackUserDomain" class="field" value="Default" autocomplete="off" /></div>
+              <div class="group"><label for="openstackProjectDomain">Project domain</label><input id="openstackProjectDomain" class="field" value="Default" autocomplete="off" /></div>
+            </div>
+          </fieldset>
           <div class="group wide proxy-control"><label for="serverProviderProxy">Outbound API proxy <small>optional</small></label><div class="secret-field"><input id="serverProviderProxy" class="field mono" type="password" autocomplete="new-password" spellcheck="false" placeholder="socks5://user:pass@proxy.example:1080" /><button id="revealServerProviderProxy" class="icon-btn" type="button" aria-label="Reveal outbound API proxy" title="Reveal proxy"><svg class="icon"><use href="#eye" /></svg></button></div><small id="serverProviderProxyHint">Optional. Direct networking is used when no proxy is configured.</small><label id="serverProviderProxyClearRow" class="check-row proxy-clear hidden"><input id="serverProviderProxyClear" type="checkbox" />Clear proxy and return this provider to direct networking</label></div>
           <div class="proxy-scope-note wide"><svg class="icon"><use href="#info" /></svg><span>Applies only to this cloud account’s API requests. Provisioned servers and customer traffic remain on their normal network paths.</span></div>
           <div class="server-provider-scope wide"><svg class="icon"><use href="#info" /></svg><span id="serverProviderScopeText">Use a project-scoped Hetzner Cloud API token with read access.</span></div>
           <div id="serverProviderFormError" class="provider-form-error wide hidden" role="alert"></div>
-          <div class="modal-actions wide"><button id="deleteServerProvider" class="danger-button hidden" type="button"><svg class="icon"><use href="#trash" /></svg>Forget connection</button><button id="testServerProvider" class="ghost hidden" type="button"><svg class="icon"><use href="#bolt" /></svg>Test</button><button id="syncServerProvider" class="ghost hidden" type="button"><svg class="icon"><use href="#refresh" /></svg>Sync</button><span class="modal-spacer"></span><button id="cancelServerProvider" class="ghost" type="button">Cancel</button><button id="saveServerProvider" class="primary" type="submit">Save provider</button></div>
+          <div id="serverProviderTestResult" class="provider-test-result wide hidden" role="status" aria-live="polite"></div>
+          <div class="modal-actions server-provider-modal-actions wide"><div class="modal-action-leading"><button id="testServerProvider" class="ghost" type="button"><svg class="icon"><use href="#bolt" /></svg>Test connection</button><button id="syncServerProvider" class="ghost hidden" type="button"><svg class="icon"><use href="#refresh" /></svg>Sync</button><button id="deleteServerProvider" class="danger-button hidden" type="button"><svg class="icon"><use href="#trash" /></svg>Forget connection</button></div><div class="modal-action-trailing"><button id="cancelServerProvider" class="ghost" type="button">Cancel</button><button id="saveServerProvider" class="primary" type="submit">Save provider</button></div></div>
         </form>
+      </section>
+    </div>
+    <div id="cloudActionMenuLayer" class="cloud-action-menu-layer" aria-live="off"></div>
+    <div id="serverResourceOverlay" class="overlay">
+      <section class="modal server-resource-modal" role="dialog" aria-modal="true" aria-labelledby="serverResourceTitle">
+        <header class="modal-head"><div><span id="serverResourceKicker" class="section-kicker">Cloud action</span><h2 id="serverResourceTitle">Resource action</h2><p id="serverResourceDescription">Review the provider operation before continuing.</p></div><button id="closeServerResource" class="icon-btn" type="button" aria-label="Close cloud action"><svg class="icon"><use href="#x" /></svg></button></header>
+        <form id="serverResourceForm" class="server-resource-form"><div id="serverResourceFields" class="server-resource-fields"></div><label id="serverResourceConfirmRow" class="check-row danger-check hidden"><input id="serverResourceConfirm" type="checkbox" />I understand this changes the upstream cloud resource.</label><div id="serverResourceError" class="provider-form-error hidden" role="alert"></div><footer class="modal-actions"><button id="cancelServerResource" class="ghost" type="button">Cancel</button><button id="submitServerResource" class="primary" type="submit">Continue</button></footer></form>
       </section>
     </div>
     <div id="planOverlay" class="overlay">

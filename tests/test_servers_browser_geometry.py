@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import json
+import shutil
+
+import pytest
+
+from o3_controller.dashboard import dashboard_html
+
+
+selenium = pytest.importorskip("selenium")
+if not shutil.which("chromium") or not shutil.which("chromedriver"):
+    pytest.skip("Chromium geometry checks require chromium and chromedriver", allow_module_level=True)
+
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.chrome.options import Options
+
+
+@pytest.fixture(scope="module")
+def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
+    provider = {
+        "providers": [{
+            "id": "cloud-1", "name": "OpenStack · EU", "type": "openstack",
+            "token_configured": True, "last_test_status": "ok",
+            "last_test_at": "2026-10-13T08:00:00Z", "last_synced_at": "2026-10-13T08:01:00Z",
+            "auth_url": "https://identity.example.test/v3", "auth_type": "application_credential",
+            "application_credential_id": "application-id", "interface": "public", "region_allowlist": ["RegionOne"],
+            "inventory": {"projects": [{"id": "p1", "name": "Production", "servers": []}]},
+        }, {
+            "id": "cloud-2", "name": "Hetzner · Production", "type": "hetzner",
+            "token_configured": True, "last_test_status": "ok",
+            "last_test_at": "2026-10-13T08:00:00Z", "last_synced_at": "2026-10-13T08:01:00Z",
+            "inventory": {"projects": [{"id": "project", "name": "Token project", "servers": []}]},
+        }]
+    }
+    catalog = {
+        "provider": {"regions_count": 2, "projects_count": 1, "servers_count": 8, "capabilities": {"metrics": True}},
+        "categories": [
+            {"id": "servers", "label": "Servers", "icon": "server", "count": 1,
+             "columns": [{"key": "name", "label": "Name"}, {"key": "status", "label": "Status", "format": "status"}],
+             "actions": [{"id": "server.create", "label": "Create server", "scope": "collection", "tone": "primary", "fields": []},
+                         {"id": "server.rename", "label": "Rename", "scope": "resource", "fields": []},
+                         {"id": "server.start", "label": "Start", "scope": "resource", "fields": []},
+                         {"id": "server.stop", "label": "Stop", "scope": "resource", "fields": []},
+                         {"id": "server.reboot", "label": "Reboot", "scope": "resource", "fields": []},
+                         {"id": "server.rebuild", "label": "Rebuild", "scope": "resource", "tone": "danger", "fields": []},
+                         {"id": "server.delete", "label": "Delete", "scope": "resource", "tone": "danger", "fields": []}]},
+        ], "metrics": {"supported": True, "reason": "Requires a Keystone-advertised metric service"},
+    }
+    resources = {"resources": [{"id": f"vm-{index}", "name": f"edge-{index:02d}", "status": "ACTIVE", "region": "RegionOne"} for index in range(1, 9)], "pagination": {"total": 8}}
+    hetzner_catalog = {"provider": {"projects_count": 1, "servers_count": 1, "capabilities": {"metrics": True}}, "categories": [
+        {"id": "servers", "label": "Servers", "icon": "server"},
+        {"id": "locations", "label": "Locations", "icon": "globe"},
+        {"id": "server_types", "label": "Server types", "icon": "cpu"},
+        {"id": "images", "label": "Images", "icon": "box"},
+        {"id": "networks", "label": "Networks", "icon": "network"},
+        {"id": "ssh_keys", "label": "SSH keys", "icon": "key"},
+        {"id": "metrics", "label": "Metrics", "icon": "activity", "resource": "server"},
+    ], "metrics": {"supported": True, "resource": "server"}}
+    metric_resources = {"resources": [{"id": "h-1", "name": "core-01", "status": "running", "series": {
+        "cpu": {"points": [10, 18, 14, 27]}, "network.0.pps.in": {"points": [1024, 4096, 2048, 8192], "format": "bytes"},
+    }}]}
+    payload = json.dumps({"provider": provider, "catalog": catalog, "resources": resources, "hetzner_catalog": hetzner_catalog, "metric_resources": metric_resources}).replace("</", "<\\/")
+    mock = f"""<script>
+    const __serversFixture={payload};
+    window.fetch=async function(input,options={{}}){{
+      const url=String(input); let value={{last_scan:null,panels:[],nodes:[],zones:[],inbounds:[],hosts:[],changes:[],scan_history:[]}};
+      if(url.endsWith('/server-providers')) value=__serversFixture.provider;
+      else if(url.endsWith('/server-providers/cloud-1/catalog')) value=__serversFixture.catalog;
+      else if(url.includes('/server-providers/cloud-1/resources/servers')) value=__serversFixture.resources;
+      else if(url.endsWith('/server-providers/cloud-2/catalog')) value=__serversFixture.hetzner_catalog;
+      else if(url.includes('/server-providers/cloud-2/resources/metrics')) value=__serversFixture.metric_resources;
+      else if(url.includes('/server-providers/cloud-2/resources/')) value={{resources:[]}};
+      else if(url.endsWith('/server-providers/test-connection')) value={{summary:{{regions:2,projects:1,servers:1}}}};
+      else if(url.includes('/traffic')) value={{panels:[],routes:[],zones:[]}};
+      else if(url.includes('/egress')) value={{endpoints:[],route_destinations:[],coverage:{{}}}};
+      else if(url.includes('/routing')) value={{plan:null,assignments:[],probe_runs:[],probe_results:[]}};
+      else if(url.includes('/panels')) value={{panels:[]}};
+      return {{ok:true,status:200,json:async()=>structuredClone(value),text:async()=>JSON.stringify(value)}};
+    }};
+    </script>"""
+    html = dashboard_html().replace("<script>", mock + "<script>", 1)
+    path = tmp_path_factory.mktemp("o3-servers-browser") / "index.html"
+    path.write_text(html)
+    return path.as_uri() + "#servers"
+
+
+@pytest.fixture(scope="module")
+def browser():
+    options = Options()
+    options.binary_location = shutil.which("chromium")
+    options.add_argument("--headless")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-gpu")
+    options.set_capability("goog:loggingPrefs", {"browser": "ALL"})
+    driver = webdriver.Chrome(options=options)
+    yield driver
+    driver.quit()
+
+
+def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: str) -> None:
+    browser.set_window_size(1280, 800)
+    browser.get(servers_url)
+    WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".server-provider-card")) == 2)
+    browser.find_element(By.CSS_SELECTOR, '[data-server-provider-card-open="cloud-1"]').click()
+    WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".cloud-category-tab")) == 3)
+    assert browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="overview"]').get_attribute("aria-selected") == "true"
+    assert browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="metrics"]').is_displayed()
+    browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="servers"]').click()
+    WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".cloud-resource-table tbody tr")) == 8)
+    assert len(browser.find_elements(By.CSS_SELECTOR, ".cloud-row-actions > .cloud-row-action")) == 8
+    assert len(browser.find_elements(By.CSS_SELECTOR, ".cloud-row-action-menu-trigger")) == 8
+
+    triggers = browser.find_elements(By.CSS_SELECTOR, ".cloud-row-action-menu-trigger")
+    triggers[0].click()
+    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.ID, "cloudActionMenu").is_displayed())
+    first_menu = browser.execute_script("""
+      const menu=document.getElementById('cloudActionMenu'), box=menu.getBoundingClientRect();
+      return {parent:menu.parentElement.id,top:box.top,left:box.left,right:box.right,bottom:box.bottom,
+        items:menu.querySelectorAll('[role=menuitem]').length,visible:[...menu.querySelectorAll('[role=menuitem]')].every(item=>item.getClientRects().length)};
+    """)
+    assert first_menu["parent"] == "cloudActionMenuLayer"
+    assert first_menu["top"] >= 0 and first_menu["left"] >= 0
+    assert first_menu["right"] <= 1280 and first_menu["bottom"] <= 800
+    assert first_menu["right"] - first_menu["left"] <= 320
+    assert first_menu["items"] == 4 and first_menu["visible"]
+    browser.switch_to.active_element.send_keys(Keys.END)
+    assert browser.switch_to.active_element.text == "Delete"
+    browser.switch_to.active_element.send_keys(Keys.ESCAPE)
+    assert browser.switch_to.active_element == triggers[0]
+
+    triggers[-1].click()
+    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.ID, "cloudActionMenu").is_displayed())
+    last_menu = browser.execute_script("""
+      const menu=document.getElementById('cloudActionMenu'), box=menu.getBoundingClientRect();
+      return {top:box.top,left:box.left,right:box.right,bottom:box.bottom,placement:menu.dataset.placement};
+    """)
+    assert last_menu["top"] >= 0 and last_menu["left"] >= 0
+    assert last_menu["right"] <= 1280 and last_menu["bottom"] <= 800
+    browser.switch_to.active_element.send_keys(Keys.ESCAPE)
+
+    active_tab = browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="servers"]')
+    active_tab.send_keys(Keys.END)
+    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.CSS_SELECTOR, '[data-cloud-category="metrics"]').get_attribute("aria-selected") == "true")
+    assert browser.find_element(By.CSS_SELECTOR, ".cloud-unavailable strong").text == "Metrics are not available"
+    browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="metrics"]').send_keys(Keys.HOME)
+    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.CSS_SELECTOR, '[data-cloud-category="overview"]').get_attribute("aria-selected") == "true")
+
+    browser.find_element(By.ID, "addServerProvider").click()
+    browser.find_element(By.ID, "serverProviderType").send_keys("OpenStack")
+    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.ID, "openstackFields").is_displayed())
+    assert browser.find_element(By.ID, "testServerProvider").is_displayed()
+
+    browser.find_element(By.ID, "serverProviderName").send_keys("Draft OpenStack")
+    browser.find_element(By.ID, "openstackAuthUrl").send_keys("https://identity.example.test/v3")
+    browser.find_element(By.ID, "openstackApplicationId").send_keys("draft-id")
+    browser.find_element(By.ID, "openstackApplicationSecret").send_keys("draft-secret")
+    browser.find_element(By.ID, "testServerProvider").click()
+    WebDriverWait(browser, 5).until(lambda page: "2 regions, 1 project, 1 server" in page.find_element(By.ID, "serverProviderTestResult").text)
+
+    modal_geometry = browser.execute_script("""
+      const modal=document.querySelector('.server-provider-modal');
+      const bounds=modal.getBoundingClientRect();
+      return {clientWidth:modal.clientWidth,scrollWidth:modal.scrollWidth,
+        buttons:[...document.querySelectorAll('.server-provider-modal-actions button:not(.hidden)')].map(button=>{
+          const box=button.getBoundingClientRect(); return {left:box.left,right:box.right};
+        }),left:bounds.left,right:bounds.right};
+    """)
+    assert modal_geometry["scrollWidth"] <= modal_geometry["clientWidth"] + 1
+    assert all(item["left"] >= modal_geometry["left"] - 1 and item["right"] <= modal_geometry["right"] + 1 for item in modal_geometry["buttons"])
+
+    browser.find_element(By.ID, "closeServerProvider").click()
+    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.ID, "addServerProvider") == page.switch_to.active_element)
+
+    browser.find_element(By.CSS_SELECTOR, '[data-server-action="edit"]').click()
+    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.ID, "deleteServerProvider").is_displayed())
+    edit_geometry = browser.execute_script("""
+      const modal=document.querySelector('.server-provider-modal');
+      const bounds=modal.getBoundingClientRect();
+      return {clientWidth:modal.clientWidth,scrollWidth:modal.scrollWidth,
+        buttons:[...document.querySelectorAll('.server-provider-modal-actions button:not(.hidden)')].map(button=>{
+          const box=button.getBoundingClientRect(); return {left:box.left,right:box.right};
+        }),left:bounds.left,right:bounds.right};
+    """)
+    assert edit_geometry["scrollWidth"] <= edit_geometry["clientWidth"] + 1
+    assert all(item["left"] >= edit_geometry["left"] - 1 and item["right"] <= edit_geometry["right"] + 1 for item in edit_geometry["buttons"])
+    browser.find_element(By.ID, "closeServerProvider").click()
+
+    browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="servers"]').click()
+    WebDriverWait(browser, 5).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".cloud-row-actions > .cloud-row-action")) == 8)
+    primary_action = browser.find_element(By.CSS_SELECTOR, ".cloud-row-actions > .cloud-row-action")
+    primary_action.click()
+    WebDriverWait(browser, 5).until(lambda page: "open" in page.find_element(By.ID, "serverResourceOverlay").get_attribute("class"))
+    action_payload = browser.execute_script("return cloudActionPayload()")
+    assert action_payload["provider_id"] == "cloud-1"
+    assert action_payload["resource_id"] == "vm-1"
+    assert action_payload["region"] == "RegionOne"
+    browser.switch_to.active_element.send_keys(Keys.ESCAPE)
+    WebDriverWait(browser, 5).until(lambda page: "open" not in page.find_element(By.ID, "serverResourceOverlay").get_attribute("class"))
+    assert browser.switch_to.active_element.get_attribute("data-cloud-resource") == "vm-1"
+
+    browser.find_element(By.CSS_SELECTOR, '[data-server-provider-tab="cloud-2"]').click()
+    WebDriverWait(browser, 5).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, '[data-cloud-category="metrics"]')) == 1)
+    browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="metrics"]').click()
+    WebDriverWait(browser, 5).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".cloud-metric-sparkline")) == 2)
+    assert browser.find_element(By.CSS_SELECTOR, ".cloud-metric-card strong").text == "core-01"
+
+    browser.set_window_size(375, 812)
+    browser.find_element(By.CSS_SELECTOR, '[data-server-provider-tab="cloud-1"]').click()
+    WebDriverWait(browser, 5).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, '[data-cloud-category="servers"]')) == 1)
+    browser.find_element(By.CSS_SELECTOR, '[data-cloud-category="servers"]').click()
+    WebDriverWait(browser, 5).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".cloud-row-action-menu-trigger")) == 8)
+    mobile_trigger = browser.find_elements(By.CSS_SELECTOR, ".cloud-row-action-menu-trigger")[-1]
+    browser.execute_script("arguments[0].scrollIntoView({block:'center'})", mobile_trigger)
+    mobile_trigger.click()
+    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.ID, "cloudActionMenu").is_displayed())
+    mobile_menu = browser.execute_script("""
+      const box=document.getElementById('cloudActionMenu').getBoundingClientRect();
+      return {top:box.top,left:box.left,right:box.right,bottom:box.bottom,items:document.querySelectorAll('#cloudActionMenu [role=menuitem]').length};
+    """)
+    assert mobile_menu["top"] >= 0 and mobile_menu["left"] >= 0
+    assert mobile_menu["right"] <= 375 and mobile_menu["bottom"] <= 812
+    assert mobile_menu["items"] == 4
+    browser.switch_to.active_element.send_keys(Keys.ESCAPE)
+    metrics = browser.execute_script("""
+      const workspace=document.querySelector('.server-workspace').getBoundingClientRect();
+      const rail=document.querySelector('.cloud-category-rail').getBoundingClientRect();
+      return {innerWidth,documentWidth:document.documentElement.scrollWidth,
+        workspace:{left:workspace.left,right:workspace.right},rail:{left:rail.left,right:rail.right}};
+    """)
+    assert metrics["documentWidth"] <= metrics["innerWidth"]
+    assert metrics["workspace"]["left"] >= 0
+    assert metrics["workspace"]["right"] <= metrics["innerWidth"] + 1
+    assert metrics["rail"]["left"] >= 0
+    assert metrics["rail"]["right"] <= metrics["innerWidth"] + 1
+    assert not [entry for entry in browser.get_log("browser") if entry["level"] == "SEVERE"]

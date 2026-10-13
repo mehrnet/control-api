@@ -3101,6 +3101,16 @@ exec sudo "$tmp"
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post(prefix + "/api/v1/server-providers/test-connection")
+    def test_server_provider_connection(data: dict[str, Any], request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        try:
+            return server_providers.test_config(data)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ServerProviderError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
     @app.patch(prefix + "/api/v1/server-providers/{provider_id}")
     def update_server_provider(provider_id: str, data: dict[str, Any], request: Request) -> dict[str, Any]:
         require_account_session(request)
@@ -3146,6 +3156,55 @@ exec sudo "$tmp"
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ServerProviderError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get(prefix + "/api/v1/server-providers/{provider_id}/catalog")
+    def server_provider_catalog(provider_id: str, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        try:
+            return server_providers.catalog(provider_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ServerProviderError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get(prefix + "/api/v1/server-providers/{provider_id}/resources/{category}")
+    def server_provider_resources(provider_id: str, category: str, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        try:
+            return server_providers.resources(provider_id, category)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ServerProviderError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(prefix + "/api/v1/server-providers/{provider_id}/actions/{action}")
+    def run_server_provider_action(provider_id: str, action: str, data: dict[str, Any],
+                                   request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        operation_id = store.start_operation(
+            "server-provider-action", trigger="api", resource_id=provider_id,
+            correlation_id=str(request.headers.get("idempotency-key") or "") or None,
+        )
+        store.record_operation_event(operation_id, "provider-request", f"Running {action}",
+                                     details={"provider_id": provider_id, "action": action,
+                                              "resource_id": data.get("resource_id")})
+        try:
+            result = server_providers.action(provider_id, action, data)
+            result["operation_id"] = operation_id
+            store.finish_operation(operation_id, "succeeded", result={
+                "provider_id": provider_id, "action": action,
+                "resource_id": data.get("resource_id"),
+            })
+            return result
+        except ValueError as exc:
+            store.finish_operation(operation_id, "failed", error=str(exc))
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ServerProviderError as exc:
+            store.finish_operation(operation_id, "failed", error=str(exc))
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            store.finish_operation(operation_id, "failed", error=str(exc))
+            raise
 
     @app.post(prefix + "/api/v1/routing/probe")
     def routing_probe(data: dict[str, Any]) -> dict[str, Any]:
