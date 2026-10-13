@@ -239,6 +239,10 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.init()
         self.init_hop()
+        # Capture route payloads already rendered on disk before a future
+        # reconciliation can replace them. Blue/green replicas may start at
+        # once; content hashes and the unique constraint make this idempotent.
+        self.archive_rendered_route_configs()
 
     def connect(self, *, autocommit: bool = False) -> sqlite3.Connection:
         if self.is_postgres:
@@ -3940,6 +3944,32 @@ class Store:
             "plan_id": int(plan_id), "zone_id": str(zone_id),
             "config_sha256": digest, "captured_at": captured_at,
         }
+
+    def archive_rendered_route_config(self, path: Path, zone_id: str | None = None) -> bool:
+        """Archive one existing desired-state file without changing live state."""
+        try:
+            desired = json.loads(path.read_text())
+            plan_id = int(desired.get("plan_id") or 0)
+            resolved_zone = str(zone_id or desired.get("node_id") or path.parent.name)
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            return False
+        if plan_id <= 0 or not resolved_zone:
+            return False
+        with self.connect() as db:
+            if db.execute("SELECT 1 FROM route_plans WHERE id=?", (plan_id,)).fetchone() is None:
+                return False
+        self.save_route_plan_config_snapshot(plan_id, resolved_zone, desired)
+        return True
+
+    def archive_rendered_route_configs(self) -> int:
+        """Backfill every retained per-zone route payload on controller startup."""
+        root = self.path.parent / "desired"
+        if not root.is_dir():
+            return 0
+        archived = 0
+        for path in sorted(root.glob("*/desired.json")):
+            archived += int(self.archive_rendered_route_config(path))
+        return archived
 
     def save_route_plan(self, probe_run_id: int, scan_id: int,
                         assignments: list[dict[str, Any]], summary: dict[str, Any]) -> int:

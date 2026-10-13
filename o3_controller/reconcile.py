@@ -298,6 +298,12 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
     tools = Path(os.getenv("O3_AGENT_TOOLS", "/app/agent_tools"))
     state_dir = settings.database_path.parent / "desired" / zone_id
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    desired_path = state_dir / "desired.json"
+
+    # Preserve the exact outgoing route payload before a builder replaces it.
+    # This also keeps a failed candidate build/reconcile operator-inspectable.
+    if desired_path.is_file():
+        store.archive_rendered_route_config(desired_path, zone_id)
 
     if zone["role"] == "relay":
         command = [
@@ -311,7 +317,6 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
         raise RuntimeError(f"unsupported zone role {zone['role']!r}")
 
     _run(command)
-    desired_path = state_dir / "desired.json"
     desired = json.loads(desired_path.read_text())
     desired_hash = desired_state_fingerprint(desired)
     registration_hash = registration_fingerprint(

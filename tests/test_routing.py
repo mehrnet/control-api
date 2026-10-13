@@ -223,6 +223,33 @@ def test_route_archives_are_immutable_and_rollback_preserves_endpoint_leases(tmp
     assert original_row["snapshot_sha256"] == original_archive["snapshot_sha256"]
 
 
+def test_store_backfills_rendered_route_configs_without_secret_materials(tmp_path):
+    store, run_id = seed(tmp_path)
+    plan_id = RoutingOrchestrator(store).build_plan(run_id)["plan"]["id"]
+    desired_dir = tmp_path / "desired" / "sv1"
+    desired_dir.mkdir(parents=True)
+    desired = {
+        "version": 1,
+        "generation": 123,
+        "plan_id": plan_id,
+        "node_id": "sv1",
+        "role": "physical",
+        "network": {"bridge": "o3"},
+        "routes": [{"public_port": 31612, "target": "172.31.0.2:8397"}],
+        "materials": [{"secret": "must-not-be-archived"}],
+    }
+    (desired_dir / "desired.json").write_text(json.dumps(desired))
+
+    reopened = Store(tmp_path / "o3.sqlite3")
+    archive = reopened.route_plan_archive(plan_id)
+    assert len(archive["configs"]) == 1
+    assert archive["configs"][0]["zone_id"] == "sv1"
+    assert archive["configs"][0]["config"]["generation"] == 123
+    assert "materials" not in archive["configs"][0]["config"]
+    assert reopened.archive_rendered_route_configs() == 1
+    assert len(reopened.route_plan_archive(plan_id)["configs"]) == 1
+
+
 def seed(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     now = utc_now()
