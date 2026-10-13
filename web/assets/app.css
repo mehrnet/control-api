@@ -180,6 +180,18 @@ html,body{max-width:100%;overflow-x:hidden}.content,.domain-workspace,.domain-co
 .server-billing-meta{display:flex;min-width:0;align-items:center;gap:.42rem;color:var(--muted);font-size:.62rem;line-height:1.25;white-space:nowrap}.server-billing-meta b{color:var(--text);font:700 .64rem var(--mono)}.server-billing-meta i{width:.18rem;height:.18rem;flex:none;border-radius:50%;background:var(--muted);opacity:.7}.server-billing-meta.is-unavailable{font-style:italic}.server-provider-card-open>.server-billing-meta{margin-top:calc(var(--s2) * -1);overflow:hidden;text-overflow:ellipsis}.server-account-head .server-billing-meta{margin-top:.42rem}.server-price{min-width:0}.server-price small{letter-spacing:.01em}.server-legacy-price-note{box-shadow:inset 2px 0 0 var(--border)}
 @media(max-width:42rem){.server-provider-card-open>.server-billing-meta{white-space:normal}.server-account-head .server-billing-meta{flex-wrap:wrap;white-space:normal}}
 
+/* Provider ledger: quiet power state, stable columns, generic country flags. */
+.server-ledger>header,.server-ledger-row{grid-template-columns:.6rem 1.8rem minmax(5rem,.55fr) minmax(12rem,1.35fr) minmax(11rem,1fr) minmax(8rem,.7fr) minmax(8rem,.68fr) auto}
+.server-power-state{display:grid;place-items:center;width:.65rem;height:.65rem;color:var(--muted)}
+.server-power-state i{display:block;width:.5rem;height:.5rem;border-radius:50%;background:currentColor;box-shadow:0 0 0 .18rem color-mix(in srgb,currentColor 14%,transparent)}
+.server-power-state.ok{color:var(--success)}.server-power-state.warn{color:var(--warn)}.server-power-state.bad{color:var(--danger)}
+.server-ledger-details{grid-column:3/-1}
+.more-glyph{display:block;transform:translateY(-.08em);font:800 1.05rem/1 var(--mono);letter-spacing:.04em}
+.server-location-flag.is-generic{display:grid;place-items:center;font-size:1.15rem;line-height:1}
+@media(max-width:72rem){.server-ledger>header,.server-ledger-row{grid-template-columns:.6rem 1.8rem minmax(4.5rem,.5fr) minmax(10rem,1.25fr) minmax(10rem,1fr) minmax(7rem,.7fr) auto}}
+@media(max-width:54rem){.server-ledger-row{grid-template-columns:auto auto minmax(0,1fr) auto}.server-power-state{grid-column:1;grid-row:1}.server-ledger-expand{grid-column:2;grid-row:1}.server-ledger-name{grid-column:3;grid-row:1}.server-ledger-id{grid-column:3;grid-row:2}.server-address-list{grid-column:3/-1;grid-row:3}.server-location{grid-column:3/-1;grid-row:4}.server-ledger-row>.cloud-row-actions{grid-column:3/-1;grid-row:5}.server-ledger-details{grid-column:1/-1;grid-row:6}}
+@media(max-width:42rem){.server-section-label{display:none}.server-location>.server-section-label{display:none}}
+
 /* Per-account control-plane proxy settings. */
 .proxy-control{transition:opacity .15s ease}.proxy-control.is-clearing{opacity:.72}.proxy-clear{margin-top:.2rem}.proxy-scope-note{display:flex;align-items:flex-start;gap:var(--s3);padding:var(--s4);border-left:2px solid var(--accent);border-radius:0 var(--r2) var(--r2) 0;background:var(--accent-soft);color:var(--muted);font-size:var(--xs);line-height:1.45}.proxy-scope-note .icon{flex:none;margin-top:.08rem;color:var(--accent)}.account-proxy-state{display:inline-flex!important;align-items:center!important;gap:var(--s2)!important;min-width:0;color:var(--muted);white-space:nowrap}.account-proxy-state i{width:.4rem;height:.4rem;flex:none;border-radius:50%;background:currentColor}.account-proxy-state.proxied{color:var(--accent)}.account-proxy-state span{min-width:0;overflow:hidden;text-overflow:ellipsis}.provider-coverage:has(.account-proxy-state){grid-template-columns:repeat(4,minmax(0,1fr))}
 @media(max-width:42rem){.provider-coverage:has(.account-proxy-state){grid-template-columns:1fr}.proxy-scope-note{padding:var(--s3)}}

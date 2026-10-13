@@ -100,14 +100,53 @@ def test_server_locations_use_local_accessible_country_flags():
 
     assert "function cloudCountryCode(row,provider=null)" in script
     assert "function cloudFlagSvg(code)" in script
+    assert "function cloudFlagEmoji(code)" in script
+    assert "new Intl.DisplayNames(['en'],{type:'region'})" in script
     assert "data-country=\"${code}\"" in script
     assert 'aria-label="${esc(name)} flag"' in script
     assert 'aria-label="Unknown server country"' in script
     assert "Unknown country" in script
     assert "infomaniak" in script
-    for code in ("CH", "DE", "FI", "NL", "FR", "US", "CA", "GB", "SG", "SE", "NO", "DK", "PL", "AU", "TR", "AZ"):
+    for code in ("CH", "DE", "FI", "IS", "NL", "FR", "US", "CA", "GB", "SG", "SE", "NO", "DK", "PL", "AU", "TR", "AZ"):
         assert f"{code}:" in script or f"case'{code}'" in script
     assert ".server-location-flag.is-unknown" in styles
+
+
+def test_server_ledger_is_account_first_and_visually_quiet():
+    html = (ROOT / "web/index.html").read_text()
+    script = (ROOT / "web/assets/app.js").read_text()
+    styles = (ROOT / "web/assets/app.css").read_text()
+
+    assert "All providers" not in script
+    assert "server-provider-tab-all" not in html
+    assert "activeId:null" in script
+    assert "serverProviderId(providers[0])||null" in script
+    assert '<span class="server-power-state ${cloudStatusTone(status)}"' in script
+    assert "Name / hardware</span><span>Status" not in script
+    assert "Power state" in script
+    assert '<span class="more-glyph" aria-hidden="true">…</span>' in script
+    assert "function cloudActionIcon(action)" in script
+    assert "return'edit'" in script
+    assert ".server-power-state" in styles
+    assert 'id="domainNotice"' not in html
+    assert 'id="serverNotice"' not in html
+    assert '<h1 id="title" class="sr-only">Fleet overview</h1>' in html
+    assert '<p id="description" class="sr-only"></p>' in html
+    assert '<div class="heading">' not in html
+
+
+def test_provider_power_states_use_normalized_semantic_tones():
+    script = (ROOT / "web/assets/app.js").read_text()
+
+    for state in ("active", "running", "ready", "available", "ok", "healthy", "up", "enabled"):
+        assert f"'{state}'" in script
+    for state in ("suspended", "locked", "blocked", "degraded", "stopped", "paused",
+                  "building", "pending", "provisioning", "installing", "rebooting"):
+        assert f"'{state}'" in script
+    for state in ("error", "failed", "failure", "deleted", "terminated", "cancelled",
+                  "canceled", "expired", "down", "shutoff"):
+        assert f"'{state}'" in script
+    assert "return''" in script
 
 
 def test_hetzner_pricing_uses_api_currency_and_explains_catalog_scope():
@@ -116,6 +155,8 @@ def test_hetzner_pricing_uses_api_currency_and_explains_catalog_scope():
 
     assert "function cloudAccountPricing(provider,catalog=null)" in script
     assert "function cloudVatLabel(value)" in script
+    assert "function cloudCurrencySymbol(currency)" in script
+    assert "function cloudDecimal(value)" in script
     assert "function cloudBillingSummary(provider,catalog=null)" in script
     assert "function cloudServerPricingDetails(row,pricing={})" in script
     assert "row.currency||pricing.currency||''" in script
@@ -124,5 +165,8 @@ def test_hetzner_pricing_uses_api_currency_and_explains_catalog_scope():
     assert "Legacy billed price" in script
     assert "Not exposed by Hetzner Cloud API" in script
     assert "Catalog price" in script
+    assert "EUR:'€'" in script
+    assert "USD:'$'" in script
+    assert "GBP:'£'" in script
     assert ".server-billing-meta" in styles
     assert ".server-legacy-price-note" in styles

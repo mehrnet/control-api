@@ -121,8 +121,16 @@ def browser():
 def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: str) -> None:
     browser.set_window_size(1280, 800)
     browser.get(servers_url)
-    WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".server-provider-card")) == 2)
-    browser.find_element(By.CSS_SELECTOR, '[data-server-provider-card-open="cloud-1"]').click()
+    title = browser.find_element(By.ID, "title")
+    description = browser.find_element(By.ID, "description")
+    assert "sr-only" in title.get_attribute("class")
+    assert "sr-only" in description.get_attribute("class")
+    assert title.rect["width"] <= 1 and title.rect["height"] <= 1
+    assert description.rect["width"] <= 1 and description.rect["height"] <= 1
+    assert title.get_attribute("textContent") == "Servers"
+    WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, "#serverProviderTabs [role=tab]")) == 2)
+    assert not browser.find_elements(By.CSS_SELECTOR, '[data-server-provider-tab="all"]')
+    assert browser.find_element(By.CSS_SELECTOR, '[data-server-provider-tab="cloud-1"]').get_attribute("aria-selected") == "true"
     WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".server-ledger-row")) == 8)
     assert not browser.find_elements(By.CSS_SELECTOR, ".cloud-category-rail")
     assert "Overview" not in browser.find_element(By.ID, "serverContent").text
@@ -132,9 +140,18 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
     assert len(browser.find_elements(By.CSS_SELECTOR, ".cloud-row-action-menu-trigger")) == 8
     first_location = browser.find_element(By.CSS_SELECTOR, ".server-ledger-row .server-location")
     assert "dc4-a" in first_location.text
-    assert "CH" in first_location.text
+    assert "CH" not in first_location.text
     assert first_location.find_element(By.CSS_SELECTOR, '[data-country="CH"]').get_attribute("aria-label") == "Switzerland flag"
-    assert browser.execute_script("return [cloudCountryCode({country:'FR',country_code:'CH'}),cloudCountryCode({location:'dc3-a'}),cloudCountryCode({location:'unmapped'}),cloudCountryCode({location:'RegionOne'},{name:'Infomaniak Cloud'})]") == ["FR", "", "", "CH"]
+    assert browser.execute_script("return [cloudCountryCode({country:'FR',country_code:'CH'}),cloudCountryCode({country:'IS'}),cloudCountryCode({country:'ZA'}),cloudCountryCode({location:'dc3-a'}),cloudCountryCode({location:'unmapped'}),cloudCountryCode({location:'RegionOne'},{name:'Infomaniak Cloud'})]") == ["FR", "IS", "ZA", "", "", "CH"]
+    assert "🇮🇸" in browser.execute_script("return cloudFlag({country:'IS'})")
+    assert browser.find_elements(By.CSS_SELECTOR, ".server-ledger-row .server-power-state[aria-label='Power state: ACTIVE']")
+    assert not browser.find_elements(By.XPATH, "//section[contains(@class,'server-ledger')]/header/span[normalize-space()='Status']")
+    assert browser.find_element(By.CSS_SELECTOR, ".cloud-row-actions > .cloud-row-action svg use").get_attribute("href").endswith("#edit")
+    assert browser.find_element(By.CSS_SELECTOR, ".cloud-row-action-menu-trigger .more-glyph").text == "…"
+    assert browser.execute_script("return ['suspended','locked','blocked','degraded','stopped','paused','building','pending','provisioning','installing','rebooting'].map(cloudStatusTone)") == ["warn"] * 11
+    assert browser.execute_script("return ['error','failed','failure','deleted','terminated','cancelled','canceled','expired','down','shutoff'].map(cloudStatusTone)") == ["bad"] * 10
+    assert browser.execute_script("return ['active','running','ready','available','ok','healthy','up','enabled'].map(cloudStatusTone)") == ["ok"] * 8
+    assert browser.execute_script("return cloudStatusTone('mystery')") == ""
 
     expand = browser.find_element(By.CSS_SELECTOR, ".server-ledger-expand")
     expand.click()
@@ -256,31 +273,27 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
 def test_hetzner_billing_context_and_catalog_price_are_unambiguous(browser, servers_url: str) -> None:
     browser.set_window_size(1280, 800)
     browser.get(servers_url.replace("#servers", "?pricing=1#servers"))
-    WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".server-provider-card")) == 2)
-
-    hetzner_card = browser.find_element(By.CSS_SELECTOR, '[data-server-provider-card="cloud-2"]')
-    assert "USD" in hetzner_card.find_element(By.CSS_SELECTOR, ".server-billing-meta").text
-    assert "VAT 20%" in hetzner_card.find_element(By.CSS_SELECTOR, ".server-billing-meta").text
-    assert "Current catalog" in hetzner_card.find_element(By.CSS_SELECTOR, ".server-billing-meta").text
-
-    browser.find_element(By.CSS_SELECTOR, '[data-server-provider-card-open="cloud-2"]').click()
+    WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, "#serverProviderTabs [role=tab]")) == 2)
+    browser.find_element(By.CSS_SELECTOR, '[data-server-provider-tab="cloud-2"]').click()
     WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".server-ledger-row")) == 1)
     account = browser.find_element(By.CSS_SELECTOR, ".server-account-head .server-billing-meta")
-    assert account.text == "USD\nVAT 20%\nCurrent catalog"
+    assert account.text == "$\nVAT 20%\nCurrent catalog"
+    assert "USD account" in account.get_attribute("title")
     assert "Legacy billed prices are not exposed" in account.get_attribute("title")
 
     row = browser.find_element(By.CSS_SELECTOR, '[data-server-ledger-id="111779400"]')
     price = row.find_element(By.CSS_SELECTOR, ".server-price")
-    assert "USD 7.788/mo" in price.text
+    assert "$7.788/mo" in price.text
     assert "Current catalog" in price.text
     assert "EUR" not in price.text
+    assert browser.execute_script("return [cloudMoney('5.4900000000000000','EUR'),cloudMoney('5.4900000000000000','USD'),cloudMoney('5.4900000000000000','GBP')]") == ["€5.49", "$5.49", "£5.49"]
 
     row.find_element(By.CSS_SELECTOR, ".server-ledger-expand").click()
     details = row.find_element(By.CSS_SELECTOR, ".server-ledger-details")
-    assert "NET CATALOG PRICE\nUSD 6.49 / month" in details.text
-    assert "GROSS CATALOG PRICE\nUSD 7.788 / month" in details.text
+    assert "NET CATALOG PRICE\n$6.49 / month" in details.text
+    assert "GROSS CATALOG PRICE\n$7.788 / month" in details.text
     assert "VAT\n20%" in details.text
-    assert "CURRENCY\nUSD" in details.text
+    assert "CURRENCY\n$ · USD" in details.text
     assert "PRICE SOURCE\nCurrent catalog" in details.text
     assert "LEGACY BILLED PRICE\nNot exposed by Hetzner Cloud API" in details.text
 

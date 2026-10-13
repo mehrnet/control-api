@@ -264,11 +264,9 @@
         </div>
       </header>
       <main class="content">
-        <header class="content-header">
-          <div class="heading">
-            <h1 id="title">Fleet overview</h1>
-            <p id="description"></p>
-          </div>
+        <h1 id="title" class="sr-only">Fleet overview</h1>
+        <p id="description" class="sr-only"></p>
+        <header id="contentHeader" class="content-header">
           <div class="actions">
             <button id="add" class="ghost">
               <svg class="icon"><use href="#plus" /></svg>Add panel</button
@@ -303,10 +301,6 @@
               <svg class="icon"><use href="#plus" /></svg>Add provider
             </button>
           </header>
-          <div id="domainNotice" class="domain-notice">
-            <svg class="icon"><use href="#info" /></svg>
-            <div><strong>Provider workspace</strong><span>DNS records can be managed here. Existing panel host routing remains a separate operational workflow.</span></div>
-          </div>
           <div id="domainContent" class="domain-content">
             <div class="domain-state loading"><span class="domain-spinner"></span><strong>Loading provider connections</strong><span>Preparing domain inventory…</span></div>
           </div>
@@ -318,11 +312,7 @@
               <svg class="icon"><use href="#plus" /></svg>Add provider
             </button>
           </header>
-          <div id="serverNotice" class="domain-notice server-notice">
-            <svg class="icon"><use href="#info" /></svg>
-            <div><strong>Cloud control</strong><span>Browse provider-declared resources and run only the lifecycle actions exposed by each connected account.</span></div>
-          </div>
-          <div id="serverContent" class="server-content" role="tabpanel" tabindex="-1" aria-labelledby="server-provider-tab-all">
+          <div id="serverContent" class="server-content" role="tabpanel" tabindex="-1">
             <div class="domain-state loading"><span class="domain-spinner"></span><strong>Loading cloud connections</strong><span>Preparing server inventory…</span></div>
           </div>
         </section>
