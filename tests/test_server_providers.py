@@ -182,9 +182,10 @@ def test_openstack_application_credentials_discover_multiple_regions():
 
 
 def test_openstack_password_auth_and_region_allowlist():
-    seen = {}
+    seen = {"urls": []}
 
     def request(url, **kwargs):
+        seen["urls"].append(url)
         if url.endswith("/auth/tokens"):
             seen.update(kwargs["json_body"])
             return ({"token": {"project": {"id": "p1", "name": "Primary"}, "catalog": [{
@@ -202,6 +203,7 @@ def test_openstack_password_auth_and_region_allowlist():
          "interface": "public", "region_allowlist": ["FI"]}, {"password": "private"}, request,
     ).inventory()
     assert inventory["regions"] == ["FI"]
+    assert seen["urls"][0] == "https://identity.example/identity/v3/auth/tokens"
     assert seen["auth"]["identity"]["password"]["user"]["name"] == "operator"
     assert seen["auth"]["scope"]["project"]["name"] == "service"
 

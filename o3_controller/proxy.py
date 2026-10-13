@@ -66,7 +66,12 @@ def _socks_options(proxy_url: str) -> dict[str, Any]:
         "proxy_port": parsed.port or 1080,
         "proxy_username": urllib.parse.unquote(parsed.username) if parsed.username is not None else None,
         "proxy_password": urllib.parse.unquote(parsed.password) if parsed.password is not None else None,
-        "proxy_rdns": parsed.scheme == "socks5h",
+        # Provider APIs commonly publish both A and AAAA records while a
+        # provider-scoped proxy may only have IPv4 egress.  Resolving on the
+        # controller can therefore hand the SOCKS server an unreachable IPv6
+        # address.  Keep both accepted SOCKS spellings compatible, but always
+        # let the proxy resolve the destination hostname.
+        "proxy_rdns": True,
     }
 
 

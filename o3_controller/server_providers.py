@@ -211,12 +211,21 @@ class OpenStackAdapter:
         self.config, self.credentials = config, credentials
         self.proxy_url, self.request = proxy_url, request
 
-    def _auth(self) -> tuple[str, dict[str, Any]]:
+    def _auth_urls(self) -> list[str]:
         auth_url = str(self.config.get("auth_url") or "").strip().rstrip("/")
         if not auth_url:
             raise ServerProviderError("OpenStack Keystone URL is required")
-        if not auth_url.endswith("/v3"):
-            auth_url += "/v3"
+        parsed = urllib.parse.urlsplit(auth_url)
+        path = parsed.path.rstrip("/")
+        if path:
+            return [auth_url if path.endswith("/v3") else auth_url + "/v3"]
+        # OpenStack deployments expose Keystone either directly at /v3 or
+        # behind the conventional /identity/v3 service prefix.  A bare host is
+        # ambiguous, so try the service-prefixed endpoint first and retain the
+        # direct endpoint as a compatibility fallback.
+        return [auth_url + "/identity/v3", auth_url + "/v3"]
+
+    def _auth(self) -> tuple[str, dict[str, Any]]:
         auth_type = str(self.config.get("auth_type") or "application_credential")
         if auth_type == "application_credential":
             identity = {"methods": ["application_credential"], "application_credential": {
@@ -240,8 +249,18 @@ class OpenStackAdapter:
             auth = {"identity": identity, "scope": {"project": project}}
         else:
             raise ServerProviderError("OpenStack auth type must be application_credential or password")
-        response = self.request(auth_url + "/auth/tokens", json_body={"auth": auth}, method="POST",
-                                proxy_url=self.proxy_url, return_headers=True)
+        response = None
+        errors: list[str] = []
+        for auth_url in self._auth_urls():
+            try:
+                response = self.request(auth_url + "/auth/tokens", json_body={"auth": auth}, method="POST",
+                                        proxy_url=self.proxy_url, return_headers=True)
+                break
+            except ServerProviderError as exc:
+                errors.append(f"{auth_url}: {exc}")
+        if response is None:
+            raise ServerProviderError("OpenStack authentication failed at all candidate endpoints: "
+                                      + "; ".join(errors))
         payload, headers = response if isinstance(response, tuple) else (response, {})
         token = next((value for key, value in headers.items() if key.lower() == "x-subject-token"), "")
         if not token:

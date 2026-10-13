@@ -2,7 +2,13 @@ import urllib.request
 
 import pytest
 
-from o3_controller.proxy import build_proxy_opener, normalize_proxy_url, proxy_hint, proxy_value
+from o3_controller.proxy import (
+    _socks_options,
+    build_proxy_opener,
+    normalize_proxy_url,
+    proxy_hint,
+    proxy_value,
+)
 
 
 @pytest.mark.parametrize("url", [
@@ -46,3 +52,8 @@ def test_direct_opener_disables_environment_proxy(monkeypatch):
 def test_socks_opener_does_not_expose_credentials_in_handler_repr():
     opener = build_proxy_opener("socks5h://user:secret@example.com:1080")
     assert "secret" not in repr(opener.handlers)
+
+
+@pytest.mark.parametrize("scheme", ["socks5", "socks5h"])
+def test_socks_provider_connections_always_use_remote_dns(scheme):
+    assert _socks_options(f"{scheme}://proxy.example:1080")["proxy_rdns"] is True
