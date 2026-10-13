@@ -266,6 +266,7 @@ def main() -> None:
         "SELECT id FROM route_plans ORDER BY id DESC LIMIT 1"
     ).fetchone()
     assigned_by_inbound: dict[tuple[str, str, str], set[int]] = {}
+    assigned_by_tag: dict[tuple[str, str], set[int]] = {}
     authoritative_ports: set[int] = set()
     if desired_plan:
         for row in db.execute(
@@ -280,6 +281,9 @@ def main() -> None:
             assigned_by_inbound.setdefault(
                 (str(row["panel_id"]), str(row["core_id"]), str(row["inbound_tag"])),
                 set(),
+            ).add(port)
+            assigned_by_tag.setdefault(
+                (str(row["panel_id"]), str(row["inbound_tag"])), set(),
             ).add(port)
 
     def is_edge(panel_id: str, inbound_number: int, public_port: int) -> bool:
@@ -744,8 +748,12 @@ def main() -> None:
                 )
                 for route_digit in range(10)
             }
-            assigned_ports = assigned_by_inbound.get(
-                (str(panel_id), str(core_id), str(inbound["tag"])), set()
+            assigned_ports = (
+                assigned_by_inbound.get(
+                    (str(panel_id), str(core_id), str(inbound["tag"])), set()
+                ) if is_pasarguard else assigned_by_tag.get(
+                    (str(panel_id), str(inbound["tag"])), set()
+                )
             )
             for public_port in customer_route_ports(
                 formula_ports, assigned_ports, authoritative_ports,
