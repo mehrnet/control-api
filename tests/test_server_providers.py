@@ -287,6 +287,27 @@ def test_hetzner_inventory_enriches_servers_with_location_price():
     assert server["country"] == "DE"
 
 
+def test_hetzner_inventory_supports_top_level_location_and_embedded_price_fallback():
+    def request(url, **kwargs):
+        if "/server_types" in url:
+            raise ServerProviderError("temporary pricing failure")
+        return {"servers": [{"id": 43, "name": "edge-new", "status": "running",
+                 "location": {"name": "nbg1", "country": "DE"}, "datacenter": None,
+                 "server_type": {"name": "cx23", "cores": 2, "memory": 4, "disk": 40,
+                                 "prices": [{"location": "nbg1", "currency": "EUR",
+                                             "price_hourly": {"gross": "0.0100"},
+                                             "price_monthly": {"gross": "6.00"}}]},
+                 "public_net": {"ipv4": {"ip": "192.0.2.43"}}}],
+                "meta": {"pagination": {"next_page": None}}}
+
+    server = HetznerCloudAdapter("token", request).inventory()["servers"][0]
+    assert server["location"] == "nbg1"
+    assert server["country"] == "DE"
+    assert server["price_hourly"] == "0.0100"
+    assert server["price_monthly"] == "6.00"
+    assert server["currency"] == "EUR"
+
+
 def test_hostkey_actions_login_for_each_operation_and_use_eq_contract():
     calls = []
 

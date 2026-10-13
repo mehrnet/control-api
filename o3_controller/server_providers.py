@@ -117,9 +117,19 @@ class HetznerCloudAdapter:
             public_net = item.get("public_net") or {}
             addresses = _addresses([public_net.get("ipv4") or {}, public_net.get("ipv6") or {}])
             server_type = item.get("server_type") or {}
-            location_data = (item.get("datacenter") or {}).get("location") or {}
+            # Newer Hetzner responses expose location directly and may return
+            # ``datacenter: null``. Retain the older nested shape for accounts
+            # and fixtures that still use it.
+            location_data = item.get("location") or (item.get("datacenter") or {}).get("location") or {}
+            if not isinstance(location_data, dict):
+                location_data = {"name": str(location_data)}
             location = location_data.get("name") or (item.get("datacenter") or {}).get("name") or ""
-            price = prices.get((str(server_type.get("name") or ""), str(location))) or {}
+            type_name = str(server_type.get("name") or "")
+            price = prices.get((type_name, str(location))) or next(
+                (candidate for candidate in server_type.get("prices") or []
+                 if str(candidate.get("location") or "") == str(location)),
+                {},
+            )
             hourly = price.get("price_hourly") or {}
             monthly = price.get("price_monthly") or {}
             normalized.append({
