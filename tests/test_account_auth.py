@@ -243,6 +243,30 @@ def test_certificate_inventory_requires_account_session_even_on_legacy_uuid(tmp_
     assert json.loads(body)["detail"] == "panel not found"
 
 
+def test_route_plan_archive_and_rollback_require_account_session(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    legacy = f"/{ROOT_UUID}/api/v1/routing/plans"
+    assert request(app, "GET", legacy)[0] == 401
+    assert request(
+        app, "POST", legacy + "/7/rollback", body={"confirm_plan_id": 7}
+    )[0] == 401
+
+    session = sign_in(app)
+    headers = {"cookie": f"o3_session={session}"}
+    status, _, body = request(app, "GET", "/app/api/v1/routing/plans", headers=headers)
+    assert status == 200
+    assert json.loads(body) == {
+        "plans": [], "total": 0, "limit": 100, "offset": 0,
+        "storage_bytes": 0, "snapshot_bytes": 0, "config_bytes": 0,
+    }
+    status, _, body = request(
+        app, "POST", "/app/api/v1/routing/plans/7/rollback",
+        headers=headers, body={"confirm_plan_id": 7},
+    )
+    assert status == 404
+    assert json.loads(body)["detail"] == "route plan not found"
+
+
 def test_provider_credentials_require_session_and_explicit_reveal(tmp_path):
     app = create_app(settings(tmp_path))
     status, _, _ = request(app, 'GET', f'/{ROOT_UUID}/api/v1/domain-providers')

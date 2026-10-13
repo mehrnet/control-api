@@ -114,6 +114,21 @@ def test_four_workspace_navigation_keeps_operational_subsections() -> None:
     assert "data-workspace-section" in html
 
 
+def test_root_operator_can_inspect_and_queue_verified_plan_rollbacks() -> None:
+    html = dashboard_html()
+
+    for element_id in (
+        "planArchive", "planOverlay", "rollbackOverlay", "requestPlanRollback",
+        "rollbackConfirmInput", "confirmPlanRollback",
+    ):
+        assert f'id="{element_id}"' in html
+    assert "/api/v1/routing/plans?limit=" in html
+    assert "/rollback`" in html
+    assert "subscription_endpoint_changes" in html
+    assert "current permanent hostname and public-port leases" in html
+    assert "PLAN ${id}" in html
+
+
 def test_domain_management_is_first_class_and_reversible() -> None:
     html = dashboard_html()
 

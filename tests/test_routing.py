@@ -172,6 +172,57 @@ def test_managed_endpoint_lease_survives_unmanagement(tmp_path):
     assert row["public_port"] == 35555
 
 
+def test_route_archives_are_immutable_and_rollback_preserves_endpoint_leases(tmp_path):
+    store, run_id = seed(tmp_path)
+    original = RoutingOrchestrator(store).build_plan(run_id)
+    original_id = original["plan"]["id"]
+    original_archive = store.route_plan_archive(original_id)
+    assignment = original["assignments"][0]
+    store.save_route_plan_config_snapshot(original_id, "relay1", {
+        "version": 1, "generation": 7, "plan_id": original_id,
+        "node_id": "relay1", "role": "relay", "network": {},
+        "routes": [{"public_port": assignment["public_port"], "protocol": "tcp"}],
+        "materials": [{"secret": "must-not-be-archived"}],
+    })
+    store.save_route_plan_config_snapshot(original_id, "relay1", {
+        "version": 1, "generation": 8, "plan_id": original_id,
+        "node_id": "relay1", "role": "relay", "network": {},
+        "routes": [{"public_port": assignment["public_port"], "protocol": "tcp"}],
+    })
+
+    stale = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    with store.connect() as db:
+        db.execute("UPDATE o3_zones SET last_heartbeat_at=? WHERE zone_id='sv1'", (stale,))
+    replacement = RoutingOrchestrator(store).build_plan(run_id)
+    store.promote_route_plan(replacement["plan"]["id"])
+    active_assignment = next(
+        row for row in replacement["assignments"]
+        if row["panel_id"] == assignment["panel_id"] and row["host_id"] == assignment["host_id"]
+    )
+
+    candidate_id = store.clone_route_plan_for_rollback(original_id)
+    candidate = store.routing_overview(candidate_id)
+    restored = next(
+        row for row in candidate["assignments"]
+        if row["panel_id"] == assignment["panel_id"] and row["host_id"] == assignment["host_id"]
+    )
+    assert restored["physical_zone"] == assignment["physical_zone"]
+    assert restored["relay_zone"] == assignment["relay_zone"]
+    assert restored["public_port"] == active_assignment["public_port"]
+    assert restored["route_host"] == active_assignment["route_host"]
+
+    archive = store.route_plan_archive(original_id)
+    assert archive["snapshot_sha256"] == original_archive["snapshot_sha256"]
+    assert archive["snapshot"] == original_archive["snapshot"]
+    assert archive["configs"][0]["config"]["generation"] == 7
+    assert "materials" not in archive["configs"][0]["config"]
+    history = store.route_plan_history()
+    original_row = next(row for row in history["plans"] if row["id"] == original_id)
+    assert original_row["config_revisions"] == 1
+    assert original_row["configured_zones"] == 1
+    assert original_row["snapshot_sha256"] == original_archive["snapshot_sha256"]
+
+
 def seed(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     now = utc_now()

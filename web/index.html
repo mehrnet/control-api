@@ -448,6 +448,25 @@
               Apply managed diversity
             </button>
           </div>
+          <section id="planArchive" class="plan-archive" aria-labelledby="planArchiveTitle">
+            <header class="plan-archive-head">
+              <div>
+                <span class="section-kicker">Immutable deployment ledger</span>
+                <h2 id="planArchiveTitle">Plan archive</h2>
+                <p id="planArchiveSummary">Loading retained routing plans…</p>
+              </div>
+              <button id="refreshPlanArchive" class="ghost compact" type="button" aria-label="Refresh plan archive" title="Refresh plan archive">
+                <svg class="icon"><use href="#refresh" /></svg><span>Refresh</span>
+              </button>
+            </header>
+            <div id="planArchiveStatus" class="plan-archive-status" role="status" aria-live="polite"></div>
+            <div id="planArchiveList" class="plan-ledger" aria-busy="true">
+              <div class="plan-state loading"><span class="domain-spinner"></span><strong>Reading immutable history</strong><span>Loading retained routing plans and exact snapshots…</span></div>
+            </div>
+            <footer id="planArchiveFooter" class="plan-archive-footer hidden">
+              <button id="loadMorePlans" class="ghost compact" type="button">Load older plans</button>
+            </footer>
+          </section>
           <div class="section-label">
             <h2>Relay → physical measurements</h2>
             <span id="probeRunLabel">No probe run</span>
@@ -1060,6 +1079,56 @@
           <div id="recordFormError" class="provider-form-error wide hidden" role="alert"></div>
           <div class="modal-actions wide"><button id="cancelRecord" class="ghost" type="button">Cancel</button><button id="saveRecord" class="primary" type="submit">Create record</button></div>
         </form>
+      </section>
+    </div>
+    <div id="planOverlay" class="overlay">
+      <section class="modal plan-modal" role="dialog" aria-modal="true" aria-labelledby="planModalTitle">
+        <header class="modal-head plan-modal-head">
+          <div>
+            <span class="section-kicker">Immutable routing snapshot</span>
+            <h2 id="planModalTitle">Routing plan</h2>
+            <p id="planModalSubtitle">Exact retained backend topology and configuration revisions.</p>
+          </div>
+          <button id="closePlan" class="icon-btn" type="button" aria-label="Close routing plan details">
+            <svg class="icon"><use href="#x" /></svg>
+          </button>
+        </header>
+        <div id="planDetail" class="plan-detail" aria-live="polite"></div>
+        <footer class="modal-actions plan-modal-actions">
+          <span id="planRollbackHint" class="plan-rollback-hint"></span>
+          <button id="cancelPlan" class="ghost" type="button">Close</button>
+          <button id="requestPlanRollback" class="primary plan-rollback-button" type="button">
+            <svg class="icon"><use href="#refresh" /></svg>Prepare rollback
+          </button>
+        </footer>
+      </section>
+    </div>
+    <div id="rollbackOverlay" class="overlay">
+      <section class="modal rollback-modal" role="alertdialog" aria-modal="true" aria-labelledby="rollbackTitle" aria-describedby="rollbackDescription">
+        <header class="modal-head">
+          <div>
+            <span class="section-kicker danger-text">Operator confirmation</span>
+            <h2 id="rollbackTitle">Rollback routing plan</h2>
+            <p id="rollbackDescription">This queues a verified backend topology rollback. Current permanent hostname and public-port leases stay unchanged.</p>
+          </div>
+          <button id="closeRollback" class="icon-btn" type="button" aria-label="Cancel rollback">
+            <svg class="icon"><use href="#x" /></svg>
+          </button>
+        </header>
+        <div class="rollback-confirm-body">
+          <div class="rollback-warning">
+            <svg class="icon"><use href="#warning" /></svg>
+            <div><strong>Deliberate action required</strong><span>O³ will stage and verify the historical backend topology before promotion. Queueing does not mean the rollback is complete.</span></div>
+          </div>
+          <label class="group" for="rollbackConfirmInput">
+            <span>Type <b id="rollbackConfirmLabel" class="mono">PLAN</b> to continue</span>
+            <input id="rollbackConfirmInput" class="field mono" autocomplete="off" spellcheck="false" />
+          </label>
+        </div>
+        <footer class="modal-actions">
+          <button id="cancelRollback" class="ghost" type="button">Keep current plan</button>
+          <button id="confirmPlanRollback" class="primary danger-primary" type="button" disabled>Queue rollback</button>
+        </footer>
       </section>
     </div>
     <div id="toast" class="toast hidden"></div>

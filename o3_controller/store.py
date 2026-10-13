@@ -375,6 +375,25 @@ class Store:
                            PRIMARY KEY (panel_id,host_id)
                        )"""
                 )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS route_plan_snapshots (
+                           plan_id INTEGER PRIMARY KEY,
+                           snapshot_sha256 TEXT NOT NULL,
+                           snapshot_json TEXT NOT NULL,
+                           created_at TEXT NOT NULL
+                       )"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS route_plan_config_snapshots (
+                           id BIGSERIAL PRIMARY KEY,
+                           plan_id INTEGER NOT NULL,
+                           zone_id TEXT NOT NULL,
+                           config_sha256 TEXT NOT NULL,
+                           config_json TEXT NOT NULL,
+                           captured_at TEXT NOT NULL,
+                           UNIQUE(plan_id,zone_id,config_sha256)
+                       )"""
+                )
                 active_plan = db.execute(
                     """SELECT id FROM route_plans
                        WHERE status='active' ORDER BY id DESC LIMIT 1"""
@@ -430,6 +449,10 @@ class Store:
                          json.dumps(names), port, fingerprint,
                          managed_row["created_at"], managed_row["updated_at"]),
                     )
+                for plan_row in db.execute(
+                    "SELECT id FROM route_plans ORDER BY id"
+                ).fetchall():
+                    self._ensure_route_plan_snapshot(db, int(plan_row["id"]))
             return
         with self.connect() as db:
             db.executescript(
@@ -975,6 +998,21 @@ class Store:
                     loss_pct REAL,
                     score REAL NOT NULL,
                     PRIMARY KEY (plan_id, panel_id, host_id)
+                );
+                CREATE TABLE IF NOT EXISTS route_plan_snapshots (
+                    plan_id INTEGER PRIMARY KEY,
+                    snapshot_sha256 TEXT NOT NULL,
+                    snapshot_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS route_plan_config_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_id INTEGER NOT NULL,
+                    zone_id TEXT NOT NULL,
+                    config_sha256 TEXT NOT NULL,
+                    config_json TEXT NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    UNIQUE(plan_id,zone_id,config_sha256)
                 );
                 CREATE TABLE IF NOT EXISTS managed_hosts (
                     panel_id TEXT NOT NULL,
@@ -1535,6 +1573,8 @@ class Store:
                      json.dumps(names), port, fingerprint,
                      managed_row["created_at"], managed_row["updated_at"]),
                 )
+            for plan_row in db.execute("SELECT id FROM route_plans ORDER BY id").fetchall():
+                self._ensure_route_plan_snapshot(db, int(plan_row["id"]))
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_o3_node_alias ON o3_zones(node_alias)")
             reachability_columns = {
                 row[1] for row in db.execute("PRAGMA table_info(zone_reachability)")
@@ -3831,6 +3871,76 @@ class Store:
         ).encode()
         return hashlib.sha256(encoded).hexdigest()
 
+    @staticmethod
+    def _canonical_json(value: Any) -> str:
+        return json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        )
+
+    def _ensure_route_plan_snapshot(self, db: Any, plan_id: int) -> None:
+        """Persist the original plan and assignments once, then never rewrite it."""
+        if db.execute(
+            "SELECT 1 FROM route_plan_snapshots WHERE plan_id=?", (int(plan_id),)
+        ).fetchone():
+            return
+        plan = db.execute(
+            "SELECT * FROM route_plans WHERE id=?", (int(plan_id),)
+        ).fetchone()
+        if plan is None:
+            raise KeyError(plan_id)
+        assignments = [dict(row) for row in db.execute(
+            """SELECT * FROM route_assignments WHERE plan_id=?
+               ORDER BY panel_id,host_id""",
+            (int(plan_id),),
+        ).fetchall()]
+        snapshot = {
+            "schema_version": 1,
+            "plan": dict(plan),
+            "assignments": assignments,
+        }
+        encoded = self._canonical_json(snapshot)
+        digest = hashlib.sha256(encoded.encode()).hexdigest()
+        db.execute(
+            """INSERT INTO route_plan_snapshots
+               (plan_id,snapshot_sha256,snapshot_json,created_at)
+               VALUES (?,?,?,?) ON CONFLICT(plan_id) DO NOTHING""",
+            (int(plan_id), digest, encoded, utc_now()),
+        )
+
+    def save_route_plan_config_snapshot(self, plan_id: int, zone_id: str,
+                                        desired: dict[str, Any]) -> dict[str, Any]:
+        """Append the exact routing payload rendered for one agent generation.
+
+        Container materials and credentials are deliberately excluded. They
+        are mutable runtime secrets, while this archive is the immutable
+        operator record of the route/network configuration sent to the agent.
+        """
+        config = {
+            key: desired.get(key) for key in (
+                "version", "generation", "plan_id", "node_id", "role", "network",
+                "routes",
+            ) if key in desired
+        }
+        encoded = self._canonical_json(config)
+        # Agent generations change for every accepted state and are preserved
+        # in the archived payload, but they are not a routing-config change.
+        # Deduplicate identical route/network content across reconciliations.
+        comparable = {key: value for key, value in config.items() if key != "generation"}
+        digest = hashlib.sha256(self._canonical_json(comparable).encode()).hexdigest()
+        captured_at = utc_now()
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO route_plan_config_snapshots
+                   (plan_id,zone_id,config_sha256,config_json,captured_at)
+                   VALUES (?,?,?,?,?)
+                   ON CONFLICT(plan_id,zone_id,config_sha256) DO NOTHING""",
+                (int(plan_id), str(zone_id), digest, encoded, captured_at),
+            )
+        return {
+            "plan_id": int(plan_id), "zone_id": str(zone_id),
+            "config_sha256": digest, "captured_at": captured_at,
+        }
+
     def save_route_plan(self, probe_run_id: int, scan_id: int,
                         assignments: list[dict[str, Any]], summary: dict[str, Any]) -> int:
         assignment_hash = self.route_assignment_hash(assignments)
@@ -3885,9 +3995,154 @@ class Store:
                      item.get("destination_type", "physical"), item.get("destination_address"),
                      item.get("destination_port"), item.get("destination_slot"),
                      item.get("path_mode", "relay"), item.get("latency_ms"),
-                     item.get("loss_pct"), item["score"]),
+                        item.get("loss_pct"), item["score"]),
                 )
+            self._ensure_route_plan_snapshot(db, plan_id)
         return plan_id
+
+    def route_plan_history(self, limit: int = 100, offset: int = 0) -> dict[str, Any]:
+        limit = max(1, min(int(limit), 500))
+        offset = max(0, int(offset))
+        with self.connect() as db:
+            total = int(db.execute("SELECT count(*) FROM route_plans").fetchone()[0])
+            snapshot_bytes = int(db.execute(
+                "SELECT coalesce(sum(length(snapshot_json)),0) FROM route_plan_snapshots"
+            ).fetchone()[0] or 0)
+            config_bytes = int(db.execute(
+                "SELECT coalesce(sum(length(config_json)),0) FROM route_plan_config_snapshots"
+            ).fetchone()[0] or 0)
+            rows = [dict(row) for row in db.execute(
+                """SELECT p.*,
+                          s.snapshot_sha256,
+                          length(s.snapshot_json) AS snapshot_bytes,
+                          (SELECT count(*) FROM route_plan_config_snapshots c
+                           WHERE c.plan_id=p.id) AS config_revisions,
+                          (SELECT count(DISTINCT c.zone_id) FROM route_plan_config_snapshots c
+                           WHERE c.plan_id=p.id) AS configured_zones,
+                          (SELECT count(DISTINCT a.panel_id) FROM route_assignments a
+                           WHERE a.plan_id=p.id) AS panels,
+                          (SELECT count(DISTINCT a.relay_zone) FROM route_assignments a
+                           WHERE a.plan_id=p.id) AS ingress_zones,
+                          (SELECT count(*) FROM route_assignments a
+                           WHERE a.plan_id=p.id) AS assignments
+                   FROM route_plans p
+                   LEFT JOIN route_plan_snapshots s ON s.plan_id=p.id
+                   ORDER BY p.id DESC LIMIT ? OFFSET ?""",
+                (limit, offset),
+            ).fetchall()]
+        for row in rows:
+            try:
+                row["summary"] = json.loads(row.get("summary") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                row["summary"] = {}
+            row["healthy"] = self.route_plan_is_healthy(int(row["id"]))
+        return {
+            "plans": rows, "total": total, "limit": limit, "offset": offset,
+            "storage_bytes": snapshot_bytes + config_bytes,
+            "snapshot_bytes": snapshot_bytes, "config_bytes": config_bytes,
+        }
+
+    def route_plan_archive(self, plan_id: int) -> dict[str, Any]:
+        with self.connect() as db:
+            self._ensure_route_plan_snapshot(db, int(plan_id))
+            row = db.execute(
+                "SELECT * FROM route_plan_snapshots WHERE plan_id=?", (int(plan_id),)
+            ).fetchone()
+            configs = [dict(item) for item in db.execute(
+                """SELECT id,plan_id,zone_id,config_sha256,config_json,captured_at
+                   FROM route_plan_config_snapshots WHERE plan_id=?
+                   ORDER BY captured_at,id""",
+                (int(plan_id),),
+            ).fetchall()]
+        if row is None:
+            raise KeyError(plan_id)
+        snapshot = json.loads(row["snapshot_json"])
+        for config in configs:
+            config["config"] = json.loads(config.pop("config_json"))
+        return {
+            "plan_id": int(plan_id), "snapshot_sha256": row["snapshot_sha256"],
+            "snapshot_bytes": len(row["snapshot_json"].encode()),
+            "snapshot": snapshot, "configs": configs,
+            "healthy": self.route_plan_is_healthy(int(plan_id)),
+        }
+
+    def rollback_plan_preview(self, plan_id: int) -> dict[str, Any]:
+        source = self.routing_overview(int(plan_id))
+        active = self.routing_overview()
+        if not source.get("plan"):
+            raise KeyError(plan_id)
+        active_rows = {
+            (str(row["panel_id"]), str(row["host_id"])): row
+            for row in active.get("assignments") or []
+        }
+        source_rows = {
+            (str(row["panel_id"]), str(row["host_id"])): row
+            for row in source.get("assignments") or []
+        }
+        shared = sorted(set(active_rows) & set(source_rows))
+        def backend_shape(row: dict[str, Any]) -> tuple[Any, ...]:
+            return (
+                row.get("relay_zone"), row.get("physical_zone"),
+                row.get("destination_type"), row.get("destination_address"),
+                row.get("destination_port"), row.get("destination_slot"),
+                row.get("path_mode"),
+            )
+        changed = sum(
+            backend_shape(active_rows[key]) != backend_shape(source_rows[key])
+            for key in shared
+        )
+        return {
+            "source_plan_id": int(plan_id),
+            "active_plan_id": int(active["plan"]["id"]) if active.get("plan") else None,
+            "healthy": self.route_plan_is_healthy(int(plan_id)),
+            "shared_assignments": len(shared),
+            "historical_only": len(set(source_rows) - set(active_rows)),
+            "current_only": len(set(active_rows) - set(source_rows)),
+            "backend_changes": changed,
+            "subscription_endpoint_changes": 0,
+        }
+
+    def clone_route_plan_for_rollback(self, plan_id: int) -> int:
+        """Create a staged candidate from history under today's endpoint leases."""
+        source = self.routing_overview(int(plan_id))
+        active = self.routing_overview()
+        if not source.get("plan"):
+            raise KeyError(plan_id)
+        if not self.route_plan_is_healthy(int(plan_id)):
+            raise ValueError(f"route plan {plan_id} depends on unavailable zones")
+        active_rows = {
+            (str(row["panel_id"]), str(row["host_id"])): row
+            for row in active.get("assignments") or []
+        }
+        restored: list[dict[str, Any]] = []
+        for historical in source.get("assignments") or []:
+            key = (str(historical["panel_id"]), str(historical["host_id"]))
+            current = active_rows.pop(key, None)
+            if current is None:
+                continue
+            restored.append({
+                **historical,
+                # Hostname and port are customer contracts. Restore the old
+                # backend topology beneath the current permanent lease.
+                "addresses": current.get("addresses") or historical.get("addresses") or [],
+                "route_host": current["route_host"],
+                "public_port": int(current["public_port"]),
+            })
+        # Endpoints created after the historical plan remain on their current
+        # route instead of disappearing from customer subscriptions.
+        restored.extend(active_rows.values())
+        source_plan = source["plan"]
+        summary = {
+            "kind": "operator-rollback",
+            "source_plan_id": int(plan_id),
+            "source_snapshot_sha256": self.route_plan_archive(int(plan_id))["snapshot_sha256"],
+            "preserved_endpoint_leases": True,
+            "assignments": len(restored),
+        }
+        return self.save_route_plan(
+            int(source_plan["probe_run_id"]), int(source_plan["scan_id"]),
+            restored, summary,
+        )
 
     def routing_overview(self, plan_id: int | None = None) -> dict[str, Any]:
         with self.connect() as db:

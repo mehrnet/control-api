@@ -429,6 +429,9 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
 
     plan_id = store.latest_route_plan_id()
     if plan_id is not None:
+        archive_config = getattr(store, "save_route_plan_config_snapshot", None)
+        if archive_config is not None:
+            archive_config(plan_id, zone_id, desired)
         acknowledged_generation = int(status.get("generation") or desired["generation"])
         acknowledged_hash = str(status.get("state_hash") or persisted.get("agent_hash") or "")
         store.mark_zone_plan_current(

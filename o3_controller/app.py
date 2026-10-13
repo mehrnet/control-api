@@ -956,6 +956,47 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 raise ValueError("routing health transitions must be a list")
             vantage_id = str(payload.get("vantage_id") or "unknown")
             return remediate_reachability(transitions, vantage_id)
+        if kind == "routing.rollback":
+            source_plan_id = int(payload.get("source_plan_id") or 0)
+            if source_plan_id <= 0:
+                raise ValueError("rollback job has no source plan")
+            preview = store.rollback_plan_preview(source_plan_id)
+            if not preview["healthy"]:
+                raise RuntimeError(
+                    f"route plan {source_plan_id} depends on unavailable zones"
+                )
+            store.checkpoint_reconciliation_job(
+                job["work_key"], "rollback-candidate",
+                {"source_plan_id": source_plan_id, "preview": preview},
+            )
+            operation_event(
+                operation_id, "routing.rollback.candidate",
+                f"Cloning retained plan #{source_plan_id}", details=preview,
+            )
+            with routing_lock:
+                candidate_id = store.clone_route_plan_for_rollback(source_plan_id)
+            store.checkpoint_reconciliation_job(
+                job["work_key"], "route-staging",
+                {"source_plan_id": source_plan_id, "candidate_plan_id": candidate_id},
+            )
+            job_context.work_key = str(job["work_key"])
+            try:
+                with host_management_lock:
+                    hosts = managed_hosts.reconcile_diversity(plan_id=candidate_id)
+            finally:
+                job_context.work_key = None
+                job_context.phase = None
+            store.checkpoint_reconciliation_job(
+                job["work_key"], "verification",
+                {"source_plan_id": source_plan_id, "candidate_plan_id": candidate_id},
+            )
+            return {
+                "source_plan_id": source_plan_id,
+                "candidate_plan_id": candidate_id,
+                "active_plan_id": store.active_route_plan_id(),
+                "preview": preview,
+                "hosts": hosts,
+            }
         if kind == "routing.replan":
             store.checkpoint_reconciliation_job(
                 job["work_key"], "route-plan", {"reason": payload.get("reason")}
@@ -2692,6 +2733,48 @@ exec sudo "$tmp"
     @app.get(prefix + "/api/v1/routing")
     def routing_overview() -> dict[str, Any]:
         return routing.store.routing_overview()
+
+    @app.get(prefix + "/api/v1/routing/plans")
+    def route_plan_history(request: Request, limit: int = 100,
+                           offset: int = 0) -> dict[str, Any]:
+        require_account_session(request)
+        return store.route_plan_history(limit, offset)
+
+    @app.get(prefix + "/api/v1/routing/plans/{plan_id}")
+    def route_plan_archive(plan_id: int, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        try:
+            archive = store.route_plan_archive(plan_id)
+            archive["rollback"] = store.rollback_plan_preview(plan_id)
+            return archive
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="route plan not found") from exc
+
+    @app.post(prefix + "/api/v1/routing/plans/{plan_id}/rollback")
+    async def rollback_route_plan(plan_id: int, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        data = await request.json()
+        if int(data.get("confirm_plan_id") or 0) != int(plan_id):
+            raise HTTPException(status_code=400, detail="plan confirmation does not match")
+        try:
+            preview = store.rollback_plan_preview(plan_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="route plan not found") from exc
+        if preview["active_plan_id"] == int(plan_id):
+            return {"status": "unchanged", "preview": preview}
+        if not preview["healthy"]:
+            raise HTTPException(
+                status_code=409,
+                detail="historical plan depends on zones that are not currently healthy",
+            )
+        job = store.enqueue_reconciliation(
+            f"routing:rollback:{plan_id}", "routing.rollback",
+            scope_type="routing", scope_id=str(plan_id),
+            trigger="operator.rollback", priority=100,
+            payload={"source_plan_id": int(plan_id)},
+            reason=f"operator requested rollback to retained plan #{plan_id}",
+        )
+        return {"status": "queued", "job": job, "preview": preview}
 
     def require_account_session(request: Request) -> None:
         if not valid_session_cookie(request.cookies.get(session_cookie)):
