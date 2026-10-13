@@ -332,6 +332,20 @@ class PanelClient:
         try:
             for host_id, patch in changes.items():
                 current = prior[host_id]
+                # PasarGuard represents multi-value host fields as arrays,
+                # while Marzban uses comma-separated scalars. A panel can be
+                # migrated after O3 captured its rollback snapshot, so shape
+                # patches according to the live API resource rather than the
+                # historical snapshot that selected the alias.
+                patch = dict(patch)
+                for field in ("address", "sni", "host"):
+                    if isinstance(current.get(field), list) and not isinstance(
+                        patch.get(field), list
+                    ) and patch.get(field) is not None:
+                        patch[field] = [
+                            value.strip() for value in str(patch[field]).split(",")
+                            if value.strip()
+                        ]
                 updated = {**current, **patch}
                 desired[host_id] = updated
                 if updated != current:

@@ -112,3 +112,34 @@ def test_marzban_reconcile_reads_once_and_writes_once_for_many_hosts():
     assert set(prior) == set(changes) == set(desired)
     assert client.document["de"][0]["port"] == 31001
     assert client.document["nl"][0]["address"] == "c.test"
+
+
+def test_pasarguard_reconcile_uses_live_array_shape_after_panel_migration():
+    class Client(PanelClient):
+        def __init__(self):
+            super().__init__(
+                PanelConfig(id="p", name="P", base_url="https://p.test"), token="token"
+            )
+            self.document = {
+                "7372": {
+                    "id": 7372, "remark": "DE", "priority": 7372,
+                    "address": ["old.test"], "sni": ["sni.test"], "host": [],
+                    "port": 8443,
+                }
+            }
+
+        def read_hosts(self, host_ids):
+            return {host_id: dict(self.document[host_id]) for host_id in host_ids}
+
+        def update_host(self, host_id, value):
+            assert isinstance(value["address"], list)
+            self.document[host_id] = value
+            return value
+
+    client = Client()
+    _, desired = client.reconcile_hosts({
+        "7372": {"address": "alias-one.test,alias-two.test", "port": 39231},
+    })
+
+    assert desired["7372"]["address"] == ["alias-one.test", "alias-two.test"]
+    assert client.document["7372"]["port"] == 39231
