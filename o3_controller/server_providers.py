@@ -548,7 +548,8 @@ class HostkeyAdapter:
         self.api_key, self.proxy_url, self.request = token, proxy_url, request
 
     _status_groups = {
-        "running": {"active", "on", "online", "power_on", "powered_on", "rent", "rented", "running"},
+        "active": {"active", "rent", "rented"},
+        "running": {"on", "online", "power_on", "powered_on", "running"},
         "stopped": {"off", "power_off", "powered_off", "hard_off", "shutoff", "stopped"},
         "suspended": {"blocked", "disabled", "locked", "suspend", "suspended"},
         "provisioning": {"deploying", "install", "installing", "ordered", "pending", "provisioning", "rebooting"},

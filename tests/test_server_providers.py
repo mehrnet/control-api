@@ -136,7 +136,7 @@ def test_hostkey_exchanges_key_and_uses_session_token():
     assert calls[2][1] == {"action": "list", "token": "session"}
     assert calls[3][1]["action"] == "show"
     assert inventory["servers"][0]["addresses"] == ["192.0.2.3"]
-    assert inventory["servers"][0]["status"] == "running"
+    assert inventory["servers"][0]["status"] == "active"
     assert inventory["servers"][0]["metadata"]["raw_status"] == "rent"
 
 
@@ -173,7 +173,7 @@ def test_hostkey_normalizes_documented_hardware_and_vendor_status():
 
     server = HostkeyAdapter("api-key", request).inventory()["servers"][0]
     assert server == {
-        "id": "12", "name": "edge-12", "status": "running", "project_ids": [],
+        "id": "12", "name": "edge-12", "status": "active", "project_ids": [],
         "location": "NL", "country": "NL", "type": "VPS", "cpu": 4,
         "memory_gb": 8, "disk_gb": 500, "addresses": ["192.0.2.12"],
         "metadata": {"raw_status": "rent"},
@@ -192,7 +192,7 @@ def test_hostkey_normalizes_exact_production_detail_shape():
             "config": "2 vCore/4GB/60GB NVMe", "components": [],
         },
     })
-    assert server["status"] == "running"
+    assert server["status"] == "active"
     assert server["cpu"] == 2
     assert server["memory_gb"] == 4
     assert server["disk_gb"] == 60
