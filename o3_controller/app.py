@@ -340,6 +340,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # receive the current desired state and remove its local workload.
             cleanup = cleanup_orphan_panel_nodes(store, {panel_id})
             failures.extend(cleanup.get("failures") or [])
+        if not failures:
+            try:
+                managed_hosts.reconcile_diversity(
+                    plan_id=int(plan.get("plan", {}).get("id"))
+                )
+            except Exception as exc:
+                failures.append({"zone_id": "route-promotion", "error": str(exc)})
         return {
             "plan_id": plan.get("plan", {}).get("id"),
             "applied": applied,
@@ -929,7 +936,10 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             job_context.work_key = str(job["work_key"])
             try:
                 with host_management_lock:
-                    hosts = managed_hosts.reconcile_diversity(panel_ids=affected_panels)
+                    hosts = managed_hosts.reconcile_diversity(
+                        panel_ids=affected_panels,
+                        plan_id=int((plan.get("plan") or {})["id"]),
+                    )
             finally:
                 job_context.work_key = None
                 job_context.phase = None
@@ -955,7 +965,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             job_context.work_key = str(job["work_key"])
             try:
                 with host_management_lock:
-                    hosts = managed_hosts.reconcile_diversity()
+                    hosts = managed_hosts.reconcile_diversity(
+                        plan_id=int((plan.get("plan") or {})["id"])
+                    )
             finally:
                 job_context.work_key = None
                 job_context.phase = None
@@ -1657,11 +1669,15 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             )
 
             stage_started = time.monotonic()
-            managed_moves = int(((report.get("plan") or {}).get("summary") or {}).get("managed_moves") or 0)
-            if deep_audit or managed_moves:
+            candidate_plan = ((report.get("plan") or {}).get("plan") or {})
+            managed_moves = int((candidate_plan.get("summary") or {}).get("managed_moves") or 0)
+            if deep_audit or managed_moves or candidate_plan.get("status") == "preview":
                 try:
                     report["hosts"] = managed_hosts.reconcile_diversity(
-                        verify_live=deep_audit
+                        verify_live=deep_audit,
+                        plan_id=(int(((report.get("plan") or {}).get("plan") or {})["id"])
+                                 if ((report.get("plan") or {}).get("plan") or {}).get("id")
+                                 else None),
                     )
                 except Exception as exc:
                     report["failures"].append({"scope": "managed-hosts", "error": str(exc)})
@@ -1783,7 +1799,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         else:
             try:
                 report["hosts"] = managed_hosts.reconcile_diversity(
-                    panel_ids=affected_panels
+                    panel_ids=affected_panels,
+                    plan_id=int(((report.get("plan") or {}).get("plan") or {})["id"]),
                 )
             except Exception as exc:
                 report["failures"].append({"scope": "managed-hosts", "error": str(exc)})
@@ -3095,7 +3112,9 @@ exec sudo "$tmp"
             applied = []
             for target in dict.fromkeys(required):
                 applied.append(reconcile_zone(settings, store, target))
-            managed = managed_hosts.reconcile_diversity()
+            managed = managed_hosts.reconcile_diversity(
+                plan_id=int((plan.get("plan") or {})["id"])
+            )
             return {
                 "status": "transitioned", "zone": store.zone_connection(zone_id),
                 "probe": {"run_id": probe["run_id"], "status": probe["status"]},

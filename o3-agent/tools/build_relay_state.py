@@ -117,7 +117,10 @@ def main() -> None:
     occupied: dict[tuple[str, int], tuple[str, int]] = {}
     sources_by_id: dict[str, dict] = {}
     zones_by_id = {str(zone["zone_id"]): zone for zone in physical_zones}
-    plan = db.execute("SELECT id FROM route_plans ORDER BY id DESC LIMIT 1").fetchone()
+    plan = db.execute(
+        """SELECT id FROM route_plans
+           WHERE status IN ('preview','active') ORDER BY id DESC LIMIT 1"""
+    ).fetchone()
     assignments = [] if not plan else db.execute(
         """SELECT * FROM route_assignments
            WHERE plan_id=? AND relay_zone=? AND path_mode='relay'

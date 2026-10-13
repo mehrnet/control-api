@@ -39,8 +39,14 @@ class BackendVersionService:
             if not panel or not bool(panel["o3_enabled"]):
                 return None
             plan = db.execute(
-                "SELECT id,scan_id FROM route_plans ORDER BY id DESC LIMIT 1"
+                """SELECT id,scan_id FROM route_plans
+                   WHERE status='active' ORDER BY id DESC LIMIT 1"""
             ).fetchone()
+            if plan is None:
+                plan = db.execute(
+                    """SELECT id,scan_id FROM route_plans
+                       WHERE status!='failed' ORDER BY id DESC LIMIT 1"""
+                ).fetchone()
             if not plan:
                 return None
             assignments = [dict(row) for row in db.execute(

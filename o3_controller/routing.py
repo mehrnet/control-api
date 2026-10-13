@@ -484,9 +484,21 @@ class RoutingOrchestrator:
             (row["panel_id"], str(row["host_id"])): row
             for row in self.store.managed_hosts()
         }
+        lease_reader = getattr(self.store, "endpoint_leases", lambda: [])
+        leases_by_host = {
+            (row["panel_id"], str(row["host_id"])): row
+            for row in lease_reader()
+        }
 
         def stable_public_port(item: dict[str, Any], fallback: int) -> int:
             """Keep a managed customer's 3xxxx endpoint stable across role changes."""
+            lease = leases_by_host.get((item["panel_id"], str(item["host_id"])))
+            try:
+                leased_port = int((lease or {})["public_port"])
+            except (KeyError, TypeError, ValueError):
+                leased_port = 0
+            if 10000 <= leased_port <= 59999:
+                return leased_port
             current = managed_by_host.get((item["panel_id"], str(item["host_id"])))
             try:
                 port = int((current or {})["managed_payload"]["port"])

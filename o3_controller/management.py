@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -16,6 +18,42 @@ from .store import Store
 
 class HostManagementError(RuntimeError):
     pass
+
+
+SUBSCRIPTION_FIELDS = {
+    "address", "port", "sni", "host", "path", "security", "alpn", "fingerprint",
+    "allowinsecure", "allow_insecure", "mux_enable", "fragment_setting",
+    "noise_setting", "random_user_agent", "use_sni_as_host", "is_disabled",
+    "isDisabled", "inbound_tag",
+}
+
+
+def rendered_subscription_fingerprint(payload: dict[str, Any]) -> str:
+    """Hash only fields that can alter the client configuration.
+
+    Panel APIs return backend-specific metadata alongside host fields.  That
+    metadata and O3's DNS target must never create a subscription revision.
+    """
+    rendered = {
+        key: payload.get(key) for key in sorted(SUBSCRIPTION_FIELDS)
+        if key in payload
+    }
+    addresses = rendered.get("address")
+    if isinstance(addresses, str):
+        addresses = [value.strip() for value in addresses.split(",") if value.strip()]
+    if isinstance(addresses, list):
+        rendered["address"] = sorted(
+            normalize_name(str(value)) for value in addresses if str(value).strip()
+        )
+    if "port" in rendered:
+        try:
+            rendered["port"] = int(rendered["port"])
+        except (TypeError, ValueError):
+            pass
+    encoded = json.dumps(
+        rendered, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def writable_record(record: dict[str, Any], *, content: str | None = None,
@@ -248,7 +286,8 @@ class ManagedHostService:
         }
 
     def reconcile_diversity(self, *, verify_live: bool = False,
-                            panel_ids: set[str] | None = None) -> dict[str, Any]:
+                            panel_ids: set[str] | None = None,
+                            plan_id: int | None = None) -> dict[str, Any]:
         """Reconcile only changed hosts using staged, bounded transactions."""
         started = time.perf_counter()
         timings: dict[str, float] = {}
@@ -261,7 +300,8 @@ class ManagedHostService:
             values = value if isinstance(value, list) else str(value or "").split(",")
             return [normalize_name(str(item)) for item in values if str(item).strip()]
 
-        routing = self.store.routing_overview()
+        active_routing = self.store.routing_overview()
+        routing = self.store.routing_overview(plan_id) if plan_id is not None else active_routing
         plan = routing.get("plan")
         if not plan:
             raise HostManagementError("no routing plan exists")
@@ -275,6 +315,57 @@ class ManagedHostService:
             for row in self.store.managed_hosts()
             if panel_ids is None or str(row["panel_id"]) in panel_ids
         }
+        active_assignments = {
+            (str(row["panel_id"]), str(row["host_id"])): row
+            for row in active_routing.get("assignments") or []
+            if panel_ids is None or str(row["panel_id"]) in panel_ids
+        }
+
+        def backend_shape(row: dict[str, Any] | None) -> tuple[Any, ...] | None:
+            if row is None:
+                return None
+            return (
+                row.get("relay_zone"), row.get("route_host"), row.get("physical_zone"),
+                row.get("destination_type"), row.get("destination_address"),
+                row.get("destination_port"), row.get("destination_slot"),
+                row.get("path_mode"), row.get("public_port"),
+            )
+
+        route_changes = [
+            assignments[key] for key in sorted(assignments)
+            if backend_shape(active_assignments.get(key)) != backend_shape(assignments.get(key))
+        ]
+        previous_plan_id = (
+            int(active_routing["plan"]["id"]) if active_routing.get("plan") else None
+        )
+
+        def reject_candidate(exc: Exception) -> None:
+            if plan_id is None or int(plan["id"]) == previous_plan_id:
+                return
+            if hasattr(self.store, "fail_route_plan"):
+                self.store.fail_route_plan(int(plan["id"]), str(exc))
+            if (previous_plan_id is not None and self.prepare_routes
+                    and hasattr(self.store, "route_plan_is_healthy")
+                    and self.store.route_plan_is_healthy(previous_plan_id)):
+                rollback_assignments = [
+                    active_assignments[key] for key in sorted(active_assignments)
+                    if key in assignments
+                    and backend_shape(active_assignments.get(key))
+                    != backend_shape(assignments.get(key))
+                ]
+                if rollback_assignments:
+                    self.prepare_routes(rollback_assignments)
+
+        route_started = time.perf_counter()
+        try:
+            if route_changes and self.prepare_routes:
+                route_details = self.prepare_routes(route_changes)
+                if isinstance(route_details, dict):
+                    timings.update({str(key): float(value) for key, value in route_details.items()})
+        except Exception as exc:
+            reject_candidate(exc)
+            raise HostManagementError(f"candidate route staging failed: {exc}") from exc
+        timings["route_staging"] = elapsed(route_started)
 
         # The local snapshot is authoritative enough to identify candidates.
         # Cloudflare is contacted only for those candidates, not the full plan.
@@ -301,8 +392,13 @@ class ManagedHostService:
                 candidates.add(key)
         timings["local_selection"] = elapsed(local_started)
         if not candidates and not verify_live:
+            promoted_from = None
+            if (plan_id is not None and previous_plan_id != int(plan["id"])
+                    and hasattr(self.store, "promote_route_plan")):
+                promoted_from = self.store.promote_route_plan(int(plan["id"]))
             timings["total"] = elapsed(started)
-            return {"status": "unchanged", "plan_id": int(plan["id"]),
+            return {"status": "backend-reconciled" if route_changes else "unchanged",
+                    "plan_id": int(plan["id"]), "promoted_from": promoted_from,
                     "hosts": 0, "dns_records": 0, "additive_aliases": 0,
                     "restored_records": 0, "skipped": [], "timings_ms": timings}
 
@@ -390,19 +486,27 @@ class ManagedHostService:
                 affected.add(key)
         timings["dns_discovery"] = elapsed(discovery_started)
         if not affected:
+            if plan_id is not None and previous_plan_id != int(plan["id"]):
+                reject_candidate(HostManagementError(
+                    "candidate plan has no writable managed DNS records"
+                ))
             timings["total"] = elapsed(started)
             return {"status": "partial" if skipped else "unchanged",
                     "plan_id": int(plan["id"]), "hosts": 0, "dns_records": 0,
                     "additive_aliases": 0, "restored_records": 0,
                     "skipped": skipped, "timings_ms": timings}
 
-        route_started = time.perf_counter()
-        selected = [assignments[key] for key in sorted(affected)]
-        if self.prepare_routes:
-            route_details = self.prepare_routes(selected)
+        # A manual drift repair against the active plan still needs to ensure
+        # its routes exist before DNS is repaired. Candidate plans were already
+        # staged above and must not be applied twice.
+        if not route_changes and plan_id is None and self.prepare_routes:
+            route_started = time.perf_counter()
+            route_details = self.prepare_routes(
+                [assignments[key] for key in sorted(affected)]
+            )
             if isinstance(route_details, dict):
                 timings.update({str(key): float(value) for key, value in route_details.items()})
-        timings["route_staging"] = elapsed(route_started)
+            timings["route_staging"] = elapsed(route_started)
 
         clients: dict[tuple[str, str], CloudflareClient] = {}
         new_snapshots: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -456,7 +560,9 @@ class ManagedHostService:
 
         dns_changes: list[tuple[dict[str, Any], str, bool]] = []
         panel_changes: list[tuple[Any, dict[str, dict[str, Any]]]] = []
-        updated_payloads: dict[tuple[str, str], dict[str, Any]] = {}
+        updated_payloads: dict[tuple[str, str], dict[str, Any]] = {
+            key: dict(managed[key]["managed_payload"]) for key in affected
+        }
         saved_hosts: list[tuple[str, str]] = []
 
         def apply_dns_group(group: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str, bool]]:
@@ -518,7 +624,18 @@ class ManagedHostService:
             panel_started = time.perf_counter()
             by_panel: dict[str, list[tuple[str, str]]] = defaultdict(list)
             for key in sorted(affected):
-                by_panel[key[0]].append(key)
+                aliases = [str(row["public_name"]) for row in preview_by_host[key]]
+                expected = {
+                    **managed[key]["managed_payload"],
+                    "port": int(assignments[key]["public_port"]),
+                    "address": self._address_value(
+                        managed[key]["original_payload"].get("address"), aliases
+                    ),
+                }
+                updated_payloads[key] = expected
+                if (rendered_subscription_fingerprint(managed[key]["managed_payload"])
+                        != rendered_subscription_fingerprint(expected)):
+                    by_panel[key[0]].append(key)
 
             def update_panel(panel_id: str, keys: list[tuple[str, str]]):
                 config = self.store.panel_config(panel_id)
@@ -564,6 +681,7 @@ class ManagedHostService:
 
             panel_results: dict[str, tuple[Any, dict[str, dict[str, Any]],
                                            dict[str, dict[str, Any]]]] = {}
+            subscription_changed_panels: set[str] = set()
             panel_errors: list[Exception] = []
             with ThreadPoolExecutor(max_workers=min(4, len(by_panel) or 1)) as executor:
                 futures = {
@@ -578,6 +696,11 @@ class ManagedHostService:
                             panel_changes.append((panel, prior))
                         for host_id, value in desired.items():
                             updated_payloads[(panel_id, str(host_id))] = value
+                            before = prior.get(str(host_id))
+                            if (before is not None
+                                    and rendered_subscription_fingerprint(before)
+                                    != rendered_subscription_fingerprint(value)):
+                                subscription_changed_panels.add(panel_id)
                     except Exception as exc:
                         panel_errors.append(exc)
             if panel_errors:
@@ -628,8 +751,14 @@ class ManagedHostService:
                     updated_payloads[key], new_snapshots[key],
                 )
                 saved_hosts.append(key)
-            for panel_id in sorted({key[0] for key in affected}):
-                self._schedule_version(panel_id, "managed host address or port changed")
+            for panel_id in sorted(subscription_changed_panels):
+                self._schedule_version(
+                    panel_id, "rendered subscription endpoint changed"
+                )
+            promoted_from = None
+            if (plan_id is not None and previous_plan_id != int(plan["id"])
+                    and hasattr(self.store, "promote_route_plan")):
+                promoted_from = self.store.promote_route_plan(int(plan["id"]))
             timings["persistence"] = elapsed(persistence_started)
         except Exception as exc:
             rollback_started = time.perf_counter()
@@ -653,6 +782,10 @@ class ManagedHostService:
                     )
                 except Exception:
                     pass
+            try:
+                reject_candidate(exc)
+            except Exception:
+                pass
             timings["rollback"] = elapsed(rollback_started)
             if isinstance(exc, HostManagementError):
                 raise
@@ -661,6 +794,8 @@ class ManagedHostService:
         timings["total"] = elapsed(started)
         return {
             "status": "partial" if skipped else "reconciled", "plan_id": int(plan["id"]),
+            "promoted_from": promoted_from,
+            "subscription_changed_panels": sorted(subscription_changed_panels),
             "hosts": len(affected), "dns_records": len(operations),
             "dns_batches": len({(id(row["client"]), row["zone_id"])
                                 for row in operations.values()}),

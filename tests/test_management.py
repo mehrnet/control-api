@@ -298,6 +298,42 @@ def test_reconcile_preserves_an_existing_legacy_alias():
     assert current_alias not in cloudflare.records_by_name
 
 
+def test_dns_only_retarget_does_not_schedule_subscription_revision():
+    class VersionStore(FakeStore):
+        def __init__(self):
+            super().__init__()
+            self.version_bumps = []
+
+        def schedule_version_bump(self, panel_id, reason):
+            self.version_bumps.append((panel_id, reason))
+
+    store = VersionStore()
+    cloudflare = FakeCloudflare()
+    panel = FakePanel()
+    service = ManagedHostService(
+        store, cloudflare_factory=lambda *_: cloudflare,
+        panel_factory=lambda *_: panel,
+    )
+    service.enable("panel", "9")
+    store.version_bumps.clear()
+    original_payload = dict(panel.values["9"])
+    store.assignment = {
+        **store.assignment, "route_host": "route2.o3.w4r.app",
+        # The immutable customer endpoint remains unchanged.
+        "public_port": original_payload["port"],
+    }
+
+    result = service.reconcile_diversity()
+
+    assert result["status"] == "reconciled"
+    assert panel.values["9"] == original_payload
+    assert cloudflare.records_by_name[original_payload["address"][0]]["content"] == (
+        "route2.o3.w4r.app"
+    )
+    assert result["subscription_changed_panels"] == []
+    assert store.version_bumps == []
+
+
 def test_legacy_alias_migration_keeps_old_dns_and_updates_panel():
     store = FakeStore()
     cloudflare = FakeCloudflare()

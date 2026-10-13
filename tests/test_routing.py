@@ -124,6 +124,54 @@ def test_stale_physical_zone_is_removed_from_new_plan(tmp_path):
             assert row["public_port"] == previous["public_port"]
 
 
+def test_candidate_plan_is_invisible_until_promoted_and_history_is_retained(tmp_path):
+    store, run_id = seed(tmp_path)
+    first = RoutingOrchestrator(store).build_plan(run_id)
+    first_id = first["plan"]["id"]
+    stale = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    with store.connect() as db:
+        db.execute("UPDATE o3_zones SET last_heartbeat_at=? WHERE zone_id='sv1'", (stale,))
+
+    candidate = RoutingOrchestrator(store).build_plan(run_id)
+    candidate_id = candidate["plan"]["id"]
+
+    assert candidate_id != first_id
+    assert candidate["plan"]["status"] == "preview"
+    assert store.routing_overview()["plan"]["id"] == first_id
+    assert store.routing_overview(candidate_id)["plan"]["id"] == candidate_id
+    assert store.promote_route_plan(candidate_id) == first_id
+    assert store.routing_overview()["plan"]["id"] == candidate_id
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM route_plans").fetchone()[0] == 2
+        assert db.execute(
+            "SELECT status FROM route_plans WHERE id=?", (first_id,)
+        ).fetchone()[0] == "superseded"
+
+
+def test_managed_endpoint_lease_survives_unmanagement(tmp_path):
+    store, run_id = seed(tmp_path)
+    plan = RoutingOrchestrator(store).build_plan(run_id)
+    assignment = plan["assignments"][0]
+    store.save_managed_host(
+        "panel", assignment["host_id"], plan["plan"]["id"],
+        {"address": ["edge.example"], "port": 8443},
+        {"address": ["abcd.example"], "port": 35555},
+        [{"public_name": "abcd.example", "desired_target": assignment["route_host"]}],
+    )
+    store.delete_managed_host("panel", assignment["host_id"])
+
+    lease = store.endpoint_lease("panel", assignment["host_id"])
+    assert lease["public_port"] == 35555
+    assert lease["public_names"] == ["abcd.example"]
+
+    rebuilt = RoutingOrchestrator(store).build_plan(run_id)
+    row = next(
+        item for item in rebuilt["assignments"]
+        if item["host_id"] == assignment["host_id"]
+    )
+    assert row["public_port"] == 35555
+
+
 def seed(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     now = utc_now()

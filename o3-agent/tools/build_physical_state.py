@@ -247,7 +247,7 @@ def main() -> None:
     # forwarding it must not count the panel traffic a second time.
     edge_assignments: set[tuple[str, str, int]] = set()
     latest_plan = db.execute(
-        "SELECT id FROM route_plans WHERE status IN ('ready','applied') ORDER BY id DESC LIMIT 1"
+        "SELECT id FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"
     ).fetchone()
     if latest_plan:
         edge_assignments = {
@@ -263,7 +263,8 @@ def main() -> None:
     # are staged.  Preserve its published ports even when an inventory change
     # (notably Marzban -> PasarGuard) gave the same inbound a new numeric ID.
     desired_plan = db.execute(
-        "SELECT id FROM route_plans ORDER BY id DESC LIMIT 1"
+        """SELECT id FROM route_plans
+           WHERE status IN ('preview','active') ORDER BY id DESC LIMIT 1"""
     ).fetchone()
     assigned_by_inbound: dict[tuple[str, str, str], set[int]] = {}
     assigned_by_tag: dict[tuple[str, str], set[int]] = {}
@@ -781,7 +782,10 @@ def main() -> None:
                 "mode": material.stat().st_mode & 0o777,
             })
 
-    plan = db.execute("SELECT id FROM route_plans ORDER BY id DESC LIMIT 1").fetchone()
+    plan = db.execute(
+        """SELECT id FROM route_plans
+           WHERE status IN ('preview','active') ORDER BY id DESC LIMIT 1"""
+    ).fetchone()
     state = {
         "version": 1,
         "generation": int(time.time()),

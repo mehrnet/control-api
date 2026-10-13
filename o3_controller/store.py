@@ -914,6 +914,16 @@ class Store:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (panel_id, host_id)
                 );
+                CREATE TABLE IF NOT EXISTS managed_endpoint_leases (
+                    panel_id TEXT NOT NULL,
+                    host_id TEXT NOT NULL,
+                    public_names TEXT NOT NULL,
+                    public_port INTEGER NOT NULL,
+                    rendered_fingerprint TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (panel_id, host_id)
+                );
                 CREATE TABLE IF NOT EXISTS panel_node_profiles (
                     panel_id TEXT NOT NULL,
                     profile_id TEXT NOT NULL,
@@ -1395,6 +1405,61 @@ class Store:
             }.items():
                 if column not in route_plan_columns:
                     db.execute(f"ALTER TABLE route_plans ADD COLUMN {column} {declaration}")
+            # Route plans are immutable history.  Exactly one successfully
+            # promoted plan is active; newer preview plans may be staged
+            # without changing what normal readers or subscriptions consume.
+            active_plan = db.execute(
+                "SELECT id FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if active_plan is None:
+                latest_plan = db.execute(
+                    "SELECT id FROM route_plans WHERE status!='failed' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if latest_plan is not None:
+                    db.execute(
+                        "UPDATE route_plans SET status='superseded' WHERE id!=? AND status IN ('ok','preview')",
+                        (int(latest_plan[0]),),
+                    )
+                    db.execute(
+                        "UPDATE route_plans SET status='active' WHERE id=?",
+                        (int(latest_plan[0]),),
+                    )
+            # Existing managed endpoints become leases during the online
+            # migration.  The lease row intentionally survives un-management
+            # so re-enabling a host cannot silently allocate a different port.
+            for managed_row in db.execute(
+                "SELECT panel_id,host_id,managed_payload,dns_snapshots,created_at,updated_at FROM managed_hosts"
+            ).fetchall():
+                try:
+                    payload = json.loads(managed_row["managed_payload"] or "{}")
+                    snapshots = json.loads(managed_row["dns_snapshots"] or "[]")
+                    names = sorted({
+                        str(row.get("public_name") or "").strip().rstrip(".").lower()
+                        for row in snapshots if str(row.get("public_name") or "").strip()
+                    })
+                    port = int(payload.get("port") or 0)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                if not names or not port:
+                    continue
+                rendered = {
+                    key: payload.get(key) for key in sorted(HOST_CLIENT_FIELDS)
+                    if key in payload
+                }
+                rendered.update({"address": names, "port": port})
+                fingerprint = hashlib.sha256(json.dumps(
+                    rendered, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode()).hexdigest()
+                db.execute(
+                    """INSERT INTO managed_endpoint_leases
+                       (panel_id,host_id,public_names,public_port,rendered_fingerprint,
+                        created_at,updated_at) VALUES (?,?,?,?,?,?,?)
+                       ON CONFLICT(panel_id,host_id) DO NOTHING""",
+                    (managed_row["panel_id"], managed_row["host_id"],
+                     json.dumps(names), port, fingerprint,
+                     managed_row["created_at"], managed_row["updated_at"]),
+                )
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_o3_node_alias ON o3_zones(node_alias)")
             reachability_columns = {
                 row[1] for row in db.execute("PRAGMA table_info(zone_reachability)")
@@ -3689,7 +3754,8 @@ class Store:
         evaluated_at = utc_now()
         with self.connect() as db:
             latest = db.execute(
-                "SELECT * FROM route_plans ORDER BY id DESC LIMIT 1"
+                """SELECT * FROM route_plans
+                   WHERE status IN ('active','preview') ORDER BY id DESC LIMIT 1"""
             ).fetchone()
             if latest:
                 previous_hash = latest["assignment_hash"]
@@ -3708,12 +3774,16 @@ class Store:
                          int(latest["id"])),
                     )
                     return int(latest["id"])
+            active = db.execute(
+                "SELECT id FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
             cursor = db.execute(
                 """INSERT INTO route_plans
                    (probe_run_id,scan_id,created_at,status,summary,assignment_hash,
                     last_evaluated_scan_id,last_evaluated_probe_run_id,last_evaluated_at)
                    VALUES (?,?,?,?,?,?,?,?,?)""",
-                (probe_run_id, scan_id, evaluated_at, "preview", json.dumps(summary),
+                (probe_run_id, scan_id, evaluated_at,
+                 "preview" if active is not None else "active", json.dumps(summary),
                  assignment_hash, scan_id, probe_run_id, evaluated_at),
             )
             plan_id = int(cursor.lastrowid)
@@ -3739,7 +3809,13 @@ class Store:
     def routing_overview(self, plan_id: int | None = None) -> dict[str, Any]:
         with self.connect() as db:
             if plan_id is None:
-                plan = db.execute("SELECT * FROM route_plans ORDER BY id DESC LIMIT 1").fetchone()
+                plan = db.execute(
+                    "SELECT * FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if plan is None:
+                    plan = db.execute(
+                        "SELECT * FROM route_plans WHERE status!='failed' ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
             else:
                 plan = db.execute("SELECT * FROM route_plans WHERE id=?", (plan_id,)).fetchone()
             runs = [dict(row) for row in db.execute(
@@ -3764,11 +3840,106 @@ class Store:
         return {"plan": result_plan, "assignments": assignments,
                 "probe_runs": runs, "probe_results": probes}
 
+    def active_route_plan_id(self) -> int | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT id FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return int(row[0]) if row else None
+
+    def promote_route_plan(self, plan_id: int) -> int | None:
+        """Atomically make a verified preview active and retain its predecessor."""
+        with self.connect() as db:
+            candidate = db.execute(
+                "SELECT id,status FROM route_plans WHERE id=?", (int(plan_id),)
+            ).fetchone()
+            if candidate is None:
+                raise ValueError(f"route plan {plan_id} does not exist")
+            if str(candidate["status"]) == "failed":
+                raise ValueError(f"route plan {plan_id} has failed verification")
+            prior = db.execute(
+                "SELECT id FROM route_plans WHERE status='active' AND id!=? ORDER BY id DESC LIMIT 1",
+                (int(plan_id),),
+            ).fetchone()
+            db.execute(
+                "UPDATE route_plans SET status='superseded' WHERE status='active' AND id!=?",
+                (int(plan_id),),
+            )
+            db.execute(
+                "UPDATE route_plans SET status='active' WHERE id=?", (int(plan_id),)
+            )
+        return int(prior[0]) if prior else None
+
+    def fail_route_plan(self, plan_id: int, error: str) -> None:
+        """Reject a candidate without deleting it or disturbing the active plan."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT summary,status FROM route_plans WHERE id=?", (int(plan_id),)
+            ).fetchone()
+            if row is None or str(row["status"]) == "active":
+                return
+            try:
+                summary = json.loads(row["summary"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                summary = {}
+            summary["promotion_error"] = str(error)[:2000]
+            summary["failed_at"] = utc_now()
+            db.execute(
+                "UPDATE route_plans SET status='failed',summary=? WHERE id=?",
+                (json.dumps(summary), int(plan_id)),
+            )
+
+    def route_plan_is_healthy(self, plan_id: int) -> bool:
+        """Conservatively decide whether a retained plan is a safe rollback."""
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT relay_zone,physical_zone,destination_type,path_mode
+                   FROM route_assignments WHERE plan_id=?""",
+                (int(plan_id),),
+            ).fetchall()
+            required = {
+                str(value) for row in rows
+                for value in (
+                    row["relay_zone"],
+                    row["physical_zone"] if str(row["destination_type"]) != "external" else None,
+                )
+                if value and not str(value).startswith("external:")
+            }
+            if not required:
+                return bool(rows)
+            placeholders = ",".join("?" for _ in required)
+            zones = {
+                str(row["zone_id"]): dict(row) for row in db.execute(
+                    f"""SELECT zone_id,enabled,last_heartbeat_at FROM o3_zones
+                        WHERE zone_id IN ({placeholders})""",
+                    tuple(sorted(required)),
+                )
+            }
+            reachability = {
+                str(row["zone_id"]): dict(row) for row in db.execute(
+                    f"""SELECT zone_id,consecutive_failures FROM zone_reachability
+                        WHERE vantage_id='cellular-primary'
+                          AND zone_id IN ({placeholders})""",
+                    tuple(sorted(required)),
+                )
+            }
+        if set(zones) != required:
+            return False
+        for zone_id, zone in zones.items():
+            if not bool(zone.get("enabled")):
+                return False
+            if int((reachability.get(zone_id) or {}).get("consecutive_failures") or 0) >= 3:
+                return False
+        return True
+
     def relay_route_dependencies(self, plan_id: int | None = None) -> dict[str, set[str]]:
         """Physical zones that must be acknowledged before each relay is staged."""
         with self.connect() as db:
             if plan_id is None:
-                row = db.execute("SELECT id FROM route_plans ORDER BY id DESC LIMIT 1").fetchone()
+                row = db.execute(
+                    """SELECT id FROM route_plans
+                       WHERE status IN ('preview','active') ORDER BY id DESC LIMIT 1"""
+                ).fetchone()
                 if not row:
                     return {}
                 plan_id = int(row[0])
@@ -3788,7 +3959,9 @@ class Store:
     def configured_egress(self) -> dict[str, Any]:
         """Configured destinations aligned to the inventory scan of the active plan."""
         with self.connect() as db:
-            plan = db.execute("SELECT * FROM route_plans ORDER BY id DESC LIMIT 1").fetchone()
+            plan = db.execute(
+                "SELECT * FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
             if not plan:
                 return {"plan_id": None, "scan_id": None,
                         "coverage": {"routes": 0, "resolved_routes": 0, "unknown_routes": 0,
@@ -4703,6 +4876,19 @@ class Store:
                           original_payload: dict[str, Any], managed_payload: dict[str, Any],
                           dns_snapshots: list[dict[str, Any]]) -> None:
         now = utc_now()
+        public_names = sorted({
+            str(row.get("public_name") or "").strip().rstrip(".").lower()
+            for row in dns_snapshots if str(row.get("public_name") or "").strip()
+        })
+        public_port = int(managed_payload.get("port") or 0)
+        rendered = {
+            key: managed_payload.get(key) for key in sorted(HOST_CLIENT_FIELDS)
+            if key in managed_payload
+        }
+        rendered.update({"address": public_names, "port": public_port})
+        rendered_fingerprint = hashlib.sha256(json.dumps(
+            rendered, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        ).encode()).hexdigest()
         with self.connect() as db:
             db.execute(
                 """INSERT INTO managed_hosts
@@ -4716,6 +4902,43 @@ class Store:
                 (panel_id, str(host_id), plan_id, json.dumps(original_payload),
                  json.dumps(managed_payload), json.dumps(dns_snapshots), now, now),
             )
+            if public_names and public_port:
+                db.execute(
+                    """INSERT INTO managed_endpoint_leases
+                       (panel_id,host_id,public_names,public_port,rendered_fingerprint,
+                        created_at,updated_at) VALUES (?,?,?,?,?,?,?)
+                       ON CONFLICT(panel_id,host_id) DO UPDATE SET
+                        public_names=excluded.public_names,
+                        rendered_fingerprint=excluded.rendered_fingerprint,
+                        updated_at=excluded.updated_at""",
+                    (panel_id, str(host_id), json.dumps(public_names), public_port,
+                     rendered_fingerprint, now, now),
+                )
+
+    def endpoint_lease(self, panel_id: str, host_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT * FROM managed_endpoint_leases
+                   WHERE panel_id=? AND host_id=?""",
+                (panel_id, str(host_id)),
+            ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["public_names"] = json.loads(result["public_names"] or "[]")
+        return result
+
+    def endpoint_leases(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM managed_endpoint_leases ORDER BY panel_id,host_id"
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["public_names"] = json.loads(item["public_names"] or "[]")
+            result.append(item)
+        return result
 
     def delete_managed_host(self, panel_id: str, host_id: str) -> None:
         with self.connect() as db:
@@ -4738,7 +4961,13 @@ class Store:
 
     def latest_route_plan_id(self) -> int | None:
         with self.connect() as db:
-            row = db.execute("SELECT id FROM route_plans ORDER BY id DESC LIMIT 1").fetchone()
+            # During staged deployment agents must consume the newest preview.
+            # Failed plans are excluded, after which the active plan naturally
+            # becomes the rollback target.
+            row = db.execute(
+                """SELECT id FROM route_plans
+                   WHERE status IN ('preview','active') ORDER BY id DESC LIMIT 1"""
+            ).fetchone()
         return int(row[0]) if row else None
 
     def zone_plan_is_current(self, zone_id: str, plan_id: int) -> bool:
@@ -4851,7 +5080,7 @@ class Store:
                 "SELECT zone_id,collected_at_ms,status,payload_json FROM controller_zone_current"
             ).fetchall()
             latest_plan = db.execute(
-                "SELECT id FROM route_plans ORDER BY id DESC LIMIT 1"
+                "SELECT id FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"
             ).fetchone()
             plan_rows = db.execute("SELECT zone_id,plan_id FROM zone_plan_state").fetchall()
         by_panel: dict[str, list[dict[str, Any]]] = {}
@@ -7007,7 +7236,7 @@ class Store:
         with self.connect() as db:
             latest = db.execute(
                 """SELECT coalesce(last_evaluated_scan_id,scan_id) AS scan_id
-                   FROM route_plans ORDER BY id DESC LIMIT 1"""
+                   FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"""
             ).fetchone()
             if latest is None:
                 return True
@@ -7024,7 +7253,7 @@ class Store:
         with self.connect() as db:
             latest = db.execute(
                 """SELECT coalesce(last_evaluated_scan_id,scan_id) AS scan_id
-                   FROM route_plans ORDER BY id DESC LIMIT 1"""
+                   FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"""
             ).fetchone()
             if latest is None:
                 return [
@@ -7162,7 +7391,9 @@ class Store:
             (row["panel_id"], str(row["host_id"])): row
             for row in db.execute("SELECT * FROM managed_hosts")
         }
-        latest_plan = db.execute("SELECT id FROM route_plans ORDER BY id DESC LIMIT 1").fetchone()
+        latest_plan = db.execute(
+            "SELECT id FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
         assigned = set()
         if latest_plan:
             assigned = {
