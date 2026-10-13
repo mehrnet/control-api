@@ -83,7 +83,7 @@ def run() -> None:
                 ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
                  "-o", "ConnectionAttempts=1", "-o", "ProxyCommand=none",
                  "-o", "ProxyJump=none", "-o", "ControlMaster=no",
-                 "-o", "ControlPath=none", "-o", "StrictHostKeyChecking=yes",
+                 "-o", "ControlPath=none", "-o", "StrictHostKeyChecking=accept-new",
                  "root@" + host, "true"],
                 capture_output=True, text=True, timeout=10,
             )

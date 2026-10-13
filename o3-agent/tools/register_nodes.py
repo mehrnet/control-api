@@ -9,6 +9,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -90,17 +91,21 @@ def probe_management_ports(address: str, registration: dict) -> None:
 def mark_management_switched(
     db: Any, zone_id: str, registration: dict,
 ) -> None:
+    # Keep controller timestamps as ISO text on both SQLite and PostgreSQL.
+    # PostgreSQL does not allow COALESCE(text, timestamptz), which previously
+    # aborted every physical-zone reconcile after the database migration.
+    switched_at = datetime.now(timezone.utc).isoformat()
     for mapping in registration.get("management_ports") or []:
         db.execute(
             """UPDATE o3_management_port_allocations
                SET migration_state=CASE
                      WHEN migration_state='dual' THEN 'panel_updated'
                      ELSE migration_state END,
-                   switched_at=coalesce(switched_at,CURRENT_TIMESTAMP),
-                   updated_at=CURRENT_TIMESTAMP
+                   switched_at=coalesce(switched_at,?),
+                   updated_at=?
                WHERE zone_id=? AND panel_id=? AND container_name=? AND channel=?
                  AND port=?""",
-            (zone_id, registration["panel_id"], registration["container"],
+            (switched_at, switched_at, zone_id, registration["panel_id"], registration["container"],
              mapping["channel"], int(mapping["port"])),
         )
 

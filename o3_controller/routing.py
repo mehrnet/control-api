@@ -55,7 +55,14 @@ def _relay_is_reachable(zone: dict[str, Any], report: dict[str, Any] | None) -> 
     # Missing data remains unknown for legacy nodes; it is not recovery evidence.
     if not report:
         return True
-    if not report.get("ssh_ok") and int(report.get("consecutive_failures") or 0) >= 3:
+    # Agent reachability plus authoritative ICMP success proves that the path
+    # is live even when SSH authentication or host-key validation fails.  SSH
+    # is an administrative signal, not a customer data-plane protocol.
+    path_proven = bool(report.get("agent_ok")) and (
+        not report.get("icmp_authoritative") or report.get("icmp_ok") is not False
+    )
+    if (not path_proven and not report.get("ssh_ok")
+            and int(report.get("consecutive_failures") or 0) >= 3):
         return False
     if (
         report.get("icmp_authoritative")
@@ -67,7 +74,8 @@ def _relay_is_reachable(zone: dict[str, Any], report: dict[str, Any] | None) -> 
     age_ms = int(time.time() * 1000) - int(report.get("checked_at_ms") or 0)
     if age_ms > 90_000:
         return True
-    return bool(report.get("ssh_ok")) or int(report.get("consecutive_failures") or 0) < 3
+    return (path_proven or bool(report.get("ssh_ok"))
+            or int(report.get("consecutive_failures") or 0) < 3)
 
 
 def _route_host(zone_id: str) -> str | None:
