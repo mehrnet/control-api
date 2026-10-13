@@ -3057,10 +3057,10 @@ exec sudo "$tmp"
     def reveal_provider_token(provider_id: str, request: Request) -> JSONResponse:
         require_account_session(request)
         try:
-            token = providers.token(provider_id)
+            secrets = providers.secrets(provider_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail="Provider not found") from exc
-        return JSONResponse({"api_token": token}, headers={"Cache-Control": "no-store"})
+        return JSONResponse(secrets, headers={"Cache-Control": "no-store"})
 
     @app.get(prefix + "/api/v1/domain-providers/{provider_id}/domains")
     def provider_domains(provider_id: str, request: Request) -> dict[str, Any]:
@@ -3122,10 +3122,10 @@ exec sudo "$tmp"
     def reveal_server_provider_token(provider_id: str, request: Request) -> JSONResponse:
         require_account_session(request)
         try:
-            token = server_providers.token(provider_id)
+            secrets = server_providers.secrets(provider_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return JSONResponse({"api_token": token}, headers={"Cache-Control": "no-store"})
+        return JSONResponse(secrets, headers={"Cache-Control": "no-store"})
 
     @app.post(prefix + "/api/v1/server-providers/{provider_id}/test")
     def test_server_provider(provider_id: str, request: Request) -> dict[str, Any]:
@@ -4146,6 +4146,15 @@ exec sudo "$tmp"
             return {"panel": panel, "scan_job": job["work_key"]}
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(prefix + "/api/v1/panels/{panel_id}/reveal-proxy")
+    def reveal_panel_proxy(panel_id: str, request: Request) -> JSONResponse:
+        require_account_session(request)
+        try:
+            proxy_url = store.panel_proxy_url(panel_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="panel not found") from exc
+        return JSONResponse({"proxy_url": proxy_url}, headers={"Cache-Control": "no-store"})
 
     @app.put(prefix + "/api/v1/panels/{panel_id}/version-host")
     async def set_panel_version_host(panel_id: str, request: Request) -> dict[str, Any]:

@@ -12,7 +12,8 @@ RUN pip install --no-cache-dir \
     "cryptography>=44.0" \
     "certbot>=3.1" \
     "certbot-dns-cloudflare>=3.1" \
-    "psycopg[binary]>=3.2"
+    "psycopg[binary]>=3.2" \
+    "PySocks>=1.7.1"
 RUN pip install --no-cache-dir "psycopg-pool>=3.2"
 
 ENV PYTHONUNBUFFERED=1

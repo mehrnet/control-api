@@ -179,10 +179,10 @@ class ManagedHostService:
             ):
                 candidates.append(current)
 
-        clients: dict[tuple[str, str], CloudflareClient] = {}
-        resolvers: dict[tuple[str, str], CloudflareResolver] = {}
+        clients: dict[tuple[str, str, str], CloudflareClient] = {}
+        resolvers: dict[tuple[str, str, str], CloudflareResolver] = {}
         panels: dict[str, PanelClient] = {}
-        reserved: dict[tuple[str, str], set[str]] = {}
+        reserved: dict[tuple[str, str, str], set[str]] = {}
         migrated = 0
         preserved = 0
         failures: list[dict[str, str]] = []
@@ -201,9 +201,13 @@ class ManagedHostService:
                 panel_config = self.store.panel_config(panel_id)
                 if not config or not config.get("dns_api_token") or not panel_config:
                     raise HostManagementError("panel or Cloudflare credentials are unavailable")
-                account_key = (str(config["dns_account_id"]), str(config["dns_api_token"]))
+                account_key = (str(config["dns_account_id"]), str(config["dns_api_token"]),
+                               str(config.get("proxy_url") or ""))
                 if account_key not in clients:
-                    clients[account_key] = self.cloudflare_factory(*account_key)
+                    clients[account_key] = (
+                        self.cloudflare_factory(account_key[0], account_key[1], proxy_url=account_key[2])
+                        if account_key[2] else self.cloudflare_factory(account_key[0], account_key[1])
+                    )
                     resolvers[account_key] = CloudflareResolver(clients[account_key])
                     reserved[account_key] = set()
                 if panel_id not in panels:
@@ -508,7 +512,7 @@ class ManagedHostService:
                 timings.update({str(key): float(value) for key, value in route_details.items()})
             timings["route_staging"] = elapsed(route_started)
 
-        clients: dict[tuple[str, str], CloudflareClient] = {}
+        clients: dict[tuple[str, str, str], CloudflareClient] = {}
         new_snapshots: dict[tuple[str, str], list[dict[str, Any]]] = {}
         operations: dict[tuple[str, str, str], dict[str, Any]] = {}
         restore_count = 0
@@ -517,8 +521,14 @@ class ManagedHostService:
             config = self.store.panel_dns_connection(panel_id)
             if not config or not config.get("dns_api_token"):
                 raise HostManagementError(f"{panel_id}: Cloudflare credentials are unavailable")
-            account_key = (str(config["dns_account_id"]), str(config["dns_api_token"]))
-            client = clients.setdefault(account_key, self.cloudflare_factory(*account_key))
+            account_key = (str(config["dns_account_id"]), str(config["dns_api_token"]),
+                           str(config.get("proxy_url") or ""))
+            if account_key not in clients:
+                clients[account_key] = (
+                    self.cloudflare_factory(account_key[0], account_key[1], proxy_url=account_key[2])
+                    if account_key[2] else self.cloudflare_factory(account_key[0], account_key[1])
+                )
+            client = clients[account_key]
             snapshots = []
             for resolved in preview_by_host[key]:
                 identity = dns_identity(resolved)
@@ -874,7 +884,11 @@ class ManagedHostService:
             raise HostManagementError("panel has no Cloudflare DNS credentials")
         if not panel_config:
             raise HostManagementError("panel is not registered")
-        cloudflare = self.cloudflare_factory(dns_config["dns_account_id"], dns_config["dns_api_token"])
+        proxy_url = str(dns_config.get("proxy_url") or "")
+        cloudflare = (
+            self.cloudflare_factory(dns_config["dns_account_id"], dns_config["dns_api_token"], proxy_url=proxy_url)
+            if proxy_url else self.cloudflare_factory(dns_config["dns_account_id"], dns_config["dns_api_token"])
+        )
         resolver = CloudflareResolver(cloudflare)
         panel = self.panel_factory(panel_config)
         original_host = panel.host(str(host_id))
@@ -1006,7 +1020,11 @@ class ManagedHostService:
         panel_config = self.store.panel_config(panel_id)
         if not dns_config or not dns_config.get("dns_api_token") or not panel_config:
             raise HostManagementError("panel or Cloudflare credentials are unavailable")
-        cloudflare = self.cloudflare_factory(dns_config["dns_account_id"], dns_config["dns_api_token"])
+        proxy_url = str(dns_config.get("proxy_url") or "")
+        cloudflare = (
+            self.cloudflare_factory(dns_config["dns_account_id"], dns_config["dns_api_token"], proxy_url=proxy_url)
+            if proxy_url else self.cloudflare_factory(dns_config["dns_account_id"], dns_config["dns_api_token"])
+        )
         panel = self.panel_factory(panel_config)
         restored_records: list[dict[str, Any]] = []
         try:

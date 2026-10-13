@@ -92,6 +92,21 @@ def test_update_preserves_blank_token_and_rejects_account_move(registry):
         registry.update(pid, {'account_id':'different'})
 
 
+def test_domain_proxy_is_redacted_revealable_and_clearable(registry):
+    provider = registry.create({
+        'name': 'Proxied', 'account_id': 'account-2', 'api_token': 'token-2',
+        'proxy_url': 'socks5h://user:secret@proxy.example:1080',
+    })
+    assert provider['proxy_configured'] is True
+    assert provider['proxy_hint'] == 'SOCKS5H · proxy.example:1080'
+    assert 'secret' not in json.dumps(provider)
+    assert registry.secrets(provider['id'])['proxy_url'].endswith('@proxy.example:1080')
+    assert registry.update(provider['id'], {'proxy_url': ''})['proxy_configured'] is True
+    cleared = registry.update(provider['id'], {'clear_proxy': True})
+    assert cleared['proxy_configured'] is False
+    assert registry.secrets(provider['id'])['proxy_url'] == ''
+
+
 def test_records_require_discovered_zone_in_selected_account(registry):
     registry.migrate_legacy(apply=True)
     pid = registry.list()[0]['id']

@@ -12,6 +12,7 @@ dependencies = [
   "certbot-dns-cloudflare>=3.1",
   "psycopg[binary]>=3.2",
   "psycopg-pool>=3.2",
+  "PySocks>=1.7.1",
 ]
 
 [project.scripts]

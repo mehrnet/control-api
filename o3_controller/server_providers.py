@@ -9,6 +9,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable
 
+from .proxy import build_proxy_opener, proxy_hint, proxy_value
 from .store import Store, utc_now
 
 
@@ -17,14 +18,15 @@ class ServerProviderError(RuntimeError):
 
 
 def _json_request(url: str, *, headers: dict[str, str] | None = None,
-                  form: dict[str, Any] | None = None, timeout: int = 20) -> Any:
+                  form: dict[str, Any] | None = None, timeout: int = 20,
+                  proxy_url: str | None = None) -> Any:
     body = urllib.parse.urlencode(form, doseq=True).encode() if form is not None else None
     request = urllib.request.Request(
         url, data=body, headers={"Accept": "application/json", "User-Agent": "o3-controller/1", **(headers or {})},
         method="POST" if form is not None else "GET",
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with build_proxy_opener(proxy_url).open(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:
@@ -55,8 +57,8 @@ def _addresses(values: Any) -> list[str]:
 
 
 class HetznerCloudAdapter:
-    def __init__(self, token: str, request: Callable[..., Any] = _json_request):
-        self.token, self.request = token, request
+    def __init__(self, token: str, request: Callable[..., Any] = _json_request, *, proxy_url: str = ""):
+        self.token, self.proxy_url, self.request = token, proxy_url, request
 
     def inventory(self) -> dict[str, Any]:
         page, servers = 1, []
@@ -64,6 +66,7 @@ class HetznerCloudAdapter:
             payload = self.request(
                 f"https://api.hetzner.cloud/v1/servers?per_page=50&page={page}",
                 headers={"Authorization": f"Bearer {self.token}"},
+                proxy_url=self.proxy_url,
             )
             batch = payload.get("servers") or []
             servers.extend(batch)
@@ -90,13 +93,15 @@ class HetznerCloudAdapter:
 
 
 class GcoreCloudAdapter:
-    def __init__(self, token: str, project_id: str = "", request: Callable[..., Any] = _json_request):
-        self.token, self.project_id, self.request = token, project_id, request
+    def __init__(self, token: str, project_id: str = "", request: Callable[..., Any] = _json_request, *,
+                 proxy_url: str = ""):
+        self.token, self.project_id, self.proxy_url, self.request = token, project_id, proxy_url, request
 
     def inventory(self) -> dict[str, Any]:
         payload = self.request(
             "https://api.gcore.com/cloud/v1/projects?limit=1000",
             headers={"Authorization": f"apikey {self.token}"},
+            proxy_url=self.proxy_url,
         )
         projects = payload.get("results") or []
         if self.project_id:
@@ -114,20 +119,23 @@ class GcoreCloudAdapter:
 class HostkeyAdapter:
     base = "https://invapi.hostkey.com"
 
-    def __init__(self, token: str, request: Callable[..., Any] = _json_request):
-        self.api_key, self.request = token, request
+    def __init__(self, token: str, request: Callable[..., Any] = _json_request, *, proxy_url: str = ""):
+        self.api_key, self.proxy_url, self.request = token, proxy_url, request
 
     def inventory(self) -> dict[str, Any]:
-        login = self.request(self.base + "/auth.php", form={"action": "login", "key": self.api_key, "ttl": 300})
+        login = self.request(self.base + "/auth.php", form={"action": "login", "key": self.api_key, "ttl": 300},
+                             proxy_url=self.proxy_url)
         session = login.get("token")
         if not session:
             raise ServerProviderError(login.get("message") or "HOSTKEY did not return a session token")
-        project_payload = self.request(self.base + "/projects.php", form={"action": "list", "token": session})
+        project_payload = self.request(self.base + "/projects.php", form={"action": "list", "token": session},
+                                       proxy_url=self.proxy_url)
         projects = project_payload.get("data") or []
         server_ids = [str(item) for item in login.get("servers") or [] if str(item)]
         servers: list[dict[str, Any]] = []
         if server_ids:
-            inventory = self.request(self.base + "/eq.php", form={"action": "list", "token": session, "id[]": server_ids})
+            inventory = self.request(self.base + "/eq.php", form={"action": "list", "token": session, "id[]": server_ids},
+                                     proxy_url=self.proxy_url)
             for item in inventory.get("servers") or []:
                 servers.append({
                     "id": str(item.get("id") or ""),
@@ -155,12 +163,16 @@ class ServerProviderRegistry:
                 CREATE TABLE IF NOT EXISTS server_providers (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL,
                     api_token TEXT NOT NULL, project_id TEXT NOT NULL DEFAULT '',
+                    proxy_url TEXT NOT NULL DEFAULT '',
                     credential_digest TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1,
                     inventory_json TEXT NOT NULL DEFAULT '{}',
                     last_test_status TEXT, last_test_error TEXT, last_test_at TEXT,
                     last_synced_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
             """)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(server_providers)")}
+            if "proxy_url" not in columns:
+                db.execute("ALTER TABLE server_providers ADD COLUMN proxy_url TEXT NOT NULL DEFAULT ''")
 
     @staticmethod
     def identity(kind: str, token: str, project_id: str) -> str:
@@ -178,12 +190,15 @@ class ServerProviderRegistry:
         value = dict(row)
         value.pop("api_token", None)
         value.pop("credential_digest", None)
+        raw_proxy = value.pop("proxy_url", "")
         try:
             inventory = json.loads(value.pop("inventory_json") or "{}")
         except json.JSONDecodeError:
             inventory = {}
         value["enabled"] = bool(value.get("enabled"))
         value["token_configured"] = True
+        value["proxy_configured"] = bool(raw_proxy)
+        value["proxy_hint"] = proxy_hint(raw_proxy)
         value["inventory"] = inventory
         value["project_count"] = len(inventory.get("projects") or [])
         value["server_count"] = len(inventory.get("servers") or [])
@@ -199,6 +214,7 @@ class ServerProviderRegistry:
         name = str(data.get("name") or "").strip()
         token = str(data.get("api_token") or "").strip()
         project_id = str(data.get("project_id") or "").strip()
+        configured_proxy = proxy_value(data)
         if kind not in self.kinds:
             raise ValueError("Provider type must be hetzner, gcore, or hostkey")
         if not name or not token:
@@ -212,8 +228,9 @@ class ServerProviderRegistry:
         try:
             with self.store.connect() as db:
                 db.execute("""INSERT INTO server_providers
-                    (id,name,type,api_token,project_id,credential_digest,created_at,updated_at)
-                    VALUES (?,?,?,?,?,?,?,?)""", (provider_id, name, kind, token, project_id, digest, now, now))
+                    (id,name,type,api_token,project_id,proxy_url,credential_digest,created_at,updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?)""", (provider_id, name, kind, token, project_id,
+                    configured_proxy, digest, now, now))
         except Exception as exc:
             if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
                 raise ValueError("These provider credentials are already configured") from exc
@@ -228,6 +245,7 @@ class ServerProviderRegistry:
         token = str(data.get("api_token") or "").strip() or old["api_token"]
         project_id = str(data.get("project_id", old["project_id"]) or "").strip()
         enabled = 1 if data.get("enabled", bool(old["enabled"])) is not False else 0
+        configured_proxy = proxy_value(data, old["proxy_url"])
         if not name or (old["type"] != "gcore" and project_id):
             raise ValueError("Invalid server provider fields")
         digest = self.identity(old["type"], token, project_id)
@@ -235,9 +253,9 @@ class ServerProviderRegistry:
             duplicate = db.execute("SELECT 1 FROM server_providers WHERE credential_digest=? AND id<>?", (digest, provider_id)).fetchone()
             if duplicate:
                 raise ValueError("These provider credentials are already configured")
-            db.execute("""UPDATE server_providers SET name=?,api_token=?,project_id=?,enabled=?,
+            db.execute("""UPDATE server_providers SET name=?,api_token=?,project_id=?,proxy_url=?,enabled=?,
                 credential_digest=?,updated_at=? WHERE id=?""",
-                (name, token, project_id, enabled, digest, utc_now(), provider_id))
+                (name, token, project_id, configured_proxy, enabled, digest, utc_now(), provider_id))
         return self._public(self._row(provider_id))
 
     def delete(self, provider_id: str) -> None:
@@ -248,12 +266,18 @@ class ServerProviderRegistry:
     def token(self, provider_id: str) -> str:
         return str(self._row(provider_id)["api_token"])
 
+    def secrets(self, provider_id: str) -> dict[str, str]:
+        row = self._row(provider_id)
+        return {"api_token": str(row["api_token"]), "proxy_url": str(row["proxy_url"] or "")}
+
     def _inventory(self, row: Any) -> dict[str, Any]:
         adapter_type = self.adapters[str(row["type"])]
         if row["type"] == "gcore":
-            adapter = adapter_type(row["api_token"], row["project_id"])
+            adapter = (adapter_type(row["api_token"], row["project_id"], proxy_url=row["proxy_url"])
+                       if row["proxy_url"] else adapter_type(row["api_token"], row["project_id"]))
         else:
-            adapter = adapter_type(row["api_token"])
+            adapter = (adapter_type(row["api_token"], proxy_url=row["proxy_url"])
+                       if row["proxy_url"] else adapter_type(row["api_token"]))
         result = adapter.inventory()
         if not isinstance(result, dict) or not isinstance(result.get("projects", []), list) or not isinstance(result.get("servers", []), list):
             raise ServerProviderError("Provider returned an invalid inventory response")

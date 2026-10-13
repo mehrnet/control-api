@@ -14,6 +14,7 @@ from typing import Any
 
 from .config import PanelConfig
 from .egress import compact_core
+from .proxy import build_proxy_opener
 
 
 class PanelError(RuntimeError):
@@ -95,7 +96,9 @@ class PanelClient:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
         try:
-            with urllib.request.urlopen(request, timeout=self.config.timeout_seconds, context=context) as response:
+            with build_proxy_opener(self.config.proxy_url, context=context).open(
+                request, timeout=self.config.timeout_seconds
+            ) as response:
                 raw = response.read()
                 return json.loads(raw) if raw else {}
         except Exception as exc:
@@ -125,7 +128,9 @@ class PanelClient:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
         try:
-            with urllib.request.urlopen(request, timeout=self.config.timeout_seconds, context=context) as response:
+            with build_proxy_opener(self.config.proxy_url, context=context).open(
+                request, timeout=self.config.timeout_seconds
+            ) as response:
                 payload = json.loads(response.read())
             self.token = payload["access_token"]
         except Exception as exc:
@@ -156,10 +161,8 @@ class PanelClient:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
         try:
-            with urllib.request.urlopen(
-                request,
-                timeout=timeout_seconds or self.config.timeout_seconds,
-                context=context,
+            with build_proxy_opener(self.config.proxy_url, context=context).open(
+                request, timeout=timeout_seconds or self.config.timeout_seconds,
             ) as response:
                 raw = response.read()
                 return json.loads(raw) if raw else {}
@@ -428,7 +431,9 @@ class PanelClient:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
         try:
-            with urllib.request.urlopen(request, timeout=self.config.timeout_seconds, context=context) as response:
+            with build_proxy_opener(self.config.proxy_url, context=context).open(
+                request, timeout=self.config.timeout_seconds
+            ) as response:
                 return {"reachable": True, "http_status": response.status, "final_url": response.geturl()}
         except urllib.error.HTTPError as exc:
             return {"reachable": True, "http_status": exc.code, "final_url": exc.geturl()}
@@ -620,10 +625,7 @@ class XUIClient:
         if not config.verify_tls:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
-        self.opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(jar),
-            urllib.request.HTTPSHandler(context=context),
-        )
+        self.opener = build_proxy_opener(config.proxy_url, context=context, cookie_jar=jar)
 
     def _url(self, path: str) -> str:
         return self.config.base_url.rstrip("/") + "/" + path.lstrip("/")

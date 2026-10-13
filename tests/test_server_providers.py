@@ -10,9 +10,10 @@ from o3_controller.store import Store
 
 
 class FakeAdapter:
-    def __init__(self, token, project_id=""):
+    def __init__(self, token, project_id="", *, proxy_url=""):
         self.token = token
         self.project_id = project_id
+        self.proxy_url = proxy_url
 
     def inventory(self):
         if self.token == "bad":
@@ -76,6 +77,20 @@ def test_failed_sync_preserves_last_inventory(registry):
     failed = registry.list()[0]
     assert failed["server_count"] == 1
     assert failed["last_test_status"] == "failed"
+
+
+def test_server_proxy_is_redacted_used_and_clearable(registry):
+    provider = registry.create({
+        "name": "Proxied", "type": "hetzner", "api_token": "private",
+        "proxy_url": "https://user:secret@proxy.example:8443",
+    })
+    assert provider["proxy_configured"] is True
+    assert provider["proxy_hint"] == "HTTPS · proxy.example:8443"
+    assert "secret" not in json.dumps(provider)
+    assert registry.secrets(provider["id"])["proxy_url"].endswith("@proxy.example:8443")
+    assert registry._inventory(registry._row(provider["id"]))["projects"]
+    cleared = registry.update(provider["id"], {"clear_proxy": True})
+    assert cleared["proxy_configured"] is False
 
 
 def test_hetzner_adapter_paginates_and_normalizes():

@@ -16,6 +16,7 @@ from .config import PanelConfig
 from .egress import normalize_egress, resolve_bindings
 from .topology import DEFAULT_CELL_ID, DEFAULT_CLUSTER_ID
 from .postgres_compat import PostgresConnection, create_pool
+from .proxy import proxy_hint, proxy_value
 
 
 SECRET_FIELDS = {
@@ -405,6 +406,7 @@ class Store:
                     "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS drained_at TEXT",
                     "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS retire_started_at TEXT",
                     "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS retired_at TEXT",
+                    "ALTER TABLE panel_registry ADD COLUMN IF NOT EXISTS proxy_url TEXT",
                 ):
                     db.execute(statement)
                 db.execute(
@@ -578,6 +580,7 @@ class Store:
                     username TEXT,
                     password TEXT,
                     api_token TEXT,
+                    proxy_url TEXT,
                     dns_provider TEXT,
                     dns_account_id TEXT,
                     dns_api_token TEXT,
@@ -1700,6 +1703,7 @@ class Store:
                 "o3_cell_id": "TEXT NOT NULL DEFAULT 'cell-1'",
                 "o3_cluster_id": "TEXT NOT NULL DEFAULT 'C'",
                 "o3_cluster_slot": "INTEGER",
+                "proxy_url": "TEXT",
             }
             for column, declaration in panel_migrations.items():
                 if column not in panel_columns:
@@ -5104,7 +5108,21 @@ class Store:
     def o3_dns_connection(self) -> dict[str, Any] | None:
         with self.connect() as db:
             row = db.execute("SELECT * FROM o3_dns_config WHERE singleton_id=1").fetchone()
-        return dict(row) if row else None
+            if not row:
+                return None
+            result = dict(row)
+            result["proxy_url"] = ""
+            try:
+                provider = db.execute(
+                    """SELECT proxy_url FROM domain_providers
+                       WHERE account_id=? AND api_token=? LIMIT 1""",
+                    (row["account_id"], row["api_token"]),
+                ).fetchone()
+                if provider:
+                    result["proxy_url"] = str(provider["proxy_url"] or "")
+            except Exception:
+                pass
+        return result
 
     def copy_o3_dns_connection(self, panel_id: str) -> dict[str, Any]:
         source = self.panel_dns_connection(panel_id)
@@ -5170,13 +5188,13 @@ class Store:
                     """INSERT INTO panel_registry
                        (panel_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
                         o3_enabled,o3_state,name,base_url,username,password,api_token,
-                        verify_tls,timeout_seconds,panel_type,external_target,external_slot,managed_core_ids,
+                        proxy_url,verify_tls,timeout_seconds,panel_type,external_target,external_slot,managed_core_ids,
                         enabled,deleted,created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (panel.id, number, slot if cluster_id == "C" else None,
                      cell_id, cluster_id, slot, 1, "enabled", panel.name, panel.base_url,
                      panel.username, panel.password,
-                     panel.api_token, int(panel.verify_tls), panel.timeout_seconds, panel.panel_type,
+                     panel.api_token, panel.proxy_url, int(panel.verify_tls), panel.timeout_seconds, panel.panel_type,
                      panel.external_target, panel.external_slot,
                      json.dumps(panel.managed_core_ids) if panel.managed_core_ids is not None else None,
                      1, 0, now, now),
@@ -5188,6 +5206,7 @@ class Store:
         return tuple(
             PanelConfig(id=row["panel_id"], name=row["name"], base_url=row["base_url"], username=row["username"],
                         password=row["password"], api_token=row["api_token"], verify_tls=bool(row["verify_tls"]),
+                        proxy_url=row["proxy_url"],
                         timeout_seconds=float(row["timeout_seconds"]), panel_type=row["panel_type"],
                         external_target=row["external_target"], external_slot=row["external_slot"],
                         managed_core_ids=(tuple(json.loads(row["managed_core_ids"]))
@@ -5201,7 +5220,31 @@ class Store:
                    FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0""",
                 (panel_id,),
             ).fetchone()
-        return dict(row) if row else None
+            if not row:
+                return None
+            result = dict(row)
+            result["proxy_url"] = ""
+            # Domain-provider connections own transport settings. Prefer an
+            # explicit panel link, while also supporting migrated legacy
+            # credentials that have not yet been linked in the UI.
+            try:
+                provider = db.execute(
+                    """SELECT dp.proxy_url
+                       FROM domain_providers dp
+                       LEFT JOIN panel_domain_providers pdp
+                         ON pdp.provider_id=dp.id AND pdp.panel_id=?
+                       WHERE dp.account_id=? AND dp.api_token=?
+                       ORDER BY CASE WHEN pdp.panel_id IS NOT NULL THEN 0 ELSE 1 END
+                       LIMIT 1""",
+                    (panel_id, row["dns_account_id"], row["dns_api_token"]),
+                ).fetchone()
+                if provider:
+                    result["proxy_url"] = str(provider["proxy_url"] or "")
+            except Exception:
+                # Standalone Store users may run before provider tables are
+                # initialized; legacy DNS remains direct in that case.
+                pass
+        return result
 
     def panel_config(self, panel_id: str) -> PanelConfig | None:
         with self.connect() as db:
@@ -5214,12 +5257,23 @@ class Store:
         return PanelConfig(
             id=row["panel_id"], name=row["name"], base_url=row["base_url"],
             username=row["username"], password=row["password"], api_token=row["api_token"],
+            proxy_url=row["proxy_url"],
             verify_tls=bool(row["verify_tls"]), timeout_seconds=float(row["timeout_seconds"]),
             panel_type=row["panel_type"], external_target=row["external_target"],
             external_slot=row["external_slot"],
             managed_core_ids=(tuple(json.loads(row["managed_core_ids"]))
                               if row["managed_core_ids"] is not None else None),
         )
+
+    def panel_proxy_url(self, panel_id: str) -> str:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT proxy_url FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0",
+                (panel_id,),
+            ).fetchone()
+        if not row:
+            raise KeyError(panel_id)
+        return str(row["proxy_url"] or "")
 
     def set_version_host(self, panel_id: str, host_id: str | None) -> dict[str, Any]:
         normalized = str(host_id or "").strip() or None
@@ -5775,6 +5829,9 @@ class Store:
         )
         result["password"] = bool(result.get("password"))
         result["api_token"] = bool(result.get("api_token"))
+        raw_proxy = result.pop("proxy_url", None)
+        result["proxy_configured"] = bool(raw_proxy)
+        result["proxy_hint"] = proxy_hint(raw_proxy)
         result["dns_token_configured"] = bool(result.pop("dns_api_token", None))
         result["o3_enabled"] = bool(result.get("o3_enabled", 1))
         result["o3_slot"] = result.get("o3_cluster_slot", result.get("o3_slot"))
@@ -6031,6 +6088,7 @@ class Store:
         pid = panel_id or str(data["id"])
         with self.connect() as db:
             old = db.execute("SELECT * FROM panel_registry WHERE panel_id=?", (pid,)).fetchone()
+            panel_proxy_url = proxy_value(data, old["proxy_url"] if old else None)
             dns_provider, dns_account_id, dns_api_token = self._dns_values(data, old)
             panel_type = str(data.get("panel_type", old["panel_type"] if old else "managed")).strip().lower()
             if panel_type not in {"managed", "xui"}:
@@ -6077,12 +6135,13 @@ class Store:
                 }
                 db.execute("""UPDATE panel_registry SET
                             name=?,base_url=?,username=?,password=?,api_token=?,
+                            proxy_url=?,
                             dns_provider=?,dns_account_id=?,dns_api_token=?,
                             verify_tls=?,timeout_seconds=?,panel_type=?,external_target=?,external_slot=?,managed_core_ids=?,version_host_id=?,
                             enabled=1,deleted=0,updated_at=?
                             WHERE panel_id=?""",
                            (values["name"], values["base_url"], values["username"], values["password"],
-                            values["api_token"], dns_provider, dns_account_id, dns_api_token,
+                            values["api_token"], panel_proxy_url, dns_provider, dns_account_id, dns_api_token,
                             values["verify_tls"], values["timeout_seconds"], panel_type,
                             external_target, external_slot, managed_core_ids, version_host_id, utc_now(), pid))
             else:
@@ -6097,13 +6156,13 @@ class Store:
                 db.execute("""INSERT INTO panel_registry
                            (panel_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
                             o3_enabled,o3_state,name,base_url,username,password,api_token,
-                            dns_provider,dns_account_id,dns_api_token,verify_tls,timeout_seconds,
+                            proxy_url,dns_provider,dns_account_id,dns_api_token,verify_tls,timeout_seconds,
                             panel_type,external_target,external_slot,managed_core_ids,version_host_id,enabled,deleted,created_at,updated_at)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                            (pid, number, slot if cluster_id == "C" else None,
                             cell_id, cluster_id, slot, 1, "enabled", data["name"],
                             data["base_url"].rstrip("/"), data.get("username"), data.get("password"),
-                            data.get("api_token"), dns_provider, dns_account_id, dns_api_token,
+                            data.get("api_token"), panel_proxy_url, dns_provider, dns_account_id, dns_api_token,
                             int(data.get("verify_tls", True)), float(data.get("timeout_seconds", 15)),
                             panel_type, external_target, external_slot, managed_core_ids, version_host_id, 1, 0, now, now))
             if old_version_host_id != version_host_id:

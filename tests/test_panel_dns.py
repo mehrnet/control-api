@@ -49,6 +49,22 @@ def test_cloudflare_credentials_can_be_removed(tmp_path):
     assert result["dns_token_configured"] is False
 
 
+def test_panel_proxy_is_write_only_preserved_and_explicitly_clearable(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    secret = "socks5h://user:secret@proxy.example:1080"
+    result = store.upsert_panel(panel_data(proxy_url=secret))
+    assert result["proxy_configured"] is True
+    assert result["proxy_hint"] == "SOCKS5H · proxy.example:1080"
+    assert secret not in str(result)
+    assert store.panel_proxy_url("sanly") == secret
+
+    preserved = store.upsert_panel({"name": "Sanly renamed", "proxy_url": ""}, "sanly")
+    assert preserved["proxy_configured"] is True
+    cleared = store.upsert_panel({"clear_proxy": True}, "sanly")
+    assert cleared["proxy_configured"] is False
+    assert store.panel_proxy_url("sanly") == ""
+
+
 @pytest.mark.parametrize("values", [
     {"dns_provider": "route53", "dns_account_id": "a" * 32, "dns_api_token": "token"},
     {"dns_provider": "cloudflare", "dns_account_id": "not-an-account", "dns_api_token": "token"},

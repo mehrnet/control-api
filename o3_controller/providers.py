@@ -11,6 +11,7 @@ import uuid
 from typing import Any
 
 from .dns import CloudflareClient, normalize_name
+from .proxy import proxy_hint, proxy_value
 from .store import Store, utc_now
 
 
@@ -32,6 +33,7 @@ class ProviderRegistry:
                 CREATE TABLE IF NOT EXISTS domain_providers (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL,
                     account_id TEXT NOT NULL, api_token TEXT NOT NULL,
+                    proxy_url TEXT NOT NULL DEFAULT '',
                     credential_digest TEXT NOT NULL UNIQUE,
                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                     last_synced_at TEXT
@@ -51,6 +53,9 @@ class ProviderRegistry:
                     imported_at TEXT NOT NULL
                 );
             ''')
+            columns = {r['name'] for r in db.execute('PRAGMA table_info(domain_providers)')}
+            if 'proxy_url' not in columns:
+                db.execute("ALTER TABLE domain_providers ADD COLUMN proxy_url TEXT NOT NULL DEFAULT ''")
 
     def token(self, provider_id: str) -> str:
         with self.store.connect() as db:
@@ -59,24 +64,40 @@ class ProviderRegistry:
             raise ValueError('Provider not found')
         return str(row['api_token'])
 
+    def secrets(self, provider_id: str) -> dict[str, str]:
+        with self.store.connect() as db:
+            row = db.execute(
+                'SELECT api_token,proxy_url FROM domain_providers WHERE id=?', (provider_id,)
+            ).fetchone()
+        if not row:
+            raise ValueError('Provider not found')
+        return {'api_token': str(row['api_token']), 'proxy_url': str(row['proxy_url'] or '')}
+
     @staticmethod
     def identity(kind: str, account: str, token: str) -> str:
         return hashlib.sha256(json.dumps([kind, account, token]).encode()).hexdigest()
 
     def list(self) -> list[dict[str, Any]]:
         with self.store.connect() as db:
-            rows = db.execute('''SELECT id,name,type,account_id,created_at,updated_at,last_synced_at
+            rows = db.execute('''SELECT id,name,type,account_id,proxy_url,created_at,updated_at,last_synced_at
                                  FROM domain_providers ORDER BY name,id''').fetchall()
             links = db.execute('SELECT panel_id,provider_id FROM panel_domain_providers ORDER BY panel_id').fetchall()
-        return [{**dict(row), 'token_configured': True,
-                 'panel_ids': [link['panel_id'] for link in links if link['provider_id'] == row['id']]}
-                for row in rows]
+        result = []
+        for row in rows:
+            value = dict(row)
+            raw_proxy = value.pop('proxy_url', '')
+            value.update({'token_configured': True, 'proxy_configured': bool(raw_proxy),
+                          'proxy_hint': proxy_hint(raw_proxy),
+                          'panel_ids': [link['panel_id'] for link in links if link['provider_id'] == row['id']]})
+            result.append(value)
+        return result
 
     def create(self, data: dict[str, Any]) -> dict[str, Any]:
         kind = str(data.get('type') or 'cloudflare')
         name = str(data.get('name') or '').strip()
         account = str(data.get('account_id') or '').strip()
         token = str(data.get('api_token') or '').strip()
+        configured_proxy = proxy_value(data)
         if kind != 'cloudflare' or not name or not account or not token:
             raise ValueError('A name, Cloudflare account ID and API token are required')
         if max(map(len, (name, account, token))) > 4096:
@@ -87,8 +108,8 @@ class ProviderRegistry:
             pid = old['id'] if old else uuid.uuid4().hex
             now = utc_now()
             db.execute('''INSERT OR IGNORE INTO domain_providers
-                (id,name,type,account_id,api_token,credential_digest,created_at,updated_at)
-                VALUES (?,?,?,?,?,?,?,?)''', (pid,name,kind,account,token,digest,now,now))
+                (id,name,type,account_id,api_token,proxy_url,credential_digest,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?)''', (pid,name,kind,account,token,configured_proxy,digest,now,now))
         return next(row for row in self.list() if row['id'] == pid)
 
     def link(self, panel_id: str, provider_id: str, *, connected: bool = True) -> None:
@@ -111,13 +132,14 @@ class ProviderRegistry:
                 raise ValueError('Create a separate connection for a different account')
             name = str(data.get('name', old['name'])).strip()
             token = str(data.get('api_token') or '').strip() or old['api_token']
+            configured_proxy = proxy_value(data, old['proxy_url'])
             if not name or max(len(name),len(token)) > 4096:
                 raise ValueError('Invalid provider name or token')
             digest = self.identity(old['type'],old['account_id'],token)
             if db.execute('SELECT 1 FROM domain_providers WHERE credential_digest=? AND id<>?', (digest,provider_id)).fetchone():
                 raise ValueError('These credentials already belong to another connection')
-            db.execute('UPDATE domain_providers SET name=?,api_token=?,credential_digest=?,updated_at=? WHERE id=?',
-                       (name,token,digest,utc_now(),provider_id))
+            db.execute('UPDATE domain_providers SET name=?,api_token=?,proxy_url=?,credential_digest=?,updated_at=? WHERE id=?',
+                       (name,token,configured_proxy,digest,utc_now(),provider_id))
         return next(p for p in self.list() if p['id']==provider_id)
 
     def delete(self, provider_id: str) -> None:
@@ -137,7 +159,11 @@ class ProviderRegistry:
                               (provider_id,zone_id)).fetchone()
         if not provider or not zone:
             raise ValueError('Domain not found in this provider inventory; sync first')
-        return self.client_factory(provider['account_id'],provider['api_token'])
+        if provider['proxy_url']:
+            return self.client_factory(
+                provider['account_id'], provider['api_token'], proxy_url=provider['proxy_url']
+            )
+        return self.client_factory(provider['account_id'], provider['api_token'])
 
     @classmethod
     def _record_value(cls, data: dict[str, Any], *, partial: bool = False) -> dict[str, Any]:
@@ -210,9 +236,9 @@ class ProviderRegistry:
                     pid = old['id'] if old else uuid.uuid4().hex
                     now = utc_now()
                     db.execute('''INSERT OR IGNORE INTO domain_providers
-                        (id,name,type,account_id,api_token,credential_digest,created_at,updated_at)
-                        VALUES (?,?,?,?,?,?,?,?)''', (pid, 'Cloudflare · '+row['panel_id'], 'cloudflare',
-                        row['dns_account_id'], row['dns_api_token'],digest,now,now))
+                        (id,name,type,account_id,api_token,proxy_url,credential_digest,created_at,updated_at)
+                        VALUES (?,?,?,?,?,?,?,?,?)''', (pid, 'Cloudflare · '+row['panel_id'], 'cloudflare',
+                        row['dns_account_id'], row['dns_api_token'],'',digest,now,now))
                     db.execute('INSERT OR IGNORE INTO panel_domain_providers VALUES (?,?)', (row['panel_id'],pid))
                     db.execute('INSERT OR IGNORE INTO provider_legacy_imports VALUES (?,?,?)', (row['panel_id'],pid,now))
         return {'applied':apply, 'panels': [r['panel_id'] for r in rows],
@@ -229,7 +255,11 @@ class ProviderRegistry:
         if not row:
             raise ValueError('Provider not found')
         token = row['api_token']
-        zones = self.client_factory(row['account_id'],token).list_zones()
+        client = (
+            self.client_factory(row['account_id'], token, proxy_url=row['proxy_url'])
+            if row['proxy_url'] else self.client_factory(row['account_id'], token)
+        )
+        zones = client.list_zones()
         normalized = [(str(zone['id']),normalize_name(zone['name']),str(zone.get('status') or 'unknown')) for zone in zones]
         now = utc_now()
         # A failed upstream request leaves the previous inventory untouched.

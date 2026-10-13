@@ -94,6 +94,11 @@ class ZoneDNSManager:
         config = self.ensure_credentials()
         if config.get("provider") != "cloudflare" or not config.get("api_token"):
             raise ZoneDNSError("O3 Cloudflare credentials are unavailable")
+        proxy_url = str(config.get("proxy_url") or "")
+        if proxy_url:
+            return self.client_factory(
+                str(config["account_id"]), str(config["api_token"]), proxy_url=proxy_url
+            )
         return self.client_factory(str(config["account_id"]), str(config["api_token"]))
 
     def _zones(self, client: CloudflareClient) -> list[dict[str, Any]]:

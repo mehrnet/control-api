@@ -22,6 +22,7 @@ class PanelConfig:
     external_target: str | None = None
     external_slot: int | None = None
     managed_core_ids: tuple[str, ...] | None = None
+    proxy_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
                     tuple(str(value) for value in item["managed_core_ids"])
                     if item.get("managed_core_ids") is not None else None
                 ),
+                proxy_url=item.get("proxy_url"),
             )
         )
     return Settings(

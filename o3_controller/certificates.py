@@ -80,9 +80,15 @@ class CertificateService:
         config = self.store.panel_dns_connection(panel_id)
         if not config or config.get("dns_provider") != "cloudflare" or not config.get("dns_api_token"):
             raise CertificateError("panel has no usable Cloudflare DNS credentials")
-        return config, self.cloudflare_factory(
-            str(config["dns_account_id"]), str(config["dns_api_token"])
+        proxy_url = str(config.get("proxy_url") or "")
+        client = (
+            self.cloudflare_factory(str(config["dns_account_id"]), str(config["dns_api_token"]),
+                                    proxy_url=proxy_url)
+            if proxy_url else self.cloudflare_factory(
+                str(config["dns_account_id"]), str(config["dns_api_token"])
+            )
         )
+        return config, client
 
     def _zones(self, panel_id: str, *, refresh: bool = False) -> list[dict[str, Any]]:
         import time

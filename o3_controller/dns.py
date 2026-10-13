@@ -10,6 +10,7 @@ from collections import Counter
 from typing import Any, Callable
 
 from .store import Store
+from .proxy import build_proxy_opener
 
 
 def normalize_name(value: str) -> str:
@@ -48,10 +49,13 @@ class CloudflareRecordNotFound(CloudflareError):
 class CloudflareClient:
     base_url = "https://api.cloudflare.com/client/v4"
 
-    def __init__(self, account_id: str, token: str, timeout: float = 15):
+    def __init__(self, account_id: str, token: str, timeout: float = 15,
+                 proxy_url: str | None = None):
         self.account_id = account_id
         self.token = token
         self.timeout = timeout
+        self.proxy_url = proxy_url or ""
+        self.opener = build_proxy_opener(self.proxy_url)
 
     def _get(self, path: str, params: dict[str, Any], *,
              per_page: int = 50) -> list[dict[str, Any]]:
@@ -64,7 +68,7 @@ class CloudflareClient:
                 headers={"Authorization": f"Bearer {self.token}", "Accept": "application/json"},
             )
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                with self.opener.open(request, timeout=self.timeout) as response:
                     payload = json.load(response)
             except (OSError, urllib.error.HTTPError, json.JSONDecodeError) as exc:
                 raise CloudflareError(f"Cloudflare request failed: {exc}") from exc
@@ -112,7 +116,7 @@ class CloudflareClient:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with self.opener.open(request, timeout=self.timeout) as response:
                 payload = json.load(response)
         except (OSError, urllib.error.HTTPError, json.JSONDecodeError) as exc:
             raise CloudflareError(f"Cloudflare batch failed: {exc}") from exc
@@ -143,7 +147,7 @@ class CloudflareClient:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with self.opener.open(request, timeout=self.timeout) as response:
                 payload = json.load(response)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
@@ -168,7 +172,7 @@ class CloudflareClient:
             headers={"Authorization": f"Bearer {self.token}", "Accept": "application/json"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with self.opener.open(request, timeout=self.timeout) as response:
                 payload = json.load(response)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
@@ -191,7 +195,7 @@ class CloudflareClient:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with self.opener.open(request, timeout=self.timeout) as response:
                 payload = json.load(response)
         except (OSError, urllib.error.HTTPError, json.JSONDecodeError) as exc:
             raise CloudflareError(f"Cloudflare create failed: {exc}") from exc
@@ -582,20 +586,23 @@ class DNSPreviewService:
         routing = self.store.routing_overview(plan_id)
         if not routing.get("plan"):
             raise ValueError("no routing plan exists")
-        resolvers: dict[tuple[str, str], CloudflareResolver] = {}
-        reserved_names: dict[tuple[str, str], set[str]] = {}
+        resolvers: dict[tuple[str, str, str], CloudflareResolver] = {}
+        reserved_names: dict[tuple[str, str, str], set[str]] = {}
         items: list[dict[str, Any]] = []
         selected = list(assignments if assignments is not None else routing.get("assignments") or [])
-        preload_names: dict[tuple[str, str], set[str]] = {}
-        assignment_keys: dict[tuple[str, str], tuple[str, str]] = {}
+        preload_names: dict[tuple[str, str, str], set[str]] = {}
+        assignment_keys: dict[tuple[str, str], tuple[str, str, str]] = {}
         for assignment in selected:
             panel_id = str(assignment["panel_id"])
             config = self.store.panel_dns_connection(panel_id)
             if not config or config.get("dns_provider") != "cloudflare" or not config.get("dns_api_token"):
                 continue
-            key = (str(config["dns_account_id"]), str(config["dns_api_token"]))
+            key = (str(config["dns_account_id"]), str(config["dns_api_token"]),
+                   str(config.get("proxy_url") or ""))
             if key not in resolvers:
-                resolvers[key] = CloudflareResolver(self.client_factory(*key))
+                client = (self.client_factory(key[0], key[1], proxy_url=key[2])
+                          if key[2] else self.client_factory(key[0], key[1]))
+                resolvers[key] = CloudflareResolver(client)
                 reserved_names[key] = set()
             assignment_keys[(panel_id, str(assignment["host_id"]))] = key
             names = preload_names.setdefault(key, set())
