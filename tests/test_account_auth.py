@@ -289,6 +289,7 @@ def test_zone_lifecycle_actions_are_guarded_and_durable(tmp_path: Path) -> None:
     result = json.loads(body)
     assert result["zone"]["lifecycle_state"] == "draining"
     assert result["job"]["kind"] == "zone.drain"
+    assert result["job"]["priority"] > 100
     assert "sv1" not in {row["zone_id"] for row in store.routable_zone_connections()}
 
     status, _, body = request(

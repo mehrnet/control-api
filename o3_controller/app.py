@@ -3389,7 +3389,7 @@ exec sudo "$tmp"
         )
         job = store.enqueue_reconciliation(
             f"zone-lifecycle:{zone_id}", "zone.drain", scope_type="zone",
-            scope_id=zone_id, trigger="operator.zone.drain", priority=95,
+            scope_id=zone_id, trigger="operator.zone.drain", priority=120,
             payload={"zone_id": zone_id}, reason=f"drain zone {zone_id}",
         )
         return {"status": "queued", "zone": zone, "job": job}
@@ -3426,7 +3426,7 @@ exec sudo "$tmp"
         )
         job = store.enqueue_reconciliation(
             f"zone-lifecycle:{zone_id}", "zone.retire", scope_type="zone",
-            scope_id=zone_id, trigger="operator.zone.retire", priority=95,
+            scope_id=zone_id, trigger="operator.zone.retire", priority=120,
             payload={"zone_id": zone_id}, reason=f"retire zone {zone_id}",
         )
         return {"status": "queued", "zone": zone, "job": job}
