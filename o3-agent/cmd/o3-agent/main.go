@@ -62,6 +62,7 @@ func main() {
 	flag.DurationVar(&cfg.ContainerStagger, "container-stagger", envDuration("O3_CONTAINER_STAGGER", 3*time.Second), "minimum spacing between mutating container operations")
 	flag.DurationVar(&cfg.DrainTimeout, "drain-timeout", envDuration("O3_DRAIN_TIMEOUT", 75*time.Second), "maximum graceful reconciliation drain time")
 	flag.DurationVar(&cfg.RepairInterval, "repair-interval", envDuration("O3_REPAIR_INTERVAL", time.Minute), "local runtime drift check interval")
+	flag.DurationVar(&cfg.ProfileInterval, "network-profile-interval", envDuration("O3_NETWORK_PROFILE_INTERVAL", 5*time.Minute), "dynamic host network profile reconciliation interval")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.Parse()
 	if showVersion {

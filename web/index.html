@@ -1279,6 +1279,37 @@
         </footer>
       </section>
     </div>
+    <div id="incarnationOverlay" class="overlay" aria-hidden="true">
+      <section class="modal incarnation-modal" role="alertdialog" aria-modal="true" aria-labelledby="incarnationDialogTitle" aria-describedby="incarnationDialogDescription">
+        <header class="modal-head">
+          <div>
+            <span id="incarnationDialogKicker" class="section-kicker">Boot ownership</span>
+            <h2 id="incarnationDialogTitle">Review incarnation</h2>
+            <p id="incarnationDialogDescription">Confirm the ownership change against the current lease generation.</p>
+          </div>
+          <button id="closeIncarnationDialog" class="icon-btn" type="button" aria-label="Cancel boot ownership action">
+            <svg class="icon"><use href="#x" /></svg>
+          </button>
+        </header>
+        <div class="incarnation-confirm-body">
+          <div id="incarnationDialogWarning" class="incarnation-warning">
+            <svg class="icon"><use href="#warning" /></svg>
+            <div><strong>Exclusive node slot</strong><span id="incarnationDialogConsequence">Only one boot incarnation can own this zone.</span></div>
+          </div>
+          <dl class="incarnation-comparison">
+            <div><dt>Active owner</dt><dd id="incarnationDialogActive" class="mono">—</dd></div>
+            <div><dt>Candidate</dt><dd id="incarnationDialogCandidate" class="mono">—</dd></div>
+            <div><dt>Lease generation</dt><dd id="incarnationDialogGeneration" class="mono">—</dd></div>
+            <div><dt>Zone</dt><dd id="incarnationDialogZone" class="mono">—</dd></div>
+          </dl>
+          <div id="incarnationDialogError" class="lifecycle-error hidden" role="alert"></div>
+        </div>
+        <footer class="modal-actions">
+          <button id="cancelIncarnationDialog" class="ghost" type="button">Cancel</button>
+          <button id="confirmIncarnationAction" class="primary" type="button">Confirm</button>
+        </footer>
+      </section>
+    </div>
     <div id="toast" class="toast hidden"></div>
     <script src="/assets/app.js"></script>
   </body>

@@ -64,6 +64,9 @@ from .probes import (
 from . import bedrock
 from .agent_release import load_agent_release
 from .host_stats import ControllerHostSampler
+from .incarnations import (
+    IncarnationError, IncarnationService, identity_from_headers, valid_boot_id,
+)
 
 
 logger = logging.getLogger("o3.controller")
@@ -94,6 +97,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         traffic_max_packets_per_second=settings.traffic_max_packets_per_second,
         database_url=settings.database_url,
     )
+    incarnations = IncarnationService(store)
     controller_host = ControllerHostSampler(settings.database_path.parent)
     providers = ProviderRegistry(store)
     server_providers = ServerProviderRegistry(store)
@@ -577,7 +581,21 @@ echo "Progress: journalctl -fu o3-bootstrap.service"
                          name=f"o3-classify-{zone_id}", daemon=True).start()
 
     def upgrade_command(zone_id: str) -> str:
-        return f"curl -fsSL {settings.public_url}{prefix}/agent/upgrade/{zone_id} | sudo sh"
+        zone = store.zone_connection(zone_id)
+        if zone is None:
+            raise KeyError(zone_id)
+        url = f"{settings.public_url}{prefix}/agent/upgrade/{urllib.parse.quote(zone_id, safe='')}"
+        headers = [
+            ("Authorization", f"Bearer {zone['api_token']}"),
+            ("X-O3-Node-ID", zone_id),
+            ("X-O3-Instance-ID", str(zone.get("active_instance_id") or zone.get("instance_id") or "")),
+            ("X-O3-Boot-ID", str(zone.get("active_boot_id") or zone.get("boot_id") or "")),
+            ("X-O3-Lease-Generation", str(zone.get("lease_generation") or 0)),
+        ]
+        arguments = " ".join(
+            f"-H {shlex.quote(name + ': ' + value)}" for name, value in headers
+        )
+        return f"curl -fsSL {arguments} {shlex.quote(url)} | sudo sh"
 
     def current_agent_release() -> dict[str, Any]:
         nonlocal agent_release_cache
@@ -664,8 +682,19 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             f"{urllib.parse.quote(zone_id, safe='')}?"
             + urllib.parse.urlencode({"release": wanted_release})
         )
+        active_boot = str(zone.get("active_boot_id") or zone.get("boot_id") or "")
+        active_instance = str(zone.get("active_instance_id") or zone.get("instance_id") or "")
+        curl_headers = " ".join(
+            f"-H {shlex.quote(name + ': ' + value)}" for name, value in (
+                ("Authorization", f"Bearer {zone['api_token']}"),
+                ("X-O3-Node-ID", zone_id),
+                ("X-O3-Instance-ID", active_instance),
+                ("X-O3-Boot-ID", active_boot),
+                ("X-O3-Lease-Generation", str(zone.get("lease_generation") or 0)),
+            )
+        )
         command = "set -eu; tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; " \
-            + f"curl -fsSL --retry 3 {shlex.quote(upgrade_url)} -o \"$tmp\"; /bin/sh \"$tmp\""
+            + f"curl -fsSL --retry 3 {curl_headers} {shlex.quote(upgrade_url)} -o \"$tmp\"; /bin/sh \"$tmp\""
         result = bedrock.execute(zone, {
             "argv": ["/bin/sh", "-c", command], "cwd": "/",
             "timeout_seconds": 240,
@@ -769,7 +798,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             reported = json.load(response)
         if str(reported.get("node_id")) != zone_id:
             raise RuntimeError("reported IPv4 belongs to a different O3 agent")
-        for key in ("machine_id_hash", "instance_id"):
+        verification_keys = (
+            ("boot_id",) if valid_boot_id(str(identity.get("boot_id") or ""))
+            else ("machine_id_hash", "instance_id")
+        )
+        for key in verification_keys:
             if str(reported.get(key) or "") != identity[key]:
                 raise RuntimeError(f"reported IPv4 changed {key} during verification")
         old = dict(zone)
@@ -781,7 +814,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             # requires the full endpoint reconciliation.
             if address != old_address:
                 reconcile_zone(settings, store, zone_id, force_node_refresh=True)
-            store.observe_zone_identity(zone_id, ipv4=address, state="online", **identity)
+            store.observe_zone_identity(
+                zone_id, ipv4=address, state="online",
+                machine_id_hash=identity["machine_id_hash"],
+                instance_id=identity["instance_id"], boot_id=identity["boot_id"],
+            )
         except Exception:
             store.upsert_zone({**old, "id": zone_id}, zone_id)
             raise
@@ -3177,6 +3214,108 @@ exec sudo "$tmp"
         require_account_session(request)
         return store.access_log_status()
 
+    @app.get(prefix + "/api/v1/settings/agent-incarnations")
+    def agent_incarnation_settings(request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        return incarnations.settings()
+
+    @app.put(prefix + "/api/v1/settings/agent-incarnations")
+    async def update_agent_incarnation_settings(request: Request):
+        require_account_session(request)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                raise ValueError("settings payload must be an object")
+            waivers = data.get("waived_spool_zones")
+            if waivers is not None and not isinstance(waivers, list):
+                raise ValueError("waived_spool_zones must be a list")
+            return incarnations.set_mode(
+                str(data.get("mode") or ""), waived_spool_zones=waivers,
+            )
+        except IncarnationError as exc:
+            return JSONResponse(exc.detail, status_code=exc.status_code)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get(prefix + "/api/v1/zones/{zone_id}/incarnations")
+    def zone_incarnations(zone_id: str, request: Request,
+                          event_limit: int = 100) -> dict[str, Any]:
+        require_account_session(request)
+        try:
+            return store.list_incarnations(zone_id, event_limit=event_limit)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="zone not found") from exc
+
+    @app.post(prefix + "/api/v1/zones/{zone_id}/incarnations/{boot_id}/promote")
+    async def promote_zone_incarnation(zone_id: str, boot_id: str,
+                                       request: Request):
+        require_account_session(request)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                raise ValueError("promotion payload must be an object")
+            expected_generation = int(data["expected_generation"])
+            expected_boot = data.get("expected_active_boot_id")
+            result = incarnations.promote(
+                zone_id, boot_id,
+                expected_active_boot_id=(str(expected_boot) if expected_boot else None),
+                expected_generation=expected_generation,
+            )
+            return {"status": "promoted", "zone": {
+                key: value for key, value in result.items()
+                if key not in {"api_token", "bedrock_secret"}
+            }}
+        except IncarnationError as exc:
+            return JSONResponse(exc.detail, status_code=exc.status_code)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="zone or incarnation not found") from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(prefix + "/api/v1/zones/{zone_id}/incarnation/release")
+    async def release_zone_incarnation(zone_id: str, request: Request):
+        require_account_session(request)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                raise ValueError("release payload must be an object")
+            expected_boot = str(data["expected_active_boot_id"])
+            expected_generation = int(data["expected_generation"])
+            result = incarnations.release(
+                zone_id, expected_active_boot_id=expected_boot,
+                expected_generation=expected_generation,
+            )
+            return {"status": "released", "zone": {
+                key: value for key, value in result.items()
+                if key not in {"api_token", "bedrock_secret"}
+            }}
+        except IncarnationError as exc:
+            return JSONResponse(exc.detail, status_code=exc.status_code)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="zone not found") from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(prefix + "/api/v1/zones/{zone_id}/incarnations/{boot_id}/dismiss")
+    async def dismiss_zone_incarnation(zone_id: str, boot_id: str,
+                                       request: Request):
+        require_account_session(request)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                raise ValueError("dismiss payload must be an object")
+            result = incarnations.dismiss(
+                zone_id, boot_id,
+                expected_generation=int(data["expected_generation"]),
+            )
+            return {"status": "dismissed", "incarnation": result}
+        except IncarnationError as exc:
+            return JSONResponse(exc.detail, status_code=exc.status_code)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="zone or incarnation not found") from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.put(prefix + "/api/v1/settings/access-logs")
     async def update_access_log_settings(request: Request) -> dict[str, Any]:
         require_account_session(request)
@@ -3948,9 +4087,20 @@ exec sudo "$tmp"
         return FileResponse(path, filename=asset, media_type="application/octet-stream")
 
     @app.get(prefix + "/agent/upgrade/{zone_id}", response_class=PlainTextResponse)
-    def upgrade_agent(zone_id: str, release: str | None = None) -> str:
-        if store.zone_connection(zone_id) is None:
+    def upgrade_agent(zone_id: str, request: Request,
+                      release: str | None = None) -> str:
+        zone = store.zone_connection(zone_id)
+        if zone is None:
             raise HTTPException(status_code=404, detail="zone not found")
+        token = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        if not secrets.compare_digest(token, str(zone["api_token"])):
+            raise HTTPException(status_code=401, detail="invalid bearer token")
+        try:
+            incarnations.validate(
+                zone_id, identity_from_headers(request.headers, zone_id=zone_id),
+            )
+        except IncarnationError as exc:
+            return JSONResponse(exc.detail, status_code=exc.status_code)
         try:
             current = current_agent_release()
             if release is not None and release != current["release"]:
@@ -3975,6 +4125,7 @@ exec sudo "$tmp"
             "machine_id_hash": str(payload.get("machine_id_hash") or ""),
             "instance_id": str(payload.get("instance_id") or ""),
             "boot_id": str(payload.get("boot_id") or ""),
+            "kernel_boot_id": str(payload.get("kernel_boot_id") or ""),
         }
         await run_in_threadpool(
             store.observe_agent_version, zone_id,
@@ -4021,24 +4172,49 @@ exec sudo "$tmp"
                 # rollout may not have a release manifest yet.
                 pass
             return response
-        if not identity["machine_id_hash"] or not identity["instance_id"]:
+        address = heartbeat_ipv4(request, fallback=_node_connect_ipv4(zone))
+        try:
+            incarnation_identity = identity_from_headers(
+                request.headers, payload=payload, zone_id=zone_id,
+            )
+            incarnation = await run_in_threadpool(
+                incarnations.observe, zone_id,
+                incarnation_identity,
+                source_ipv4=address, endpoint="heartbeat",
+            )
+        except IncarnationError as exc:
+            return JSONResponse(exc.detail, status_code=exc.status_code)
+        if incarnation.get("conflict"):
+            # Observe/require rollout modes keep the legacy data plane alive,
+            # but a conflicting clone must never be allowed to move the
+            # management endpoint, identity, DNS, or route plan underneath the
+            # pinned owner.
+            return heartbeat_response(
+                "incarnation_conflict_observed", address,
+                management_port=management_port, incarnation=incarnation,
+                operator_action_required=True,
+            )
+        incarnation_capable = incarnation_identity.capable
+        if (not incarnation_capable
+                and (not identity["machine_id_hash"] or not identity["instance_id"])):
             # Rolling upgrades leave older agents alive for a few minutes.
             # They may confirm their existing endpoint, but can never claim a
             # new IP without the durable identity fields.
-            address = heartbeat_ipv4(request, fallback=_node_connect_ipv4(zone))
             if address == _node_connect_ipv4(zone):
-                return heartbeat_response("legacy", address, upgrade_required=True)
+                return heartbeat_response(
+                    "legacy", address, upgrade_required=True,
+                    incarnation=incarnation,
+                )
             raise HTTPException(status_code=409, detail="agent upgrade required before an IP move")
-        if await run_in_threadpool(
+        if (not incarnation_capable and await run_in_threadpool(
             store.zone_identity_is_superseded,
             zone_id, identity["machine_id_hash"], identity["instance_id"],
-        ):
+        )):
             raise HTTPException(status_code=409, detail="this agent installation has been superseded")
-        address = heartbeat_ipv4(request, fallback=_node_connect_ipv4(zone))
         current = _node_connect_ipv4(zone)
         same_endpoint = address == current
         current_port = current_parsed.port or LEGACY_AGENT_API_PORT
-        same_identity = (
+        same_identity = incarnation_capable or (
             not zone.get("instance_id")
             or (zone.get("instance_id") == identity["instance_id"]
                 and zone.get("machine_id_hash") == identity["machine_id_hash"])
@@ -4053,15 +4229,18 @@ exec sudo "$tmp"
                 zone = await run_in_threadpool(store.zone_connection, zone_id) or zone
             await run_in_threadpool(
                 store.observe_zone_identity, zone_id, ipv4=address,
-                event_type=event, state="online", **identity,
+                event_type=event, state="online",
+                machine_id_hash=identity["machine_id_hash"],
+                instance_id=identity["instance_id"], boot_id=identity["boot_id"],
             )
             if zone.get("role_mode") == "auto" and zone.get("role") == "auto":
                 start_auto_classification(zone_id)
             return heartbeat_response(
                 "current" if same_identity else "reinstalled", address,
-                management_port=management_port,
+                management_port=management_port, incarnation=incarnation,
             )
-        if zone.get("instance_id") and not same_identity and zone.get("last_heartbeat_at"):
+        if (not incarnation_capable and zone.get("instance_id")
+                and not same_identity and zone.get("last_heartbeat_at")):
             try:
                 age = (datetime.now(timezone.utc) - datetime.fromisoformat(
                     str(zone["last_heartbeat_at"])
@@ -4081,7 +4260,8 @@ exec sudo "$tmp"
             reason=f"agent reported endpoint {address}", priority=100,
         )
         return heartbeat_response(
-            "accepted", address, management_port=management_port, reconciliation={
+            "accepted", address, management_port=management_port,
+            incarnation=incarnation, reconciliation={
                 "work_key": job["work_key"], "status": job["status"],
                 "generation": job["generation"],
             }
@@ -4135,6 +4315,19 @@ exec sudo "$tmp"
             raise HTTPException(status_code=400, detail="batch identity is incomplete")
         if zone.get("instance_id") and instance_id != str(zone["instance_id"]):
             raise HTTPException(status_code=409, detail="agent installation has been superseded")
+        try:
+            incarnation_check = await run_in_threadpool(
+                incarnations.validate, zone_id,
+                identity_from_headers(request.headers, payload=payload, zone_id=zone_id),
+            )
+        except IncarnationError as exc:
+            return JSONResponse(exc.detail, status_code=exc.status_code)
+        if incarnation_check.get("code") == "incarnation_conflict":
+            return {
+                "status": "incarnation_conflict_discarded", "accepted": 0,
+                "duplicate": False,
+                "ack_sequence": int(payload.get("last_sequence") or 0), "gap": None,
+            }
         events = payload.get("events")
         if not isinstance(events, list) or not 1 <= len(events) <= 2000:
             raise HTTPException(status_code=400, detail="batch must contain 1–2000 events")
@@ -4224,6 +4417,20 @@ exec sudo "$tmp"
                 zone_connection["instance_id"]
             ):
                 raise HTTPException(status_code=409, detail="agent installation has been superseded")
+            try:
+                incarnation_check = await run_in_threadpool(
+                    incarnations.validate, zone_id,
+                    identity_from_headers(
+                        request.headers, payload=payload, zone_id=zone_id,
+                    ),
+                )
+            except IncarnationError as exc:
+                return JSONResponse(exc.detail, status_code=exc.status_code)
+            if incarnation_check.get("code") == "incarnation_conflict":
+                return {
+                    "status": "incarnation_conflict_discarded",
+                    "ack_sequence": sequence,
+                }
             now_ms = int(time.time() * 1000)
             if captured_at_ms < now_ms - 8 * 24 * 3_600_000 or captured_at_ms > now_ms + 5 * 60_000:
                 raise ValueError("telemetry timestamp is outside the accepted window")
@@ -4256,6 +4463,9 @@ exec sudo "$tmp"
                 "data_plane_failed_panels": control.get("data_plane_failed_panels") or [],
                 "observability": observability, "access_logs": access,
                 "telemetry_spool": control.get("telemetry_spool") or {},
+                "capabilities": control.get("capabilities") or [],
+                "incarnation": control.get("incarnation") or {},
+                "network_optimizer": control.get("network_optimizer") or {},
                 "metering": metering,
             })
             sample = TelemetryCollector._sample(public, captured_at_ms)
@@ -4932,6 +5142,7 @@ exec sudo "$tmp"
 
     app.state.o3_settings = settings
     app.state.o3_store = store
+    app.state.o3_incarnations = incarnations
     app.state.o3_scan = scan_all
     @asynccontextmanager
     async def lifespan_context(_: FastAPI):

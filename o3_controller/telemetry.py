@@ -260,6 +260,9 @@ class TelemetryCollector:
         lifecycle_fields = (
             "enabled", "lifecycle_state", "lifecycle_detail", "drain_started_at",
             "drained_at", "retire_started_at", "retired_at",
+            "active_boot_id", "active_instance_id", "active_kernel_boot_id",
+            "lease_generation", "lease_acquired_at_ms", "lease_last_seen_at_ms",
+            "lease_expires_at_ms", "incarnation_state", "incarnation_detail",
         )
         for zone_id, record in registry.items():
             if zone_id not in current:

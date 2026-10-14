@@ -17,8 +17,23 @@ import (
 	"time"
 
 	"github.com/mehrnet/o3-agent/internal/model"
+	"github.com/mehrnet/o3-agent/internal/netopt"
 	"github.com/mehrnet/o3-agent/internal/nft"
 )
+
+type fakeOptimizer struct {
+	ready, reconciled chan struct{}
+	once              sync.Once
+	snapshot          netopt.Snapshot
+}
+
+func (f *fakeOptimizer) Reconcile(context.Context, string) error {
+	f.once.Do(func() { close(f.reconciled) })
+	return nil
+}
+func (f *fakeOptimizer) Run(ctx context.Context)   { <-ctx.Done() }
+func (f *fakeOptimizer) Snapshot() netopt.Snapshot { return f.snapshot }
+func (f *fakeOptimizer) Ready() <-chan struct{}    { return f.ready }
 
 func TestControllerCIDRAlwaysAllowsLoopback(t *testing.T) {
 	s, err := New(Config{
@@ -42,6 +57,105 @@ func TestControllerCIDRAlwaysAllowsLoopback(t *testing.T) {
 	}
 	if got := requestFrom("198.51.100.1:12345"); got != http.StatusForbidden {
 		t.Fatalf("external status=%d", got)
+	}
+}
+
+func TestDataPlaneWaitsForCriticalNetworkProfile(t *testing.T) {
+	s, e := New(Config{NodeID: "relay-1", Role: "relay", Token: "secret", StateDir: t.TempDir(), Listen: "127.0.0.1:0", ApplyEnabled: true, RepairInterval: time.Hour})
+	if e != nil {
+		t.Fatal(e)
+	}
+	state := relayState()
+	if e = s.store.SaveApplied(model.AppliedState{DesiredState: state}); e != nil {
+		t.Fatal(e)
+	}
+	o := &fakeOptimizer{ready: make(chan struct{}), reconciled: make(chan struct{}), snapshot: netopt.Snapshot{State: "pending", AlgorithmVersion: netopt.AlgorithmVersion}}
+	s.optimizer = o
+	runner := &fakeNFT{}
+	s.nft = runner
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	select {
+	case <-o.reconciled:
+	case <-time.After(time.Second):
+		t.Fatal("optimizer did not run")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if runner.applyCount() != 0 {
+		t.Fatal("routes restored before readiness")
+	}
+	close(o.ready)
+	deadline := time.Now().Add(2 * time.Second)
+	for runner.applyCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if runner.applyCount() == 0 {
+		t.Fatal("routes not restored after readiness")
+	}
+	cancel()
+	select {
+	case e := <-done:
+		if e != nil {
+			t.Fatal(e)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("service did not stop")
+	}
+}
+
+func TestStatusExposesDynamicNetworkProfile(t *testing.T) {
+	s, e := New(Config{NodeID: "relay-1", Role: "relay", Token: "secret", StateDir: t.TempDir()})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s.optimizer = &fakeOptimizer{ready: make(chan struct{}), reconciled: make(chan struct{}), snapshot: netopt.Snapshot{State: "deferred", ProfileRevision: "abc123", AlgorithmVersion: netopt.AlgorithmVersion, CriticalReady: true}}
+	w := request(t, s.Handler(), http.MethodGet, "/v1/status", "secret", nil)
+	if w.Code != http.StatusOK {
+		t.Fatal(w.Body.String())
+	}
+	var p map[string]any
+	if e = json.Unmarshal(w.Body.Bytes(), &p); e != nil {
+		t.Fatal(e)
+	}
+	if p["network_optimizer_state"] != "deferred" || p["network_profile_revision"] != "abc123" || p["network_optimizer_critical_ready"] != true {
+		t.Fatalf("%#v", p)
+	}
+	found := false
+	for _, c := range p["capabilities"].([]any) {
+		if c == "dynamic-net-profile-v1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("capability missing")
+	}
+}
+
+func TestEnforcedIncarnationBlocksMutatingAgentEndpoints(t *testing.T) {
+	s, err := New(Config{NodeID: "relay-1", Role: "relay", Token: "secret", StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.updateIncarnation(incarnationDecision{
+		Mode: "enforce", Code: "incarnation_conflict", Accepted: false,
+		ActiveBootID: "other-boot", LeaseGeneration: 3, Conflict: true,
+	})
+	response := request(t, s.Handler(), http.MethodPost, "/v1/plan", "secret", map[string]any{})
+	if response.Code != http.StatusLocked {
+		t.Fatalf("expected quarantined mutation to be locked, got %d: %s", response.Code, response.Body)
+	}
+	if !s.incarnationSnapshot().Quarantined || s.dataPlaneAllowed() {
+		t.Fatal("conflicting incarnation was not fenced")
+	}
+
+	s.updateIncarnation(incarnationDecision{
+		Mode: "enforce", Code: "active", Accepted: true,
+		BootID: s.identity.BootID, ActiveBootID: s.identity.BootID,
+		LeaseGeneration: 4,
+	})
+	if s.incarnationSnapshot().Quarantined || !s.dataPlaneAllowed() {
+		t.Fatal("promoted incarnation remained fenced")
 	}
 }
 

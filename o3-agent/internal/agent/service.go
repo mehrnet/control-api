@@ -29,6 +29,7 @@ import (
 	"github.com/mehrnet/o3-agent/internal/accesslog"
 	"github.com/mehrnet/o3-agent/internal/hostmetrics"
 	"github.com/mehrnet/o3-agent/internal/model"
+	"github.com/mehrnet/o3-agent/internal/netopt"
 	"github.com/mehrnet/o3-agent/internal/nft"
 	dockerruntime "github.com/mehrnet/o3-agent/internal/runtime"
 	"github.com/mehrnet/o3-agent/internal/telemetryspool"
@@ -48,6 +49,14 @@ type Config struct {
 	ControllerURL    string
 	DrainTimeout     time.Duration
 	RepairInterval   time.Duration
+	ProfileInterval  time.Duration
+}
+
+type networkOptimizer interface {
+	Reconcile(context.Context, string) error
+	Run(context.Context)
+	Snapshot() netopt.Snapshot
+	Ready() <-chan struct{}
 }
 
 type Service struct {
@@ -78,6 +87,11 @@ type Service struct {
 	updatePending     bool
 	access            *accesslog.Collector
 	telemetry         *telemetryspool.Collector
+	optimizer         networkOptimizer
+	incarnationMu     sync.RWMutex
+	incarnation       IncarnationState
+	dataPlaneMu       sync.Mutex
+	dataPlaneStarted  bool
 }
 
 type Plan struct {
@@ -122,11 +136,12 @@ type observabilityCounts struct {
 }
 
 type observabilityResponse struct {
-	Identity   observabilityIdentity                `json:"identity"`
-	Host       hostmetrics.Snapshot                 `json:"host"`
-	Counts     observabilityCounts                  `json:"counts"`
-	Containers []dockerruntime.ContainerObservation `json:"containers"`
-	Routes     []observabilityRoute                 `json:"routes"`
+	Identity         observabilityIdentity                `json:"identity"`
+	Host             hostmetrics.Snapshot                 `json:"host"`
+	Counts           observabilityCounts                  `json:"counts"`
+	Containers       []dockerruntime.ContainerObservation `json:"containers"`
+	Routes           []observabilityRoute                 `json:"routes"`
+	NetworkOptimizer netopt.Snapshot                      `json:"network_optimizer"`
 }
 
 type dataPlaneCheck struct {
@@ -236,6 +251,9 @@ func New(cfg Config) (*Service, error) {
 	if cfg.RepairInterval <= 0 {
 		cfg.RepairInterval = 60 * time.Second
 	}
+	if cfg.ProfileInterval <= 0 {
+		cfg.ProfileInterval = 5 * time.Minute
+	}
 	host := hostmetrics.New()
 	host.Sample()
 	store := Store{Dir: cfg.StateDir}
@@ -244,17 +262,33 @@ func New(cfg Config) (*Service, error) {
 		return nil, fmt.Errorf("load agent identity: %w", err)
 	}
 	service := &Service{cfg: cfg, store: store, identity: identity, docker: dockerruntime.Docker{Concurrency: cfg.Concurrency, Timeout: 45 * time.Second, Stagger: cfg.ContainerStagger}, nft: nft.CommandRunner{}, host: host, started: time.Now()}
-	service.access = accesslog.New(
-		cfg.NodeID, identity.InstanceID, identity.BootID, cfg.Token, cfg.StateDir,
+	if err := store.LoadIncarnation(&service.incarnation); err != nil {
+		return nil, fmt.Errorf("load incarnation state: %w", err)
+	}
+	if service.incarnation.Mode == "" {
+		service.incarnation = IncarnationState{Mode: "observe", State: "unclaimed", BootID: identity.BootID}
+	}
+	if service.incarnation.BootID != identity.BootID {
+		service.incarnation.BootID = identity.BootID
+		service.incarnation.State = "unclaimed"
+		service.incarnation.Quarantined = service.incarnation.Mode == "enforce"
+		service.incarnation.ActiveBootID = ""
+		service.incarnation.LeaseGeneration = 0
+	}
+	service.optimizer = netopt.New(netopt.NewLinuxIO(cfg.StateDir), store, cfg.ProfileInterval)
+	service.access = accesslog.NewWithKernelBootID(
+		cfg.NodeID, identity.InstanceID, identity.BootID, identity.KernelBootID, cfg.Token, cfg.StateDir,
 		service.accessSources,
 	)
 	service.access.SetEdgeProvider(service.edgeSamples)
-	service.telemetry = telemetryspool.New(
-		cfg.NodeID, identity.InstanceID, identity.BootID, cfg.Token, cfg.StateDir,
+	service.telemetry = telemetryspool.NewWithKernelBootID(
+		cfg.NodeID, identity.InstanceID, identity.BootID, identity.KernelBootID, cfg.Token, cfg.StateDir,
 		func(ctx context.Context) (map[string]any, error) {
 			return service.buildSnapshot(ctx, false)
 		},
 	)
+	service.access.SetLeaseGeneration(service.incarnation.LeaseGeneration)
+	service.telemetry.SetLeaseGeneration(service.incarnation.LeaseGeneration)
 	return service, nil
 }
 
@@ -337,9 +371,19 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/snapshot", s.auth(s.snapshot))
 	mux.HandleFunc("POST /v1/probes", s.auth(s.probes))
 	mux.HandleFunc("POST /v1/update", s.auth(s.update))
-	mux.HandleFunc("POST /v1/plan", s.auth(s.plan))
-	mux.HandleFunc("PUT /v1/state", s.auth(s.apply))
+	mux.HandleFunc("POST /v1/plan", s.authMutation(s.plan))
+	mux.HandleFunc("PUT /v1/state", s.authMutation(s.apply))
 	return s.allowController(http.MaxBytesHandler(mux, 4<<20))
+}
+
+func (s *Service) authMutation(next http.HandlerFunc) http.HandlerFunc {
+	return s.auth(func(w http.ResponseWriter, r *http.Request) {
+		if !s.dataPlaneAllowed() {
+			writeError(w, http.StatusLocked, "agent boot incarnation is quarantined")
+			return
+		}
+		next(w, r)
+	})
 }
 
 type updateRequest struct {
@@ -402,6 +446,7 @@ func (s *Service) scheduleUpdate(ctx context.Context, wanted updateRequest) (str
 		return "", err
 	}
 	request.Header.Set("Authorization", "Bearer "+s.cfg.Token)
+	s.addIncarnationHeaders(request)
 	client := &http.Client{Timeout: 30 * time.Second}
 	response, err := client.Do(request)
 	if err != nil {
@@ -532,6 +577,7 @@ func (s *Service) cachedObservability(ctx context.Context) (observabilityRespons
 			Role: applied.Role, Hash: applied.Hash, AppliedAt: applied.AppliedAt,
 		},
 		Host: s.host.Snapshot(), Counts: counts, Containers: containers, Routes: routes,
+		NetworkOptimizer: s.optimizer.Snapshot(),
 	}
 	s.observation = response
 	s.observationAt = time.Now()
@@ -572,11 +618,10 @@ func (s *Service) allowController(next http.Handler) http.Handler {
 
 func (s *Service) Run(ctx context.Context) error {
 	s.runCtx, s.runCancel = context.WithCancel(context.Background())
+	defer s.runCancel()
 	go s.host.Run(ctx)
 	accessCtx, stopAccess := context.WithCancel(context.Background())
-	go s.access.Run(accessCtx)
 	telemetryCtx, stopTelemetry := context.WithCancel(context.Background())
-	go s.telemetry.Run(telemetryCtx)
 	defer func() {
 		stopTelemetry()
 		if !s.telemetry.Wait(8 * time.Second) {
@@ -596,10 +641,15 @@ func (s *Service) Run(ctx context.Context) error {
 		slog.Info("o3-agent listening", "address", s.cfg.Listen, "node", s.cfg.NodeID, "role", s.cfg.Role)
 		errCh <- server.ListenAndServe()
 	}()
-	if s.cfg.ApplyEnabled {
-		go s.restoreLoop(s.runCtx)
-		go s.repairLoop(s.runCtx)
+	// Management is available first. This changes individual /proc/sys keys;
+	// it never reloads sysctl globally or alters nftables/conntrack.
+	if err := s.optimizer.Reconcile(s.runCtx, "startup"); err != nil {
+		slog.Error("dynamic network profile startup reconciliation failed", "err", err)
 	}
+	go s.optimizer.Run(s.runCtx)
+	go s.access.Run(accessCtx)
+	go s.telemetry.Run(telemetryCtx)
+	s.startDataPlaneWhenReady()
 	select {
 	case <-ctx.Done():
 		s.statusMu.Lock()
@@ -625,10 +675,49 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 }
 
+func (s *Service) startDataPlaneWhenReady() {
+	if !s.cfg.ApplyEnabled {
+		return
+	}
+	go func() {
+		select {
+		case <-s.runCtx.Done():
+			return
+		case <-s.optimizer.Ready():
+		}
+		if !s.dataPlaneAllowed() {
+			slog.Error("data-plane activation blocked by incarnation fence", "incarnation", s.incarnationSnapshot())
+			return
+		}
+		s.dataPlaneMu.Lock()
+		if s.dataPlaneStarted {
+			s.dataPlaneMu.Unlock()
+			return
+		}
+		s.dataPlaneStarted = true
+		s.dataPlaneMu.Unlock()
+		go s.restoreLoop(s.runCtx)
+		go s.repairLoop(s.runCtx)
+	}()
+}
+
+func (s *Service) resumeDataPlane() {
+	s.startDataPlaneWhenReady()
+	s.dataPlaneMu.Lock()
+	started := s.dataPlaneStarted
+	s.dataPlaneMu.Unlock()
+	if started && s.dataPlaneAllowed() {
+		go s.restoreLoop(s.runCtx)
+	}
+}
+
 func (s *Service) restoreLoop(ctx context.Context) {
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
+			return
+		}
+		if !s.dataPlaneAllowed() {
 			return
 		}
 		if !s.mu.TryLock() {
@@ -656,6 +745,9 @@ func (s *Service) restoreLoop(ctx context.Context) {
 }
 
 func (s *Service) recoverPending(ctx context.Context) {
+	if !s.dataPlaneAllowed() {
+		return
+	}
 	desired, desiredErr := s.store.Desired()
 	applied, appliedErr := s.store.Applied()
 	if desiredErr != nil || appliedErr != nil || desired.Generation <= applied.Generation {
@@ -698,6 +790,9 @@ func (s *Service) repairLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+		if !s.dataPlaneAllowed() {
+			continue
 		}
 		if !s.mu.TryLock() {
 			continue
@@ -743,7 +838,9 @@ func (s *Service) heartbeat(ctx context.Context) {
 		encoded, _ := json.Marshal(map[string]any{
 			"node_id": s.cfg.NodeID, "role": s.currentRole(), "version": s.cfg.Version,
 			"instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash,
-			"boot_id": s.identity.BootID, "management_port": apiPort,
+			"boot_id": s.identity.BootID, "kernel_boot_id": s.identity.KernelBootID,
+			"lease_generation": s.incarnationSnapshot().LeaseGeneration,
+			"management_port":  apiPort,
 		})
 		body := bytes.NewReader(encoded)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.ControllerURL, body)
@@ -752,19 +849,37 @@ func (s *Service) heartbeat(ctx context.Context) {
 		}
 		req.Header.Set("Authorization", "Bearer "+s.cfg.Token)
 		req.Header.Set("Content-Type", "application/json")
+		s.addIncarnationHeaders(req)
 		resp, err := client.Do(req)
-		s.statusMu.Lock()
 		if err != nil {
+			s.statusMu.Lock()
 			s.heartbeatError = err.Error()
 			s.statusMu.Unlock()
 			return
 		}
+		responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			var failure struct {
+				Code            string `json:"code"`
+				Mode            string `json:"mode"`
+				ActiveBootID    string `json:"active_boot_id"`
+				LeaseGeneration uint64 `json:"lease_generation"`
+			}
+			_ = json.Unmarshal(responseBody, &failure)
+			if failure.Mode == "enforce" && strings.HasPrefix(failure.Code, "incarnation_") {
+				decision := incarnationDecision{Mode: failure.Mode, Code: failure.Code,
+					ActiveBootID:    failure.ActiveBootID,
+					LeaseGeneration: failure.LeaseGeneration, Conflict: true}
+				s.updateIncarnation(decision)
+				go s.fenceDataPlane(context.Background())
+			}
+			s.statusMu.Lock()
 			s.heartbeatError = fmt.Sprintf("controller heartbeat returned HTTP %d", resp.StatusCode)
 			s.statusMu.Unlock()
-			resp.Body.Close()
 			return
 		}
+		s.statusMu.Lock()
 		s.heartbeatError = ""
 		s.lastHeartbeatAt = time.Now().UTC()
 		s.statusMu.Unlock()
@@ -772,10 +887,18 @@ func (s *Service) heartbeat(ctx context.Context) {
 			AccessLogs   accesslog.Config      `json:"access_logs"`
 			Telemetry    telemetryspool.Config `json:"telemetry"`
 			AgentRelease *updateRequest        `json:"agent_release"`
+			Incarnation  incarnationDecision   `json:"incarnation"`
 		}
-		if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&response) == nil {
+		if json.Unmarshal(responseBody, &response) == nil {
+			becameActive := false
+			if response.Incarnation.Mode != "" || response.Incarnation.Code != "" {
+				becameActive = s.updateIncarnation(response.Incarnation)
+			}
 			s.access.UpdateConfig(response.AccessLogs)
 			s.telemetry.UpdateConfig(response.Telemetry)
+			if becameActive && s.cfg.ApplyEnabled {
+				s.resumeDataPlane()
+			}
 			if response.AgentRelease != nil && response.AgentRelease.Release != s.cfg.Version {
 				wanted := *response.AgentRelease
 				go func() {
@@ -785,7 +908,6 @@ func (s *Service) heartbeat(ctx context.Context) {
 				}()
 			}
 		}
-		resp.Body.Close()
 	}
 	report()
 	for {
@@ -813,7 +935,12 @@ func (s *Service) auth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Service) health(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "node_id": s.cfg.NodeID, "role": s.currentRole(), "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID})
+	optimizer := s.optimizer.Snapshot()
+	status := "ok"
+	if optimizer.State == "error" || optimizer.State == "pending" {
+		status = "degraded"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": status, "node_id": s.cfg.NodeID, "role": s.currentRole(), "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "kernel_boot_id": s.identity.KernelBootID, "incarnation": s.incarnationSnapshot(), "network_optimizer": optimizer})
 }
 
 func (s *Service) currentRole() string {
@@ -846,7 +973,8 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 	s.statusMu.RLock()
 	shuttingDown := s.shuttingDown
 	s.statusMu.RUnlock()
-	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "management_port": managementPort(s.cfg.Listen), "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "plan_id": applied.PlanID, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "route-plan-revision-v1", "data-plane-listener-health-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1", "durable-access-spool-v2", "adaptive-access-spool-v1", "agent-port-discovery-v1", "self-update-v1"}}
+	optimizer := s.optimizer.Snapshot()
+	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "kernel_boot_id": s.identity.KernelBootID, "incarnation": s.incarnationSnapshot(), "management_port": managementPort(s.cfg.Listen), "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "plan_id": applied.PlanID, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "network_optimizer": optimizer, "network_optimizer_state": optimizer.State, "network_optimizer_critical_ready": optimizer.CriticalReady, "network_profile_revision": optimizer.ProfileRevision, "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "route-plan-revision-v1", "data-plane-listener-health-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1", "durable-access-spool-v2", "adaptive-access-spool-v1", "agent-port-discovery-v1", "self-update-v1", "dynamic-net-profile-v1", "incarnation-id-v1", "exclusive-incarnation-lease-v1"}}
 	s.updateMu.Lock()
 	response["update_pending"] = s.updatePending
 	s.updateMu.Unlock()
@@ -1060,6 +1188,16 @@ func summarizePanels(containers []dockerruntime.ContainerObservation) []panelRes
 	return result
 }
 
+func containerRestartPolicies(containers []dockerruntime.ContainerObservation) map[string]string {
+	policies := make(map[string]string, len(containers))
+	for _, container := range containers {
+		if container.Name != "" && container.RestartPolicy != "" {
+			policies[container.Name] = container.RestartPolicy
+		}
+	}
+	return policies
+}
+
 func (s *Service) buildSnapshot(ctx context.Context, compactMeters bool) (map[string]any, error) {
 	observation, age, err := s.cachedObservability(ctx)
 	if err != nil {
@@ -1092,8 +1230,12 @@ func (s *Service) buildSnapshot(ctx context.Context, compactMeters bool) (map[st
 	control := map[string]any{
 		"node_id": s.cfg.NodeID, "role": observation.Identity.Role,
 		"version": s.cfg.Version, "generation": observation.Identity.Generation,
-		"plan_id":    applied.PlanID,
-		"state_hash": observation.Identity.Hash, "reconciling": s.reconciling,
+		"boot_id": s.identity.BootID, "kernel_boot_id": s.identity.KernelBootID,
+		"incarnation":                s.incarnationSnapshot(),
+		"capabilities":               []string{"incarnation-id-v1", "exclusive-incarnation-lease-v1", "dynamic-net-profile-v1"},
+		"container_restart_policies": containerRestartPolicies(observation.Containers),
+		"plan_id":                    applied.PlanID,
+		"state_hash":                 observation.Identity.Hash, "reconciling": s.reconciling,
 		"pending_generation": s.pendingGeneration, "last_error": s.lastError,
 		"configuration_match": !s.reconciling && s.lastError == "",
 		"service_health": observation.Counts.MissingContainers == 0 &&
@@ -1107,6 +1249,7 @@ func (s *Service) buildSnapshot(ctx context.Context, compactMeters bool) (map[st
 		"data_plane_failed_panels": dataPlane.FailedPanels,
 		"access_logs":              s.access.Snapshot(),
 		"telemetry_spool":          s.telemetry.Snapshot(),
+		"network_optimizer":        s.optimizer.Snapshot(),
 	}
 	s.statusMu.RUnlock()
 	return map[string]any{

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -41,13 +42,15 @@ type Status struct {
 }
 
 type batch struct {
-	Version    int            `json:"version"`
-	NodeID     string         `json:"node_id"`
-	InstanceID string         `json:"instance_id"`
-	BootID     string         `json:"boot_id"`
-	Sequence   uint64         `json:"sequence"`
-	CapturedAt int64          `json:"captured_at_ms"`
-	Snapshot   map[string]any `json:"snapshot"`
+	Version         int            `json:"version"`
+	NodeID          string         `json:"node_id"`
+	InstanceID      string         `json:"instance_id"`
+	BootID          string         `json:"boot_id"`
+	KernelBootID    string         `json:"kernel_boot_id,omitempty"`
+	LeaseGeneration uint64         `json:"lease_generation,omitempty"`
+	Sequence        uint64         `json:"sequence"`
+	CapturedAt      int64          `json:"captured_at_ms"`
+	Snapshot        map[string]any `json:"snapshot"`
 }
 
 type ack struct {
@@ -55,19 +58,24 @@ type ack struct {
 }
 
 type Collector struct {
-	nodeID, instanceID, bootID, token, stateDir string
-	provider                                    Provider
-	client                                      *http.Client
-	mu                                          sync.RWMutex
-	config                                      Config
-	status                                      Status
-	done                                        chan struct{}
-	runOnce                                     sync.Once
+	nodeID, instanceID, bootID, kernelBootID, token, stateDir string
+	leaseGeneration                                           atomic.Uint64
+	provider                                                  Provider
+	client                                                    *http.Client
+	mu                                                        sync.RWMutex
+	config                                                    Config
+	status                                                    Status
+	done                                                      chan struct{}
+	runOnce                                                   sync.Once
 }
 
 func New(nodeID, instanceID, bootID, token, stateDir string, provider Provider) *Collector {
+	return NewWithKernelBootID(nodeID, instanceID, bootID, "", token, stateDir, provider)
+}
+
+func NewWithKernelBootID(nodeID, instanceID, bootID, kernelBootID, token, stateDir string, provider Provider) *Collector {
 	c := &Collector{
-		nodeID: nodeID, instanceID: instanceID, bootID: bootID, token: token,
+		nodeID: nodeID, instanceID: instanceID, bootID: bootID, kernelBootID: kernelBootID, token: token,
 		stateDir: stateDir, provider: provider,
 		client: &http.Client{Timeout: 20 * time.Second}, done: make(chan struct{}),
 		config: Config{IntervalSecs: 30, MaxSpoolBytes: 32 << 20},
@@ -76,6 +84,8 @@ func New(nodeID, instanceID, bootID, token, stateDir string, provider Provider) 
 	c.loadSequence()
 	return c
 }
+
+func (c *Collector) SetLeaseGeneration(generation uint64) { c.leaseGeneration.Store(generation) }
 
 func normalize(config Config) Config {
 	if config.IntervalSecs < 10 {
@@ -193,7 +203,9 @@ func (c *Collector) capture(ctx context.Context) {
 	sequence := c.status.LastSequence
 	c.mu.Unlock()
 	payload := batch{Version: 1, NodeID: c.nodeID, InstanceID: c.instanceID,
-		BootID: c.bootID, Sequence: sequence, CapturedAt: time.Now().UnixMilli(), Snapshot: snapshot}
+		BootID: c.bootID, KernelBootID: c.kernelBootID,
+		LeaseGeneration: c.leaseGeneration.Load(), Sequence: sequence,
+		CapturedAt: time.Now().UnixMilli(), Snapshot: snapshot}
 	data, err := json.Marshal(payload)
 	if err != nil {
 		c.setError(err)
@@ -241,6 +253,11 @@ func (c *Collector) uploadOldest(ctx context.Context) {
 		return
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("X-O3-Node-ID", c.nodeID)
+	req.Header.Set("X-O3-Instance-ID", c.instanceID)
+	req.Header.Set("X-O3-Boot-ID", c.bootID)
+	req.Header.Set("X-O3-Kernel-Boot-ID", c.kernelBootID)
+	req.Header.Set("X-O3-Lease-Generation", strconv.FormatUint(c.leaseGeneration.Load(), 10))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
 	response, err := c.client.Do(req)

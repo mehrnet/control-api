@@ -98,11 +98,15 @@ O3_ALLOWED_CIDRS=${O3_ALLOWED_CIDRS:-}
 O3_CONTROLLER_URL=${O3_CONTROLLER_URL:-}
 O3_STATE_DIR=/var/lib/o3-agent
 O3_APPLY=${O3_APPLY:-false}
+O3_NETWORK_PROFILE_INTERVAL=${O3_NETWORK_PROFILE_INTERVAL:-5m}
 EOF
 chmod 0600 /etc/o3-agent.env
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-install -m 0644 "$script_dir/99-o3-network.conf" /etc/sysctl.d/99-o3-network.conf
+network_baseline=/var/lib/o3-agent/network-profile.conf
+if [ ! -e "$network_baseline" ]; then
+  install -m 0600 "$script_dir/99-o3-network.conf" "$network_baseline"
+fi
 # Keep O³ control-plane sockets out of any locally customized ephemeral range.
 # Preserve administrator-defined reservations rather than replacing them.
 reserved=$(sysctl -n net.ipv4.ip_local_reserved_ports 2>/dev/null || true)
@@ -111,8 +115,13 @@ reserved=$(printf '%s\n' "$reserved,63002,63003" \
   | awk '/^[0-9]+(-[0-9]+)?$/ { if (!seen[$0]++) print $0 }' \
   | sort -n \
   | paste -sd, -)
-printf 'net.ipv4.ip_local_reserved_ports = %s\n' "$reserved" \
-  >/etc/sysctl.d/99-o3-reserved-ports.conf
+baseline_tmp="$network_baseline.new"
+awk '$1 != "net.ipv4.ip_local_reserved_ports" { print }' "$network_baseline" >"$baseline_tmp"
+printf 'net.ipv4.ip_local_reserved_ports = %s\n' "$reserved" >>"$baseline_tmp"
+chmod 0600 "$baseline_tmp"
+mv -f "$baseline_tmp" "$network_baseline"
+ln -sfn "$network_baseline" /etc/sysctl.d/99-o3-network.conf
+rm -f /etc/sysctl.d/99-o3-reserved-ports.conf
 install -m 0644 "$script_dir/o3-agent.service" /etc/systemd/system/o3-agent.service
 install -m 0755 "$script_dir/o3-zram" /usr/local/sbin/o3-zram
 install -m 0644 "$script_dir/o3-zram.service" /etc/systemd/system/o3-zram.service
@@ -122,8 +131,9 @@ if [ "$O3_ROLE" != relay ]; then
 fi
 modprobe tcp_bbr 2>/dev/null || true
 modprobe nf_conntrack 2>/dev/null || true
-sysctl --system >/dev/null
-sysctl -q -w "net.ipv4.ip_local_reserved_ports=$reserved"
+# Bootstrap only this conservative profile. The agent subsequently writes
+# changed proc sysctls individually and atomically refreshes the boot baseline.
+sysctl -q -p "$network_baseline"
 systemctl daemon-reload
 systemctl enable --now nftables
 if ! systemctl enable --now o3-zram.service; then
@@ -140,8 +150,9 @@ if [ "$O3_ROLE" != relay ]; then
   fi
 fi
 systemctl enable o3-agent
-# Bootstrap installs and repairs host dependencies. Routine upgrades must use
-# upgrade.sh so package managers, nftables, sysctls and Docker are untouched.
+# Bootstrap installs and repairs host dependencies. Routine upgrades use
+# upgrade.sh so package managers, nftables and Docker remain untouched; the
+# restarted agent only reconciles individual network settings that drifted.
 systemctl restart o3-agent
 if [ "${O3_APPLY:-false}" = true ]; then
   echo "o3-agent installed and ready for controller reconciliation"

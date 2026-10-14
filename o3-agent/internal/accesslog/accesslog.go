@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -64,14 +65,16 @@ type EdgeSample struct {
 type EdgeProvider func(context.Context) ([]EdgeSample, error)
 
 type batch struct {
-	Version       int               `json:"version"`
-	NodeID        string            `json:"node_id"`
-	InstanceID    string            `json:"instance_id"`
-	BootID        string            `json:"boot_id"`
-	FirstSequence uint64            `json:"first_sequence"`
-	LastSequence  uint64            `json:"last_sequence"`
-	Events        []Event           `json:"events"`
-	Cursors       map[string]cursor `json:"cursors,omitempty"`
+	Version         int               `json:"version"`
+	NodeID          string            `json:"node_id"`
+	InstanceID      string            `json:"instance_id"`
+	BootID          string            `json:"boot_id"`
+	KernelBootID    string            `json:"kernel_boot_id,omitempty"`
+	LeaseGeneration uint64            `json:"lease_generation,omitempty"`
+	FirstSequence   uint64            `json:"first_sequence"`
+	LastSequence    uint64            `json:"last_sequence"`
+	Events          []Event           `json:"events"`
+	Cursors         map[string]cursor `json:"cursors,omitempty"`
 }
 
 type dockerLine struct {
@@ -116,21 +119,22 @@ type Status struct {
 type SourceProvider func(context.Context) ([]Source, error)
 
 type Collector struct {
-	nodeID, instanceID, bootID, token, stateDir string
-	provider                                    SourceProvider
-	client                                      *http.Client
-	mu                                          sync.RWMutex
-	config                                      Config
-	status                                      Status
-	sequence                                    uint64
-	cursors                                     map[string]cursor
-	tails                                       map[string]*tail
-	pending                                     []Event
-	edgeProvider                                EdgeProvider
-	edgeCounters                                map[string]uint64
-	done                                        chan struct{}
-	runOnce                                     sync.Once
-	spoolLimit                                  func(string, int64, int64) int64
+	nodeID, instanceID, bootID, kernelBootID, token, stateDir string
+	leaseGeneration                                           atomic.Uint64
+	provider                                                  SourceProvider
+	client                                                    *http.Client
+	mu                                                        sync.RWMutex
+	config                                                    Config
+	status                                                    Status
+	sequence                                                  uint64
+	cursors                                                   map[string]cursor
+	tails                                                     map[string]*tail
+	pending                                                   []Event
+	edgeProvider                                              EdgeProvider
+	edgeCounters                                              map[string]uint64
+	done                                                      chan struct{}
+	runOnce                                                   sync.Once
+	spoolLimit                                                func(string, int64, int64) int64
 }
 
 type uploadAck struct {
@@ -187,8 +191,12 @@ func splitEndpoint(value string) (string, uint16) {
 }
 
 func New(nodeID, instanceID, bootID, token, stateDir string, provider SourceProvider) *Collector {
+	return NewWithKernelBootID(nodeID, instanceID, bootID, "", token, stateDir, provider)
+}
+
+func NewWithKernelBootID(nodeID, instanceID, bootID, kernelBootID, token, stateDir string, provider SourceProvider) *Collector {
 	collector := &Collector{
-		nodeID: nodeID, instanceID: instanceID, bootID: bootID, token: token,
+		nodeID: nodeID, instanceID: instanceID, bootID: bootID, kernelBootID: kernelBootID, token: token,
 		stateDir: stateDir, provider: provider, client: &http.Client{Timeout: 15 * time.Second},
 		config:  Config{RetentionHours: 24, MaxSpoolBytes: 128 << 20, BatchEvents: 500},
 		cursors: map[string]cursor{}, tails: map[string]*tail{}, edgeCounters: map[string]uint64{},
@@ -199,6 +207,8 @@ func New(nodeID, instanceID, bootID, token, stateDir string, provider SourceProv
 	collector.loadConfig()
 	return collector
 }
+
+func (c *Collector) SetLeaseGeneration(generation uint64) { c.leaseGeneration.Store(generation) }
 
 func (c *Collector) SetEdgeProvider(provider EdgeProvider) { c.edgeProvider = provider }
 
@@ -520,7 +530,8 @@ func (c *Collector) flush(spool string) {
 		cursors[name] = value
 	}
 	payload := batch{Version: 1, NodeID: c.nodeID, InstanceID: c.instanceID,
-		BootID: c.bootID, FirstSequence: events[0].Sequence,
+		BootID: c.bootID, KernelBootID: c.kernelBootID,
+		LeaseGeneration: c.leaseGeneration.Load(), FirstSequence: events[0].Sequence,
 		LastSequence: events[len(events)-1].Sequence, Events: events, Cursors: cursors}
 	var compressed bytes.Buffer
 	writer := gzip.NewWriter(&compressed)
@@ -601,6 +612,11 @@ func (c *Collector) uploadOne(ctx context.Context, spool string) {
 		return
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("X-O3-Node-ID", c.nodeID)
+	req.Header.Set("X-O3-Instance-ID", c.instanceID)
+	req.Header.Set("X-O3-Boot-ID", c.bootID)
+	req.Header.Set("X-O3-Kernel-Boot-ID", c.kernelBootID)
+	req.Header.Set("X-O3-Lease-Generation", strconv.FormatUint(c.leaseGeneration.Load(), 10))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
 	resp, err := c.client.Do(req)

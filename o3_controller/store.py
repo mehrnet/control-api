@@ -438,6 +438,15 @@ class Store:
                     ("o3_zones", "drained_at", "TEXT"),
                     ("o3_zones", "retire_started_at", "TEXT"),
                     ("o3_zones", "retired_at", "TEXT"),
+                    ("o3_zones", "active_boot_id", "TEXT"),
+                    ("o3_zones", "active_instance_id", "TEXT"),
+                    ("o3_zones", "active_kernel_boot_id", "TEXT"),
+                    ("o3_zones", "lease_generation", "INTEGER NOT NULL DEFAULT 0"),
+                    ("o3_zones", "lease_acquired_at_ms", "BIGINT"),
+                    ("o3_zones", "lease_last_seen_at_ms", "BIGINT"),
+                    ("o3_zones", "lease_expires_at_ms", "BIGINT"),
+                    ("o3_zones", "incarnation_state", "TEXT NOT NULL DEFAULT 'legacy'"),
+                    ("o3_zones", "incarnation_detail", "TEXT"),
                     ("panel_registry", "proxy_url", "TEXT"),
                     ("panel_registry", "monitored_subscription_url", "TEXT"),
                     ("zone_reachability", "path_ok", "INTEGER"),
@@ -449,6 +458,53 @@ class Store:
                         db.execute(
                             f"ALTER TABLE {table} ADD COLUMN {column} {declaration}"
                         )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS o3_node_incarnations (
+                           zone_id TEXT NOT NULL,
+                           boot_id TEXT NOT NULL,
+                           instance_id TEXT,
+                           machine_id_hash TEXT,
+                           kernel_boot_id TEXT,
+                           source_ipv4 TEXT,
+                           status TEXT NOT NULL,
+                           lease_generation INTEGER NOT NULL DEFAULT 0,
+                           first_seen_at_ms BIGINT NOT NULL,
+                           last_seen_at_ms BIGINT NOT NULL,
+                           rejected_at_ms BIGINT,
+                           reject_count INTEGER NOT NULL DEFAULT 0,
+                           last_error TEXT,
+                           PRIMARY KEY(zone_id,boot_id)
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS o3_node_incarnations_by_zone_status
+                       ON o3_node_incarnations(zone_id,status,last_seen_at_ms DESC)"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS o3_node_incarnations_by_seen
+                       ON o3_node_incarnations(last_seen_at_ms DESC)"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS o3_node_incarnation_events (
+                           id BIGSERIAL PRIMARY KEY,
+                           zone_id TEXT NOT NULL,
+                           boot_id TEXT,
+                           active_boot_id TEXT,
+                           event_type TEXT NOT NULL,
+                           endpoint TEXT,
+                           lease_generation INTEGER NOT NULL DEFAULT 0,
+                           detail_json TEXT NOT NULL DEFAULT '{}',
+                           created_at_ms BIGINT NOT NULL
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS o3_node_incarnation_events_by_zone
+                       ON o3_node_incarnation_events(zone_id,created_at_ms DESC,id DESC)"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS o3_node_incarnation_events_by_time
+                       ON o3_node_incarnation_events(created_at_ms DESC)"""
+                )
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS probe_vantage_reports (
                            id BIGSERIAL PRIMARY KEY,
@@ -991,6 +1047,15 @@ class Store:
                     machine_id_hash TEXT,
                     instance_id TEXT,
                     boot_id TEXT,
+                    active_boot_id TEXT,
+                    active_instance_id TEXT,
+                    active_kernel_boot_id TEXT,
+                    lease_generation INTEGER NOT NULL DEFAULT 0,
+                    lease_acquired_at_ms INTEGER,
+                    lease_last_seen_at_ms INTEGER,
+                    lease_expires_at_ms INTEGER,
+                    incarnation_state TEXT NOT NULL DEFAULT 'legacy',
+                    incarnation_detail TEXT,
                     identity_state TEXT NOT NULL DEFAULT 'unseen',
                     observed_ipv4 TEXT,
                     last_heartbeat_at TEXT,
@@ -1024,6 +1089,41 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS o3_zone_identity_events_by_zone
                     ON o3_zone_identity_events(zone_id,id DESC);
+                CREATE TABLE IF NOT EXISTS o3_node_incarnations (
+                    zone_id TEXT NOT NULL,
+                    boot_id TEXT NOT NULL,
+                    instance_id TEXT,
+                    machine_id_hash TEXT,
+                    kernel_boot_id TEXT,
+                    source_ipv4 TEXT,
+                    status TEXT NOT NULL,
+                    lease_generation INTEGER NOT NULL DEFAULT 0,
+                    first_seen_at_ms INTEGER NOT NULL,
+                    last_seen_at_ms INTEGER NOT NULL,
+                    rejected_at_ms INTEGER,
+                    reject_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    PRIMARY KEY(zone_id,boot_id)
+                );
+                CREATE INDEX IF NOT EXISTS o3_node_incarnations_by_zone_status
+                    ON o3_node_incarnations(zone_id,status,last_seen_at_ms DESC);
+                CREATE INDEX IF NOT EXISTS o3_node_incarnations_by_seen
+                    ON o3_node_incarnations(last_seen_at_ms DESC);
+                CREATE TABLE IF NOT EXISTS o3_node_incarnation_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    zone_id TEXT NOT NULL,
+                    boot_id TEXT,
+                    active_boot_id TEXT,
+                    event_type TEXT NOT NULL,
+                    endpoint TEXT,
+                    lease_generation INTEGER NOT NULL DEFAULT 0,
+                    detail_json TEXT NOT NULL DEFAULT '{}',
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS o3_node_incarnation_events_by_zone
+                    ON o3_node_incarnation_events(zone_id,created_at_ms DESC,id DESC);
+                CREATE INDEX IF NOT EXISTS o3_node_incarnation_events_by_time
+                    ON o3_node_incarnation_events(created_at_ms DESC);
                 CREATE TABLE IF NOT EXISTS agent_release_rollouts (
                     release_id TEXT NOT NULL,
                     zone_id TEXT NOT NULL,
@@ -1663,6 +1763,13 @@ class Store:
             for column, declaration in {
                 "node_alias": "TEXT", "machine_id_hash": "TEXT", "instance_id": "TEXT",
                 "boot_id": "TEXT", "identity_state": "TEXT NOT NULL DEFAULT 'unseen'",
+                "active_boot_id": "TEXT", "active_instance_id": "TEXT",
+                "active_kernel_boot_id": "TEXT",
+                "lease_generation": "INTEGER NOT NULL DEFAULT 0",
+                "lease_acquired_at_ms": "INTEGER", "lease_last_seen_at_ms": "INTEGER",
+                "lease_expires_at_ms": "INTEGER",
+                "incarnation_state": "TEXT NOT NULL DEFAULT 'legacy'",
+                "incarnation_detail": "TEXT",
                 "observed_ipv4": "TEXT", "last_heartbeat_at": "TEXT",
                 "agent_version": "TEXT", "agent_update_state": "TEXT",
                 "agent_update_error": "TEXT", "agent_version_observed_at": "TEXT",
@@ -4652,6 +4759,9 @@ class Store:
                 "lifecycle_state,lifecycle_detail,drain_started_at,drained_at,"
                 "retire_started_at,retired_at,"
                 "identity_state,observed_ipv4,last_heartbeat_at,bedrock_last_seen_at,"
+                "active_boot_id,active_instance_id,active_kernel_boot_id,"
+                "lease_generation,lease_acquired_at_ms,lease_last_seen_at_ms,"
+                "lease_expires_at_ms,incarnation_state,incarnation_detail,"
                 "bedrock_last_error,agent_version,agent_update_state,agent_update_error,"
                 "agent_version_observed_at,created_at,updated_at "
                 "FROM o3_zones ORDER BY enabled DESC,node_number IS NULL,node_number,zone_id"
@@ -5626,6 +5736,432 @@ class Store:
             )
             row = db.execute("SELECT * FROM o3_zones WHERE zone_id=?", (zone_id,)).fetchone()
         return dict(row)
+
+    @staticmethod
+    def _record_incarnation_event(db: Any, *, zone_id: str,
+                                  boot_id: str | None,
+                                  active_boot_id: str | None,
+                                  event_type: str, endpoint: str | None,
+                                  lease_generation: int,
+                                  detail: dict[str, Any] | None,
+                                  created_at_ms: int) -> None:
+        db.execute(
+            """INSERT INTO o3_node_incarnation_events
+               (zone_id,boot_id,active_boot_id,event_type,endpoint,
+                lease_generation,detail_json,created_at_ms)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (zone_id, boot_id, active_boot_id, event_type, endpoint,
+             int(lease_generation), json.dumps(detail or {}, separators=(",", ":")),
+             int(created_at_ms)),
+        )
+
+    def observe_incarnation(self, zone_id: str, *, boot_id: str,
+                            instance_id: str = "", machine_id_hash: str = "",
+                            kernel_boot_id: str = "", source_ipv4: str = "",
+                            endpoint: str = "heartbeat", mode: str = "observe",
+                            lease_ttl_ms: int = 120_000,
+                            now_ms: int | None = None) -> dict[str, Any]:
+        """Observe and, when empty, atomically claim a zone incarnation slot.
+
+        Observe and require modes intentionally shadow-record conflicts without
+        fencing legacy production traffic. Enforce mode marks a conflicting
+        incarnation rejected. Lease expiry never transfers ownership.
+        """
+        if mode not in {"observe", "require", "enforce"}:
+            raise ValueError(f"invalid incarnation mode: {mode}")
+        now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        expires_at_ms = now_ms + max(30_000, int(lease_ttl_ms))
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            zone = db.execute(
+                "SELECT * FROM o3_zones WHERE zone_id=?", (zone_id,)
+            ).fetchone()
+            if zone is None:
+                raise KeyError(zone_id)
+            previous = db.execute(
+                "SELECT * FROM o3_node_incarnations WHERE zone_id=? AND boot_id=?",
+                (zone_id, boot_id),
+            ).fetchone()
+            active_boot_id = str(zone["active_boot_id"] or "")
+            generation = int(zone["lease_generation"] or 0)
+            claimed = False
+            if not active_boot_id:
+                changed = db.execute(
+                    """UPDATE o3_zones SET active_boot_id=?,active_instance_id=?,
+                       active_kernel_boot_id=?,lease_generation=lease_generation+1,
+                       lease_acquired_at_ms=?,lease_last_seen_at_ms=?,lease_expires_at_ms=?,
+                       incarnation_state='active',incarnation_detail=NULL,updated_at=?
+                       WHERE zone_id=? AND active_boot_id IS NULL""",
+                    (boot_id, instance_id or None, kernel_boot_id or None,
+                     now_ms, now_ms, expires_at_ms, utc_now(), zone_id),
+                ).rowcount
+                if changed == 1:
+                    claimed = True
+                    active_boot_id = boot_id
+                    generation += 1
+                    self._record_incarnation_event(
+                        db, zone_id=zone_id, boot_id=boot_id,
+                        active_boot_id=boot_id, event_type="claimed",
+                        endpoint=endpoint, lease_generation=generation,
+                        detail={"mode": mode}, created_at_ms=now_ms,
+                    )
+                else:
+                    zone = db.execute(
+                        "SELECT * FROM o3_zones WHERE zone_id=?", (zone_id,)
+                    ).fetchone()
+                    active_boot_id = str(zone["active_boot_id"] or "")
+                    generation = int(zone["lease_generation"] or 0)
+            is_active = active_boot_id == boot_id
+            conflict = bool(active_boot_id and not is_active)
+            rejected = conflict and mode == "enforce"
+            status = "active" if is_active else "rejected" if rejected else "candidate"
+            reject_count = int(previous["reject_count"] or 0) if previous else 0
+            if rejected:
+                reject_count += 1
+            db.execute(
+                """INSERT INTO o3_node_incarnations
+                   (zone_id,boot_id,instance_id,machine_id_hash,kernel_boot_id,
+                    source_ipv4,status,lease_generation,first_seen_at_ms,last_seen_at_ms,
+                    rejected_at_ms,reject_count,last_error)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(zone_id,boot_id) DO UPDATE SET
+                     instance_id=excluded.instance_id,
+                     machine_id_hash=excluded.machine_id_hash,
+                     kernel_boot_id=excluded.kernel_boot_id,
+                     source_ipv4=excluded.source_ipv4,
+                     status=excluded.status,
+                     lease_generation=excluded.lease_generation,
+                     last_seen_at_ms=excluded.last_seen_at_ms,
+                     rejected_at_ms=CASE WHEN excluded.status='rejected'
+                       THEN excluded.rejected_at_ms ELSE o3_node_incarnations.rejected_at_ms END,
+                     reject_count=excluded.reject_count,
+                     last_error=excluded.last_error""",
+                (zone_id, boot_id, instance_id or None, machine_id_hash or None,
+                 kernel_boot_id or None, source_ipv4 or None, status, generation,
+                 int(previous["first_seen_at_ms"]) if previous else now_ms, now_ms,
+                 now_ms if rejected else None, reject_count,
+                 "active incarnation slot is occupied" if conflict else None),
+            )
+            if is_active:
+                unresolved = db.execute(
+                    """SELECT count(*) FROM o3_node_incarnations
+                       WHERE zone_id=? AND boot_id!=?
+                         AND status IN ('candidate','rejected')""",
+                    (zone_id, boot_id),
+                ).fetchone()[0]
+                db.execute(
+                    """UPDATE o3_zones SET active_instance_id=?,active_kernel_boot_id=?,
+                       lease_last_seen_at_ms=?,lease_expires_at_ms=?,
+                       incarnation_state=?,
+                       incarnation_detail=CASE WHEN ?=0 THEN NULL ELSE incarnation_detail END,
+                       boot_id=?,instance_id=coalesce(?,instance_id),
+                       machine_id_hash=coalesce(?,machine_id_hash),updated_at=?
+                       WHERE zone_id=? AND active_boot_id=? AND lease_generation=?""",
+                    (instance_id or None, kernel_boot_id or None, now_ms, expires_at_ms,
+                     "conflict" if unresolved else "active", int(unresolved), boot_id,
+                     instance_id or None, machine_id_hash or None,
+                     utc_now(), zone_id, boot_id, generation),
+                )
+            elif conflict:
+                detail = json.dumps({
+                    "boot_id": boot_id, "active_boot_id": active_boot_id,
+                    "mode": mode,
+                }, separators=(",", ":"))
+                db.execute(
+                    """UPDATE o3_zones SET incarnation_state='conflict',
+                       incarnation_detail=?,updated_at=?
+                       WHERE zone_id=? AND active_boot_id=? AND lease_generation=?""",
+                    (detail, utc_now(), zone_id, active_boot_id, generation),
+                )
+                if previous is None or str(previous["status"]) != status:
+                    self._record_incarnation_event(
+                        db, zone_id=zone_id, boot_id=boot_id,
+                        active_boot_id=active_boot_id,
+                        event_type="rejected" if rejected else "conflict_observed",
+                        endpoint=endpoint, lease_generation=generation,
+                        detail={"mode": mode, "operator_action_required": True},
+                        created_at_ms=now_ms,
+                    )
+            current = db.execute(
+                "SELECT * FROM o3_zones WHERE zone_id=?", (zone_id,)
+            ).fetchone()
+        active_expiry = int(current["lease_expires_at_ms"] or 0)
+        return {
+            "accepted": not rejected,
+            "code": "active" if is_active else "incarnation_conflict",
+            "zone_id": zone_id,
+            "boot_id": boot_id,
+            "active_boot_id": active_boot_id or None,
+            "lease_generation": int(current["lease_generation"] or 0),
+            "lease_expires_at_ms": active_expiry or None,
+            "lease_fresh": active_expiry > now_ms,
+            "claimed": claimed,
+            "conflict": conflict,
+            "operator_action_required": conflict,
+        }
+
+    def validate_active_incarnation(self, zone_id: str, *, boot_id: str,
+                                    lease_generation: int | None = None,
+                                    mode: str = "observe",
+                                    now_ms: int | None = None) -> dict[str, Any]:
+        if mode not in {"observe", "require", "enforce"}:
+            raise ValueError(f"invalid incarnation mode: {mode}")
+        now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT active_boot_id,lease_generation,lease_expires_at_ms FROM o3_zones WHERE zone_id=?",
+                (zone_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(zone_id)
+        active_boot_id = str(row["active_boot_id"] or "")
+        generation = int(row["lease_generation"] or 0)
+        fresh = int(row["lease_expires_at_ms"] or 0) > now_ms
+        boot_matches = bool(boot_id and boot_id == active_boot_id)
+        generation_matches = lease_generation is not None and int(lease_generation) == generation
+        accepted = mode != "enforce" or (boot_matches and generation_matches and fresh)
+        code = (
+            "incarnation_lease_expired" if boot_matches and generation_matches and not fresh
+            else "active" if boot_matches and generation_matches
+            else "incarnation_generation_mismatch" if boot_matches
+            else "incarnation_conflict"
+        )
+        return {
+            "accepted": accepted, "code": code, "zone_id": zone_id,
+            "boot_id": boot_id or None, "active_boot_id": active_boot_id or None,
+            "lease_generation": generation, "lease_fresh": fresh,
+            "operator_action_required": not (boot_matches and generation_matches),
+        }
+
+    def promote_incarnation(self, zone_id: str, boot_id: str, *,
+                            expected_active_boot_id: str | None,
+                            expected_generation: int,
+                            now_ms: int | None = None,
+                            lease_ttl_ms: int = 120_000) -> dict[str, Any]:
+        now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            zone = db.execute("SELECT * FROM o3_zones WHERE zone_id=?", (zone_id,)).fetchone()
+            if zone is None:
+                raise KeyError(zone_id)
+            candidate = db.execute(
+                "SELECT * FROM o3_node_incarnations WHERE zone_id=? AND boot_id=?",
+                (zone_id, boot_id),
+            ).fetchone()
+            if candidate is None:
+                raise KeyError(boot_id)
+            actual_boot = str(zone["active_boot_id"] or "") or None
+            actual_generation = int(zone["lease_generation"] or 0)
+            if actual_boot != (expected_active_boot_id or None) or actual_generation != int(expected_generation):
+                raise RuntimeError("incarnation compare-and-swap conflict")
+            if actual_boot == boot_id:
+                return dict(zone)
+            if str(candidate["status"]) not in {"candidate", "rejected"}:
+                raise ValueError("incarnation is not an active promotion candidate")
+            new_generation = actual_generation + 1
+            changed = db.execute(
+                """UPDATE o3_zones SET active_boot_id=?,active_instance_id=?,
+                   active_kernel_boot_id=?,lease_generation=?,lease_acquired_at_ms=?,
+                   lease_last_seen_at_ms=?,lease_expires_at_ms=?,incarnation_state='active',
+                   incarnation_detail=NULL,boot_id=?,instance_id=coalesce(?,instance_id),
+                   machine_id_hash=coalesce(?,machine_id_hash),updated_at=?
+                   WHERE zone_id=? AND coalesce(active_boot_id,'')=coalesce(?,'')
+                     AND lease_generation=?""",
+                (boot_id, candidate["instance_id"], candidate["kernel_boot_id"],
+                 new_generation, now_ms, now_ms, now_ms + max(30_000, lease_ttl_ms),
+                 boot_id, candidate["instance_id"], candidate["machine_id_hash"],
+                 utc_now(), zone_id, expected_active_boot_id, expected_generation),
+            ).rowcount
+            if changed != 1:
+                raise RuntimeError("incarnation compare-and-swap conflict")
+            if actual_boot and actual_boot != boot_id:
+                db.execute(
+                    "UPDATE o3_node_incarnations SET status='superseded',last_error=? WHERE zone_id=? AND boot_id=?",
+                    (f"superseded by {boot_id}", zone_id, actual_boot),
+                )
+            db.execute(
+                """UPDATE o3_node_incarnations SET status='active',lease_generation=?,
+                   last_seen_at_ms=?,rejected_at_ms=NULL,last_error=NULL
+                   WHERE zone_id=? AND boot_id=?""",
+                (new_generation, now_ms, zone_id, boot_id),
+            )
+            self._record_incarnation_event(
+                db, zone_id=zone_id, boot_id=boot_id, active_boot_id=boot_id,
+                event_type="promoted", endpoint="root_api",
+                lease_generation=new_generation,
+                detail={"previous_active_boot_id": actual_boot}, created_at_ms=now_ms,
+            )
+            current = db.execute("SELECT * FROM o3_zones WHERE zone_id=?", (zone_id,)).fetchone()
+        return dict(current)
+
+    def release_incarnation(self, zone_id: str, *, expected_active_boot_id: str,
+                            expected_generation: int,
+                            now_ms: int | None = None) -> dict[str, Any]:
+        now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            zone = db.execute("SELECT * FROM o3_zones WHERE zone_id=?", (zone_id,)).fetchone()
+            if zone is None:
+                raise KeyError(zone_id)
+            if (str(zone["active_boot_id"] or "") != expected_active_boot_id
+                    or int(zone["lease_generation"] or 0) != int(expected_generation)):
+                raise RuntimeError("incarnation compare-and-swap conflict")
+            new_generation = int(expected_generation) + 1
+            changed = db.execute(
+                """UPDATE o3_zones SET active_boot_id=NULL,active_instance_id=NULL,
+                   active_kernel_boot_id=NULL,lease_generation=?,lease_acquired_at_ms=NULL,
+                   lease_last_seen_at_ms=NULL,lease_expires_at_ms=NULL,
+                   incarnation_state='released',incarnation_detail=NULL,updated_at=?
+                   WHERE zone_id=? AND active_boot_id=? AND lease_generation=?""",
+                (new_generation, utc_now(), zone_id, expected_active_boot_id,
+                 expected_generation),
+            ).rowcount
+            if changed != 1:
+                raise RuntimeError("incarnation compare-and-swap conflict")
+            db.execute(
+                "UPDATE o3_node_incarnations SET status='released',lease_generation=? WHERE zone_id=? AND boot_id=?",
+                (new_generation, zone_id, expected_active_boot_id),
+            )
+            self._record_incarnation_event(
+                db, zone_id=zone_id, boot_id=expected_active_boot_id,
+                active_boot_id=None, event_type="released", endpoint="root_api",
+                lease_generation=new_generation, detail={}, created_at_ms=now_ms,
+            )
+            current = db.execute("SELECT * FROM o3_zones WHERE zone_id=?", (zone_id,)).fetchone()
+        return dict(current)
+
+    def dismiss_incarnation(self, zone_id: str, boot_id: str, *,
+                            expected_generation: int,
+                            now_ms: int | None = None) -> dict[str, Any]:
+        now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            zone = db.execute("SELECT * FROM o3_zones WHERE zone_id=?", (zone_id,)).fetchone()
+            if zone is None:
+                raise KeyError(zone_id)
+            if int(zone["lease_generation"] or 0) != int(expected_generation):
+                raise RuntimeError("incarnation compare-and-swap conflict")
+            if str(zone["active_boot_id"] or "") == boot_id:
+                raise ValueError("the active incarnation cannot be dismissed")
+            changed = db.execute(
+                """UPDATE o3_node_incarnations SET status='dismissed',last_error=NULL
+                   WHERE zone_id=? AND boot_id=? AND status!='active'""",
+                (zone_id, boot_id),
+            ).rowcount
+            if changed != 1:
+                raise KeyError(boot_id)
+            self._record_incarnation_event(
+                db, zone_id=zone_id, boot_id=boot_id,
+                active_boot_id=str(zone["active_boot_id"] or "") or None,
+                event_type="dismissed", endpoint="root_api",
+                lease_generation=int(zone["lease_generation"] or 0), detail={},
+                created_at_ms=now_ms,
+            )
+            unresolved = db.execute(
+                """SELECT count(*) FROM o3_node_incarnations
+                   WHERE zone_id=? AND status IN ('candidate','rejected')""",
+                (zone_id,),
+            ).fetchone()[0]
+            if not unresolved:
+                db.execute(
+                    """UPDATE o3_zones SET incarnation_state=CASE
+                         WHEN active_boot_id IS NULL THEN 'released' ELSE 'active' END,
+                       incarnation_detail=NULL,updated_at=? WHERE zone_id=?""",
+                    (utc_now(), zone_id),
+                )
+            row = db.execute(
+                "SELECT * FROM o3_node_incarnations WHERE zone_id=? AND boot_id=?",
+                (zone_id, boot_id),
+            ).fetchone()
+        return dict(row)
+
+    def list_incarnations(self, zone_id: str, *, event_limit: int = 100,
+                          now_ms: int | None = None) -> dict[str, Any]:
+        now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        with self.connect() as db:
+            zone = db.execute("SELECT * FROM o3_zones WHERE zone_id=?", (zone_id,)).fetchone()
+            if zone is None:
+                raise KeyError(zone_id)
+            incarnations = [dict(row) for row in db.execute(
+                """SELECT * FROM o3_node_incarnations WHERE zone_id=?
+                   ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'candidate' THEN 1
+                            WHEN 'rejected' THEN 2 ELSE 3 END,last_seen_at_ms DESC""",
+                (zone_id,),
+            ).fetchall()]
+            events = [dict(row) for row in db.execute(
+                """SELECT * FROM o3_node_incarnation_events WHERE zone_id=?
+                   ORDER BY created_at_ms DESC,id DESC LIMIT ?""",
+                (zone_id, max(1, min(int(event_limit), 500))),
+            ).fetchall()]
+        for event in events:
+            try:
+                event["detail"] = json.loads(event.pop("detail_json") or "{}")
+            except json.JSONDecodeError:
+                event["detail"] = {}
+        active_expiry = int(zone["lease_expires_at_ms"] or 0)
+        lease_fresh = active_expiry > now_ms
+        return {
+            "zone": {key: value for key, value in dict(zone).items()
+                     if key not in {"api_token", "bedrock_secret"}},
+            "active_boot_id": zone["active_boot_id"],
+            "lease_generation": int(zone["lease_generation"] or 0),
+            "lease_fresh": lease_fresh,
+            "lease_state": (
+                "unclaimed" if not zone["active_boot_id"] else
+                "fresh" if lease_fresh else "stale"
+            ),
+            "incarnations": incarnations,
+            "events": events,
+        }
+
+    def incarnation_rollout_status(self, *, now_ms: int | None = None) -> dict[str, Any]:
+        now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        with self.connect() as db:
+            rows = [dict(row) for row in db.execute(
+                """SELECT z.zone_id,z.name,z.role,z.enabled,z.active_boot_id,z.lease_generation,
+                          z.lease_expires_at_ms,z.incarnation_state,c.payload_json
+                   FROM o3_zones z LEFT JOIN controller_zone_current c ON c.zone_id=z.zone_id
+                   WHERE z.enabled=1 ORDER BY z.name,z.zone_id"""
+            ).fetchall()]
+            conflicts = {
+                str(row["zone_id"]): int(row["count"])
+                for row in db.execute(
+                    """SELECT zone_id,count(*) AS count FROM o3_node_incarnations
+                       WHERE status IN ('candidate','rejected') GROUP BY zone_id"""
+                ).fetchall()
+            }
+        zones = []
+        for row in rows:
+            try:
+                payload = json.loads(row.pop("payload_json") or "{}")
+            except json.JSONDecodeError:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            control = payload.get("control") if isinstance(payload.get("control"), dict) else payload
+            capabilities = sorted({str(value) for value in (
+                control.get("capabilities") or payload.get("capabilities") or []
+            )})
+            restart_policies = control.get("container_restart_policies") or {}
+            spools = {
+                "access": control.get("access_logs") or payload.get("access_logs") or {},
+                "telemetry": control.get("telemetry_spool") or payload.get("telemetry_spool") or {},
+            }
+            zones.append({
+                **row,
+                "lease_generation": int(row.get("lease_generation") or 0),
+                "lease_fresh": int(row.get("lease_expires_at_ms") or 0) > now_ms,
+                "lease_state": (
+                    "unclaimed" if not row.get("active_boot_id") else
+                    "fresh" if int(row.get("lease_expires_at_ms") or 0) > now_ms
+                    else "stale"
+                ),
+                "capabilities": capabilities,
+                "unresolved_conflicts": conflicts.get(str(row["zone_id"]), 0),
+                "container_restart_policies": restart_policies,
+                "spools": spools,
+            })
+        return {"generated_at_ms": now_ms, "zones": zones, "total": len(zones)}
 
     def zone_identity_is_superseded(self, zone_id: str, machine_id_hash: str,
                                     instance_id: str) -> bool:

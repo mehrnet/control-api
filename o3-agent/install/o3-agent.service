@@ -1,7 +1,7 @@
 [Unit]
 Description=O3 node agent
-After=network-online.target nftables.service docker.service
-Wants=network-online.target
+After=network-online.target systemd-sysctl.service nftables.service docker.service
+Wants=network-online.target systemd-sysctl.service
 
 [Service]
 Type=simple

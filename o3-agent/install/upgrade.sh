@@ -1,8 +1,9 @@
 #!/bin/sh
 set -eu
 
-# This is intentionally separate from install.sh. An upgrade must never touch
-# packages, sysctls, nftables, Docker, containers, or the persisted data plane.
+# This is intentionally separate from install.sh. The upgrade shell never
+# reloads sysctls or touches packages, nftables, Docker, containers, or the
+# persisted data plane. The restarted agent may repair changed proc sysctls.
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
 : "${O3_AGENT_URL:?set O3_AGENT_URL}"
 : "${O3_AGENT_SHA256:?set O3_AGENT_SHA256}"
@@ -167,7 +168,15 @@ systemctl restart o3-agent || rollback
 after=""
 attempt=0
 while [ "$attempt" -lt 45 ]; do
-  if after=$(status 2>/dev/null); then break; fi
+  if candidate_status=$(status 2>/dev/null); then
+    # HTTP becomes available before startup optimization intentionally. Wait
+    # for critical forwarding settings instead of rolling back during that
+    # short management-only window.
+    if printf '%s' "$candidate_status" | grep -q '"network_optimizer_critical_ready":true'; then
+      after=$candidate_status
+      break
+    fi
+  fi
   attempt=$((attempt + 1))
   sleep 2
 done
@@ -180,6 +189,8 @@ after_dropped_events=$(number_field "$after" dropped_events)
 after_hash=$(string_field "$after" state_hash)
 after_routes=$(number_field "$after" routes)
 after_version=$(string_field "$after" version)
+after_optimizer_state=$(string_field "$after" network_optimizer_state)
+after_profile_revision=$(string_field "$after" network_profile_revision)
 [ "$after_node" = "$before_node" ] || rollback
 [ "$after_instance" = "$before_instance" ] || rollback
 [ "$after_generation" = "$before_generation" ] || rollback
@@ -187,5 +198,8 @@ after_version=$(string_field "$after" version)
 [ "$after_routes" = "$before_routes" ] || rollback
 [ "$after_version" = "$candidate_version" ] || rollback
 [ "${after_dropped_events:-0}" -le "${before_dropped_events:-0}" ] || rollback
+[ -n "$after_optimizer_state" ] || rollback
+printf '%s' "$after" | grep -q '"network_optimizer_critical_ready":true' || rollback
+[ -n "$after_profile_revision" ] || rollback
 
-echo "o3-agent upgraded safely: node=$after_node version=$after_version generation=$after_generation routes=$after_routes"
+echo "o3-agent upgraded safely: node=$after_node version=$after_version generation=$after_generation routes=$after_routes network_profile=$after_profile_revision"

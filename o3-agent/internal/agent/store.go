@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/mehrnet/o3-agent/internal/model"
+	"github.com/mehrnet/o3-agent/internal/netopt"
 )
 
 type MeterState struct {
@@ -100,3 +101,18 @@ func (s Store) Edge() (EdgeState, error) {
 }
 
 func (s Store) SaveEdge(state EdgeState) error { return s.save("edge.json", state) }
+
+func (s Store) LoadNetworkProfile(snapshot *netopt.Snapshot) error {
+	return s.load("network-profile.json", snapshot)
+}
+func (s Store) SaveNetworkProfile(snapshot netopt.Snapshot) error {
+	return s.save("network-profile.json", snapshot)
+}
+
+func (s Store) LoadIncarnation(state *IncarnationState) error {
+	return s.load("incarnation.json", state)
+}
+
+func (s Store) SaveIncarnation(state IncarnationState) error {
+	return s.save("incarnation.json", state)
+}

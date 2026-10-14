@@ -70,6 +70,7 @@ type ContainerObservation struct {
 	Running           bool     `json:"running"`
 	Health            string   `json:"health"`
 	RestartCount      int      `json:"restart_count"`
+	RestartPolicy     string   `json:"restart_policy,omitempty"`
 	StartedAt         string   `json:"started_at,omitempty"`
 	CPUPercent        *float64 `json:"cpu_percent,omitempty"`
 	MemoryUsageBytes  *uint64  `json:"memory_usage_bytes,omitempty"`
@@ -79,30 +80,32 @@ type ContainerObservation struct {
 }
 
 type dockerInspectObservation struct {
-	Name         string `json:"name"`
-	State        string `json:"state"`
-	Running      bool   `json:"running"`
-	Health       string `json:"health"`
-	RestartCount int    `json:"restart_count"`
-	StartedAt    string `json:"started_at"`
+	Name          string `json:"name"`
+	State         string `json:"state"`
+	Running       bool   `json:"running"`
+	Health        string `json:"health"`
+	RestartCount  int    `json:"restart_count"`
+	RestartPolicy string `json:"restart_policy"`
+	StartedAt     string `json:"started_at"`
 }
 
 type dockerPlanObservation struct {
-	SpecHash string `json:"spec_hash"`
-	Running  bool   `json:"running"`
-	Health   string `json:"health"`
-	Image    string `json:"image"`
-	IPv4     string `json:"ipv4"`
-	Network  string `json:"network"`
-	LogDriver  string `json:"log_driver"`
-	LogMaxSize string `json:"log_max_size"`
-	LogMaxFile string `json:"log_max_file"`
+	SpecHash      string `json:"spec_hash"`
+	Running       bool   `json:"running"`
+	Health        string `json:"health"`
+	Image         string `json:"image"`
+	IPv4          string `json:"ipv4"`
+	Network       string `json:"network"`
+	LogDriver     string `json:"log_driver"`
+	LogMaxSize    string `json:"log_max_size"`
+	LogMaxFile    string `json:"log_max_file"`
+	RestartPolicy string `json:"restart_policy"`
 }
 
-const inspectObservationFormat = `{"name":{{json .Name}},"state":{{json .State.Status}},"running":{{json .State.Running}},"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}},"restart_count":{{.RestartCount}},"started_at":{{json .State.StartedAt}}}`
+const inspectObservationFormat = `{"name":{{json .Name}},"state":{{json .State.Status}},"running":{{json .State.Running}},"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}},"restart_count":{{.RestartCount}},"restart_policy":{{json .HostConfig.RestartPolicy.Name}},"started_at":{{json .State.StartedAt}}}`
 
 func planInspectFormat(network string) string {
-	return fmt.Sprintf(`{"spec_hash":{{json (index .Config.Labels "o3.spec-hash")}},"running":{{json .State.Running}},"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}},"image":{{json .Config.Image}},"ipv4":{{json (index .NetworkSettings.Networks %q).IPAddress}},"network":%q,"log_driver":{{json .HostConfig.LogConfig.Type}},"log_max_size":{{json (index .HostConfig.LogConfig.Config "max-size")}},"log_max_file":{{json (index .HostConfig.LogConfig.Config "max-file")}}}`, network, network)
+	return fmt.Sprintf(`{"spec_hash":{{json (index .Config.Labels "o3.spec-hash")}},"running":{{json .State.Running}},"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}},"image":{{json .Config.Image}},"ipv4":{{json (index .NetworkSettings.Networks %q).IPAddress}},"network":%q,"log_driver":{{json .HostConfig.LogConfig.Type}},"log_max_size":{{json (index .HostConfig.LogConfig.Config "max-size")}},"log_max_file":{{json (index .HostConfig.LogConfig.Config "max-file")}},"restart_policy":{{json .HostConfig.RestartPolicy.Name}}}`, network, network)
 }
 
 func boundedJSONLogs(actual dockerPlanObservation) bool {
@@ -209,6 +212,7 @@ func applyInspected(result *ContainerObservation, inspected dockerInspectObserva
 	result.Running = inspected.Running
 	result.Health = inspected.Health
 	result.RestartCount = inspected.RestartCount
+	result.RestartPolicy = inspected.RestartPolicy
 	result.StartedAt = inspected.StartedAt
 	result.DockerStatus = inspected.State
 	if inspected.Health != "none" && inspected.Health != "" {
@@ -485,6 +489,8 @@ func (d Docker) Plan(ctx context.Context, state model.DesiredState) ([]Action, e
 				kind = "replace-container"
 			}
 			actions = append(actions, Action{kind, spec.Name, "container spec changed"})
+		} else if actual.RestartPolicy != "" && actual.RestartPolicy != "no" {
+			actions = append(actions, Action{"update-restart-policy", spec.Name, actual.RestartPolicy + " -> no"})
 		} else if !actual.Running {
 			actions = append(actions, Action{"start-container", spec.Name, "container is stopped"})
 		} else if actual.Health == "unhealthy" {
@@ -650,7 +656,17 @@ func (d Docker) reconcileContainer(ctx context.Context, network string, spec mod
 		if json.Unmarshal([]byte(strings.TrimSpace(string(out))), &actual) == nil &&
 			actual.SpecHash == hash && actual.Image == spec.Image &&
 			actual.IPv4 == spec.IPv4 && actual.Network == network && boundedJSONLogs(actual) {
+			policyUpdated := false
+			if actual.RestartPolicy != "" && actual.RestartPolicy != "no" {
+				if _, err := command(ctx, "update", "--restart=no", spec.Name); err != nil {
+					return Action{}, err
+				}
+				policyUpdated = true
+			}
 			if actual.Running && actual.Health != "unhealthy" {
+				if policyUpdated {
+					return Action{"update-restart-policy", spec.Name, "restart policy set to no"}, nil
+				}
 				return Action{}, nil
 			}
 			if err := waitMutationSlot(ctx, slots); err != nil {
@@ -739,7 +755,7 @@ func (d Docker) pull(ctx context.Context, spec model.ContainerSpec) error {
 }
 
 func (d Docker) create(ctx context.Context, network string, spec model.ContainerSpec, hash, name string) error {
-	args := []string{"run", "-d", "--name", name, "--restart", "unless-stopped", "--network", network, "--ip", spec.IPv4,
+	args := []string{"run", "-d", "--name", name, "--restart", "no", "--network", network, "--ip", spec.IPv4,
 		"--label", "o3.managed=true", "--label", "o3.panel-id=" + spec.PanelID, "--label", "o3.spec-hash=" + hash,
 		"--ulimit", "nofile=1048576:1048576", "--log-driver", "json-file",
 		"--log-opt", "max-size=10m", "--log-opt", "max-file=2"}
