@@ -201,6 +201,16 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
     badge = first_row.find_element(By.CSS_SELECTOR, ".o3-node-badge")
     assert len(browser.find_elements(By.CSS_SELECTOR, ".o3-node-badge")) == 1
     assert badge.get_attribute("aria-label") == "Open O³ node details for edge-ch-1"
+    actions = first_row.find_element(By.CSS_SELECTOR, ".cloud-row-actions")
+    assert badge.find_element(By.XPATH, "..") == actions
+    assert not first_row.find_elements(By.CSS_SELECTOR, ".server-ledger-name .o3-node-badge")
+    action_controls = actions.find_elements(By.CSS_SELECTOR, ":scope > button")
+    assert action_controls[0].get_attribute("data-cloud-action") == "server.rename"
+    assert action_controls[1].get_attribute("data-o3-node-zone") == "zone-edge-01"
+    assert "cloud-row-action-menu-trigger" in action_controls[2].get_attribute("class")
+    assert badge.size["width"] >= 32 and badge.size["height"] >= 32
+    assert abs(badge.size["width"] - action_controls[2].size["width"]) <= 1
+    assert abs(badge.size["height"] - action_controls[2].size["height"]) <= 1
     assert first_row.get_attribute("aria-expanded") == "false"
     badge.click()
     WebDriverWait(browser, 5).until(
@@ -223,6 +233,22 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
     infrastructure = browser.find_element(By.ID, "openO3NodeInfrastructure")
     assert infrastructure.find_element(By.CSS_SELECTOR, "svg use").get_attribute("href").endswith("#nodes")
     browser.set_window_size(375, 812)
+    action_geometry = browser.execute_script("""
+      const row=document.querySelector('.server-ledger-row');
+      const actions=row.querySelector('.cloud-row-actions');
+      const o3=actions.querySelector('.o3-node-badge').getBoundingClientRect();
+      const more=actions.querySelector('.cloud-row-action-menu-trigger').getBoundingClientRect();
+      const box=actions.getBoundingClientRect(), rowBox=row.getBoundingClientRect();
+      return {documentWidth:document.documentElement.scrollWidth,innerWidth,
+        actions:{left:box.left,right:box.right,width:box.width},row:{left:rowBox.left,right:rowBox.right},
+        o3:{width:o3.width,height:o3.height},more:{width:more.width,height:more.height}};
+    """)
+    assert action_geometry["documentWidth"] <= action_geometry["innerWidth"] + 1
+    assert action_geometry["actions"]["left"] >= action_geometry["row"]["left"]
+    assert action_geometry["actions"]["right"] <= action_geometry["row"]["right"] + 1
+    assert action_geometry["o3"]["width"] >= 32 and action_geometry["o3"]["height"] >= 32
+    assert abs(action_geometry["o3"]["width"] - action_geometry["more"]["width"]) <= 1
+    assert abs(action_geometry["o3"]["height"] - action_geometry["more"]["height"]) <= 1
     mobile_modal = browser.execute_script("""
       const overlay=document.getElementById('o3NodeOverlay');
       const modal=overlay.querySelector('.o3-node-modal');

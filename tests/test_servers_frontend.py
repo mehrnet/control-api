@@ -159,6 +159,10 @@ def test_o3_node_modal_is_scoped_and_uses_existing_icon_contract():
     assert "o3-node-modal-open" in styles
     assert "server-traffic-columns" in script
     assert ">Live<" in script and ">Retained<" in script
+    assert "cloudResourceActions(category,row,catalog,supplemental='')" in script
+    assert "cloudResourceActions(category,row,catalog,cloudO3Badge(row))" in script
+    assert '${cloudO3Badge(row)}<b>${esc(name)}</b>' not in script
+    assert ".cloud-row-actions>.o3-node-badge{width:2rem;height:2rem;border-radius:50%}" in styles
 
 
 def test_provider_power_states_use_normalized_semantic_tones():
