@@ -2,13 +2,11 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	stdnet "net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -66,6 +64,9 @@ type result struct {
 	TargetURL         string    `json:"target_url,omitempty"`
 	ColdTTFBMS        float64   `json:"cold_ttfb_ms,omitempty"`
 	WarmTTFBMS        float64   `json:"warm_ttfb_ms,omitempty"`
+	NativeDelayMS     float64   `json:"native_delay_ms,omitempty"`
+	NativeSamplesMS   []float64 `json:"native_samples_ms,omitempty"`
+	WarmMinTTFBMS     float64   `json:"warm_min_ttfb_ms,omitempty"`
 	WarmSamplesMS     []float64 `json:"warm_samples_ms,omitempty"`
 	ReusedSamples     int       `json:"reused_samples,omitempty"`
 	LatencySemantics  string    `json:"latency_semantics,omitempty"`
@@ -110,27 +111,24 @@ func runtimeConfig(rows []inputConfig) ([]byte, []string, error) {
 	return payload, tags, err
 }
 
-func measureTarget(instance *core.Instance, outboundTag, target, targetDial string, timeout time.Duration) (float64, []float64, int, error) {
+type delayMeasurement struct {
+	coldTTFBMS      float64
+	nativeDelayMS   float64
+	nativeSamplesMS []float64
+	warmMinTTFBMS   float64
+	warmSamplesMS   []float64
+	reusedSamples   int
+}
+
+func measureTarget(instance *core.Instance, outboundTag, target string, timeout time.Duration) (delayMeasurement, error) {
 	parsedTarget, err := url.Parse(target)
 	if err != nil || parsedTarget.Hostname() == "" {
-		return 0, nil, 0, fmt.Errorf("invalid target URL %q", target)
-	}
-	targetPort := parsedTarget.Port()
-	if targetPort == "" {
-		targetPort = "443"
+		return delayMeasurement{}, fmt.Errorf("invalid target URL %q", target)
 	}
 	transport := &http.Transport{
-		Proxy:               nil,
-		DisableCompression:  true,
-		ForceAttemptHTTP2:   false,
-		MaxIdleConns:        1,
-		MaxIdleConnsPerHost: 1,
-		IdleConnTimeout:     15 * time.Second,
-		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout: 6 * time.Second,
+		DisableKeepAlives:   false,
 		DialContext: func(ctx context.Context, network, address string) (xnet.Conn, error) {
-			if targetDial != "" {
-				address = stdnet.JoinHostPort(targetDial, targetPort)
-			}
 			destination, err := xnet.ParseDestination("tcp:" + address)
 			if err != nil {
 				return nil, err
@@ -141,62 +139,95 @@ func measureTarget(instance *core.Instance, outboundTag, target, targetDial stri
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: timeout}
-	request := func() (float64, bool, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
+	type requestMeasurement struct {
+		ttfbMS, totalMS float64
+		reused          bool
+	}
+	request := func() (requestMeasurement, error) {
 		reused := false
 		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused }}
-		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, target, nil)
+		ctx := httptrace.WithClientTrace(context.Background(), trace)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 		if err != nil {
-			return 0, false, err
+			return requestMeasurement{}, err
 		}
-		req.Header.Set("User-Agent", "O3-Probe/1")
-		req.Header.Set("Accept", "*/*")
 		started := time.Now()
 		response, err := client.Do(req)
-		elapsed := roundedMS(time.Since(started))
+		ttfb := roundedMS(time.Since(started))
 		if err != nil {
-			return 0, reused, err
+			return requestMeasurement{}, err
 		}
 		_, readErr := io.Copy(io.Discard, response.Body)
-		closeErr := response.Body.Close()
+		_ = response.Body.Close()
+		if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusNoContent {
+			return requestMeasurement{}, fmt.Errorf("invalid status: %s", response.Status)
+		}
 		if readErr != nil {
-			return 0, reused, readErr
+			return requestMeasurement{}, fmt.Errorf("failed to read response body: %w", readErr)
 		}
-		if closeErr != nil {
-			return 0, reused, closeErr
-		}
-		if response.StatusCode < 200 || response.StatusCode >= 400 {
-			return 0, reused, fmt.Errorf("target returned HTTP %d", response.StatusCode)
-		}
-		return elapsed, reused, nil
+		// AndroidLibXrayLite returns time.Duration.Milliseconds(), so retain
+		// its integer-millisecond precision for the native-compatible metric.
+		total := float64(time.Since(started).Milliseconds())
+		return requestMeasurement{ttfbMS: ttfb, totalMS: total, reused: reused}, nil
 	}
 
-	cold, _, err := request()
-	if err != nil {
-		return 0, nil, 0, err
+	// v2rayNG's native MeasureOutboundDelay performs exactly two requests and
+	// returns the lower complete-response duration. It does not require the
+	// second request to reuse the first connection.
+	requests := make([]requestMeasurement, 0, 4)
+	var lastErr error
+	for index := 0; index < 2; index++ {
+		value, requestErr := request()
+		if requestErr != nil {
+			lastErr = requestErr
+			requests = append(requests, requestMeasurement{})
+			continue
+		}
+		requests = append(requests, value)
 	}
-	time.Sleep(100 * time.Millisecond)
-	samples := make([]float64, 0, 3)
-	reusedCount := 0
-	for index := 0; index < 3; index++ {
-		value, reused, err := request()
-		if err != nil {
-			return cold, samples, reusedCount, err
-		}
-		if !reused {
-			return cold, samples, reusedCount, errors.New("measured request did not reuse the warmed connection")
-		}
-		reusedCount++
-		samples = append(samples, value)
-		if index < 2 {
-			time.Sleep(75 * time.Millisecond)
+	nativeSamples := make([]float64, 0, 2)
+	for _, value := range requests {
+		if value.totalMS > 0 {
+			nativeSamples = append(nativeSamples, value.totalMS)
 		}
 	}
-	return cold, samples, reusedCount, nil
+	if len(nativeSamples) == 0 {
+		return delayMeasurement{}, lastErr
+	}
+	measurement := delayMeasurement{
+		nativeDelayMS: minimum(nativeSamples), nativeSamplesMS: nativeSamples,
+	}
+	if requests[0].ttfbMS > 0 {
+		measurement.coldTTFBMS = requests[0].ttfbMS
+	}
+
+	// Preserve the previous O3 metric independently: request one warms the
+	// transport, then requests two through four provide three reused TTFBs.
+	for len(requests) < 4 {
+		time.Sleep(75 * time.Millisecond)
+		value, requestErr := request()
+		if requestErr != nil {
+			requests = append(requests, requestMeasurement{})
+			continue
+		}
+		requests = append(requests, value)
+	}
+	warmValid := len(requests) == 4
+	for _, value := range requests[1:4] {
+		if value.ttfbMS <= 0 || !value.reused {
+			warmValid = false
+			break
+		}
+		measurement.reusedSamples++
+		measurement.warmSamplesMS = append(measurement.warmSamplesMS, value.ttfbMS)
+	}
+	if warmValid {
+		measurement.warmMinTTFBMS = minimum(measurement.warmSamplesMS)
+	}
+	return measurement, nil
 }
 
-func probe(instance *core.Instance, outboundTag string, row inputConfig, targets []string, targetDials map[string]string, timeout time.Duration) result {
+func probe(instance *core.Instance, outboundTag string, row inputConfig, targets []string, timeout time.Duration) result {
 	answer := result{
 		PanelID: row.PanelID, ConfigID: row.ConfigID, ConnectionID: row.ConnectionID,
 		Remark: row.Remark, Protocol: row.Protocol, Transport: row.Transport,
@@ -204,10 +235,8 @@ func probe(instance *core.Instance, outboundTag string, row inputConfig, targets
 		SubscriptionIndex: row.SubscriptionIndex, Status: "failed",
 	}
 	for _, target := range targets {
-		parsed, _ := url.Parse(target)
-		targetDial := targetDials[parsed.Hostname()]
-		cold, samples, reused, err := measureTarget(instance, outboundTag, target, targetDial, timeout)
-		entry := attempt{TargetURL: target, SamplesMS: samples}
+		measurement, err := measureTarget(instance, outboundTag, target, timeout)
+		entry := attempt{TargetURL: target, SamplesMS: measurement.nativeSamplesMS}
 		if err != nil {
 			entry.Error = err.Error()
 			answer.TargetAttempts = append(answer.TargetAttempts, entry)
@@ -215,11 +244,16 @@ func probe(instance *core.Instance, outboundTag string, row inputConfig, targets
 		}
 		answer.Status = "ok"
 		answer.TargetURL = target
-		answer.ColdTTFBMS = cold
-		answer.WarmSamplesMS = samples
-		answer.WarmTTFBMS = minimum(samples)
-		answer.ReusedSamples = reused
-		answer.LatencySemantics = "embedded_xray_warmup_then_minimum_of_three"
+		answer.ColdTTFBMS = measurement.coldTTFBMS
+		answer.NativeDelayMS = measurement.nativeDelayMS
+		answer.NativeSamplesMS = measurement.nativeSamplesMS
+		answer.WarmMinTTFBMS = measurement.warmMinTTFBMS
+		answer.WarmSamplesMS = measurement.warmSamplesMS
+		// Compatibility alias for existing controller/UI consumers. New code
+		// should prefer native_delay_ms explicitly.
+		answer.WarmTTFBMS = measurement.nativeDelayMS
+		answer.ReusedSamples = measurement.reusedSamples
+		answer.LatencySemantics = "v2rayng_native_measure_outbound_delay_minimum_of_two"
 		return answer
 	}
 	if len(answer.TargetAttempts) > 0 {
@@ -291,7 +325,7 @@ func main() {
 		go func() {
 			defer group.Done()
 			for item := range jobs {
-				results <- probe(instance, item.tag, item.row, document.Targets, document.TargetDials, *timeout)
+				results <- probe(instance, item.tag, item.row, document.Targets, *timeout)
 			}
 		}()
 	}

@@ -5,6 +5,6 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/o3-cellular-probe report
-# A normal network-only cycle remains short. Every fourth cycle may run
-# hundreds of bounded Xray checks in one shared runtime.
-TimeoutStartSec=110
+# A normal network-only cycle remains short. Native-compatible cycles start
+# isolated per-config Xray runtimes in a bounded batch and may take longer.
+TimeoutStartSec=300

@@ -29,6 +29,7 @@ import (
 const (
 	defaultProbeRoot = "https://o3.w4r.app/466f203e-97b0-4452-bf3e-8bfeeb8d24c7"
 	defaultVantageID = "cellular-primary"
+	defaultDelayURL  = "https://www.gstatic.com/generate_204"
 )
 
 var (
@@ -44,12 +45,6 @@ var (
 	iranWebsites = []string{
 		"https://mci.ir/", "https://milli.gold/",
 		"https://app.snapp.taxi/", "https://torob.com/",
-	}
-	defaultTargets = []string{
-		"https://www.google.com/generate_204",
-		"https://www.youtube.com/generate_204",
-		"https://www.ytimg.com/generate_204",
-		"https://abs.twimg.com/favicons/favicon.ico",
 	}
 )
 
@@ -73,6 +68,7 @@ type reporterConfig struct {
 	Zones               []map[string]any             `json:"zones"`
 	ZoneTargets         map[string][]dataPlaneTarget `json:"zone_targets"`
 	XrayTargets         []string                     `json:"xray_targets"`
+	XrayDelayTestURL    string                       `json:"xray_delay_test_url"`
 	XrayIntervalSeconds int                          `json:"xray_interval_seconds"`
 }
 
@@ -562,78 +558,6 @@ func fetchSubscriptions(config reporterConfig) ([]subscriptionRow, []subscriptio
 	return executable, controls
 }
 
-func resolveOnce(hosts []string) map[string]string {
-	unique := map[string]bool{}
-	for _, host := range hosts {
-		if host != "" {
-			unique[host] = true
-		}
-	}
-	result := map[string]string{}
-	var lock sync.Mutex
-	semaphore := make(chan struct{}, 12)
-	var group sync.WaitGroup
-	for host := range unique {
-		group.Add(1)
-		go func(host string) {
-			defer group.Done()
-			semaphore <- struct{}{}
-			defer func() { <-semaphore }()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return
-			}
-			selected := ""
-			for _, address := range addresses {
-				if address.IP.To4() != nil {
-					selected = address.IP.String()
-					break
-				}
-			}
-			if selected == "" && len(addresses) > 0 {
-				selected = addresses[0].IP.String()
-			}
-			if selected != "" {
-				lock.Lock()
-				result[host] = selected
-				lock.Unlock()
-			}
-		}(host)
-	}
-	group.Wait()
-	return result
-}
-
-func pinOutbound(row inputConfig, address string) (inputConfig, error) {
-	var outbound map[string]any
-	if err := json.Unmarshal(row.Outbound, &outbound); err != nil {
-		return row, err
-	}
-	settings, _ := outbound["settings"].(map[string]any)
-	var endpoints []any
-	if value, ok := settings["vnext"].([]any); ok {
-		endpoints = value
-	}
-	if len(endpoints) == 0 {
-		if value, ok := settings["servers"].([]any); ok {
-			endpoints = value
-		}
-	}
-	if len(endpoints) == 0 {
-		return row, errors.New("outbound has no endpoint")
-	}
-	endpoint, ok := endpoints[0].(map[string]any)
-	if !ok {
-		return row, errors.New("outbound endpoint is invalid")
-	}
-	endpoint["address"] = address
-	payload, err := json.Marshal(outbound)
-	row.Outbound = payload
-	return row, err
-}
-
 func rowMap(row subscriptionRow) map[string]any {
 	value := map[string]any{
 		"panel_id": row.Config.PanelID, "config_id": row.Config.ConfigID,
@@ -680,6 +604,18 @@ func resultMap(value result, display inputConfig) map[string]any {
 	if value.WarmTTFBMS != 0 {
 		row["warm_ttfb_ms"] = value.WarmTTFBMS
 	}
+	if value.NativeDelayMS != 0 {
+		row["native_delay_ms"] = value.NativeDelayMS
+	}
+	if len(value.NativeSamplesMS) > 0 {
+		row["native_samples_ms"] = value.NativeSamplesMS
+	}
+	if value.WarmMinTTFBMS != 0 {
+		row["warm_min_ttfb_ms"] = value.WarmMinTTFBMS
+	}
+	if len(value.WarmSamplesMS) > 0 {
+		row["warm_samples_ms"] = value.WarmSamplesMS
+	}
 	if value.TargetURL != "" {
 		row["target_url"] = value.TargetURL
 	}
@@ -695,29 +631,12 @@ func resultMap(value result, display inputConfig) map[string]any {
 	return row
 }
 
-func probeSubscriptions(rows []subscriptionRow, targets []string, workers int) []map[string]any {
+func probeSubscriptions(rows []subscriptionRow, target string, workers int) []map[string]any {
 	// Match the legacy reporter's safety bound. Subscription controls remain
 	// visible, while no cycle can execute more than 500 proxy configurations.
 	if len(rows) > 500 {
 		rows = rows[:500]
 	}
-	hosts := []string{}
-	for _, row := range rows {
-		hosts = append(hosts, row.Config.EndpointHost)
-	}
-	for _, target := range targets {
-		if parsed, err := url.Parse(target); err == nil {
-			hosts = append(hosts, parsed.Hostname())
-		}
-	}
-	resolved := resolveOnce(hosts)
-	targetDials := map[string]string{}
-	for _, target := range targets {
-		if parsed, err := url.Parse(target); err == nil {
-			targetDials[parsed.Hostname()] = resolved[parsed.Hostname()]
-		}
-	}
-
 	type key struct{ panel, connection string }
 	groups := map[key][]inputConfig{}
 	canonical := []inputConfig{}
@@ -728,21 +647,8 @@ func probeSubscriptions(rows []subscriptionRow, targets []string, workers int) [
 		if len(groups[groupKey]) > 1 {
 			continue
 		}
-		if address := resolved[value.EndpointHost]; address != "" {
-			if pinned, err := pinOutbound(value, address); err == nil {
-				value = pinned
-			}
-		}
 		value.ConfigID = value.ConnectionID
 		canonical = append(canonical, value)
-	}
-	configuration, tags, err := runtimeConfig(canonical)
-	if err != nil {
-		return unavailableRows(rows, "probe runtime config failed: "+err.Error())
-	}
-	instance, err := core.StartInstance("json", configuration)
-	if err != nil {
-		return unavailableRows(rows, "probe runtime failed: "+err.Error())
 	}
 	type outcome struct {
 		row   inputConfig
@@ -754,15 +660,28 @@ func probeSubscriptions(rows []subscriptionRow, targets []string, workers int) [
 	if workers < 1 {
 		workers = 1
 	}
-	if workers > 5 {
-		workers = 5
+	if workers > 4 {
+		workers = 4
 	}
 	for worker := 0; worker < workers; worker++ {
 		group.Add(1)
 		go func() {
 			defer group.Done()
 			for index := range jobs {
-				results <- outcome{canonical[index], probe(instance, tags[index], canonical[index], targets, targetDials, 12*time.Second)}
+				row := canonical[index]
+				configuration, tags, configErr := runtimeConfig([]inputConfig{row})
+				if configErr != nil {
+					results <- outcome{row, result{Status: "unavailable", Error: "probe runtime config failed: " + configErr.Error()}}
+					continue
+				}
+				instance, startErr := core.StartInstance("json", configuration)
+				if startErr != nil {
+					results <- outcome{row, result{Status: "unavailable", Error: "probe runtime failed: " + startErr.Error()}}
+					continue
+				}
+				value := probe(instance, tags[0], row, []string{target}, 12*time.Second)
+				_ = instance.Close()
+				results <- outcome{row, value}
 			}
 		}()
 	}
@@ -778,7 +697,6 @@ func probeSubscriptions(rows []subscriptionRow, targets []string, workers int) [
 	for value := range results {
 		byConnection[key{value.row.PanelID, value.row.ConnectionID}] = value.value
 	}
-	_ = instance.Close()
 	output := []map[string]any{}
 	for _, source := range rows {
 		output = append(output, resultMap(byConnection[key{source.Config.PanelID, source.Config.ConnectionID}], source.Config))
@@ -833,7 +751,7 @@ func runReporter(arguments []string) error {
 	flags.StringVar(&options.StatePath, "state", envOr("O3_XRAY_PROBE_STATE", "/tmp/o3-xray-probe-state.json"), "Xray interval state path")
 	flags.BoolVar(&options.NoPost, "no-post", false, "build the report but do not submit it")
 	flags.StringVar(&options.OutputPath, "output", "", "optional local report output path")
-	flags.IntVar(&options.Workers, "workers", 5, "concurrent Xray probes (1-5)")
+	flags.IntVar(&options.Workers, "workers", 3, "concurrent per-config Xray probes (1-4)")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
@@ -867,11 +785,11 @@ func runReporter(arguments []string) error {
 		for _, row := range controls {
 			xrayRows = append(xrayRows, rowMap(row))
 		}
-		targets := config.XrayTargets
-		if len(targets) == 0 {
-			targets = defaultTargets
+		target := strings.TrimSpace(config.XrayDelayTestURL)
+		if target == "" {
+			target = defaultDelayURL
 		}
-		xrayRows = append(xrayRows, probeSubscriptions(executable, targets, options.Workers)...)
+		xrayRows = append(xrayRows, probeSubscriptions(executable, target, options.Workers)...)
 		markXrayComplete(options.StatePath)
 	}
 	checkedAt := time.Now().UnixMilli()

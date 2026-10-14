@@ -5784,6 +5784,9 @@ class Store:
                 "https://www.ytimg.com/generate_204",
                 "https://abs.twimg.com/favicons/favicon.ico",
             ],
+            # Match v2rayNG's AppConfig.DELAY_TEST_URL exactly. The Go probe
+            # uses this single URL for its native-compatible delay result.
+            "xray_delay_test_url": "https://www.gstatic.com/generate_204",
             "required_vantages": 2,
             "xray_interval_seconds": 120,
         }

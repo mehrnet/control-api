@@ -64,22 +64,18 @@ func TestVmessDisplayNameDoesNotChangeConnectionIdentity(t *testing.T) {
 	}
 }
 
-func TestPinOutboundPreservesProtocolNames(t *testing.T) {
+func TestParsedOutboundPreservesEndpointAndProtocolNames(t *testing.T) {
 	row, ok := parseShareLink("vless://id@edge.example.com:443?security=tls&sni=sni.example.com&type=ws&host=host.example.com&path=%2Fws", true)
 	if !ok {
 		t.Fatal("link was not parsed")
 	}
-	pinned, err := pinOutbound(row.Config, "192.0.2.10")
-	if err != nil {
-		t.Fatal(err)
-	}
 	var outbound map[string]any
-	_ = json.Unmarshal(pinned.Outbound, &outbound)
+	_ = json.Unmarshal(row.Config.Outbound, &outbound)
 	settings := outbound["settings"].(map[string]any)
 	endpoint := settings["vnext"].([]any)[0].(map[string]any)
 	stream := outbound["streamSettings"].(map[string]any)
-	if endpoint["address"] != "192.0.2.10" {
-		t.Fatalf("endpoint was not pinned: %#v", endpoint)
+	if endpoint["address"] != "edge.example.com" {
+		t.Fatalf("Xray must resolve the original endpoint: %#v", endpoint)
 	}
 	if stream["tlsSettings"].(map[string]any)["serverName"] != "sni.example.com" {
 		t.Fatal("SNI changed while pinning")
@@ -107,16 +103,23 @@ func TestSubscriptionFetchRowMatchesPythonContract(t *testing.T) {
 
 func TestProbeResultPreservesDiagnosticContract(t *testing.T) {
 	value := resultMap(result{
-		Status: "failed", Error: "timeout",
-		LatencySemantics: "embedded_xray_warmup_then_minimum_of_three",
-		TargetAttempts:   []attempt{{TargetURL: "https://example.com/", Error: "timeout"}},
+		Status: "ok", NativeDelayMS: 91.5, NativeSamplesMS: []float64{110, 91.5},
+		WarmTTFBMS: 91.5, WarmMinTTFBMS: 73.25, WarmSamplesMS: []float64{84, 73.25, 80},
+		LatencySemantics: "v2rayng_native_measure_outbound_delay_minimum_of_two",
+		TargetAttempts:   []attempt{{TargetURL: "https://www.gstatic.com/generate_204", SamplesMS: []float64{110, 91.5}}},
 	}, inputConfig{PanelID: "panel-1", ConfigID: "config-1"})
 	if value["latency_semantics"] == nil || value["target_attempts"] == nil {
 		t.Fatalf("probe diagnostics were omitted: %#v", value)
 	}
+	if value["native_delay_ms"] != 91.5 || value["warm_ttfb_ms"] != 91.5 {
+		t.Fatalf("native result or compatibility alias was omitted: %#v", value)
+	}
+	if value["warm_min_ttfb_ms"] != 73.25 {
+		t.Fatalf("legacy warm metric was not preserved separately: %#v", value)
+	}
 }
 
-func TestMinimumUsesFastestWarmSample(t *testing.T) {
+func TestMinimumUsesFastestSample(t *testing.T) {
 	if value := minimum([]float64{184.5, 121.25, 162.0}); value != 121.25 {
 		t.Fatalf("expected fastest warm sample, got %v", value)
 	}

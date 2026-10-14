@@ -87,6 +87,7 @@ def test_probe_config_checks_active_hostname_but_standby_candidate_by_ip(tmp_pat
     ]
 
     value = store.vantage_probe_config()
+    assert value["xray_delay_test_url"] == "https://www.gstatic.com/generate_204"
     assert value["zone_targets"]["live"] == [{
         "host": "customer.example", "port": 31234,
         "panel_id": "panel-a", "host_id": "host-1",
