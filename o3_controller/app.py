@@ -2145,20 +2145,25 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 return
 
     def server_provider_cache_loop() -> None:
-        # Flavor catalogs are never fetched by user-facing requests. Poll for
-        # due persistent cache entries frequently; each entry itself has a
-        # ten-minute TTL and failed refreshes retain the last good payload.
+        # Provider catalogs and metrics are never fetched by user-facing
+        # requests. Poll due persistent entries; failed refreshes retain the
+        # last good payload and each refresh path owns its own lease/TTL.
         while not stop_event.is_set():
             started = time.monotonic()
             store.record_worker_health(
                 "server-provider-cache", started_at=datetime.now(timezone.utc).isoformat()
             )
             try:
-                report = server_providers.refresh_due_openstack_flavors()
-                failures = report.get("failures") or []
+                flavors = server_providers.refresh_due_openstack_flavors()
+                metrics = server_providers.refresh_due_metrics()
+                failures = [
+                    *({"kind": "openstack-flavors", **item} for item in flavors.get("failures") or []),
+                    *({"kind": "provider-metrics", **item} for item in metrics.get("failures") or []),
+                ]
                 store.record_worker_health(
                     "server-provider-cache", success=not failures,
                     duration_ms=round((time.monotonic() - started) * 1000),
+                    details={"flavors": flavors, "metrics": metrics},
                     error=json.dumps(failures, separators=(",", ":"))[:2000] if failures else None,
                 )
             except Exception as exc:
@@ -3437,6 +3442,15 @@ exec sudo "$tmp"
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ServerProviderError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get(prefix + "/api/v1/server-providers/{provider_id}/servers/{server_id}/metrics")
+    def server_provider_server_metrics(provider_id: str, server_id: str,
+                                       request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        try:
+            return server_providers.server_metrics(provider_id, server_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post(prefix + "/api/v1/server-providers/{provider_id}/actions/{action}")
     def run_server_provider_action(provider_id: str, action: str, data: dict[str, Any],

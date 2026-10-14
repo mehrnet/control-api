@@ -737,3 +737,108 @@ def test_hetzner_capability_actions_are_whitelisted():
     assert calls[0][1]["method"] == "POST"
     with pytest.raises(ServerProviderError):
         adapter.action("account.delete", {})
+
+
+def test_server_resources_use_cached_metrics_without_upstream_requests(tmp_path):
+    class NeverCalledAdapter:
+        calls = 0
+
+        def __init__(self, token, *, proxy_url=""):
+            type(self).calls += 1
+            raise AssertionError("ordinary server reads must not construct a provider adapter")
+
+    registry = ServerProviderRegistry(Store(tmp_path / "cached-metrics.sqlite3"), {"hetzner": NeverCalledAdapter})
+    provider = registry.create({"name": "Cloud", "type": "hetzner", "api_token": "secret"})
+    now = datetime.now(timezone.utc)
+    metric = {"rx_bytes_per_second": 1024, "tx_bytes_per_second": 512,
+              "rx_bytes_total": 4096, "tx_bytes_total": 2048,
+              "sampled_at": now.isoformat(), "source": "hetzner", "stale": False,
+              "series": {"network.0.bandwidth.in": {"points": [{"timestamp": 1, "value": 1024}]}}}
+    with registry.store.connect() as db:
+        db.execute("UPDATE server_providers SET inventory_json=? WHERE id=?", (
+            json.dumps({"servers": [{"id": "42", "name": "edge", "status": "running",
+                                      "addresses": ["192.0.2.42"]}], "projects": []}), provider["id"]))
+        db.execute("""INSERT INTO server_provider_resource_cache
+            (provider_id,resource_type,payload_json,fetched_at,expires_at)
+            VALUES (?,?,?,?,?)""", (
+            provider["id"], registry.METRICS_CACHE_KEY, json.dumps({"servers": {"42": metric}}),
+            now.isoformat(), (now + timedelta(minutes=5)).isoformat(),
+        ))
+
+    servers = registry.resources(provider["id"], "servers")
+    metrics = registry.resources(provider["id"], "metrics")
+    detail = registry.server_metrics(provider["id"], "42")
+    assert NeverCalledAdapter.calls == 0
+    assert servers["resources"][0]["network_metrics"]["rx_bytes_per_second"] == 1024
+    assert "series" not in servers["resources"][0]["network_metrics"]
+    assert detail["metrics"]["series"]
+    assert metrics["cache"]["mode"] == "retained"
+    assert metrics["resources"][0]["series"]
+
+
+def test_hetzner_background_metrics_use_retained_inventory_and_preserve_last_good(tmp_path):
+    calls = []
+    fail = False
+
+    def request(url, **kwargs):
+        calls.append(url)
+        if fail:
+            raise ServerProviderError("temporary metrics outage")
+        assert "/servers/42/metrics?" in url
+        return {"metrics": {"start": "2026-10-13T00:00:00+00:00",
+                            "end": "2026-10-14T00:00:00+00:00", "time_series": {
+            "network.0.bandwidth.in": {"values": [[1000, "1024"], [1300, "2048"]]},
+            "network.0.bandwidth.out": {"values": [[1000, "512"], [1300, "768"]]},
+            "network.0.pps.in": {"values": [[1000, "999"]]},
+        }}}
+
+    registry = ServerProviderRegistry(Store(tmp_path / "hetzner-metrics.sqlite3"))
+    provider = registry.create({"name": "Cloud", "type": "hetzner", "api_token": "secret"})
+    with registry.store.connect() as db:
+        db.execute("UPDATE server_providers SET inventory_json=? WHERE id=?", (
+            json.dumps({"servers": [{"id": "42", "name": "edge", "status": "running",
+                                      "addresses": ["192.0.2.42"]}], "projects": []}), provider["id"]))
+    registry._adapter_for_row = lambda row: HetznerCloudAdapter("secret", request)
+
+    report = registry.refresh_due_metrics(force=True)
+    assert report["refreshed"] == [provider["id"]]
+    assert len(calls) == 1
+    assert not any("per_page" in url or url.endswith("/pricing") for url in calls)
+    metric = registry.resources(provider["id"], "servers")["resources"][0]["network_metrics"]
+    assert metric["rx_bytes_per_second"] == 2048
+    assert metric["tx_bytes_per_second"] == 768
+    assert metric["rx_bytes_total"] == 1024 * 300
+    assert metric["tx_bytes_total"] == 512 * 300
+
+    fail = True
+    failed = registry.refresh_due_metrics(force=True)
+    assert failed["failures"][0]["provider_id"] == provider["id"]
+    retained = registry.resources(provider["id"], "servers")["resources"][0]["network_metrics"]
+    assert retained["rx_bytes_per_second"] == 2048
+    assert retained["stale"] is True
+
+
+def test_unambiguous_o3_agent_telemetry_overrides_provider_cache(tmp_path):
+    registry = ServerProviderRegistry(Store(tmp_path / "agent-metrics.sqlite3"))
+    provider = registry.create({"name": "Cloud", "type": "hetzner", "api_token": "secret"})
+    now = datetime.now(timezone.utc)
+    sampled_ms = int(now.timestamp() * 1000)
+    with registry.store.connect() as db:
+        db.execute("UPDATE server_providers SET inventory_json=? WHERE id=?", (
+            json.dumps({"servers": [{"id": "42", "name": "edge", "status": "running",
+                                      "addresses": ["192.0.2.42"]}], "projects": []}), provider["id"]))
+        db.execute("""INSERT INTO o3_zones
+            (zone_id,node_alias,name,role,address,api_url,api_token,enabled,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?)""", (
+            "zone-42", "edge-42", "Edge 42", "physical", "192.0.2.42",
+            "http://192.0.2.42:63003", "token", 1, now.isoformat(), now.isoformat(),
+        ))
+        db.execute("""INSERT INTO zone_telemetry_samples
+            (zone_id,collected_at_ms,sampled_at_ms,online,rx_bytes_total,tx_bytes_total,
+             rx_bytes_per_second,tx_bytes_per_second)
+            VALUES (?,?,?,?,?,?,?,?)""", (
+            "zone-42", sampled_ms, sampled_ms, 1, 9000, 4000, 3000, 1200,
+        ))
+    metric = registry.resources(provider["id"], "servers")["resources"][0]["network_metrics"]
+    assert metric["source"] == "o3-agent"
+    assert metric["rx_bytes_per_second"] == 3000

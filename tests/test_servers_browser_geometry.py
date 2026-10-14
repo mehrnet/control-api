@@ -54,7 +54,7 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
             {"id": "ssh_keys", "label": "SSH keys", "icon": "key"},
         ], "metrics": {"supported": True, "reason": "Requires a Keystone-advertised metric service"},
     }
-    resources = {"resources": [{"id": f"vm-{index}", "name": f"edge-{index:02d}", "status": "ACTIVE", "region": "RegionOne", "location": "dc4-a" if index == 1 else "fsn1", "country": "CH" if index == 1 else "DE", "type": "ccx23", "cpu": 4, "memory_gb": 16, "disk_gb": 160, "addresses": [f"192.0.2.{index}", f"2001:db8::{index}"]} for index in range(1, 9)], "pagination": {"total": 8}}
+    resources = {"resources": [{"id": f"vm-{index}", "name": f"edge-{index:02d}", "status": "ACTIVE", "region": "RegionOne", "location": "dc4-a" if index == 1 else "fsn1", "country": "CH" if index == 1 else "DE", "type": "ccx23", "cpu": 4, "memory_gb": 16, "disk_gb": 160, "addresses": [f"192.0.2.{index}", f"2001:db8::{index}"], "network_metrics": {"rx_bytes_per_second": 1048576 * index, "tx_bytes_per_second": 262144 * index, "rx_bytes_total": 1073741824 * index, "tx_bytes_total": 268435456 * index, "sampled_at": "2026-10-13T08:01:00Z", "source": "openstack", "stale": index == 2}} for index in range(1, 9)], "pagination": {"total": 8}}
     hetzner_catalog = {"provider": {"projects_count": 1, "servers_count": 1, "capabilities": {"metrics": True},
         "inventory": {"pricing": {"currency": "USD", "vat_rate": "20.000000",
         "source": "hetzner_pricing_api", "price_scope": "current_catalog",
@@ -74,11 +74,16 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
         "price_gross_monthly": "7.788", "price_net_hourly": "0.0104", "price_gross_hourly": "0.0125",
         "currency": "USD", "vat_rate": "20.000000", "price_source": "current_catalog",
         "legacy_price_available": False,
+        "network_metrics": {"rx_bytes_per_second": 2097152, "tx_bytes_per_second": 524288,
+            "rx_bytes_total": 2147483648, "tx_bytes_total": 536870912,
+            "sampled_at": "2026-10-13T08:01:00Z", "source": "hetzner", "stale": False},
     }], "pagination": {"total": 1}}
     metric_resources = {"resources": [{"id": "h-1", "name": "core-01", "status": "running", "series": {
         "cpu": {"points": [10, 18, 14, 27]}, "network.0.pps.in": {"points": [1024, 4096, 2048, 8192], "format": "bytes"},
     }}]}
-    payload = json.dumps({"provider": provider, "catalog": catalog, "resources": resources, "hetzner_catalog": hetzner_catalog, "hetzner_resources": hetzner_resources, "metric_resources": metric_resources}).replace("</", "<\\/")
+    metric_detail = {"metrics": {"sampled_at": "2026-10-13T08:01:00Z", "source": "hetzner", "stale": False,
+        "series": {"network.0.bandwidth.in": {"points": [{"timestamp": 1, "value": 1048576}, {"timestamp": 2, "value": 2097152}], "format": "bytes"}}}}
+    payload = json.dumps({"provider": provider, "catalog": catalog, "resources": resources, "hetzner_catalog": hetzner_catalog, "hetzner_resources": hetzner_resources, "metric_resources": metric_resources, "metric_detail": metric_detail}).replace("</", "<\\/")
     mock = f"""<script>
     const __serversFixture={payload};
     window.fetch=async function(input,options={{}}){{
@@ -88,6 +93,7 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
       else if(url.includes('/server-providers/cloud-1/resources/servers')) value=__serversFixture.resources;
       else if(url.includes('/server-providers/cloud-1/resources/ssh_keys')) value={{resources:[{{id:'key-1',name:'operator'}}]}};
       else if(url.endsWith('/server-providers/cloud-2/catalog')) value=__serversFixture.hetzner_catalog;
+      else if(url.includes('/server-providers/cloud-2/servers/111779400/metrics')) value=__serversFixture.metric_detail;
       else if(url.includes('/server-providers/cloud-2/resources/servers')) value=__serversFixture.hetzner_resources;
       else if(url.includes('/server-providers/cloud-2/resources/metrics')) value=__serversFixture.metric_resources;
       else if(url.includes('/server-providers/cloud-2/resources/')) value={{resources:[]}};
@@ -144,7 +150,10 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
     assert first_location.find_element(By.CSS_SELECTOR, '[data-country="CH"]').get_attribute("aria-label") == "Switzerland flag"
     assert browser.execute_script("return [cloudCountryCode({country:'FR',country_code:'CH'}),cloudCountryCode({country:'IS'}),cloudCountryCode({country:'ZA'}),cloudCountryCode({location:'dc3-a'}),cloudCountryCode({location:'unmapped'}),cloudCountryCode({location:'RegionOne'},{name:'Infomaniak Cloud'})]") == ["FR", "IS", "ZA", "", "", "CH"]
     assert "🇮🇸" in browser.execute_script("return cloudFlag({country:'IS'})")
-    assert browser.find_elements(By.CSS_SELECTOR, ".server-ledger-row .server-power-state[aria-label='Power state: ACTIVE']")
+    first_row = browser.find_element(By.CSS_SELECTOR, ".server-ledger-row")
+    status_control = first_row.find_element(By.CSS_SELECTOR, ".server-power-state")
+    assert "power state ACTIVE" in status_control.get_attribute("aria-label")
+    assert not browser.find_elements(By.CSS_SELECTOR, ".server-ledger-expand")
     assert not browser.find_elements(By.XPATH, "//section[contains(@class,'server-ledger')]/header/span[normalize-space()='Status']")
     assert browser.find_element(By.CSS_SELECTOR, ".cloud-row-actions > .cloud-row-action svg use").get_attribute("href").endswith("#edit")
     assert browser.find_element(By.CSS_SELECTOR, ".cloud-row-action-menu-trigger .more-glyph").text == "…"
@@ -153,10 +162,23 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
     assert browser.execute_script("return ['active','running','ready','available','ok','healthy','up','enabled'].map(cloudStatusTone)") == ["ok"] * 8
     assert browser.execute_script("return cloudStatusTone('mystery')") == ""
 
-    expand = browser.find_element(By.CSS_SELECTOR, ".server-ledger-expand")
-    expand.click()
-    assert expand.get_attribute("aria-expanded") == "true"
-    assert browser.find_element(By.CSS_SELECTOR, ".server-ledger-details").is_displayed()
+    status_control.click()
+    assert status_control.get_attribute("aria-expanded") == "true"
+    assert first_row.find_element(By.CSS_SELECTOR, ".server-ledger-details").is_displayed()
+    status_control.click()
+    first_row.find_element(By.CSS_SELECTOR, "[data-copy-server-address]").click()
+    assert first_row.get_attribute("aria-expanded") == "false"
+    browser.execute_script("arguments[0].focus()", first_row)
+    first_row.send_keys(Keys.ENTER)
+    assert first_row.get_attribute("aria-expanded") == "true"
+    first_row.send_keys(Keys.SPACE)
+    assert first_row.get_attribute("aria-expanded") == "false"
+    traffic = first_row.find_element(By.CSS_SELECTOR, ".server-traffic")
+    assert "1.0 MiB/s" in traffic.text
+    assert "256 KiB/s" in traffic.text
+    assert first_row.find_element(By.CSS_SELECTOR, ".server-traffic-rates svg use").get_attribute("href").endswith("#download")
+    stale = browser.find_elements(By.CSS_SELECTOR, ".server-traffic.is-stale")
+    assert stale and "warning" in stale[0].find_element(By.CSS_SELECTOR, ".server-traffic-foot svg use").get_attribute("href")
 
     triggers = browser.find_elements(By.CSS_SELECTOR, ".cloud-row-action-menu-trigger")
     triggers[0].click()
@@ -288,8 +310,9 @@ def test_hetzner_billing_context_and_catalog_price_are_unambiguous(browser, serv
     assert "EUR" not in price.text
     assert browser.execute_script("return [cloudMoney('5.4900000000000000','EUR'),cloudMoney('5.4900000000000000','USD'),cloudMoney('5.4900000000000000','GBP')]") == ["€5.49", "$5.49", "£5.49"]
 
-    row.find_element(By.CSS_SELECTOR, ".server-ledger-expand").click()
+    row.find_element(By.CSS_SELECTOR, ".server-power-state").click()
     details = row.find_element(By.CSS_SELECTOR, ".server-ledger-details")
+    WebDriverWait(browser, 5).until(lambda page: len(row.find_elements(By.CSS_SELECTOR, ".server-telemetry-series article")) == 1)
     assert "NET CATALOG PRICE\n$6.49 / month" in details.text
     assert "GROSS CATALOG PRICE\n$7.788 / month" in details.text
     assert "VAT\n20%" in details.text

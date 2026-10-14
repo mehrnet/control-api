@@ -204,27 +204,39 @@ class HetznerCloudAdapter:
             {"id": "metrics", "label": "Metrics", "icon": "activity", "resource": "server"},
         ], "metrics": {"supported": True, "resource": "server"}}
 
-    def resources(self, category: str) -> list[dict[str, Any]]:
-        if category == "metrics":
-            inventory = self.inventory()
-            servers = inventory.get("servers") or []
-            end = datetime.now(timezone.utc)
-            start = end - timedelta(hours=24)
-            query = urllib.parse.urlencode({"type": "cpu,disk,network", "start": start.isoformat(),
-                                            "end": end.isoformat(), "step": 300})
+    def metrics(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Collect metrics for retained inventory without refreshing inventory or pricing."""
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(hours=24)
+        query = urllib.parse.urlencode({"type": "cpu,disk,network", "start": start.isoformat(),
+                                        "end": end.isoformat(), "step": 300})
 
-            def load(server: dict[str, Any]) -> dict[str, Any]:
+        def load(server: dict[str, Any]) -> dict[str, Any]:
+            server_id = str(server.get("id") or "")
+            try:
                 payload = self.request(
-                    f"https://api.hetzner.cloud/v1/servers/{server['id']}/metrics?{query}",
+                    f"https://api.hetzner.cloud/v1/servers/{urllib.parse.quote(server_id, safe='')}/metrics?{query}",
                     headers={"Authorization": f"Bearer {self.token}"}, proxy_url=self.proxy_url,
                 )
-                return {"id": server["id"], "name": server["name"], "status": server["status"],
-                        "series": (payload.get("metrics") or {}).get("time_series") or {}}
+                metrics = payload.get("metrics") or {}
+                return {"id": server_id, "name": server.get("name") or server_id,
+                        "status": server.get("status") or "unknown",
+                        "series": metrics.get("time_series") or {},
+                        "period_started_at": metrics.get("start") or start.isoformat(),
+                        "period_ended_at": metrics.get("end") or end.isoformat()}
+            except Exception as exc:
+                return {"id": server_id, "name": server.get("name") or server_id,
+                        "status": server.get("status") or "unknown", "_error": str(exc)[:1000]}
 
-            if not servers:
-                return []
-            with ThreadPoolExecutor(max_workers=min(6, len(servers))) as pool:
-                return list(pool.map(load, servers))
+        candidates = [server for server in servers if str(server.get("id") or "")]
+        if not candidates:
+            return []
+        with ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
+            return list(pool.map(load, candidates))
+
+    def resources(self, category: str) -> list[dict[str, Any]]:
+        if category == "metrics":
+            raise ServerProviderError("Hetzner metrics are refreshed from retained inventory in the background")
         endpoints = {
             "locations": ("locations", "locations"),
             "server_types": ("server_types?per_page=50", "server_types"),
@@ -956,6 +968,9 @@ class ServerProviderRegistry:
     PROVISIONING_CACHE_TTL_SECONDS = 60
     PROVISIONING_REFRESH_LEASE_SECONDS = 30
     PROVISIONING_FAILURE_COOLDOWN_SECONDS = 5
+    METRICS_TTL_SECONDS = 600
+    METRICS_RETRY_SECONDS = 90
+    METRICS_CACHE_KEY = "metrics.summary"
 
     def __init__(self, store: Store, adapters: dict[str, type] | None = None):
         self.store = store
@@ -1239,6 +1254,158 @@ class ServerProviderRegistry:
         payload = cached.get("payload")
         return payload.get("value") if isinstance(payload, dict) and "value" in payload else None
 
+    @staticmethod
+    def _metric_points(series: Any) -> list[tuple[float, float]]:
+        values = (series.get("values") or series.get("points") or series.get("data") or []) \
+            if isinstance(series, dict) else series
+        points: list[tuple[float, float]] = []
+        for index, point in enumerate(values if isinstance(values, list) else []):
+            if isinstance(point, (list, tuple)) and len(point) >= 2:
+                stamp, value = point[0], point[1]
+            elif isinstance(point, dict):
+                stamp = point.get("timestamp", point.get("time", point.get("x", index)))
+                value = point.get("value", point.get("y"))
+            else:
+                stamp, value = index, point
+            try:
+                points.append((float(stamp), float(value)))
+            except (TypeError, ValueError):
+                continue
+        return points
+
+    @classmethod
+    def _normalize_hetzner_metric(cls, row: dict[str, Any], sampled_at: str) -> dict[str, Any]:
+        raw_series = row.get("series") if isinstance(row.get("series"), dict) else {}
+        normalized_series: dict[str, dict[str, Any]] = {}
+        directions: dict[str, dict[float, float]] = {"rx": {}, "tx": {}}
+        for name, raw in raw_series.items():
+            points = cls._metric_points(raw)
+            if not points:
+                continue
+            key = str(name).lower()
+            fmt = "bytes" if "network" in key and "bandwidth" in key else "text"
+            normalized_series[str(name)] = {
+                "points": [{"timestamp": stamp, "value": value} for stamp, value in points],
+                "format": fmt,
+            }
+            if "network" not in key or "pps" in key or "packet" in key:
+                continue
+            direction = ("rx" if key.endswith((".in", "_in")) or ".in." in key or "receive" in key
+                         else "tx" if key.endswith((".out", "_out")) or ".out." in key or "transmit" in key
+                         else None)
+            if direction:
+                for stamp, value in points:
+                    directions[direction][stamp] = directions[direction].get(stamp, 0.0) + max(0.0, value)
+
+        def summary(direction: str) -> tuple[float | None, float | None]:
+            values = sorted(directions[direction].items())
+            if not values:
+                return None, None
+            total = 0.0
+            for index in range(1, len(values)):
+                elapsed = max(0.0, values[index][0] - values[index - 1][0])
+                total += values[index - 1][1] * elapsed
+            return values[-1][1], total
+
+        rx_rate, rx_total = summary("rx")
+        tx_rate, tx_total = summary("tx")
+        return {
+            "rx_bytes_per_second": rx_rate, "tx_bytes_per_second": tx_rate,
+            "rx_bytes_total": rx_total, "tx_bytes_total": tx_total,
+            "period_started_at": row.get("period_started_at"),
+            "period_ended_at": row.get("period_ended_at"),
+            "sampled_at": sampled_at, "source": "hetzner", "stale": False,
+            "series": normalized_series,
+        }
+
+    def _cached_provider_metrics(self, provider_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        cached = self._resource_cache(provider_id, self.METRICS_CACHE_KEY)
+        payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
+        values = payload.get("servers") if isinstance(payload.get("servers"), dict) else {}
+        stale = bool(cached.get("stale") or cached.get("last_error"))
+        result: dict[str, Any] = {}
+        for server_id, metric in values.items():
+            if isinstance(metric, dict):
+                result[str(server_id)] = {**metric, "stale": stale or bool(metric.get("stale"))}
+        return result, cached
+
+    def _agent_metrics_by_address(self) -> dict[str, dict[str, Any]]:
+        """Return latest O3 host samples keyed only by unambiguous public addresses."""
+        try:
+            with self.store.connect() as db:
+                rows = db.execute(
+                    """SELECT z.address,z.observed_ipv4,t.*
+                       FROM o3_zones z JOIN zone_telemetry_samples t ON t.zone_id=z.zone_id
+                       WHERE z.enabled=1 AND t.collected_at_ms=(
+                         SELECT max(latest.collected_at_ms) FROM zone_telemetry_samples latest
+                         WHERE latest.zone_id=z.zone_id)"""
+                ).fetchall()
+        except Exception:
+            return {}
+        candidates: dict[str, list[dict[str, Any]]] = {}
+        now_ms = int(time.time() * 1000)
+        for source in rows:
+            row = dict(source)
+            sampled_ms = int(row.get("sampled_at_ms") or row.get("collected_at_ms") or 0)
+            metric = {
+                "rx_bytes_per_second": row.get("rx_bytes_per_second"),
+                "tx_bytes_per_second": row.get("tx_bytes_per_second"),
+                "rx_bytes_total": row.get("rx_bytes_total"), "tx_bytes_total": row.get("tx_bytes_total"),
+                "period_started_at": None, "period_ended_at": None,
+                "sampled_at": datetime.fromtimestamp(sampled_ms / 1000, timezone.utc).isoformat() if sampled_ms else None,
+                "source": "o3-agent", "stale": not sampled_ms or now_ms - sampled_ms > 90_000,
+                "series": {},
+            }
+            for address in {str(row.get("address") or "").strip(), str(row.get("observed_ipv4") or "").strip()} - {""}:
+                candidates.setdefault(address, []).append(metric)
+        return {address: values[0] for address, values in candidates.items() if len(values) == 1}
+
+    def _enrich_server_metrics(self, provider_id: str, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        cached, _ = self._cached_provider_metrics(provider_id)
+        agents = self._agent_metrics_by_address()
+        enriched: list[dict[str, Any]] = []
+        for original in servers:
+            server = dict(original)
+            addresses = [str(value) for value in server.get("addresses") or []]
+            agent_matches = {address: agents[address] for address in addresses if address in agents}
+            unique_agents = {json.dumps(value, sort_keys=True): value for value in agent_matches.values()}
+            metric = (next(iter(unique_agents.values())) if len(unique_agents) == 1 else
+                      cached.get(str(server.get("id") or "")))
+            metric = metric or {
+                "rx_bytes_per_second": None, "tx_bytes_per_second": None,
+                "rx_bytes_total": None, "tx_bytes_total": None,
+                "period_started_at": None, "period_ended_at": None, "sampled_at": None,
+                "source": None, "stale": False, "series": {},
+            }
+            # The server ledger is intentionally compact. Detailed series are
+            # served from the retained cache only when a row is expanded.
+            server["network_metrics"] = {key: value for key, value in metric.items() if key != "series"}
+            enriched.append(server)
+        return enriched
+
+    def server_metrics(self, provider_id: str, server_id: str) -> dict[str, Any]:
+        """Return retained details for one server without contacting its provider."""
+        row = self._row(provider_id)
+        inventory = self._json_dict(row["inventory_json"])
+        server = next((value for value in inventory.get("servers") or []
+                       if str(value.get("id") or "") == str(server_id)), None)
+        if server is None:
+            raise ValueError("Server not found")
+        enriched = self._enrich_server_metrics(provider_id, [server])[0]
+        summary = enriched.get("network_metrics") or {}
+        cached, cache = self._cached_provider_metrics(provider_id)
+        metric = cached.get(str(server_id)) or dict(summary)
+        if metric.get("source") != "o3-agent" and summary.get("source") == "o3-agent":
+            metric = dict(summary)
+        metric.setdefault("series", {})
+        return {
+            "server_id": str(server_id),
+            "metrics": metric,
+            "cache": {"mode": "retained", **{key: cache.get(key) for key in (
+                "fetched_at", "expires_at", "last_attempt_at", "last_error", "stale",
+            )}},
+        }
+
     def _claim_resource_refresh(self, provider_id: str, resource_type: str) -> bool:
         now = datetime.now(timezone.utc)
         now_text = now.isoformat()
@@ -1409,17 +1576,26 @@ class ServerProviderRegistry:
         inventory = self._json_dict(row["inventory_json"])
         if category in {"servers", "projects", "regions"}:
             values = inventory.get(category) or []
+            if category == "servers":
+                values = self._enrich_server_metrics(provider_id, values)
             if category == "regions":
                 values = [{"id": value, "name": value, "status": "available"} if not isinstance(value, dict) else value
                           for value in values]
         else:
+            if category == "metrics":
+                metrics, cached = self._cached_provider_metrics(provider_id)
+                servers = {str(server.get("id") or ""): server for server in inventory.get("servers") or []}
+                values = [{"id": server_id, "name": servers.get(server_id, {}).get("name") or server_id,
+                           "status": servers.get(server_id, {}).get("status") or "unknown",
+                           **metric, "series": metric.get("series") or {}}
+                          for server_id, metric in metrics.items()]
+                return {"category": category, "resources": values, "count": len(values),
+                        "cache": {"mode": "retained", **{key: cached.get(key) for key in (
+                            "fetched_at", "expires_at", "last_attempt_at", "last_error", "stale",
+                        )}}}
             adapter = self._adapter_for_row(row)
             if not hasattr(adapter, "resources"):
                 raise ServerProviderError(f"{row['type']} does not support {category} discovery")
-            if category == "metrics":
-                values = adapter.resources(category)
-                return {"category": category, "resources": values, "count": len(values),
-                        "cache": {"mode": "live"}}
             cache_key = f"provisioning.resource.{category}"
             values, cached = self._demand_cached(
                 provider_id, cache_key, lambda: adapter.resources(category),
@@ -1434,6 +1610,82 @@ class ServerProviderRegistry:
             }
         return {"category": category, "resources": values, "count": len(values),
                 "cache": {"mode": "retained"}}
+
+    def refresh_due_metrics(self, *, force: bool = False) -> dict[str, Any]:
+        """Refresh supported provider telemetry without touching server inventory."""
+        now = datetime.now(timezone.utc)
+        with self.store.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM server_providers WHERE type='hetzner' AND enabled=1 ORDER BY id"
+            ).fetchall()
+        refreshed: list[str] = []
+        skipped: list[str] = []
+        failures: list[dict[str, str]] = []
+        for row in rows:
+            provider_id = str(row["id"])
+            cached = self._resource_cache(provider_id, self.METRICS_CACHE_KEY)
+            expires = self._parse_time(cached.get("expires_at"))
+            attempted = self._parse_time(cached.get("last_attempt_at"))
+            retry_due = attempted is None or (now - attempted).total_seconds() >= self.METRICS_RETRY_SECONDS
+            if not force and expires is not None and expires > now:
+                skipped.append(provider_id)
+                continue
+            if not force and not retry_due:
+                skipped.append(provider_id)
+                continue
+            if not self._claim_resource_refresh(provider_id, self.METRICS_CACHE_KEY):
+                skipped.append(provider_id)
+                continue
+            attempted_at = utc_now()
+            previous = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
+            previous_servers = previous.get("servers") if isinstance(previous.get("servers"), dict) else {}
+            try:
+                adapter = self._adapter_for_row(row)
+                if not isinstance(adapter, HetznerCloudAdapter):
+                    skipped.append(provider_id)
+                    continue
+                inventory = self._json_dict(row["inventory_json"])
+                servers = [server for server in inventory.get("servers") or [] if isinstance(server, dict)]
+                sampled_at = utc_now()
+                collected = adapter.metrics(servers)
+                merged = dict(previous_servers)
+                item_failures = []
+                for item in collected:
+                    server_id = str(item.get("id") or "")
+                    if not server_id:
+                        continue
+                    if item.get("_error"):
+                        item_failures.append(f"{server_id}: {item['_error']}")
+                        continue
+                    merged[server_id] = self._normalize_hetzner_metric(item, sampled_at)
+                if servers and not any(str(item.get("id") or "") in merged for item in collected if not item.get("_error")):
+                    raise ServerProviderError("Hetzner returned no usable metric series")
+                fetched_at = utc_now()
+                expires_at = (datetime.now(timezone.utc) + timedelta(
+                    seconds=self.METRICS_TTL_SECONDS
+                )).isoformat()
+                error = "; ".join(item_failures)[:2000] or None
+                payload = json.dumps({"servers": merged}, separators=(",", ":"))
+                with self.store.connect() as db:
+                    db.execute("""UPDATE server_provider_resource_cache SET
+                        payload_json=?,fetched_at=?,expires_at=?,last_attempt_at=?,last_error=?,refreshing_until=NULL
+                        WHERE provider_id=? AND resource_type=?""", (
+                        payload, fetched_at, expires_at, attempted_at, error,
+                        provider_id, self.METRICS_CACHE_KEY,
+                    ))
+                refreshed.append(provider_id)
+                if error:
+                    failures.append({"provider_id": provider_id, "error": error})
+            except Exception as exc:
+                message = str(exc)[:2000]
+                with self.store.connect() as db:
+                    db.execute("""UPDATE server_provider_resource_cache SET
+                        last_attempt_at=?,last_error=?,refreshing_until=NULL
+                        WHERE provider_id=? AND resource_type=?""", (
+                        attempted_at, message, provider_id, self.METRICS_CACHE_KEY,
+                    ))
+                failures.append({"provider_id": provider_id, "error": message})
+        return {"refreshed": refreshed, "skipped": skipped, "failures": failures}
 
     def _retain_openstack_flavors(self, provider_id: str, values: list[dict[str, Any]]) -> None:
         """Promote a fresh provisioning catalog into last-known hardware data."""

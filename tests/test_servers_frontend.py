@@ -121,7 +121,15 @@ def test_server_ledger_is_account_first_and_visually_quiet():
     assert "server-provider-tab-all" not in html
     assert "activeId:null" in script
     assert "serverProviderId(providers[0])||null" in script
-    assert '<span class="server-power-state ${cloudStatusTone(status)}"' in script
+    assert '<button class="server-power-state ${cloudStatusTone(status)}"' in script
+    assert ".server-ledger-expand" not in script
+    assert ".server-ledger-expand" not in styles
+    assert "function cloudNetworkTraffic" in script
+    assert "function cloudServerTelemetryDetails" in script
+    assert "function loadServerTelemetryDetail" in script
+    assert "/servers/'+encodeURIComponent(serverId)+'/metrics" in script
+    assert "No provider request is being made." in script
+    assert "function toggleServerLedgerRow" in script
     assert "Name / hardware</span><span>Status" not in script
     assert "Power state" in script
     assert '<span class="more-glyph" aria-hidden="true">…</span>' in script
