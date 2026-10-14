@@ -111,7 +111,7 @@ def test_fleet_history_can_switch_to_diagnostic_metrics() -> None:
     assert 'data-history-metric="diagnostics"' in html
     assert 'aria-pressed="true" data-history-metric="usage"' in html
     assert "setAttribute('aria-pressed',String(active))" in html
-    assert "historyMetricGroup='usage'" in html
+    assert "historyMetricGroup=mode==='overview'?'traffic':'usage'" in html
     assert "historyMetricGroup=b.dataset.historyMetric" in html
     for key in (
         "cpu_pressure_avg10", "retransmits_per_second",
@@ -188,16 +188,21 @@ def test_overview_and_infrastructure_have_distinct_compositions() -> None:
     assert 'id="trafficWorkspace"' not in html
     assert 'body[data-page="infrastructure"] #fleetStrip' in html
     assert "function renderRouteHealth(" in html
-    assert 'id=\'openLiveFlow\'' in html or "button.id='openLiveFlow'" in html
+    assert 'body[data-page="overview"] #topologyMode' in html
+    assert 'body[data-page="overview"] #overviewStatusRail' in html
+    assert 'body[data-page="overview"] #infraFilterDialog{display:none!important}' in html
     assert "if(page==='overview')" in html
 
 
-def test_overview_fleet_history_has_circular_usage_summaries() -> None:
+def test_overview_uses_one_trend_while_infrastructure_retains_usage_rings() -> None:
     html = dashboard_html()
 
-    assert 'id="fleetRings"' in html
+    assert "mode==='infrastructure'?'<div id=\"fleetRings\"" in html
     assert "function renderFleetRings()" in html
     assert "function ringSegments(items)" in html
+    assert 'data-history-metric="traffic"' in html
+    assert 'data-history-metric="quality"' in html
+    assert 'class="chart-grid unified"' in html
     for label in ("Fleet CPU", "Fleet memory", "Panel traffic", "Zone traffic"):
         assert label in html
     assert 'class="fleet-ring-track"' in html
@@ -373,7 +378,7 @@ def test_flow_cards_surface_retained_traffic_and_resource_totals() -> None:
     assert "stale_containers:" in html
     assert 'role="group" tabindex="0" class="topology-node composite-zone' in html
     assert "if(view==='panels')render()" in html
-    assert "else if(page==='overview')renderFleetRings()" in html
+    assert "page==='infrastructure'){renderTopology();renderFleetRings()}" in html
 
 
 def test_redundant_exact_counter_and_zone_registry_surfaces_are_removed() -> None:

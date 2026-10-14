@@ -281,18 +281,6 @@
           class="workspace-tabs"
           aria-label="Page sections"
         ></nav>
-        <section id="overviewIntro" class="overview-intro hidden">
-          <div>
-            <strong>Fleet signal</strong
-            ><span
-              >Telemetry is polled every 30 seconds. Select a zone to pin
-              backend and panel attribution across this workspace.</span
-            >
-          </div>
-          <span id="overviewFreshness" class="live-mark"
-            >Waiting for telemetry</span
-          >
-        </section>
         <section id="controllerHostStats" class="controller-host-stats hidden" aria-label="O3 controller host resources"></section>
         <section id="probeObservability" class="probe-console hidden" aria-label="Iran probe vantage and monitored subscription health" aria-live="polite"></section>
         <section id="domainWorkspace" class="domain-workspace hidden" aria-live="polite">
@@ -403,9 +391,16 @@
               >
                 <div id="topologyWorld" class="topology-world"></div>
                 <div class="topology-legend">
-                  <span><i class="legend-dot good"></i>Healthy</span
-                  ><span><i class="legend-dot warning"></i>Stale</span
-                  ><span><i class="legend-dot bad"></i>Failed</span>
+                  <span title="Healthy" aria-label="Healthy"
+                    ><i class="legend-dot good"></i
+                    ><span class="sr-only">Healthy</span></span
+                  ><span title="Stale" aria-label="Stale"
+                    ><i class="legend-dot warning"></i
+                    ><span class="sr-only">Stale</span></span
+                  ><span title="Failed" aria-label="Failed"
+                    ><i class="legend-dot bad"></i
+                    ><span class="sr-only">Failed</span></span
+                  >
                 </div>
                 <div class="topology-controls" aria-label="Topology controls">
                   <button
