@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -16,6 +17,14 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
+
+
+DEFAULT_LATENCY_TARGET = "https://www.google.com/generate_204"
+DEFAULT_AVAILABILITY_TARGETS = (
+    "https://www.youtube.com/generate_204",
+    "https://www.ytimg.com/generate_204",
+    "https://abs.twimg.com/favicons/favicon.ico",
+)
 
 
 def _b64decode(value: str) -> bytes:
@@ -345,30 +354,92 @@ def _socks_connect(proxy_port: int, host: str, port: int, timeout: float) -> soc
     return sock
 
 
-def _https_ttfb(proxy_port: int, url: str, timeout: float = 12.0) -> float:
+def _https_real_delay(proxy_port: int, url: str, timeout: float = 12.0) -> tuple[float, float]:
+    """Measure two requests on one SOCKS/TLS connection.
+
+    The first duration includes proxy and TLS setup.  The second request is
+    sent only after the first response has been consumed and the connection
+    is proven reusable.  Returning the lower duration mirrors v2rayN's
+    real-delay display without labelling a second fresh connection as warm.
+    """
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname or ""
     port = parsed.port or 443
+    if not host or parsed.scheme.lower() != "https":
+        raise OSError("latency target must be HTTPS")
+    path = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+    connection = http.client.HTTPSConnection(host, port, timeout=timeout)
     started = time.monotonic()
     raw = _socks_connect(proxy_port, host, port, timeout)
     context = ssl.create_default_context()
-    with context.wrap_socket(raw, server_hostname=host) as sock:
-        path = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
-        sock.sendall(
-            f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: O3-Probe/1\r\n"
-            "Accept: */*\r\nConnection: close\r\n\r\n".encode()
-        )
-        first = sock.recv(256)
-    elapsed = round((time.monotonic() - started) * 1000, 2)
-    if not first.startswith(b"HTTP/"):
-        raise OSError("target returned a non-HTTP response")
+    connection.sock = context.wrap_socket(raw, server_hostname=host)
+
+    def request_once() -> tuple[float, bool]:
+        request_started = time.monotonic()
+        connection.request("GET", path, headers={
+            "Host": host,
+            "User-Agent": "O3-Probe/1",
+            "Accept": "*/*",
+        })
+        response = connection.getresponse()
+        elapsed = round((time.monotonic() - request_started) * 1000, 2)
+        if not 200 <= response.status < 400:
+            response.read()
+            raise OSError(f"target returned HTTP {response.status}")
+        response.read()
+        return elapsed, not response.will_close and connection.sock is not None
+
     try:
-        status = int(first.split(b" ", 2)[1])
-    except (IndexError, ValueError) as exc:
-        raise OSError("target returned an invalid HTTP status") from exc
-    if not 200 <= status < 400:
-        raise OSError(f"target returned HTTP {status}")
-    return elapsed
+        _, reusable = request_once()
+        cold = round((time.monotonic() - started) * 1000, 2)
+        if not reusable:
+            raise OSError("target did not keep the latency connection reusable")
+        time.sleep(.1)
+        warm, reused = request_once()
+        if not reused:
+            # The measurement itself is valid even when the server closes only
+            # after the second response; it was still sent over the same socket.
+            pass
+        return cold, min(cold, warm)
+    finally:
+        connection.close()
+
+
+def _https_ttfb(proxy_port: int, url: str, timeout: float = 12.0) -> float:
+    """Compatibility wrapper for callers that only need displayed delay."""
+    return _https_real_delay(proxy_port, url, timeout)[1]
+
+
+def _probe_latency_targets(proxy_port: int, targets: list[str]) -> dict[str, Any]:
+    """Try the stable latency origin first, then bounded availability fallbacks."""
+    ordered_targets = list(dict.fromkeys([
+        DEFAULT_LATENCY_TARGET, *targets, *DEFAULT_AVAILABILITY_TARGETS,
+    ]))
+    attempts = []
+    for target in ordered_targets:
+        try:
+            cold_ttfb, warm_ttfb = _https_real_delay(proxy_port, target)
+            result = {
+                "target_url": target,
+                "cold_ttfb_ms": cold_ttfb,
+                "warm_ttfb_ms": warm_ttfb,
+                "latency_semantics": "v2rayn_real_ping_min_of_two",
+                "status": "ok",
+            }
+            if attempts:
+                result["target_attempts"] = attempts
+            return result
+        except (OSError, ssl.SSLError, TimeoutError) as exc:
+            attempts.append({
+                "target_url": target,
+                "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+            })
+    return {
+        "target_url": ordered_targets[-1],
+        "status": "failed",
+        "error": attempts[-1]["error"],
+        "target_attempts": attempts,
+    }
 
 
 def build_probe_runtime(configs: list[dict[str, Any]], ports: list[int]) -> dict[str, Any]:
@@ -440,34 +511,7 @@ def _probe_unique_configs(configs: list[dict[str, Any]], targets: list[str], xra
                                                  "endpoint_host", "endpoint_port",
                                                  "subscription_index") if key in row},
                 }
-                attempts = []
-                ordered_targets = [
-                    targets[(index + offset) % len(targets)]
-                    for offset in range(len(targets))
-                ]
-                for target in ordered_targets:
-                    try:
-                        cold_ttfb = _https_ttfb(port, target)
-                        warm_ttfb = _https_ttfb(port, target)
-                        result.update({
-                            "target_url": target,
-                            "cold_ttfb_ms": cold_ttfb,
-                            "warm_ttfb_ms": warm_ttfb,
-                            "status": "ok",
-                        })
-                        if attempts:
-                            result["target_attempts"] = attempts
-                        break
-                    except (OSError, ssl.SSLError, TimeoutError) as exc:
-                        attempts.append({
-                            "target_url": target,
-                            "error": f"{type(exc).__name__}: {str(exc)[:300]}",
-                        })
-                else:
-                    result["target_url"] = ordered_targets[-1]
-                    result["status"] = "failed"
-                    result["error"] = attempts[-1]["error"]
-                    result["target_attempts"] = attempts
+                result.update(_probe_latency_targets(port, targets))
                 return result
 
             results = []

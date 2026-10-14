@@ -19,7 +19,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from o3_xray_probe import decode_subscription, parse_share_link, probe_configs
+from o3_xray_probe import (
+    DEFAULT_AVAILABILITY_TARGETS,
+    DEFAULT_LATENCY_TARGET,
+    decode_subscription,
+    parse_share_link,
+    probe_configs,
+)
 
 
 ROOT = os.getenv(
@@ -341,7 +347,9 @@ def run() -> None:
         try:
             protocol_results = probe_configs(
                 configs,
-                config.get("xray_targets") or ["https://www.youtube.com/generate_204"],
+                config.get("xray_targets") or [
+                    DEFAULT_LATENCY_TARGET, *DEFAULT_AVAILABILITY_TARGETS,
+                ],
                 XRAY_BIN, workers=64,
             )
         except Exception as exc:

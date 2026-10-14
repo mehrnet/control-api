@@ -173,6 +173,31 @@ def test_subscription_matrix_is_dense_stable_and_responsive(browser, probe_url: 
     assert not measured["clipped"]
     assert measured["sourceRows"] == 0
 
+    first_panel = browser.find_element(By.CSS_SELECTOR, ".probe-panel")
+    delay_help = first_panel.find_element(By.CSS_SELECTOR, ".probe-real-delay-help")
+    assert delay_help.is_displayed()
+    assert delay_help.text == (
+        "HTTPS application delay · best of two requests on one reused proxy connection, "
+        "not ICMP RTT."
+    )
+    delay_help_id = delay_help.get_attribute("id")
+    assert delay_help_id
+    described_metrics = first_panel.find_elements(
+        By.CSS_SELECTOR, ".probe-panel-metric[aria-describedby]"
+    )
+    assert len(described_metrics) == 2
+    assert all(
+        metric.get_attribute("aria-describedby") == delay_help_id
+        for metric in described_metrics
+    )
+    described_latencies = first_panel.find_elements(By.CSS_SELECTOR, ".probe-config-latency")
+    assert described_latencies
+    assert all(
+        latency.get_attribute("aria-describedby") == delay_help_id
+        and not latency.get_attribute("title")
+        for latency in described_latencies
+    )
+
     selected = browser.find_element(By.CSS_SELECTOR, ".probe-address-option.selected")
     assert selected.text == "Censored Address"
     assert selected.get_attribute("tabindex") == "0"

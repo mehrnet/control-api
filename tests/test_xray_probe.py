@@ -2,6 +2,7 @@ import base64
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -181,3 +182,101 @@ def test_vmess_display_name_is_not_part_of_connection_identity():
     parsed = [parse_share_link(link) for link in links]
     assert parsed[0]["config_id"] != parsed[1]["config_id"]
     assert parsed[0]["connection_id"] == parsed[1]["connection_id"]
+
+
+def test_real_delay_reuses_connection_consumes_responses_and_uses_lower_duration(monkeypatch):
+    responses = [
+        SimpleNamespace(status=204, will_close=False, read=lambda: reads.append("cold")),
+        SimpleNamespace(status=204, will_close=False, read=lambda: reads.append("warm")),
+    ]
+    reads, requests = [], []
+
+    class FakeConnection:
+        def __init__(self, host, port, timeout):
+            self.host, self.port, self.timeout, self.sock = host, port, timeout, None
+
+        def request(self, method, path, headers):
+            requests.append((method, path, headers, self.sock))
+
+        def getresponse(self):
+            return responses.pop(0)
+
+        def close(self):
+            self.sock = None
+
+    raw = object()
+    wrapped = object()
+    monkeypatch.setattr(o3_xray_probe.http.client, "HTTPSConnection", FakeConnection)
+    monkeypatch.setattr(o3_xray_probe, "_socks_connect", lambda *args: raw)
+    monkeypatch.setattr(
+        o3_xray_probe.ssl, "create_default_context",
+        lambda: SimpleNamespace(wrap_socket=lambda value, server_hostname: wrapped),
+    )
+    moments = iter((0.0, 0.1, 0.4, 0.45, 0.55, 0.67))
+    monkeypatch.setattr(o3_xray_probe.time, "monotonic", lambda: next(moments))
+    monkeypatch.setattr(o3_xray_probe.time, "sleep", lambda _: None)
+
+    cold, warm = o3_xray_probe._https_real_delay(
+        1080, "https://www.google.com/generate_204"
+    )
+
+    assert (cold, warm) == (450.0, 120.0)
+    assert reads == ["cold", "warm"]
+    assert len(requests) == 2
+    assert requests[0][3] is wrapped and requests[1][3] is wrapped
+    assert requests[0][1] == "/generate_204"
+    assert "Connection" not in requests[0][2]
+
+
+def test_real_delay_rejects_non_reusable_first_response(monkeypatch):
+    response = SimpleNamespace(status=204, will_close=True, read=lambda: None)
+
+    class FakeConnection:
+        def __init__(self, *args, **kwargs):
+            self.sock = None
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return response
+
+        def close(self):
+            self.sock = None
+
+    monkeypatch.setattr(o3_xray_probe.http.client, "HTTPSConnection", FakeConnection)
+    monkeypatch.setattr(o3_xray_probe, "_socks_connect", lambda *args: object())
+    monkeypatch.setattr(
+        o3_xray_probe.ssl, "create_default_context",
+        lambda: SimpleNamespace(wrap_socket=lambda *args, **kwargs: object()),
+    )
+    monkeypatch.setattr(o3_xray_probe.time, "monotonic", lambda: 0.0)
+
+    import pytest
+    with pytest.raises(OSError, match="did not keep"):
+        o3_xray_probe._https_real_delay(1080, "https://example.com/generate_204")
+
+
+def test_latency_targets_use_stable_origin_then_fallback(monkeypatch):
+    calls = []
+
+    def measure(_port, target):
+        calls.append(target)
+        if target == o3_xray_probe.DEFAULT_LATENCY_TARGET:
+            raise OSError("stable target unavailable")
+        return 240.0, 95.0
+
+    monkeypatch.setattr(o3_xray_probe, "_https_real_delay", measure)
+    result = o3_xray_probe._probe_latency_targets(
+        1080, ["https://fallback.example.test/generate_204"]
+    )
+
+    assert calls == [
+        o3_xray_probe.DEFAULT_LATENCY_TARGET,
+        "https://fallback.example.test/generate_204",
+    ]
+    assert result["status"] == "ok"
+    assert result["target_url"] == "https://fallback.example.test/generate_204"
+    assert result["warm_ttfb_ms"] == 95.0
+    assert result["latency_semantics"] == "v2rayn_real_ping_min_of_two"
+    assert result["target_attempts"][0]["target_url"] == o3_xray_probe.DEFAULT_LATENCY_TARGET

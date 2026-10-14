@@ -1162,6 +1162,7 @@ class Store:
                     cpu_percent REAL,
                     memory_used_bytes INTEGER,
                     memory_total_bytes INTEGER,
+                    uptime_seconds REAL,
                     rx_bytes_total INTEGER,
                     tx_bytes_total INTEGER,
                     rx_bytes_per_second REAL,
@@ -1806,6 +1807,7 @@ class Store:
                 "PRAGMA table_info(zone_telemetry_samples)"
             )}
             for column, declaration in {
+                "uptime_seconds": "REAL",
                 "cpu_pressure_avg10": "REAL", "load_per_cpu": "REAL",
                 "retransmits_per_second": "REAL", "network_drops_per_second": "REAL",
                 "softnet_drops_per_second": "REAL", "softnet_squeezed_per_second": "REAL",
@@ -1980,7 +1982,8 @@ class Store:
             return
         columns = (
             "zone_id", "collected_at_ms", "sampled_at_ms", "online", "cpu_percent",
-            "memory_used_bytes", "memory_total_bytes", "rx_bytes_total", "tx_bytes_total",
+            "memory_used_bytes", "memory_total_bytes", "uptime_seconds",
+            "rx_bytes_total", "tx_bytes_total",
             "rx_bytes_per_second", "tx_bytes_per_second", "interface",
             "cpu_pressure_avg10", "load_per_cpu", "retransmits_per_second",
             "network_drops_per_second", "softnet_drops_per_second",
@@ -2357,7 +2360,8 @@ class Store:
         now_ms = int(time.time() * 1000)
         columns = (
             "zone_id", "collected_at_ms", "sampled_at_ms", "online", "cpu_percent",
-            "memory_used_bytes", "memory_total_bytes", "rx_bytes_total", "tx_bytes_total",
+            "memory_used_bytes", "memory_total_bytes", "uptime_seconds",
+            "rx_bytes_total", "tx_bytes_total",
             "rx_bytes_per_second", "tx_bytes_per_second", "interface",
             "cpu_pressure_avg10", "load_per_cpu", "retransmits_per_second",
             "network_drops_per_second", "softnet_drops_per_second",
@@ -5341,6 +5345,7 @@ class Store:
             "endpoints": endpoints,
             "zone_targets": zone_targets,
             "xray_targets": [
+                "https://www.google.com/generate_204",
                 "https://www.youtube.com/generate_204",
                 "https://www.ytimg.com/generate_204",
                 "https://abs.twimg.com/favicons/favicon.ico",

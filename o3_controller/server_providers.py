@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 import time
@@ -161,6 +162,13 @@ class HetznerCloudAdapter:
                 "vat_rate": vat_rate or None,
                 "price_source": "current_catalog" if price else None,
                 "legacy_price_available": False,
+                "provider_traffic": {
+                    "ingress_bytes": item.get("ingoing_traffic"),
+                    "egress_bytes": item.get("outgoing_traffic"),
+                    "included_egress_bytes": item.get("included_traffic"),
+                    "source": "hetzner_inventory",
+                    "scope": "provider_billing_counter",
+                },
             })
         return {
             "projects": [{"id": "project", "name": "Token project", "status": "active"}],
@@ -1329,16 +1337,30 @@ class ServerProviderRegistry:
                 result[str(server_id)] = {**metric, "stale": stale or bool(metric.get("stale"))}
         return result, cached
 
-    def _agent_metrics_by_address(self) -> dict[str, dict[str, Any]]:
-        """Return latest O3 host samples keyed only by unambiguous public addresses."""
+    @staticmethod
+    def _canonical_ip(value: Any) -> str:
+        try:
+            return ipaddress.ip_address(str(value or "").strip()).compressed
+        except ValueError:
+            return ""
+
+    def _agent_states_by_address(self) -> dict[str, dict[str, Any]]:
+        """Return latest O3 zone state keyed only by unambiguous public IPs."""
         try:
             with self.store.connect() as db:
                 rows = db.execute(
-                    """SELECT z.address,z.observed_ipv4,t.*
-                       FROM o3_zones z JOIN zone_telemetry_samples t ON t.zone_id=z.zone_id
-                       WHERE z.enabled=1 AND t.collected_at_ms=(
-                         SELECT max(latest.collected_at_ms) FROM zone_telemetry_samples latest
-                         WHERE latest.zone_id=z.zone_id)"""
+                    """SELECT z.zone_id AS o3_zone_id,z.node_alias,z.name,z.role,
+                              z.address,z.observed_ipv4,z.enabled,z.lifecycle_state,
+                              z.identity_state,z.agent_version,z.last_heartbeat_at,
+                              t.*
+                       FROM o3_zones z
+                       LEFT JOIN zone_telemetry_samples t ON t.zone_id=z.zone_id
+                         AND t.collected_at_ms=(
+                           SELECT max(latest.collected_at_ms)
+                           FROM zone_telemetry_samples latest
+                           WHERE latest.zone_id=z.zone_id)
+                       WHERE z.enabled=1
+                         AND COALESCE(z.lifecycle_state,'active')!='retired'"""
                 ).fetchall()
         except Exception:
             return {}
@@ -1347,29 +1369,71 @@ class ServerProviderRegistry:
         for source in rows:
             row = dict(source)
             sampled_ms = int(row.get("sampled_at_ms") or row.get("collected_at_ms") or 0)
+            stale = not sampled_ms or now_ms - sampled_ms > 90_000
             metric = {
                 "rx_bytes_per_second": row.get("rx_bytes_per_second"),
                 "tx_bytes_per_second": row.get("tx_bytes_per_second"),
                 "rx_bytes_total": row.get("rx_bytes_total"), "tx_bytes_total": row.get("tx_bytes_total"),
                 "period_started_at": None, "period_ended_at": None,
                 "sampled_at": datetime.fromtimestamp(sampled_ms / 1000, timezone.utc).isoformat() if sampled_ms else None,
-                "source": "o3-agent", "stale": not sampled_ms or now_ms - sampled_ms > 90_000,
+                "source": "o3-agent", "stale": stale,
                 "series": {},
             }
-            for address in {str(row.get("address") or "").strip(), str(row.get("observed_ipv4") or "").strip()} - {""}:
-                candidates.setdefault(address, []).append(metric)
+            zone = {
+                "zone_id": str(row.get("o3_zone_id") or ""),
+                "name": row.get("name") or row.get("node_alias") or row.get("o3_zone_id"),
+                "alias": row.get("node_alias"),
+                "role": row.get("role"),
+                "public_address": row.get("observed_ipv4") or row.get("address"),
+                "status": "connected" if row.get("online") else "disconnected",
+                "telemetry_state": "stale" if stale else "fresh",
+                "lifecycle_state": row.get("lifecycle_state") or "active",
+                "identity_state": row.get("identity_state"),
+                "agent_version": row.get("agent_version"),
+                "last_heartbeat_at": row.get("last_heartbeat_at"),
+                "last_sample_at": metric["sampled_at"],
+                "cpu_percent": row.get("cpu_percent"),
+                "memory_used_bytes": row.get("memory_used_bytes"),
+                "memory_total_bytes": row.get("memory_total_bytes"),
+                "disk_used_bytes": row.get("disk_used_bytes"),
+                "disk_total_bytes": row.get("disk_total_bytes"),
+                "uptime_seconds": row.get("uptime_seconds"),
+                "rx_bytes_per_second": row.get("rx_bytes_per_second"),
+                "tx_bytes_per_second": row.get("tx_bytes_per_second"),
+            }
+            state = {"metric": metric, "zone": zone}
+            addresses = {
+                self._canonical_ip(row.get("address")),
+                self._canonical_ip(row.get("observed_ipv4")),
+            } - {""}
+            for address in addresses:
+                candidates.setdefault(address, []).append(state)
         return {address: values[0] for address, values in candidates.items() if len(values) == 1}
+
+    def _agent_metrics_by_address(self) -> dict[str, dict[str, Any]]:
+        return {
+            address: state["metric"]
+            for address, state in self._agent_states_by_address().items()
+        }
 
     def _enrich_server_metrics(self, provider_id: str, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
         cached, _ = self._cached_provider_metrics(provider_id)
-        agents = self._agent_metrics_by_address()
+        agent_states = self._agent_states_by_address()
+        address_counts: dict[str, int] = {}
+        for item in servers:
+            for value in {self._canonical_ip(address) for address in item.get("addresses") or []} - {""}:
+                address_counts[value] = address_counts.get(value, 0) + 1
         enriched: list[dict[str, Any]] = []
         for original in servers:
             server = dict(original)
-            addresses = [str(value) for value in server.get("addresses") or []]
-            agent_matches = {address: agents[address] for address in addresses if address in agents}
-            unique_agents = {json.dumps(value, sort_keys=True): value for value in agent_matches.values()}
-            metric = (next(iter(unique_agents.values())) if len(unique_agents) == 1 else
+            addresses = {self._canonical_ip(value) for value in server.get("addresses") or []} - {""}
+            matches = [agent_states[address] for address in addresses
+                       if address_counts.get(address) == 1 and address in agent_states]
+            unique_states = {
+                str(value["zone"].get("zone_id") or ""): value for value in matches
+            }
+            state = next(iter(unique_states.values())) if len(unique_states) == 1 else None
+            metric = (state["metric"] if state else
                       cached.get(str(server.get("id") or "")))
             metric = metric or {
                 "rx_bytes_per_second": None, "tx_bytes_per_second": None,
@@ -1380,6 +1444,8 @@ class ServerProviderRegistry:
             # The server ledger is intentionally compact. Detailed series are
             # served from the retained cache only when a row is expanded.
             server["network_metrics"] = {key: value for key, value in metric.items() if key != "series"}
+            if state:
+                server["o3_node"] = state["zone"]
             enriched.append(server)
         return enriched
 

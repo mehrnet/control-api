@@ -527,6 +527,7 @@ class TelemetryCollector:
             "cpu_percent": host.get("cpu_percent"),
             "memory_used_bytes": host.get("memory_used_bytes"),
             "memory_total_bytes": host.get("memory_total_bytes"),
+            "uptime_seconds": host.get("uptime_seconds"),
             "rx_bytes_total": network.get("rx_bytes_total"),
             "tx_bytes_total": network.get("tx_bytes_total"),
             "rx_bytes_per_second": network.get("rx_bytes_per_second"),

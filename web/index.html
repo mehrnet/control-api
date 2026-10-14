@@ -1219,6 +1219,16 @@
         <form id="serverResourceForm" class="server-resource-form"><div id="serverResourceFields" class="server-resource-fields"></div><label id="serverResourceConfirmRow" class="check-row danger-check hidden"><input id="serverResourceConfirm" type="checkbox" />I understand this changes the upstream cloud resource.</label><div id="serverResourceError" class="provider-form-error hidden" role="alert"></div><footer class="modal-actions"><button id="cancelServerResource" class="ghost" type="button">Cancel</button><button id="submitServerResource" class="primary" type="submit">Continue</button></footer></form>
       </section>
     </div>
+    <div id="o3NodeOverlay" class="overlay" aria-hidden="true">
+      <section class="modal o3-node-modal" role="dialog" aria-modal="true" aria-labelledby="o3NodeModalTitle">
+        <header class="modal-head">
+          <div><span id="o3NodeModalKicker" class="section-kicker">O³ infrastructure node</span><h2 id="o3NodeModalTitle">Managed node</h2><p id="o3NodeModalSubtitle">Local agent telemetry and controller identity.</p></div>
+          <button id="closeO3Node" class="icon-btn" type="button" aria-label="Close O³ node details"><svg class="icon"><use href="#x" /></svg></button>
+        </header>
+        <div id="o3NodeModalBody" class="o3-node-modal-body"></div>
+        <footer class="modal-actions"><button id="openO3NodeInfrastructure" class="ghost" type="button"><svg class="icon"><use href="#nodes" /></svg>Open in Infrastructure</button><button id="cancelO3Node" class="primary" type="button">Done</button></footer>
+      </section>
+    </div>
     <div id="planOverlay" class="overlay">
       <section class="modal plan-modal" role="dialog" aria-modal="true" aria-labelledby="planModalTitle">
         <header class="modal-head plan-modal-head">

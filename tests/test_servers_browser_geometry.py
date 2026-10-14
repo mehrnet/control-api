@@ -55,6 +55,18 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
         ], "metrics": {"supported": True, "reason": "Requires a Keystone-advertised metric service"},
     }
     resources = {"resources": [{"id": f"vm-{index}", "name": f"edge-{index:02d}", "status": "ACTIVE", "region": "RegionOne", "location": "dc4-a" if index == 1 else "fsn1", "country": "CH" if index == 1 else "DE", "type": "ccx23", "cpu": 4, "memory_gb": 16, "disk_gb": 160, "addresses": [f"192.0.2.{index}", f"2001:db8::{index}"], "network_metrics": {"rx_bytes_per_second": 1048576 * index, "tx_bytes_per_second": 262144 * index, "rx_bytes_total": 1073741824 * index, "tx_bytes_total": 268435456 * index, "sampled_at": "2026-10-13T08:01:00Z", "source": "openstack", "stale": index == 2}} for index in range(1, 9)], "pagination": {"total": 8}}
+    resources["resources"][0]["o3_node"] = {
+        "zone_id": "zone-edge-01", "name": "Swiss ingress", "alias": "edge-ch-1",
+        "role": "physical", "public_address": "192.0.2.1", "status": "connected",
+        "telemetry_state": "fresh", "lifecycle_state": "active",
+        "identity_state": "verified", "agent_version": "agent-v42",
+        "last_heartbeat_at": "2026-10-13T08:01:02Z",
+        "last_sample_at": "2026-10-13T08:01:00Z", "cpu_percent": 17.5,
+        "memory_used_bytes": 4294967296, "memory_total_bytes": 17179869184,
+        "disk_used_bytes": 53687091200, "disk_total_bytes": 171798691840,
+        "uptime_seconds": 172800, "rx_bytes_per_second": 1048576,
+        "tx_bytes_per_second": 262144,
+    }
     hetzner_catalog = {"provider": {"projects_count": 1, "servers_count": 1, "capabilities": {"metrics": True},
         "inventory": {"pricing": {"currency": "USD", "vat_rate": "20.000000",
         "source": "hetzner_pricing_api", "price_scope": "current_catalog",
@@ -74,6 +86,9 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
         "price_gross_monthly": "7.788", "price_net_hourly": "0.0104", "price_gross_hourly": "0.0125",
         "currency": "USD", "vat_rate": "20.000000", "price_source": "current_catalog",
         "legacy_price_available": False,
+        "provider_traffic": {"ingress_bytes": 13743895347200,
+            "egress_bytes": 3435973836800, "included_egress_bytes": 21990232555520,
+            "source": "hetzner_inventory", "scope": "provider_billing_counter"},
         "network_metrics": {"rx_bytes_per_second": 2097152, "tx_bytes_per_second": 524288,
             "rx_bytes_total": 2147483648, "tx_bytes_total": 536870912,
             "sampled_at": "2026-10-13T08:01:00Z", "source": "hetzner", "stale": False},
@@ -174,9 +189,64 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
     first_row.send_keys(Keys.SPACE)
     assert first_row.get_attribute("aria-expanded") == "false"
     traffic = first_row.find_element(By.CSS_SELECTOR, ".server-traffic")
-    assert "1.0 MiB/s" in traffic.text
-    assert "256 KiB/s" in traffic.text
-    assert first_row.find_element(By.CSS_SELECTOR, ".server-traffic-rates svg use").get_attribute("href").endswith("#download")
+    assert "Ingress\n1.0 MiB/s\n1.0 GiB" in traffic.text
+    assert "Egress\n256 KiB/s\n256 MiB" in traffic.text
+    assert traffic.find_element(By.CSS_SELECTOR, ".server-traffic-columns").text == "DIRECTION\nLIVE\nRETAINED"
+    directions = traffic.find_elements(By.CSS_SELECTOR, ".server-traffic-lane")
+    assert directions[0].get_attribute("aria-label") == "Ingress traffic: 1.0 MiB/s; retained total 1.0 GiB"
+    assert directions[1].get_attribute("aria-label") == "Egress traffic: 256 KiB/s; retained total 256 MiB"
+    assert directions[0].find_element(By.CSS_SELECTOR, "svg use").get_attribute("href").endswith("#download")
+    assert directions[1].find_element(By.CSS_SELECTOR, "svg use").get_attribute("href").endswith("#upload")
+
+    badge = first_row.find_element(By.CSS_SELECTOR, ".o3-node-badge")
+    assert len(browser.find_elements(By.CSS_SELECTOR, ".o3-node-badge")) == 1
+    assert badge.get_attribute("aria-label") == "Open O³ node details for edge-ch-1"
+    assert first_row.get_attribute("aria-expanded") == "false"
+    badge.click()
+    WebDriverWait(browser, 5).until(
+        lambda page: "open" in page.find_element(By.ID, "o3NodeOverlay").get_attribute("class")
+    )
+    assert first_row.get_attribute("aria-expanded") == "false"
+    assert browser.switch_to.active_element.get_attribute("id") == "closeO3Node"
+    assert browser.execute_script("return document.querySelector('.page').inert") is True
+    assert browser.find_element(By.CSS_SELECTOR, ".page").get_attribute("aria-hidden") == "true"
+    assert browser.execute_script("return document.body.classList.contains('o3-node-modal-open')") is True
+    modal = browser.find_element(By.ID, "o3NodeOverlay")
+    assert "edge-ch-1" in modal.text
+    assert "192.0.2.1 · zone-edge-01" in modal.text
+    assert "17.5%" in modal.text
+    assert "4.0 GiB / 16 GiB · 25.0%" in modal.text
+    assert "50 GiB / 160 GiB · 31.3%" in modal.text
+    assert "2d" in modal.text
+    assert "INGRESS\n1.0 MiB/s" in modal.text
+    assert "EGRESS\n256 KiB/s" in modal.text
+    infrastructure = browser.find_element(By.ID, "openO3NodeInfrastructure")
+    assert infrastructure.find_element(By.CSS_SELECTOR, "svg use").get_attribute("href").endswith("#nodes")
+    browser.set_window_size(375, 812)
+    mobile_modal = browser.execute_script("""
+      const overlay=document.getElementById('o3NodeOverlay');
+      const modal=overlay.querySelector('.o3-node-modal');
+      const action=document.getElementById('openO3NodeInfrastructure');
+      const done=document.getElementById('cancelO3Node');
+      const actionBox=action.getBoundingClientRect(), doneBox=done.getBoundingClientRect();
+      return {documentWidth:document.documentElement.scrollWidth,innerWidth,modalBottom:modal.getBoundingClientRect().bottom,
+        action:{top:actionBox.top,bottom:actionBox.bottom,visible:action.getClientRects().length>0},
+        done:{top:doneBox.top,bottom:doneBox.bottom,visible:done.getClientRects().length>0}};
+    """)
+    assert mobile_modal["documentWidth"] <= mobile_modal["innerWidth"] + 1
+    assert mobile_modal["modalBottom"] <= 812
+    assert mobile_modal["action"]["visible"] and mobile_modal["action"]["top"] >= 0
+    assert mobile_modal["action"]["bottom"] <= 812
+    assert mobile_modal["done"]["visible"] and mobile_modal["done"]["bottom"] <= 812
+    browser.set_window_size(1280, 800)
+    browser.switch_to.active_element.send_keys(Keys.ESCAPE)
+    WebDriverWait(browser, 5).until(
+        lambda page: "open" not in page.find_element(By.ID, "o3NodeOverlay").get_attribute("class")
+    )
+    assert browser.switch_to.active_element == badge
+    assert browser.execute_script("return document.querySelector('.page').inert") is False
+    assert browser.find_element(By.CSS_SELECTOR, ".page").get_attribute("aria-hidden") is None
+    assert browser.execute_script("return document.body.classList.contains('o3-node-modal-open')") is False
     stale = browser.find_elements(By.CSS_SELECTOR, ".server-traffic.is-stale")
     assert stale and "warning" in stale[0].find_element(By.CSS_SELECTOR, ".server-traffic-foot svg use").get_attribute("href")
 
@@ -319,6 +389,12 @@ def test_hetzner_billing_context_and_catalog_price_are_unambiguous(browser, serv
     assert "CURRENCY\n$ · USD" in details.text
     assert "PRICE SOURCE\nCurrent catalog" in details.text
     assert "LEGACY BILLED PRICE\nNot exposed by Hetzner Cloud API" in details.text
+    assert "PROVIDER INGRESS\n13 TiB" in details.text
+    assert "PROVIDER EGRESS\n3.1 TiB" in details.text
+    assert "INCLUDED EGRESS\n20 TiB" in details.text
+    traffic = row.find_element(By.CSS_SELECTOR, ".server-traffic")
+    assert "Ingress\n2.0 MiB/s\n2.0 GiB" in traffic.text
+    assert "Egress\n512 KiB/s\n512 MiB" in traffic.text
 
     browser.set_window_size(375, 812)
     geometry = browser.execute_script("""

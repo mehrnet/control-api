@@ -104,6 +104,8 @@ def test_hetzner_adapter_paginates_and_normalizes():
         if "page=1" in url:
             return {"servers": [{"id": 1, "name": "h1", "status": "running",
                     "public_net": {"ipv4": {"ip": "192.0.2.2"}},
+                    "ingoing_traffic": 1234, "outgoing_traffic": 5678,
+                    "included_traffic": 20_000,
                     "server_type": {"name": "ccx23", "cores": 4, "memory": 16, "disk": 160}}],
                     "meta": {"pagination": {"next_page": 2}}}
         return {"servers": [], "meta": {"pagination": {"next_page": None}}}
@@ -112,6 +114,13 @@ def test_hetzner_adapter_paginates_and_normalizes():
     assert calls[-1][0].endswith("/pricing")
     assert calls[0][1]["headers"]["Authorization"] == "Bearer token"
     assert inventory["servers"][0]["addresses"] == ["192.0.2.2"]
+    assert inventory["servers"][0]["provider_traffic"] == {
+        "ingress_bytes": 1234,
+        "egress_bytes": 5678,
+        "included_egress_bytes": 20_000,
+        "source": "hetzner_inventory",
+        "scope": "provider_billing_counter",
+    }
 
 
 def test_gcore_uses_apikey_scheme_and_optional_project_filter():
@@ -835,10 +844,42 @@ def test_unambiguous_o3_agent_telemetry_overrides_provider_cache(tmp_path):
         ))
         db.execute("""INSERT INTO zone_telemetry_samples
             (zone_id,collected_at_ms,sampled_at_ms,online,rx_bytes_total,tx_bytes_total,
-             rx_bytes_per_second,tx_bytes_per_second)
-            VALUES (?,?,?,?,?,?,?,?)""", (
-            "zone-42", sampled_ms, sampled_ms, 1, 9000, 4000, 3000, 1200,
+             rx_bytes_per_second,tx_bytes_per_second,uptime_seconds)
+            VALUES (?,?,?,?,?,?,?,?,?)""", (
+            "zone-42", sampled_ms, sampled_ms, 1, 9000, 4000, 3000, 1200, 86400,
         ))
-    metric = registry.resources(provider["id"], "servers")["resources"][0]["network_metrics"]
+    server = registry.resources(provider["id"], "servers")["resources"][0]
+    metric = server["network_metrics"]
     assert metric["source"] == "o3-agent"
     assert metric["rx_bytes_per_second"] == 3000
+    assert server["o3_node"]["zone_id"] == "zone-42"
+    assert server["o3_node"]["alias"] == "edge-42"
+    assert server["o3_node"]["status"] == "connected"
+    assert server["o3_node"]["telemetry_state"] == "fresh"
+    assert server["o3_node"]["uptime_seconds"] == 86400
+
+
+def test_o3_node_match_is_omitted_for_ambiguous_provider_addresses(tmp_path):
+    registry = ServerProviderRegistry(Store(tmp_path / "ambiguous-agent.sqlite3"))
+    provider = registry.create({"name": "Cloud", "type": "hetzner", "api_token": "secret"})
+    now = datetime.now(timezone.utc)
+    sampled_ms = int(now.timestamp() * 1000)
+    servers = [
+        {"id": "one", "name": "one", "addresses": ["203.0.113.9"]},
+        {"id": "two", "name": "two", "addresses": ["203.0.113.9"]},
+    ]
+    with registry.store.connect() as db:
+        db.execute("UPDATE server_providers SET inventory_json=? WHERE id=?", (
+            json.dumps({"servers": servers, "projects": []}), provider["id"]))
+        db.execute("""INSERT INTO o3_zones
+            (zone_id,node_alias,name,role,address,api_url,api_token,enabled,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?)""", (
+            "zone-shared", "shared", "Shared", "physical", "203.0.113.9",
+            "http://203.0.113.9:63003", "token", 1, now.isoformat(), now.isoformat(),
+        ))
+        db.execute("""INSERT INTO zone_telemetry_samples
+            (zone_id,collected_at_ms,sampled_at_ms,online)
+            VALUES (?,?,?,?)""", ("zone-shared", sampled_ms, sampled_ms, 1))
+
+    resources = registry.resources(provider["id"], "servers")["resources"]
+    assert all("o3_node" not in server for server in resources)

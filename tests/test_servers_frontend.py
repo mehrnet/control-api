@@ -143,6 +143,24 @@ def test_server_ledger_is_account_first_and_visually_quiet():
     assert '<div class="heading">' not in html
 
 
+def test_o3_node_modal_is_scoped_and_uses_existing_icon_contract():
+    html = (ROOT / "web/index.html").read_text()
+    script = (ROOT / "web/assets/app.js").read_text()
+    styles = (ROOT / "web/assets/app.css").read_text()
+
+    assert 'id="openO3NodeInfrastructure"' in html
+    assert '<use href="#nodes" />' in html
+    assert '<use href="#network" />' not in html
+    assert 'class="o3-node-modal-health ' in script
+    assert styles.count(".o3-node-health{") == 1
+    assert ".o3-node-modal-health{" in styles
+    assert "shell.inert=true" in script
+    assert "shell.removeAttribute('aria-hidden')" in script
+    assert "o3-node-modal-open" in styles
+    assert "server-traffic-columns" in script
+    assert ">Live<" in script and ">Retained<" in script
+
+
 def test_provider_power_states_use_normalized_semantic_tones():
     script = (ROOT / "web/assets/app.js").read_text()
 
