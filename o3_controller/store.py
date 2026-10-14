@@ -272,6 +272,16 @@ class Store:
         connection.execute("PRAGMA wal_autocheckpoint=1000")
         return connection
 
+    def _serialize_schema_init(self, db: Any) -> None:
+        """Prevent blue/green replicas from deadlocking on additive DDL.
+
+        PostgreSQL releases this transaction-scoped advisory lock on commit,
+        rollback, connection loss, or process exit. SQLite keeps its existing
+        single-writer behavior and does not need an extra lock.
+        """
+        if self.is_postgres:
+            db.execute("SELECT pg_advisory_xact_lock(hashtext('o3-schema-init'))")
+
     def database_storage(self) -> dict[str, Any]:
         """Return backend-aware storage accounting for health and overview APIs."""
         if self.is_postgres:
@@ -313,6 +323,7 @@ class Store:
         ingestion cannot own the main database's single writer.
         """
         with self.connect_hop() as db:
+            self._serialize_schema_init(db)
             db.executescript(
                 """
                 PRAGMA journal_mode=WAL;
@@ -356,6 +367,7 @@ class Store:
     def init(self) -> None:
         if self.is_postgres:
             with self.connect() as db:
+                self._serialize_schema_init(db)
                 missing = [table for table in ("scans", "panel_registry", "o3_zones") if not db.execute(
                     "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name=?",
                     (table,),

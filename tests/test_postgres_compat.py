@@ -101,3 +101,30 @@ def test_postgres_hop_connection_uses_authoritative_pool():
     sentinel = object()
     store.connect = lambda: sentinel
     assert store.connect_hop() is sentinel
+
+
+def test_postgres_schema_initialization_uses_transaction_advisory_lock():
+    store = Store.__new__(Store)
+    store.is_postgres = True
+    statements = []
+
+    class Connection:
+        def execute(self, statement):
+            statements.append(statement)
+
+    store._serialize_schema_init(Connection())
+
+    assert statements == [
+        "SELECT pg_advisory_xact_lock(hashtext('o3-schema-init'))"
+    ]
+
+
+def test_sqlite_schema_initialization_does_not_request_postgres_lock():
+    store = Store.__new__(Store)
+    store.is_postgres = False
+
+    class Connection:
+        def execute(self, _statement):
+            raise AssertionError("SQLite must not request a PostgreSQL advisory lock")
+
+    store._serialize_schema_init(Connection())
