@@ -54,6 +54,16 @@ def test_probe_vantage_insert_returns_generated_report_id():
     assert returning is True
 
 
+def test_hop_counter_upsert_keeps_an_explicit_conflict_target():
+    sql, returning = translate_sql(
+        "INSERT INTO access_log_hop_5s(bucket_ms,zone_id) VALUES (?,?) "
+        "ON CONFLICT(bucket_ms,zone_id) DO UPDATE SET "
+        "connection_count=connection_count+excluded.connection_count"
+    )
+    assert "ON CONFLICT(bucket_ms,zone_id) DO UPDATE" in sql
+    assert returning is False
+
+
 def test_bounded_rowid_delete_uses_ctid():
     sql, _ = translate_sql(
         "DELETE FROM traffic_meter_raw WHERE rowid IN "

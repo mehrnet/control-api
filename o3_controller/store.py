@@ -3041,7 +3041,11 @@ class Store:
                             destination,destination_port,network,outcome,
                             connection_count,first_seen_ms,last_seen_ms)
                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                           ON CONFLICT DO UPDATE SET
+                           ON CONFLICT(
+                             bucket_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                             source_ip,source_port,public_port,translated_source_port,
+                             destination,destination_port,network,outcome
+                           ) DO UPDATE SET
                              connection_count=connection_count+excluded.connection_count,
                              first_seen_ms=min(first_seen_ms,excluded.first_seen_ms),
                              last_seen_ms=max(last_seen_ms,excluded.last_seen_ms)""",
