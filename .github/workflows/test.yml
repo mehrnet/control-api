@@ -41,9 +41,24 @@ jobs:
           cache-dependency-path: o3-agent/go.mod
       - run: go test ./...
 
+  cellular-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: tools/xray-probe-go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/xray-probe-go/go.mod
+          cache-dependency-path: tools/xray-probe-go/go.sum
+      - run: go test ./...
+      - run: go build -trimpath -ldflags='-s -w' -o /tmp/o3-cellular-probe .
+
   build-image:
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    needs: [controller, agent]
+    needs: [controller, agent, cellular-probe]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

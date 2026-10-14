@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	clog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
@@ -146,7 +147,7 @@ func measureTarget(instance *core.Instance, outboundTag, target, targetDial stri
 		if err != nil {
 			return 0, false, err
 		}
-		req.Header.Set("User-Agent", "O3-Probe-Benchmark/1")
+		req.Header.Set("User-Agent", "O3-Probe/1")
 		req.Header.Set("Accept", "*/*")
 		started := time.Now()
 		response, err := client.Do(req)
@@ -227,6 +228,17 @@ func probe(instance *core.Instance, outboundTag string, row inputConfig, targets
 }
 
 func main() {
+	// Embedded Xray otherwise emits protocol deprecation warnings directly to
+	// stdout before our structured reporter result. Keep genuine errors while
+	// preserving one clean JSON line per systemd invocation.
+	clog.ReplaceWithSeverityLogger(clog.Severity_Error)
+	if len(os.Args) > 1 && os.Args[1] == "report" {
+		if err := runReporter(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	inputPath := flag.String("input", "", "path to the private comparison input JSON")
 	workers := flag.Int("workers", 5, "maximum concurrent embedded Xray instances (1-5)")
 	timeout := flag.Duration("timeout", 12*time.Second, "timeout per HTTPS request")

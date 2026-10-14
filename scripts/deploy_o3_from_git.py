@@ -38,11 +38,12 @@ AGENT_BUILDS = DEPLOY_HOME / "agent-builds"
 SYSTEMD_DIR = Path(os.getenv("O3_SYSTEMD_DIR", "/etc/systemd/system"))
 HANDOFF_ENV = "O3_GIT_DEPLOY_HANDOFF"
 SHA = re.compile(r"^[0-9a-f]{40}$")
+# The cellular probe belongs to an independent Iranian vantage and is
+# intentionally excluded. Controller deployments must never enable a second
+# reporter that impersonates that vantage or depend on its local Go binary.
 MANAGED_UNITS = (
     "host-storage-cleanup.service",
     "host-storage-cleanup.timer",
-    "o3-cellular-probe.service",
-    "o3-cellular-probe.timer",
     "o3-controller-backup.service",
     "o3-controller-backup.timer",
     "o3-git-deploy.service",
