@@ -26,7 +26,8 @@ output.
 The wrapper resolves every unique edge and target hostname once per run,
 pins only the network destination while preserving SNI/Host fields, gives both
 runners the same ordered configuration snapshot, performs one warm-up plus
-three measured requests, and enforces a 15-second quiet period between them.
+three measured requests, reports the fastest warm sample, and enforces a
+15-second quiet period between them.
 It also records process-tree RSS and CPU usage for both implementations.
 
 The comparison wrapper removes the private input immediately and stores only

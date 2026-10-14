@@ -177,8 +177,8 @@ def test_subscription_matrix_is_dense_stable_and_responsive(browser, probe_url: 
     delay_help = first_panel.find_element(By.CSS_SELECTOR, ".probe-real-delay-help")
     assert delay_help.is_displayed()
     assert delay_help.text == (
-        "HTTPS application delay · best of two requests on one reused proxy connection, "
-        "not ICMP RTT."
+        "HTTPS application delay · fastest of three warm requests on one reused proxy "
+        "connection, not ICMP RTT."
     )
     delay_help_id = delay_help.get_attribute("id")
     assert delay_help_id

@@ -77,14 +77,17 @@ func roundedMS(duration time.Duration) float64 {
 	return float64(duration.Microseconds()) / 1000
 }
 
-func median(values []float64) float64 {
-	copyValues := append([]float64(nil), values...)
-	sort.Float64s(copyValues)
-	if len(copyValues)%2 == 1 {
-		return copyValues[len(copyValues)/2]
+func minimum(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
 	}
-	middle := len(copyValues) / 2
-	return (copyValues[middle-1] + copyValues[middle]) / 2
+	value := values[0]
+	for _, candidate := range values[1:] {
+		if candidate < value {
+			value = candidate
+		}
+	}
+	return value
 }
 
 func runtimeConfig(rows []inputConfig) ([]byte, []string, error) {
@@ -214,9 +217,9 @@ func probe(instance *core.Instance, outboundTag string, row inputConfig, targets
 		answer.TargetURL = target
 		answer.ColdTTFBMS = cold
 		answer.WarmSamplesMS = samples
-		answer.WarmTTFBMS = median(samples)
+		answer.WarmTTFBMS = minimum(samples)
 		answer.ReusedSamples = reused
-		answer.LatencySemantics = "embedded_xray_warmup_then_median_of_three"
+		answer.LatencySemantics = "embedded_xray_warmup_then_minimum_of_three"
 		return answer
 	}
 	if len(answer.TargetAttempts) > 0 {
