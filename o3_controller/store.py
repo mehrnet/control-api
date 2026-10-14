@@ -3046,9 +3046,9 @@ class Store:
                              source_ip,source_port,public_port,translated_source_port,
                              destination,destination_port,network,outcome
                            ) DO UPDATE SET
-                             connection_count=connection_count+excluded.connection_count,
-                             first_seen_ms=min(first_seen_ms,excluded.first_seen_ms),
-                             last_seen_ms=max(last_seen_ms,excluded.last_seen_ms)""",
+                             connection_count=access_log_hop_5s.connection_count+excluded.connection_count,
+                             first_seen_ms=min(access_log_hop_5s.first_seen_ms,excluded.first_seen_ms),
+                             last_seen_ms=max(access_log_hop_5s.last_seen_ms,excluded.last_seen_ms)""",
                         [key + tuple(value) for key, value in hop_counters.items()],
                     )
             except Exception:

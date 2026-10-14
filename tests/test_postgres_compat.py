@@ -58,9 +58,12 @@ def test_hop_counter_upsert_keeps_an_explicit_conflict_target():
     sql, returning = translate_sql(
         "INSERT INTO access_log_hop_5s(bucket_ms,zone_id) VALUES (?,?) "
         "ON CONFLICT(bucket_ms,zone_id) DO UPDATE SET "
-        "connection_count=connection_count+excluded.connection_count"
+        "connection_count=access_log_hop_5s.connection_count+excluded.connection_count,"
+        "first_seen_ms=min(access_log_hop_5s.first_seen_ms,excluded.first_seen_ms)"
     )
     assert "ON CONFLICT(bucket_ms,zone_id) DO UPDATE" in sql
+    assert "access_log_hop_5s.connection_count+excluded.connection_count" in sql
+    assert "LEAST(access_log_hop_5s.first_seen_ms,excluded.first_seen_ms)" in sql
     assert returning is False
 
 
