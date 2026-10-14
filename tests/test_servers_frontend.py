@@ -32,9 +32,31 @@ def test_servers_workspace_is_wired_to_provider_api():
     assert "'/resources/'" in script
     assert "'/actions/'" in script
     assert "function openServerResourceAction" in script
+    assert "function cloudContractNode" in script
+    assert "function cloudContractFindField" in script
+    assert "function syncServerContractForm" in script
+    assert "function openInlineServerAction" in script
+    assert "data-cloud-inline-action" in script
+    assert "'Idempotency-Key':current.idempotencyKey" in script
+    assert "function cloudShowProvisionalServer" in script
+    assert "function cloudSyncAcceptedMutation" in script
+    assert "response?.refresh_warning" in script
+    assert 'aria-describedby="${esc(described)}"' in script
+    assert 'aria-errormessage="${esc(errorId)}"' in script
+    assert 'class="contract-field-label" for=' in script
+    assert "function cloudFieldDomId" in script
+    assert "node.available===false?'':cloudActionField(node)" in script
+    assert "function showServerContractErrors" in script
+    assert "function restoreServerInlineFocus" in script
+    assert "Create Server</button>" in script
     assert ".server-provider-grid" in styles
     assert ".server-ledger" in styles
     assert ".server-collection-modal" in styles
+    assert ".contract-grid-2" in styles
+    assert ".contract-action-link" in styles
+    assert ".contract-info-copy" in styles
+    assert ".contract-field-error" in styles
+    assert ".server-create-disabled" in styles
     assert ".provider-logo.cloud-openstack" in styles
     assert "@media(max-width:42rem)" in styles
 
@@ -66,6 +88,18 @@ def test_cloud_actions_require_confirmation_when_destructive():
     assert "function cloudActionDestructive" in script
     assert "destructive&&!$('serverResourceConfirm').checked" in script
     assert "O³ will never fabricate provider graphs" in script
+
+
+def test_server_creation_is_contract_driven_without_provider_form_branches():
+    script = (ROOT / "web/assets/app.js").read_text()
+
+    assert "action.ui&&typeof action.ui==='object'" in script
+    assert "cloudContractNode(action.ui)" in script
+    assert "catalog?provisioning=true" in script
+    assert "action.enabled===false" in script
+    assert "serverProviderState.resourceActionStack" in script
+    assert "if(serverProviderType(provider)==='hetzner')" not in script
+    assert "if(serverProviderType(provider)==='openstack')" not in script
 
 
 def test_server_ledger_is_primary_and_supports_contract_actions():

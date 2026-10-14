@@ -15,7 +15,7 @@ if not shutil.which("chromium") or not shutil.which("chromedriver"):
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support.ui import Select, WebDriverWait
 from selenium.webdriver.chrome.options import Options
 
 
@@ -71,7 +71,9 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
         "inventory": {"pricing": {"currency": "USD", "vat_rate": "20.000000",
         "source": "hetzner_pricing_api", "price_scope": "current_catalog",
         "legacy_price_available": False, "available": True}}}, "categories": [
-        {"id": "servers", "label": "Servers", "icon": "server"},
+        {"id": "servers", "label": "Servers", "icon": "server", "actions": [
+            {"id": "server.create", "label": "Create Server", "scope": "collection", "tone": "primary", "enabled": True},
+        ]},
         {"id": "locations", "label": "Locations", "icon": "globe"},
         {"id": "server_types", "label": "Server types", "icon": "cpu"},
         {"id": "images", "label": "Images", "icon": "box"},
@@ -79,6 +81,38 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
         {"id": "ssh_keys", "label": "SSH keys", "icon": "key"},
         {"id": "metrics", "label": "Metrics", "icon": "activity", "resource": "server"},
     ], "metrics": {"supported": True, "resource": "server"}}
+    hetzner_provisioning = json.loads(json.dumps(hetzner_catalog))
+    hetzner_provisioning["categories"][0]["actions"][0].update({
+        "description": "Provision from current availability.", "submit_label": "Create Server",
+        "ui": {"kind": "form", "children": [
+            {"kind": "section", "title": "Server identity", "children": [
+                {"kind": "grid", "columns": 2, "children": [
+                    {"kind": "field", "key": "name", "label": "Server name", "type": "text",
+                     "required": True, "hint": "Use a stable infrastructure name."},
+                    {"kind": "field", "key": "location", "label": "Location", "type": "select",
+                     "required": True, "info": "Controls latency and available products.",
+                     "options": [{"value": "fsn1", "label": "Falkenstein · fsn1"}]},
+                ]},
+            ]},
+            {"kind": "section", "title": "Access", "children": [
+                {"kind": "field", "key": "ssh_keys", "label": "SSH keys", "type": "multiselect",
+                 "required": False, "hint": "Select one or more keys.",
+                 "options": [{"value": "key-1", "label": "Operator"},
+                             {"value": "key-2", "label": "Automation"}],
+                 "actions": [{"action": "ssh_key.import", "source": "ssh_keys", "select": "id",
+                              "label": "Import SSH key"}]},
+            ]},
+        ]},
+    })
+    hetzner_provisioning["actions"] = [{
+        "id": "ssh_key.import", "label": "Import SSH key", "submit_label": "Import key",
+        "enabled": True, "description": "Add a public SSH key.",
+        "ui": {"kind": "form", "children": [{"kind": "grid", "columns": 2, "children": [
+            {"kind": "field", "key": "name", "label": "Key name", "type": "text", "required": True},
+            {"kind": "field", "key": "public_key", "label": "Public key", "type": "textarea",
+             "required": True, "hint": "Paste an OpenSSH public key."},
+        ]}]},
+    }]
     hetzner_resources = {"resources": [{
         "id": "111779400", "name": "legacy-edge", "status": "running", "location": "fsn1", "country": "DE",
         "type": "cx23", "cpu": 2, "memory_gb": 4, "disk_gb": 40, "addresses": ["138.199.236.120"],
@@ -98,15 +132,29 @@ def servers_url(tmp_path_factory: pytest.TempPathFactory) -> str:
     }}]}
     metric_detail = {"metrics": {"sampled_at": "2026-10-13T08:01:00Z", "source": "hetzner", "stale": False,
         "series": {"network.0.bandwidth.in": {"points": [{"timestamp": 1, "value": 1048576}, {"timestamp": 2, "value": 2097152}], "format": "bytes"}}}}
-    payload = json.dumps({"provider": provider, "catalog": catalog, "resources": resources, "hetzner_catalog": hetzner_catalog, "hetzner_resources": hetzner_resources, "metric_resources": metric_resources, "metric_detail": metric_detail}).replace("</", "<\\/")
+    payload = json.dumps({"provider": provider, "catalog": catalog, "resources": resources, "hetzner_catalog": hetzner_catalog, "hetzner_provisioning": hetzner_provisioning, "hetzner_resources": hetzner_resources, "metric_resources": metric_resources, "metric_detail": metric_detail}).replace("</", "<\\/")
     mock = f"""<script>
     const __serversFixture={payload};
+    window.__mutationKeys=[]; window.__sshImportCalls=0; window.__failProvisioningRefresh=false;
     window.fetch=async function(input,options={{}}){{
       const url=String(input); let value={{last_scan:null,panels:[],nodes:[],zones:[],inbounds:[],hosts:[],changes:[],scan_history:[]}};
       if(url.endsWith('/server-providers')) value=__serversFixture.provider;
       else if(url.endsWith('/server-providers/cloud-1/catalog')) value=__serversFixture.catalog;
       else if(url.includes('/server-providers/cloud-1/resources/servers')) value=__serversFixture.resources;
       else if(url.includes('/server-providers/cloud-1/resources/ssh_keys')) value={{resources:[{{id:'key-1',name:'operator'}}]}};
+      else if(url.includes('/server-providers/cloud-2/actions/ssh_key.import')){{
+        window.__sshImportCalls+=1;
+        window.__mutationKeys.push(options.headers?.['Idempotency-Key']||'');
+        const created={{value:'key-3',label:'Release key'}};
+        const create=__serversFixture.hetzner_provisioning.categories[0].actions[0];
+        const ssh=create.ui.children[1].children[0];
+        if(!ssh.options.some(item=>item.value===created.value)) ssh.options.push(created);
+        return {{ok:true,status:200,json:async()=>({{status:'accepted',result:{{ssh_key:{{id:'key-3',name:'Release key'}}}}}}),text:async()=>''}};
+      }}
+      else if(url.includes('/server-providers/cloud-2/catalog?provisioning=true')){{
+        if(window.__failProvisioningRefresh){{window.__failProvisioningRefresh=false;return {{ok:false,status:503,text:async()=>JSON.stringify({{detail:'refresh unavailable'}})}}}}
+        value=__serversFixture.hetzner_provisioning;
+      }}
       else if(url.endsWith('/server-providers/cloud-2/catalog')) value=__serversFixture.hetzner_catalog;
       else if(url.includes('/server-providers/cloud-2/servers/111779400/metrics')) value=__serversFixture.metric_detail;
       else if(url.includes('/server-providers/cloud-2/resources/servers')) value=__serversFixture.hetzner_resources;
@@ -155,7 +203,7 @@ def test_cloud_catalog_and_openstack_modal_are_responsive(browser, servers_url: 
     WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".server-ledger-row")) == 8)
     assert not browser.find_elements(By.CSS_SELECTOR, ".cloud-category-rail")
     assert "Overview" not in browser.find_element(By.ID, "serverContent").text
-    assert browser.find_element(By.CSS_SELECTOR, '[data-cloud-action="server.create"]').text == "New server"
+    assert browser.find_element(By.CSS_SELECTOR, '[data-cloud-action="server.create"]').text == "Create Server"
     assert len(browser.find_elements(By.CSS_SELECTOR, "[data-copy-server-address]")) == 16
     assert len(browser.find_elements(By.CSS_SELECTOR, ".cloud-row-actions > .cloud-row-action")) == 8
     assert len(browser.find_elements(By.CSS_SELECTOR, ".cloud-row-action-menu-trigger")) == 8
@@ -432,4 +480,114 @@ def test_hetzner_billing_context_and_catalog_price_are_unambiguous(browser, serv
     assert geometry["documentWidth"] <= geometry["innerWidth"]
     assert geometry["head"]["left"] >= 0 and geometry["head"]["right"] <= geometry["innerWidth"] + 1
     assert geometry["detail"]["left"] >= 0 and geometry["detail"]["right"] <= geometry["innerWidth"] + 1
+    assert not [entry for entry in browser.get_log("browser") if entry["level"] == "SEVERE"]
+
+
+def test_contract_create_modal_accessibility_inline_action_and_responsive_layout(
+        browser, servers_url: str) -> None:
+    browser.set_window_size(1280, 800)
+    browser.get(servers_url.replace("#servers", "?contract=1#servers"))
+    WebDriverWait(browser, 15).until(
+        lambda page: len(page.find_elements(By.CSS_SELECTOR, "#serverProviderTabs [role=tab]")) == 2
+    )
+    browser.find_element(By.CSS_SELECTOR, '[data-server-provider-tab="cloud-2"]').click()
+    WebDriverWait(browser, 15).until(
+        lambda page: len(page.find_elements(By.CSS_SELECTOR, ".server-ledger-row")) == 1
+    )
+    browser.find_element(By.CSS_SELECTOR, '[data-cloud-action="server.create"]').click()
+    WebDriverWait(browser, 5).until(
+        lambda page: page.find_element(By.ID, "serverResourceTitle").text == "Create Server"
+    )
+
+    name = browser.find_element(By.CSS_SELECTOR, '[data-cloud-field="name"]')
+    location = browser.find_element(By.CSS_SELECTOR, '[data-cloud-field="location"]')
+    keys = browser.find_element(By.CSS_SELECTOR, '[data-cloud-field="ssh_keys"]')
+    assert browser.find_element(By.CSS_SELECTOR, f'label[for="{name.get_attribute("id")}"]').text == "Server name"
+    assert browser.find_element(By.CSS_SELECTOR, f'label[for="{location.get_attribute("id")}"]').text == "Location"
+    described_ids = name.get_attribute("aria-describedby").split()
+    assert described_ids and all(browser.find_element(By.ID, value) for value in described_ids)
+    assert "Use a stable infrastructure name." in browser.find_element(By.ID, described_ids[0]).text
+    info = location.find_element(By.XPATH, "../div[contains(@class,'contract-field-heading')]/button")
+    assert info.get_attribute("aria-controls") in location.get_attribute("aria-describedby")
+    info.click()
+    assert info.get_attribute("aria-expanded") == "true"
+    assert browser.find_element(By.ID, info.get_attribute("aria-controls")).get_attribute("role") == "tooltip"
+
+    name.send_keys("edge-release")
+    Select(location).select_by_value("fsn1")
+    key_select = Select(keys)
+    key_select.select_by_value("key-1")
+    key_select.select_by_value("key-2")
+    inline = browser.find_element(By.CSS_SELECTOR, '[data-cloud-inline-action="ssh_key.import"]')
+    focus_key = inline.get_attribute("data-cloud-inline-key")
+    inline.click()
+    WebDriverWait(browser, 5).until(
+        lambda page: page.find_element(By.ID, "serverResourceTitle").text == "Import SSH key"
+    )
+    browser.find_element(By.ID, "cancelServerResource").click()
+    WebDriverWait(browser, 5).until(
+        lambda page: page.find_element(By.ID, "serverResourceTitle").text == "Create Server"
+    )
+    assert browser.find_element(By.CSS_SELECTOR, '[data-cloud-field="name"]').get_attribute("value") == "edge-release"
+    assert {option.get_attribute("value") for option in Select(
+        browser.find_element(By.CSS_SELECTOR, '[data-cloud-field="ssh_keys"]')
+    ).all_selected_options} == {"key-1", "key-2"}
+    assert browser.switch_to.active_element.get_attribute("data-cloud-inline-key") == focus_key
+
+    browser.switch_to.active_element.click()
+    WebDriverWait(browser, 5).until(
+        lambda page: page.find_element(By.ID, "serverResourceTitle").text == "Import SSH key"
+    )
+    browser.find_element(By.CSS_SELECTOR, '[data-cloud-field="name"]').send_keys("release-key")
+    browser.find_element(By.CSS_SELECTOR, '[data-cloud-field="public_key"]').send_keys("ssh-ed25519 AAAA release")
+    browser.find_element(By.ID, "submitServerResource").click()
+    WebDriverWait(browser, 5).until(
+        lambda page: page.find_element(By.ID, "serverResourceTitle").text == "Create Server"
+    )
+    selected = Select(browser.find_element(By.CSS_SELECTOR, '[data-cloud-field="ssh_keys"]'))
+    assert {option.get_attribute("value") for option in selected.all_selected_options} == {
+        "key-1", "key-2", "key-3",
+    }
+    assert browser.switch_to.active_element.get_attribute("data-cloud-inline-key") == focus_key
+    assert browser.execute_script("return window.__sshImportCalls") == 1
+    assert browser.execute_script("return Boolean(window.__mutationKeys[0])") is True
+
+    browser.execute_script("window.__failProvisioningRefresh=true")
+    browser.switch_to.active_element.click()
+    WebDriverWait(browser, 5).until(
+        lambda page: page.find_element(By.ID, "serverResourceTitle").text == "Import SSH key"
+    )
+    browser.find_element(By.CSS_SELECTOR, '[data-cloud-field="name"]').send_keys("refresh-failure-key")
+    browser.find_element(By.CSS_SELECTOR, '[data-cloud-field="public_key"]').send_keys("ssh-ed25519 AAAA refresh")
+    browser.find_element(By.ID, "submitServerResource").click()
+    WebDriverWait(browser, 5).until(
+        lambda page: page.find_element(By.ID, "serverResourceTitle").text == "Create Server"
+    )
+    assert browser.execute_script("return window.__sshImportCalls") == 2
+    assert all(browser.execute_script("return window.__mutationKeys"))
+    assert browser.switch_to.active_element.get_attribute("data-cloud-inline-key") == focus_key
+
+    desktop = browser.execute_script("""
+      const grid=document.querySelector('.contract-grid-2');
+      const modal=document.querySelector('.server-resource-modal').getBoundingClientRect();
+      return {columns:getComputedStyle(grid).gridTemplateColumns.split(' ').length,
+        documentWidth:document.documentElement.scrollWidth,innerWidth,
+        modal:{left:modal.left,right:modal.right,bottom:modal.bottom}};
+    """)
+    assert desktop["columns"] == 2
+    assert desktop["documentWidth"] <= desktop["innerWidth"] + 1
+    assert desktop["modal"]["left"] >= 0 and desktop["modal"]["right"] <= 1281
+
+    browser.set_window_size(375, 812)
+    mobile = browser.execute_script("""
+      const grid=document.querySelector('.contract-grid-2');
+      const modal=document.querySelector('.server-resource-modal').getBoundingClientRect();
+      return {columns:getComputedStyle(grid).gridTemplateColumns.split(' ').length,
+        documentWidth:document.documentElement.scrollWidth,innerWidth,
+        modal:{left:modal.left,right:modal.right,bottom:modal.bottom}};
+    """)
+    assert mobile["columns"] == 1
+    assert mobile["documentWidth"] <= mobile["innerWidth"] + 1
+    assert mobile["modal"]["left"] >= 0 and mobile["modal"]["right"] <= 376
+    browser.find_element(By.ID, "closeServerResource").click()
     assert not [entry for entry in browser.get_log("browser") if entry["level"] == "SEVERE"]

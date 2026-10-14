@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -15,10 +16,23 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from .proxy import build_proxy_opener, proxy_hint, proxy_value
+from .server_contracts import (
+    ServerContractError, ServerContractRegistry, contract_fields, option_label, value_at,
+)
 from .store import Store, utc_now
 
 
 class ServerProviderError(RuntimeError):
+    pass
+
+
+class ServerProviderValidationError(ServerProviderError):
+    def __init__(self, message: str, field_errors: dict[str, str]):
+        super().__init__(message)
+        self.field_errors = field_errors
+
+
+class ServerProviderConflictError(ServerProviderError):
     pass
 
 
@@ -270,6 +284,11 @@ class HetznerCloudAdapter:
                 payload["ssh_keys"] = [value.strip() for value in payload["ssh_keys"].split(",") if value.strip()]
             return self.request("https://api.hetzner.cloud/v1/servers", headers=headers,
                                 json_body=payload, method="POST", proxy_url=self.proxy_url)
+        if action == "ssh_key.import":
+            return self.request("https://api.hetzner.cloud/v1/ssh_keys", headers=headers,
+                                json_body={"name": payload.get("name"),
+                                           "public_key": payload.get("public_key")},
+                                method="POST", proxy_url=self.proxy_url)
         if not server_id:
             raise ServerProviderError("Server ID is required")
         base = "https://api.hetzner.cloud/v1/servers/" + urllib.parse.quote(server_id, safe="")
@@ -301,6 +320,16 @@ class OpenStackAdapter:
                  request: Callable[..., Any] = _json_request, *, proxy_url: str = ""):
         self.config, self.credentials = config, credentials
         self.proxy_url, self.request = proxy_url, request
+        self._provisioning_auth: tuple[str, dict[str, Any]] | None = None
+        self._provisioning_auth_lock = threading.Lock()
+
+    def _provisioning_session(self) -> tuple[str, dict[str, Any]]:
+        if self._provisioning_auth is not None:
+            return self._provisioning_auth
+        with self._provisioning_auth_lock:
+            if self._provisioning_auth is None:
+                self._provisioning_auth = self._auth()
+        return self._provisioning_auth
 
     def _auth_urls(self) -> list[str]:
         auth_url = str(self.config.get("auth_url") or "").strip().rstrip("/")
@@ -530,7 +559,7 @@ class OpenStackAdapter:
         return {"regions": regions, "partial_errors": errors}
 
     def catalog(self) -> dict[str, Any]:
-        _, token_data = self._auth()
+        _, token_data = self._provisioning_session()
         service_types = {service.get("type") for service in token_data.get("catalog") or []}
         return {"categories": [
             {"id": "regions", "label": "Regions", "icon": "globe", "source": "inventory"},
@@ -565,7 +594,13 @@ class OpenStackAdapter:
         return match["url"]
 
     def resources(self, category: str) -> list[dict[str, Any]]:
-        token, token_data = self._auth()
+        # Catalog hydration creates one short-lived adapter and calls catalog()
+        # before loading its option sources. Reuse that Keystone token and
+        # service catalog across the bounded hydration workers.
+        token, token_data = self._provisioning_session()
+        if category == "regions":
+            return [{"id": item["region"], "name": item["region"], "status": "available"}
+                    for item in self._endpoints(token_data, "compute")]
         results = []
         service, suffix, key = {
             "keypairs": ("compute", "/os-keypairs", "keypairs"),
@@ -598,6 +633,10 @@ class OpenStackAdapter:
                 server["networks"] = [{"uuid": data["network"]}]
             return self.request(endpoint + "/servers", headers=headers, json_body={"server": server},
                                 method="POST", proxy_url=self.proxy_url)
+        if action == "ssh_key.import":
+            keypair = {key: data.get(key) for key in ("name", "public_key") if data.get(key)}
+            return self.request(endpoint + "/os-keypairs", headers=headers,
+                                json_body={"keypair": keypair}, method="POST", proxy_url=self.proxy_url)
         if not resource_id:
             raise ServerProviderError("Server ID is required")
         base = endpoint + "/servers/" + urllib.parse.quote(resource_id, safe="")
@@ -979,11 +1018,15 @@ class ServerProviderRegistry:
     METRICS_TTL_SECONDS = 600
     METRICS_RETRY_SECONDS = 90
     METRICS_CACHE_KEY = "metrics.summary"
+    IDEMPOTENT_ACTIONS = {"server.create", "ssh_key.import"}
+    IDEMPOTENCY_WAIT_SECONDS = 15
 
-    def __init__(self, store: Store, adapters: dict[str, type] | None = None):
+    def __init__(self, store: Store, adapters: dict[str, type] | None = None,
+                 contracts: ServerContractRegistry | None = None):
         self.store = store
         self.adapters = adapters or {"hetzner": HetznerCloudAdapter, "gcore": GcoreCloudAdapter,
                                      "hostkey": HostkeyAdapter, "openstack": OpenStackAdapter}
+        self.contracts = contracts or ServerContractRegistry()
         with store.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS server_providers (
@@ -1002,6 +1045,18 @@ class ServerProviderRegistry:
                     expires_at TEXT, last_attempt_at TEXT, last_error TEXT,
                     refreshing_until TEXT,
                     PRIMARY KEY(provider_id,resource_type)
+                );
+                CREATE TABLE IF NOT EXISTS server_provider_mutations (
+                    provider_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    payload_sha256 TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    result_json TEXT NOT NULL DEFAULT '{}',
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(provider_id,action,idempotency_key)
                 );
             """)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(server_providers)")}
@@ -1204,6 +1259,7 @@ class ServerProviderRegistry:
     def delete(self, provider_id: str) -> None:
         self._row(provider_id)
         with self.store.connect() as db:
+            db.execute("DELETE FROM server_provider_mutations WHERE provider_id=?", (provider_id,))
             db.execute("DELETE FROM server_provider_resource_cache WHERE provider_id=?", (provider_id,))
             db.execute("DELETE FROM server_providers WHERE id=?", (provider_id,))
 
@@ -1629,6 +1685,56 @@ class ServerProviderRegistry:
         for category in result.get("categories") or []:
             if category.get("id") in counts:
                 category["count"] = counts[category["id"]]
+        try:
+            contract = self.contracts.get(str(row["type"]))
+        except (ServerContractError, OSError) as exc:
+            raise ServerProviderError(f"Invalid {row['type']} server UI contract: {exc}") from exc
+        declared_actions = {str(action.get("id") or ""): action for action in contract.get("actions") or []}
+        servers = next((category for category in categories if category.get("id") == "servers"), None)
+        if servers is None:
+            servers = {"id": "servers", "label": "Servers", "icon": "server",
+                       "source": "inventory", "actions": []}
+            categories.append(servers)
+        provider_actions = {str(action.get("id") or ""): action
+                            for category in categories for action in category.get("actions") or []}
+        declared_categories = {str(category.get("id") or "") for category in categories}
+        for action_id, declared in declared_actions.items():
+            missing_sources = sorted({
+                reference["source"]
+                for field in contract_fields(declared)
+                for reference in ([field.get("option_source")] + list(field.get("actions") or []))
+                if (reference and reference.get("source") not in declared_categories
+                    and not reference.get("optional"))
+            })
+            for field in contract_fields(declared):
+                reference = field.get("option_source") or {}
+                if (reference.get("optional") and reference.get("source")
+                        and reference["source"] not in declared_categories):
+                    field["available"] = False
+                    field["unavailable_reason"] = (
+                        f"{reference['source']} is not available from this provider account"
+                    )
+            if missing_sources and declared.get("enabled", True):
+                declared["enabled"] = False
+                declared["disabled_reason"] = (
+                    "This provider does not expose required resources: " + ", ".join(missing_sources)
+                )
+            target = provider_actions.get(action_id)
+            if target is None:
+                target = {"id": action_id, "scope": "collection",
+                          "tone": "primary" if action_id == "server.create" else "default"}
+                if action_id == "server.create":
+                    servers.setdefault("actions", []).insert(0, target)
+                else:
+                    result.setdefault("actions", []).append(target)
+            target.update({key: value for key, value in declared.items() if key != "fields"})
+            target["contract_version"] = contract["version"]
+            if provisioning and target.get("enabled", True):
+                self._hydrate_contract_action(provider_id, row, adapter, inventory, target)
+        result["provisioning"] = {
+            "contract_version": contract["version"], "provider": contract["provider"],
+            "actions": list(declared_actions),
+        }
         public = self._public(row)
         public["capabilities"] = {"metrics": bool((result.get("metrics") or {}).get("supported"))}
         return {**result, "provider": public, "cache": {
@@ -1636,6 +1742,168 @@ class ServerProviderRegistry:
                 "fetched_at", "expires_at", "last_attempt_at", "last_error", "stale",
             )
         }}
+
+    @staticmethod
+    def _walk_contract_nodes(node: dict[str, Any]):
+        yield node
+        for child in node.get("children") or []:
+            yield from ServerProviderRegistry._walk_contract_nodes(child)
+
+    def _hydrate_contract_action(self, provider_id: str, row: Any, adapter: Any,
+                                 inventory: dict[str, Any], action: dict[str, Any]) -> None:
+        sources = {
+            field["option_source"]["source"]
+            for field in contract_fields(action)
+            if field.get("option_source") and field.get("available", True)
+        }
+        optional_sources = {
+            source for source in sources
+            if all(
+                bool((field.get("option_source") or {}).get("optional"))
+                for field in contract_fields(action)
+                if (field.get("option_source") or {}).get("source") == source
+            )
+        }
+        loaded: dict[str, list[dict[str, Any]]] = {}
+        def load(source: str) -> tuple[str, list[dict[str, Any]]]:
+            if source in {"servers", "projects"}:
+                values = inventory.get(source) or []
+            else:
+                if not hasattr(adapter, "resources"):
+                    raise ServerProviderError(f"{row['type']} cannot load provisioning options for {source}")
+                values, _ = self._demand_cached(
+                    provider_id, f"provisioning.resource.{source}",
+                    lambda source=source: adapter.resources(source),
+                )
+            if not isinstance(values, list):
+                raise ServerProviderError(f"Provider returned invalid {source} provisioning options")
+            return source, [dict(value) for value in values if isinstance(value, dict)]
+
+        ordered_sources = sorted(sources)
+        if ordered_sources:
+            with ThreadPoolExecutor(max_workers=min(6, len(ordered_sources))) as pool:
+                futures = [(source, pool.submit(load, source)) for source in ordered_sources]
+                for source, future in futures:
+                    try:
+                        loaded_source, values = future.result()
+                        loaded[loaded_source] = values
+                    except Exception as exc:
+                        if source not in optional_sources:
+                            raise
+                        for field in contract_fields(action):
+                            if (field.get("option_source") or {}).get("source") == source:
+                                field["available"] = False
+                                field["unavailable_reason"] = str(exc)[:500]
+        if row["type"] == "openstack" and loaded.get("flavors"):
+            self._retain_openstack_flavors(provider_id, loaded["flavors"])
+        for field in contract_fields(action):
+            reference = field.get("option_source")
+            if not reference or not field.get("available", True):
+                continue
+            options = []
+            for item in loaded.get(reference["source"], []):
+                value = value_at(item, reference.get("value") or "id")
+                if value in (None, ""):
+                    continue
+                option = {"value": str(value), "label": option_label(reference.get("label") or "{name}", item)}
+                group_path = reference.get("group")
+                if group_path and value_at(item, group_path) not in (None, ""):
+                    option["group"] = str(value_at(item, group_path))
+                options.append(option)
+            field["options"] = options
+
+    @staticmethod
+    def _bool_value(value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and value in {0, 1}:
+            return bool(value)
+        if isinstance(value, str) and value.strip().lower() in {"true", "1", "yes", "on"}:
+            return True
+        if isinstance(value, str) and value.strip().lower() in {"false", "0", "no", "off", ""}:
+            return False
+        raise ValueError("must be a boolean")
+
+    @classmethod
+    def _condition_matches(cls, condition: dict[str, Any] | None, data: dict[str, Any],
+                           fields: dict[str, dict[str, Any]]) -> bool:
+        if not condition:
+            return True
+        value = data.get(condition.get("field"))
+        if (fields.get(str(condition.get("field"))) or {}).get("type") == "toggle":
+            try:
+                value = cls._bool_value(value)
+            except ValueError:
+                return False
+        if "equals" in condition:
+            return value == condition["equals"]
+        return value in set(condition.get("in") or [])
+
+    @staticmethod
+    def _validation_error(field: dict[str, Any], message: str) -> ServerProviderValidationError:
+        return ServerProviderValidationError(message, {str(field["key"]): message})
+
+    def _validate_contract_action(self, action: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+        if not action.get("enabled", True):
+            raise ServerProviderError(action.get("disabled_reason") or "This provider action is disabled")
+        fields = contract_fields(action)
+        field_map = {field["key"]: field for field in fields}
+        allowed = {field["key"] for field in fields}
+        extras = set(data) - allowed - {"provider_id", "resource_id", "server_id"}
+        if extras:
+            raise ServerProviderValidationError(
+                f"Unknown field(s): {', '.join(sorted(extras))}",
+                {str(key): "This field is not accepted by the provider contract" for key in extras},
+            )
+        cleaned: dict[str, Any] = {}
+        for field in fields:
+            key, kind = field["key"], field.get("type") or "text"
+            if not field.get("available", True):
+                continue
+            visible = self._condition_matches(field.get("visible_when"), data, field_map)
+            if not visible:
+                continue
+            value = data.get(key)
+            required = bool(field.get("required")) or self._condition_matches(
+                field.get("required_when"), data, field_map
+            ) and bool(field.get("required_when"))
+            empty = value in (None, "", [])
+            if required and empty:
+                raise self._validation_error(field, f"{field['label']} is required")
+            if empty:
+                continue
+            values = value if kind == "multiselect" else [value]
+            if kind == "multiselect" and not isinstance(value, list):
+                raise self._validation_error(field, f"{field['label']} must be a list")
+            if kind == "toggle":
+                try:
+                    value = self._bool_value(value)
+                    values = [value]
+                except ValueError as exc:
+                    raise self._validation_error(field, f"{field['label']} must be a boolean") from exc
+            if field.get("pattern"):
+                for selected in values:
+                    if re.fullmatch(field["pattern"], str(selected)) is None:
+                        raise self._validation_error(field, f"{field['label']} has an invalid format")
+            if kind == "number":
+                try:
+                    number = float(value)
+                except (TypeError, ValueError) as exc:
+                    raise self._validation_error(field, f"{field['label']} must be numeric") from exc
+                if field.get("min") is not None and number < field["min"]:
+                    raise self._validation_error(field, f"{field['label']} is below the minimum")
+                if field.get("max") is not None and number > field["max"]:
+                    raise self._validation_error(field, f"{field['label']} is above the maximum")
+            options = field.get("options")
+            if options is not None:
+                dependency = (field.get("option_source") or {}).get("depends_on")
+                valid = {str(option["value"]) for option in options
+                         if not dependency or not option.get("group")
+                         or str(option.get("group")) == str(data.get(dependency))}
+                if any(str(selected) not in valid for selected in values):
+                    raise self._validation_error(field, f"{field['label']} contains an unavailable selection")
+            cleaned[key] = value
+        return cleaned
 
     def resources(self, provider_id: str, category: str) -> dict[str, Any]:
         row = self._row(provider_id)
@@ -1851,19 +2119,193 @@ class ServerProviderRegistry:
                 failures.append({"provider_id": provider_id, "error": message})
         return {"refreshed": refreshed, "skipped": skipped, "failures": failures}
 
-    def action(self, provider_id: str, action: str, data: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _mutation_payload_sha256(data: dict[str, Any]) -> str:
+        return hashlib.sha256(json.dumps(
+            data, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        ).encode()).hexdigest()
+
+    def _claim_mutation(self, provider_id: str, action: str, idempotency_key: str,
+                        payload_sha256: str) -> dict[str, Any] | None:
+        now = utc_now()
+        with self.store.connect() as db:
+            cursor = db.execute("""INSERT INTO server_provider_mutations
+                (provider_id,action,idempotency_key,payload_sha256,status,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?) ON CONFLICT(provider_id,action,idempotency_key) DO NOTHING""",
+                (provider_id, action, idempotency_key, payload_sha256, "running", now, now))
+            if cursor.rowcount == 1:
+                return None
+            row = db.execute("""SELECT * FROM server_provider_mutations
+                WHERE provider_id=? AND action=? AND idempotency_key=?""",
+                (provider_id, action, idempotency_key)).fetchone()
+        if row is None:
+            raise ServerProviderConflictError("The mutation claim could not be confirmed")
+        return dict(row)
+
+    def _mutation_replay(self, provider_id: str, action: str, idempotency_key: str,
+                         payload_sha256: str, existing: dict[str, Any]) -> dict[str, Any]:
+        if str(existing.get("payload_sha256") or "") != payload_sha256:
+            raise ServerProviderConflictError(
+                "This idempotency key was already used with a different payload"
+            )
+        deadline = time.monotonic() + self.IDEMPOTENCY_WAIT_SECONDS
+        row = existing
+        while str(row.get("status") or "") == "running" and time.monotonic() < deadline:
+            time.sleep(0.05)
+            with self.store.connect() as db:
+                current = db.execute("""SELECT * FROM server_provider_mutations
+                    WHERE provider_id=? AND action=? AND idempotency_key=?""",
+                    (provider_id, action, idempotency_key)).fetchone()
+            if current is not None:
+                row = dict(current)
+        if str(row.get("status") or "") == "completed":
+            try:
+                result = json.loads(str(row.get("result_json") or "{}"))
+            except json.JSONDecodeError:
+                result = {}
+            if not isinstance(result, dict):
+                result = {"status": "accepted", "action": action, "result": result}
+            result["replayed"] = True
+            return result
+        if str(row.get("status") or "") == "failed":
+            raise ServerProviderConflictError(
+                str(row.get("error") or "The previous mutation attempt failed; use a new request")
+            )
+        return {
+            "status": "accepted", "action": action, "pending": True,
+            "replayed": True, "refresh_pending": action == "server.create",
+        }
+
+    def _finish_mutation(self, provider_id: str, action: str, idempotency_key: str,
+                         status: str, *, result: dict[str, Any] | None = None,
+                         error: str | None = None) -> None:
+        with self.store.connect() as db:
+            db.execute("""UPDATE server_provider_mutations
+                SET status=?,result_json=?,error=?,updated_at=?
+                WHERE provider_id=? AND action=? AND idempotency_key=?""",
+                (status, json.dumps(result or {}, separators=(",", ":")), error, utc_now(),
+                 provider_id, action, idempotency_key))
+
+    def _invalidate_action_sources(self, provider_id: str, provider_type: str,
+                                   action: str) -> None:
+        contract = self.contracts.get(provider_type)
+        invalidated_sources = {
+            str(link["source"])
+            for declared_action in contract.get("actions") or []
+            for field in contract_fields(declared_action)
+            for link in field.get("actions") or []
+            if link.get("action") == action and link.get("source")
+        }
+        if invalidated_sources:
+            with self.store.connect() as db:
+                db.executemany("""UPDATE server_provider_resource_cache
+                    SET expires_at=NULL,last_error=NULL,refreshing_until=NULL
+                    WHERE provider_id=? AND resource_type=?""", [
+                    (provider_id, f"provisioning.resource.{source}")
+                    for source in sorted(invalidated_sources)
+                ])
+
+    def _record_provisional_server(self, provider_id: str, provider_type: str,
+                                   payload: dict[str, Any], result: Any,
+                                   payload_sha256: str) -> dict[str, Any]:
+        upstream = result.get("server") if isinstance(result, dict) else None
+        if not isinstance(upstream, dict):
+            upstream = result if isinstance(result, dict) else {}
+        upstream_id = str(upstream.get("id") or upstream.get("uuid") or "").strip()
+        provisional_id = upstream_id or f"provisioning-{payload_sha256[:12]}"
+        if provider_type == "openstack" and upstream_id and payload.get("region"):
+            provisional_id = f"{payload['region']}:project:{upstream_id}"
+        provisional = {
+            "id": provisional_id,
+            "provider_id": upstream_id or provisional_id,
+            "name": upstream.get("name") or payload.get("name") or provisional_id,
+            "status": str(upstream.get("status") or "provisioning").lower(),
+            "region": payload.get("region") or upstream.get("region") or "",
+            "location": payload.get("location") or upstream.get("location") or "",
+            "type": payload.get("server_type") or payload.get("flavorRef") or "",
+            "addresses": [],
+            "provisioning": True,
+            "refreshing": True,
+            "created_at": upstream.get("created") or utc_now(),
+        }
+        row = self._row(provider_id)
+        inventory = self._json_dict(row["inventory_json"])
+        servers = [dict(item) for item in inventory.get("servers") or [] if isinstance(item, dict)]
+        identities = {str(provisional["id"]), str(provisional["provider_id"])}
+        if not any(identities & {str(item.get("id") or ""), str(item.get("provider_id") or "")}
+                   for item in servers):
+            servers.insert(0, provisional)
+            inventory["servers"] = servers
+            with self.store.connect() as db:
+                db.execute("""UPDATE server_providers SET inventory_json=?,updated_at=? WHERE id=?""",
+                           (json.dumps(inventory, separators=(",", ":")), utc_now(), provider_id))
+        return provisional
+
+    def action(self, provider_id: str, action: str, data: dict[str, Any], *,
+               idempotency_key: str | None = None) -> dict[str, Any]:
         row = self._row(provider_id)
         adapter = self._adapter_for_row(row)
         # Creation depends on current availability, so validate it against the
         # demand-fresh contract. Existing-resource actions can safely use the
         # retained provider contract.
-        catalog = self.catalog(provider_id, provisioning=action == "server.create")
-        allowed = {item.get("id") for category in catalog.get("categories") or []
-                   for item in category.get("actions") or []}
+        contract_ids = {item.get("id") for item in self.contracts.get(str(row["type"])).get("actions") or []}
+        catalog = self.catalog(provider_id, provisioning=action in contract_ids)
+        all_actions = [item for category in catalog.get("categories") or []
+                       for item in category.get("actions") or []] + list(catalog.get("actions") or [])
+        allowed = {item.get("id") for item in all_actions}
         if action not in allowed or not hasattr(adapter, "action"):
             raise ServerProviderError(f"Action {action} is not supported by this provider")
-        result = adapter.action(action, data)
-        return {"status": "accepted", "action": action, "result": result}
+        declared = next((item for item in all_actions if item.get("id") == action), None)
+        payload = self._validate_contract_action(declared, data) if action in contract_ids else data
+        payload_sha256 = self._mutation_payload_sha256(payload)
+        protected = action in self.IDEMPOTENT_ACTIONS and bool(idempotency_key)
+        if protected:
+            existing = self._claim_mutation(
+                provider_id, action, str(idempotency_key), payload_sha256,
+            )
+            if existing is not None:
+                return self._mutation_replay(
+                    provider_id, action, str(idempotency_key), payload_sha256, existing,
+                )
+        try:
+            result = adapter.action(action, payload)
+        except Exception as exc:
+            if protected:
+                try:
+                    self._finish_mutation(
+                        provider_id, action, str(idempotency_key), "failed", error=str(exc)[:2000],
+                    )
+                except Exception:
+                    pass
+            raise
+
+        response: dict[str, Any] = {"status": "accepted", "action": action, "result": result}
+        warnings: list[str] = []
+        try:
+            self._invalidate_action_sources(provider_id, str(row["type"]), action)
+        except Exception as exc:
+            warnings.append(f"Catalog refresh could not be scheduled: {str(exc)[:500]}")
+        if action == "server.create":
+            response["refresh_pending"] = True
+            try:
+                response["provisional_server"] = self._record_provisional_server(
+                    provider_id, str(row["type"]), payload, result, payload_sha256,
+                )
+            except Exception as exc:
+                warnings.append(f"Server inventory refresh is pending: {str(exc)[:500]}")
+        if warnings:
+            response["refresh_warning"] = " ".join(warnings)
+        if protected:
+            try:
+                self._finish_mutation(
+                    provider_id, action, str(idempotency_key), "completed", result=response,
+                )
+            except Exception as exc:
+                response["refresh_warning"] = " ".join(filter(None, [
+                    response.get("refresh_warning"),
+                    f"Replay state could not be finalized: {str(exc)[:500]}",
+                ]))
+        return response
 
     def test(self, provider_id: str) -> dict[str, Any]:
         row, now = self._row(provider_id), utc_now()

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<contract version="1" provider="openstack">
+  <action id="server.create" label="Create Server" submit-label="Create Server" description="Provision an instance using the selected OpenStack region and project scope.">
+    <form>
+      <section title="Placement">
+        <grid columns="2">
+          <field key="region" label="Region" type="select" required="true">
+            <options source="regions" value="id" label="{name}" />
+          </field>
+          <field key="name" label="Server name" type="text" required="true" placeholder="edge-region-01" autocomplete="off" />
+        </grid>
+      </section>
+      <card title="Compute profile">
+        <grid columns="2">
+          <field key="flavorRef" label="Flavor" type="select" required="true">
+            <options source="flavors" value="id" label="{name} · {vcpus} vCPU · {ram} MB · {disk} GB" group="region" depends-on="region" />
+          </field>
+          <field key="imageRef" label="Image" type="select" required="true">
+            <options source="images" value="id" label="{name} · {disk_format}" group="region" depends-on="region" />
+          </field>
+        </grid>
+      </card>
+      <section title="Network and access">
+        <grid columns="2">
+          <field key="network" label="Network" type="select">
+            <options source="networks" value="id" label="{name} · {region}" group="region" depends-on="region" optional="true" />
+          </field>
+          <field key="key_name" label="SSH key" type="select">
+            <options source="keypairs" value="name" label="{name} · {fingerprint}" group="region" depends-on="region" />
+            <action-link action="ssh_key.import" source="keypairs" select="name" label="Import SSH key" />
+          </field>
+        </grid>
+      </section>
+    </form>
+  </action>
+  <action id="ssh_key.import" label="Import SSH key" submit-label="Import key" result-selectors="name" description="Import an OpenSSH public key into one region.">
+    <form>
+      <grid columns="2">
+        <field key="region" label="Region" type="select" required="true">
+          <options source="regions" value="id" label="{name}" />
+        </field>
+        <field key="name" label="Key name" type="text" required="true" />
+      </grid>
+      <field key="public_key" label="Public key" type="textarea" required="true" rows="5" monospace="true" pattern="^(ssh-|ecdsa-|sk-).+" />
+    </form>
+  </action>
+</contract>

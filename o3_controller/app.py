@@ -52,7 +52,10 @@ from .backend_versioning import BackendVersionService
 from .certificates import CertificateError, CertificateService
 from .zone_dns import ZoneDNSError, ZoneDNSManager
 from .providers import ProviderRegistry
-from .server_providers import ServerProviderError, ServerProviderRegistry
+from .server_providers import (
+    ServerProviderConflictError, ServerProviderError, ServerProviderRegistry,
+    ServerProviderValidationError,
+)
 from .reality import RealityMutationError, RealityMutationService
 from .runtime import WorkerLeadership
 from .ports import AGENT_API_PORT, LEGACY_AGENT_API_PORT, agent_api_url
@@ -3595,27 +3598,49 @@ exec sudo "$tmp"
     def run_server_provider_action(provider_id: str, action: str, data: dict[str, Any],
                                    request: Request) -> dict[str, Any]:
         require_account_session(request)
+        idempotency_key = str(request.headers.get("idempotency-key") or "").strip()
+        if action in server_providers.IDEMPOTENT_ACTIONS and not idempotency_key:
+            raise HTTPException(
+                status_code=400,
+                detail="Idempotency-Key is required for this provider mutation",
+            )
+        if len(idempotency_key) > 200:
+            raise HTTPException(status_code=400, detail="Idempotency-Key is too long")
         operation_id = store.start_operation(
             "server-provider-action", trigger="api", resource_id=provider_id,
-            correlation_id=str(request.headers.get("idempotency-key") or "") or None,
+            correlation_id=idempotency_key or None,
         )
         store.record_operation_event(operation_id, "provider-request", f"Running {action}",
                                      details={"provider_id": provider_id, "action": action,
                                               "resource_id": data.get("resource_id")})
         try:
-            result = server_providers.action(provider_id, action, data)
+            result = server_providers.action(
+                provider_id, action, data, idempotency_key=idempotency_key or None,
+            )
             result["operation_id"] = operation_id
-            store.finish_operation(operation_id, "succeeded", result={
-                "provider_id": provider_id, "action": action,
-                "resource_id": data.get("resource_id"),
-            })
+            try:
+                store.finish_operation(operation_id, "succeeded", result={
+                    "provider_id": provider_id, "action": action,
+                    "resource_id": data.get("resource_id"),
+                })
+            except Exception as exc:
+                result["refresh_warning"] = " ".join(filter(None, [
+                    result.get("refresh_warning"),
+                    f"Operation audit finalization is pending: {str(exc)[:500]}",
+                ]))
             return result
         except ValueError as exc:
             store.finish_operation(operation_id, "failed", error=str(exc))
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ServerProviderConflictError as exc:
+            store.finish_operation(operation_id, "failed", error=str(exc))
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ServerProviderError as exc:
             store.finish_operation(operation_id, "failed", error=str(exc))
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            detail: Any = str(exc)
+            if isinstance(exc, ServerProviderValidationError):
+                detail = {"message": str(exc), "field_errors": exc.field_errors}
+            raise HTTPException(status_code=400, detail=detail) from exc
         except Exception as exc:
             store.finish_operation(operation_id, "failed", error=str(exc))
             raise

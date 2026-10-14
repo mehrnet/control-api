@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<contract version="1" provider="hetzner">
+  <action id="server.create" label="Create Server" submit-label="Create Server" description="Provision a server from current Hetzner Cloud availability.">
+    <form>
+      <section title="Server identity" description="Choose a recognizable name and the physical location.">
+        <grid columns="2">
+          <field key="name" label="Server name" type="text" required="true" placeholder="edge-fsn-01" pattern="^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$" autocomplete="off">
+            <hint>Use a stable infrastructure name. It can be changed later.</hint>
+          </field>
+          <field key="location" label="Location" type="select" required="true">
+            <info>The datacenter location controls latency, jurisdiction and available products.</info>
+            <options source="locations" value="name" label="{city} · {name}" />
+          </field>
+        </grid>
+      </section>
+      <card title="Compute profile" description="Current products and system images are loaded when this dialog opens.">
+        <grid columns="2">
+          <field key="server_type" label="Server type" type="select" required="true">
+            <options source="server_types" value="name" label="{name} · {cores} vCPU · {memory} GB · {disk} GB" />
+          </field>
+          <field key="image" label="Image" type="select" required="true">
+            <options source="images" value="name" label="{description} · {architecture}" />
+          </field>
+        </grid>
+      </card>
+      <section title="Access">
+        <field key="ssh_keys" label="SSH keys" type="multiselect">
+          <hint>Select one or more keys. O³ submits the canonical provider IDs.</hint>
+          <options source="ssh_keys" value="id" label="{name} · {fingerprint}" />
+          <action-link action="ssh_key.import" source="ssh_keys" select="id" label="Import SSH key" />
+        </field>
+      </section>
+    </form>
+  </action>
+  <action id="ssh_key.import" label="Import SSH key" submit-label="Import key" result-selectors="id" description="Add a public SSH key to this Hetzner account.">
+    <form>
+      <grid columns="2">
+        <field key="name" label="Key name" type="text" required="true" placeholder="operator-laptop" />
+        <field key="public_key" label="Public key" type="textarea" required="true" rows="5" monospace="true" pattern="^(ssh-|ecdsa-|sk-).+">
+          <hint>Paste an OpenSSH public key. Private keys are never accepted.</hint>
+        </field>
+      </grid>
+    </form>
+  </action>
+</contract>
