@@ -6,7 +6,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from o3_xray_probe import build_probe_runtime, decode_subscription, parse_share_link  # noqa: E402
+from o3_xray_probe import (  # noqa: E402
+    build_probe_runtime,
+    decode_subscription,
+    is_monitorable_endpoint,
+    parse_share_link,
+)
 
 
 def test_decodes_base64_subscription_and_vless_reality():
@@ -53,3 +58,20 @@ def test_runtime_tags_remain_unique_for_shared_subscription_configs():
     outbound_tags = [item["tag"] for item in runtime["outbounds"]]
     assert len(set(inbound_tags)) == 2
     assert len(set(outbound_tags)) == 3
+
+
+def test_ignores_loopback_and_placeholder_subscription_entries():
+    assert not is_monitorable_endpoint("127.0.0.1")
+    assert not is_monitorable_endpoint("127.12.34.56")
+    assert not is_monitorable_endpoint("::1")
+    assert not is_monitorable_endpoint("always.update.please")
+    assert not is_monitorable_endpoint("version.always.update.please")
+    assert is_monitorable_endpoint("179c.noirex.ir")
+
+    assert parse_share_link(
+        "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpzZWNyZXQ@127.0.0.1:1#Update"
+    ) is None
+    assert parse_share_link(
+        "vless://11bfc336-a0cc-4fd4-95be-831579465d3d@always.update.please:443"
+        "?encryption=none&type=tcp#Version"
+    ) is None

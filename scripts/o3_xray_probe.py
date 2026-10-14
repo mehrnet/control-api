@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import ipaddress
 import json
 import os
 import socket
@@ -92,6 +93,19 @@ def _stream_settings(query: dict[str, list[str]]) -> dict[str, Any]:
     return settings
 
 
+def is_monitorable_endpoint(host: str | None) -> bool:
+    """Return false for subscription metadata disguised as proxy links."""
+    value = str(host or "").strip().rstrip(".").lower()
+    if value in {"", "localhost", "localhost.localdomain", "always.update.please"}:
+        return False
+    if value.endswith(".always.update.please"):
+        return False
+    try:
+        return not ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return True
+
+
 def parse_share_link(uri: str) -> dict[str, Any] | None:
     raw = uri.strip()
     parsed = urllib.parse.urlsplit(raw)
@@ -164,6 +178,8 @@ def parse_share_link(uri: str) -> dict[str, Any] | None:
         except (TypeError, ValueError, UnicodeDecodeError):
             return None
     else:
+        return None
+    if not is_monitorable_endpoint(host):
         return None
     outbound["tag"] = "out-" + config_id
     return {
@@ -307,19 +323,38 @@ def probe_configs(configs: list[dict[str, Any]], targets: list[str], xray_bin: s
 
             def test(index: int) -> dict[str, Any]:
                 row, port = configs[index], ports[index]
-                target = targets[index % len(targets)]
                 result = {
                     **{key: row[key] for key in ("panel_id", "config_id", "remark", "protocol",
                                                  "endpoint_host", "endpoint_port")},
-                    "target_url": target,
                 }
-                try:
-                    result["cold_ttfb_ms"] = _https_ttfb(port, target)
-                    result["warm_ttfb_ms"] = _https_ttfb(port, target)
-                    result["status"] = "ok"
-                except (OSError, ssl.SSLError, TimeoutError) as exc:
+                attempts = []
+                ordered_targets = [
+                    targets[(index + offset) % len(targets)]
+                    for offset in range(len(targets))
+                ]
+                for target in ordered_targets:
+                    try:
+                        cold_ttfb = _https_ttfb(port, target)
+                        warm_ttfb = _https_ttfb(port, target)
+                        result.update({
+                            "target_url": target,
+                            "cold_ttfb_ms": cold_ttfb,
+                            "warm_ttfb_ms": warm_ttfb,
+                            "status": "ok",
+                        })
+                        if attempts:
+                            result["target_attempts"] = attempts
+                        break
+                    except (OSError, ssl.SSLError, TimeoutError) as exc:
+                        attempts.append({
+                            "target_url": target,
+                            "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+                        })
+                else:
+                    result["target_url"] = ordered_targets[-1]
                     result["status"] = "failed"
-                    result["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+                    result["error"] = attempts[-1]["error"]
+                    result["target_attempts"] = attempts
                 return result
 
             results = []
