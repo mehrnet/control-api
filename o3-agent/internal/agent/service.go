@@ -80,6 +80,7 @@ type Service struct {
 	observationAt     time.Time
 	observationError  string
 	jobWG             sync.WaitGroup
+	backgroundWG      sync.WaitGroup
 	runCtx            context.Context
 	runCancel         context.CancelFunc
 	shuttingDown      bool
@@ -619,7 +620,11 @@ func (s *Service) allowController(next http.Handler) http.Handler {
 func (s *Service) Run(ctx context.Context) error {
 	s.runCtx, s.runCancel = context.WithCancel(context.Background())
 	defer s.runCancel()
-	go s.host.Run(ctx)
+	s.backgroundWG.Add(1)
+	go func() {
+		defer s.backgroundWG.Done()
+		s.host.Run(ctx)
+	}()
 	accessCtx, stopAccess := context.WithCancel(context.Background())
 	telemetryCtx, stopTelemetry := context.WithCancel(context.Background())
 	defer func() {
@@ -633,7 +638,11 @@ func (s *Service) Run(ctx context.Context) error {
 		}
 	}()
 	if s.cfg.ControllerURL != "" {
-		go s.heartbeat(ctx)
+		s.backgroundWG.Add(1)
+		go func() {
+			defer s.backgroundWG.Done()
+			s.heartbeat(ctx)
+		}()
 	}
 	server := &http.Server{Addr: s.cfg.Listen, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	errCh := make(chan error, 1)
@@ -646,7 +655,11 @@ func (s *Service) Run(ctx context.Context) error {
 	if err := s.optimizer.Reconcile(s.runCtx, "startup"); err != nil {
 		slog.Error("dynamic network profile startup reconciliation failed", "err", err)
 	}
-	go s.optimizer.Run(s.runCtx)
+	s.backgroundWG.Add(1)
+	go func() {
+		defer s.backgroundWG.Done()
+		s.optimizer.Run(s.runCtx)
+	}()
 	go s.access.Run(accessCtx)
 	go s.telemetry.Run(telemetryCtx)
 	s.startDataPlaneWhenReady()
@@ -666,6 +679,13 @@ func (s *Service) Run(ctx context.Context) error {
 			slog.Warn("reconciliation drain deadline reached; cancelling active jobs")
 		}
 		s.runCancel()
+		backgroundDrained := make(chan struct{})
+		go func() { s.backgroundWG.Wait(); close(backgroundDrained) }()
+		select {
+		case <-backgroundDrained:
+		case <-time.After(5 * time.Second):
+			slog.Warn("background worker drain deadline reached")
+		}
 		return shutdownErr
 	case err := <-errCh:
 		if errors.Is(err, http.ErrServerClosed) {
@@ -679,7 +699,9 @@ func (s *Service) startDataPlaneWhenReady() {
 	if !s.cfg.ApplyEnabled {
 		return
 	}
+	s.backgroundWG.Add(1)
 	go func() {
+		defer s.backgroundWG.Done()
 		select {
 		case <-s.runCtx.Done():
 			return
@@ -696,8 +718,9 @@ func (s *Service) startDataPlaneWhenReady() {
 		}
 		s.dataPlaneStarted = true
 		s.dataPlaneMu.Unlock()
-		go s.restoreLoop(s.runCtx)
-		go s.repairLoop(s.runCtx)
+		s.backgroundWG.Add(2)
+		go func() { defer s.backgroundWG.Done(); s.restoreLoop(s.runCtx) }()
+		go func() { defer s.backgroundWG.Done(); s.repairLoop(s.runCtx) }()
 	}()
 }
 
@@ -707,7 +730,8 @@ func (s *Service) resumeDataPlane() {
 	started := s.dataPlaneStarted
 	s.dataPlaneMu.Unlock()
 	if started && s.dataPlaneAllowed() {
-		go s.restoreLoop(s.runCtx)
+		s.backgroundWG.Add(1)
+		go func() { defer s.backgroundWG.Done(); s.restoreLoop(s.runCtx) }()
 	}
 }
 
