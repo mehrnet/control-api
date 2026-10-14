@@ -396,7 +396,7 @@ def test_plan_can_remove_every_o3_scope(tmp_path):
     assert result["plan"]["summary"]["managed_hosts"] == 0
 
 
-def test_managed_host_keeps_its_relay_and_physical_digit(tmp_path):
+def test_managed_host_keeps_public_port_without_pinning_legacy_physical_digit(tmp_path):
     store, run_id = seed(tmp_path)
     store.save_managed_host(
         "panel", "1", 1,
@@ -413,8 +413,35 @@ def test_managed_host_keeps_its_relay_and_physical_digit(tmp_path):
     result = RoutingOrchestrator(store).build_plan(run_id)
     assignment = next(row for row in result["assignments"] if row["host_id"] == "1")
     assert assignment["relay_zone"] == "relay1"
-    assert assignment["physical_zone"] == "sv2"
+    assert assignment["physical_zone"] == "sv1"
     assert assignment["public_port"] == 32200
+
+
+def test_draining_physical_backend_moves_under_stable_public_port(tmp_path):
+    store, run_id = seed(tmp_path)
+    first = RoutingOrchestrator(store).build_plan(run_id)
+    assignment = next(row for row in first["assignments"] if row["host_id"] == "1")
+    leased_port = assignment["public_port"]
+    old_physical = assignment["physical_zone"]
+    store.save_managed_host(
+        "panel", "1", 1,
+        {"id": 1, "address": ["edge0.example.com"], "port": 8000},
+        {"id": 1, "address": ["edge0.example.com"], "port": leased_port},
+        [{
+            "managed_zone_id": "zone", "managed_record_id": "record",
+            "desired_target": assignment["route_host"],
+            "public_name": "edge0.example.com",
+            "original_record": {"type": "A", "name": "edge0.example.com",
+                                "content": "192.0.2.1", "ttl": 1},
+        }],
+    )
+
+    store.set_zone_lifecycle(old_physical, "draining", "operator requested drain")
+    second = RoutingOrchestrator(store).build_plan(run_id)
+    replacement = next(row for row in second["assignments"] if row["host_id"] == "1")
+
+    assert replacement["physical_zone"] != old_physical
+    assert replacement["public_port"] == leased_port
 
 
 def test_physical_route_binding_keeps_managed_host_direct(tmp_path):

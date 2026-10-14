@@ -766,24 +766,12 @@ class RoutingOrchestrator:
         def managed_physical(item: dict[str, Any]) -> str | None:
             if item["destination_type"] != "physical":
                 return None
-            current = managed_by_host.get((item["panel_id"], str(item["host_id"])))
-            if current:
-                try:
-                    digit = (int(current["managed_payload"]["port"]) // 1000) % 10
-                except (KeyError, TypeError, ValueError):
-                    digit = None
-                if digit is not None:
-                    physical = next(
-                        (candidate for candidate in physical_ids
-                         if int(physical_zones[candidate]["node_number"]) == digit),
-                        None,
-                    )
-                    if physical:
-                        return physical
-            # DNS may not have reconciled yet (or this may be an unmanaged
-            # inventory route), but the latest plan is still authoritative
-            # enough to prevent capacity-driven backend churn. If that server
-            # disappears from physical_ids, normal failover remains possible.
+            # Public ports are permanent customer-facing leases. Their legacy
+            # routing digit must never pin an assignment to a physical server:
+            # the agent's peer map is allowed to move the backend underneath
+            # the unchanged hostname and port. Keep the previous healthy
+            # backend sticky, but release that pin as soon as the backend is
+            # draining or otherwise absent from the eligible physical pool.
             previous = previous_by_host.get(
                 (item["panel_id"], str(item["host_id"])), {}
             ).get("physical_zone")
