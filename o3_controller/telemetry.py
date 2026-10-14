@@ -307,19 +307,17 @@ class TelemetryCollector:
             if age_ms > 90_000:
                 zone["ingress_status"] = "stale"
             elif (
-                report.get("icmp_authoritative")
-                and report.get("icmp_ok") is not None
-                and not report.get("icmp_ok")
-                and int(report.get("icmp_consecutive_failures") or 0) >= 3
+                report.get("path_authoritative")
+                and report.get("path_ok") is not None
+                and not report.get("path_ok")
+                and int(report.get("path_consecutive_failures") or 0) >= 3
             ):
                 zone["ingress_status"] = "blocked"
-                zone["ingress_block_reason"] = "icmp_100_percent_loss"
-            elif bool(report.get("ssh_ok")):
+                zone["ingress_block_reason"] = "customer_data_plane_failed"
+            elif report.get("path_authoritative") and report.get("path_ok"):
                 zone["ingress_status"] = "active"
-            elif int(report.get("consecutive_failures") or 0) >= 3:
-                zone["ingress_status"] = "blocked"
             else:
-                zone["ingress_status"] = "suspect"
+                zone["ingress_status"] = "inconclusive"
         return zones
 
     def accept_pushed(self, zone: dict[str, Any]) -> None:

@@ -591,6 +591,7 @@ class Store:
                     external_slot INTEGER,
                     managed_core_ids TEXT,
                     version_host_id TEXT,
+                    monitored_subscription_url TEXT,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     deleted INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
@@ -1126,7 +1127,61 @@ class Store:
                     icmp_latency_ms REAL,
                     icmp_consecutive_successes INTEGER NOT NULL DEFAULT 0,
                     icmp_consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    path_ok INTEGER,
+                    path_authoritative INTEGER NOT NULL DEFAULT 0,
+                    path_consecutive_successes INTEGER NOT NULL DEFAULT 0,
+                    path_consecutive_failures INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY(vantage_id,zone_id)
+                );
+                CREATE TABLE IF NOT EXISTS probe_vantage_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    vantage_id TEXT NOT NULL,
+                    checked_at_ms INTEGER NOT NULL,
+                    received_at_ms INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    authoritative INTEGER NOT NULL DEFAULT 0,
+                    suppressed_reason TEXT,
+                    duration_ms REAL,
+                    controller_latency_ms REAL,
+                    payload_json TEXT NOT NULL,
+                    UNIQUE(vantage_id,checked_at_ms)
+                );
+                CREATE INDEX IF NOT EXISTS probe_vantage_reports_by_time
+                    ON probe_vantage_reports(checked_at_ms);
+                CREATE INDEX IF NOT EXISTS probe_vantage_reports_by_vantage
+                    ON probe_vantage_reports(vantage_id,checked_at_ms DESC);
+                CREATE TABLE IF NOT EXISTS probe_subscription_results (
+                    report_id INTEGER NOT NULL,
+                    vantage_id TEXT NOT NULL,
+                    checked_at_ms INTEGER NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    config_id TEXT NOT NULL,
+                    remark TEXT,
+                    protocol TEXT,
+                    endpoint_host TEXT,
+                    endpoint_port INTEGER,
+                    backend_alias TEXT,
+                    relay_zone TEXT,
+                    physical_zone TEXT,
+                    status TEXT NOT NULL,
+                    cold_ttfb_ms REAL,
+                    warm_ttfb_ms REAL,
+                    target_url TEXT,
+                    error TEXT,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY(report_id,panel_id,config_id)
+                );
+                CREATE INDEX IF NOT EXISTS probe_subscription_results_by_time
+                    ON probe_subscription_results(checked_at_ms);
+                CREATE INDEX IF NOT EXISTS probe_subscription_results_by_panel
+                    ON probe_subscription_results(panel_id,checked_at_ms DESC);
+                CREATE TABLE IF NOT EXISTS probe_subscription_latest (
+                    vantage_id TEXT NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    config_id TEXT NOT NULL,
+                    checked_at_ms INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY(vantage_id,panel_id,config_id)
                 );
                 CREATE TABLE IF NOT EXISTS traffic_meter_state (
                     zone_id TEXT NOT NULL,
@@ -1618,6 +1673,10 @@ class Store:
                 "icmp_latency_ms": "REAL",
                 "icmp_consecutive_successes": "INTEGER NOT NULL DEFAULT 0",
                 "icmp_consecutive_failures": "INTEGER NOT NULL DEFAULT 0",
+                "path_ok": "INTEGER",
+                "path_authoritative": "INTEGER NOT NULL DEFAULT 0",
+                "path_consecutive_successes": "INTEGER NOT NULL DEFAULT 0",
+                "path_consecutive_failures": "INTEGER NOT NULL DEFAULT 0",
             }.items():
                 if column not in reachability_columns:
                     db.execute(f"ALTER TABLE zone_reachability ADD COLUMN {column} {declaration}")
@@ -1704,6 +1763,7 @@ class Store:
                 "o3_cluster_id": "TEXT NOT NULL DEFAULT 'C'",
                 "o3_cluster_slot": "INTEGER",
                 "proxy_url": "TEXT",
+                "monitored_subscription_url": "TEXT",
             }
             for column, declaration in panel_migrations.items():
                 if column not in panel_columns:
@@ -2397,6 +2457,9 @@ class Store:
             ("controller_operations", "requested_at"),
             ("controller_operation_events", "created_at"),
             ("reconciliation_jobs", "updated_at"),
+            ("probe_vantage_reports", "checked_at_ms"),
+            ("probe_subscription_results", "checked_at_ms"),
+            ("probe_subscription_latest", "checked_at_ms"),
         ),
         "hop": (("access_log_hop_5s", "bucket_ms"),),
     }
@@ -4620,12 +4683,17 @@ class Store:
                 old = db.execute(
                     """SELECT ssh_ok,agent_ok,consecutive_successes,consecutive_failures,
                               icmp_ok,icmp_authoritative,icmp_consecutive_successes,
-                              icmp_consecutive_failures
+                              icmp_consecutive_failures,checked_at_ms,path_ok,
+                              path_authoritative,path_consecutive_successes,
+                              path_consecutive_failures
                        FROM zone_reachability WHERE vantage_id=? AND zone_id=?""",
                     (vantage_id, zone_id),
                 ).fetchone()
-                successes = (int(old[2]) + 1) if old and ssh_ok else int(ssh_ok)
-                failures = (int(old[3]) + 1) if old and not ssh_ok else int(not ssh_ok)
+                contiguous = bool(
+                    old and 0 < int(checked_at_ms) - int(old[8] or 0) <= 90_000
+                )
+                successes = (int(old[2]) + 1) if contiguous and ssh_ok else int(ssh_ok)
+                failures = (int(old[3]) + 1) if contiguous and not ssh_ok else int(not ssh_ok)
                 icmp_ok_raw = item.get("icmp_ok")
                 icmp_ok = None if icmp_ok_raw is None else int(bool(icmp_ok_raw))
                 icmp_authoritative = int(bool(item.get("icmp_authoritative")))
@@ -4640,25 +4708,45 @@ class Store:
                 stored_icmp_authoritative = (
                     icmp_authoritative if icmp_authoritative else int(old[5] or 0) if old else 0
                 )
-                was_ssh_blocked = bool(old and not int(old[0]) and int(old[3]) >= 3)
-                was_icmp_blocked = bool(
-                    old and int(old[5] or 0) and old[4] is not None
-                    and not int(old[4]) and int(old[7] or 0) >= 3
+                path_ok_raw = item.get("path_ok")
+                path_ok = None if path_ok_raw is None else int(bool(path_ok_raw))
+                path_authoritative = int(bool(item.get("path_authoritative")))
+                old_path_ok = old[9] if old else None
+                old_path_authoritative = int(old[10] or 0) if old else 0
+                old_path_successes = int(old[11] or 0) if old else 0
+                old_path_failures = int(old[12] or 0) if old else 0
+                was_blocked = bool(
+                    old and old_path_authoritative and old_path_ok is not None
+                    and not int(old_path_ok) and old_path_failures >= 3
                 )
-                ssh_blocked = bool(not ssh_ok and failures >= 3)
-                icmp_blocked = (
-                    bool(icmp_ok == 0 and icmp_failures >= 3)
-                    if icmp_authoritative else was_icmp_blocked
-                )
-                was_blocked = was_ssh_blocked or was_icmp_blocked
-                is_blocked = ssh_blocked or icmp_blocked
+                if path_authoritative and path_ok is not None:
+                    path_successes = (
+                        old_path_successes + 1 if contiguous and path_ok else int(path_ok)
+                    )
+                    path_failures = (
+                        old_path_failures + 1 if contiguous and not path_ok else int(not path_ok)
+                    )
+                    stored_path_ok = path_ok
+                    stored_path_authoritative = 1
+                    is_blocked = bool(not path_ok and path_failures >= 3)
+                else:
+                    # A degraded vantage or an inconclusive probe breaks the
+                    # consecutive-failure window. It must never accumulate
+                    # evidence toward a routing transition.
+                    path_successes = old_path_successes if was_blocked else 0
+                    path_failures = old_path_failures if was_blocked else 0
+                    stored_path_ok = old_path_ok if was_blocked else None
+                    stored_path_authoritative = old_path_authoritative if was_blocked else 0
+                    is_blocked = was_blocked
                 db.execute(
                     """INSERT INTO zone_reachability
                        (vantage_id,zone_id,checked_at_ms,ssh_ok,agent_ok,latency_ms,error,
                         consecutive_successes,consecutive_failures,icmp_ok,
                         icmp_authoritative,packet_loss_pct,icmp_latency_ms,
-                        icmp_consecutive_successes,icmp_consecutive_failures)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        icmp_consecutive_successes,icmp_consecutive_failures,path_ok,
+                        path_authoritative,path_consecutive_successes,
+                        path_consecutive_failures)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(vantage_id,zone_id) DO UPDATE SET
                          checked_at_ms=excluded.checked_at_ms,ssh_ok=excluded.ssh_ok,
                          agent_ok=excluded.agent_ok,latency_ms=excluded.latency_ms,
@@ -4670,11 +4758,17 @@ class Store:
                          packet_loss_pct=excluded.packet_loss_pct,
                          icmp_latency_ms=excluded.icmp_latency_ms,
                          icmp_consecutive_successes=excluded.icmp_consecutive_successes,
-                         icmp_consecutive_failures=excluded.icmp_consecutive_failures""",
+                         icmp_consecutive_failures=excluded.icmp_consecutive_failures,
+                         path_ok=excluded.path_ok,
+                         path_authoritative=excluded.path_authoritative,
+                         path_consecutive_successes=excluded.path_consecutive_successes,
+                         path_consecutive_failures=excluded.path_consecutive_failures""",
                     (vantage_id, zone_id, int(checked_at_ms), ssh_ok, agent_ok,
                      item.get("latency_ms"), item.get("error"), successes, failures,
                      stored_icmp_ok, stored_icmp_authoritative, item.get("packet_loss_pct"),
-                     item.get("icmp_latency_ms"), icmp_successes, icmp_failures),
+                     item.get("icmp_latency_ms"), icmp_successes, icmp_failures,
+                     stored_path_ok, stored_path_authoritative, path_successes,
+                     path_failures),
                 )
                 if old and was_blocked != is_blocked:
                     transitions.append({
@@ -4688,11 +4782,10 @@ class Store:
                         "packet_loss_pct": item.get("packet_loss_pct"),
                         "icmp_latency_ms": item.get("icmp_latency_ms"),
                         "icmp_consecutive_failures": icmp_failures,
-                        "signal": (
-                            "ssh+icmp" if ssh_blocked and icmp_blocked
-                            else "icmp" if icmp_blocked else "ssh" if ssh_blocked
-                            else "recovered"
-                        ),
+                        "path_ok": None if path_ok is None else bool(path_ok),
+                        "path_authoritative": bool(path_authoritative),
+                        "path_consecutive_failures": path_failures,
+                        "signal": "data-plane" if is_blocked else "recovered",
                         "latency_ms": item.get("latency_ms"),
                         "error": item.get("error"),
                     })
@@ -4704,6 +4797,348 @@ class Store:
                 "SELECT * FROM zone_reachability WHERE vantage_id=?", (vantage_id,)
             ).fetchall()
         return {str(row["zone_id"]): dict(row) for row in rows}
+
+    def save_probe_vantage_report(self, *, vantage_id: str, checked_at_ms: int,
+                                  state: str, authoritative: bool,
+                                  suppressed_reason: str | None,
+                                  duration_ms: float | None,
+                                  controller_latency_ms: float | None,
+                                  payload: dict[str, Any]) -> int:
+        received_at_ms = int(time.time() * 1000)
+        encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        subscriptions = payload.get("xray_results") or []
+        with self.connect() as db:
+            cursor = db.execute(
+                """INSERT INTO probe_vantage_reports
+                   (vantage_id,checked_at_ms,received_at_ms,state,authoritative,
+                    suppressed_reason,duration_ms,controller_latency_ms,payload_json)
+                   VALUES (?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(vantage_id,checked_at_ms) DO UPDATE SET
+                    received_at_ms=excluded.received_at_ms,state=excluded.state,
+                    authoritative=excluded.authoritative,
+                    suppressed_reason=excluded.suppressed_reason,
+                    duration_ms=excluded.duration_ms,
+                    controller_latency_ms=excluded.controller_latency_ms,
+                    payload_json=excluded.payload_json""",
+                (vantage_id, int(checked_at_ms), received_at_ms, state,
+                 int(authoritative), suppressed_reason, duration_ms,
+                 controller_latency_ms, encoded),
+            )
+            report = db.execute(
+                """SELECT id FROM probe_vantage_reports
+                   WHERE vantage_id=? AND checked_at_ms=?""",
+                (vantage_id, int(checked_at_ms)),
+            ).fetchone()
+            report_id = int(report["id"] if report else cursor.lastrowid)
+            db.execute(
+                "DELETE FROM probe_subscription_results WHERE report_id=?",
+                (report_id,),
+            )
+            for item in subscriptions:
+                if not isinstance(item, dict):
+                    continue
+                panel_id = str(item.get("panel_id") or "").strip()
+                config_id = str(item.get("config_id") or "").strip()
+                if not panel_id or not config_id:
+                    continue
+                result_payload = json.dumps(
+                    item, separators=(",", ":"), ensure_ascii=False,
+                )
+                values = (
+                    report_id, vantage_id, int(checked_at_ms), panel_id, config_id,
+                    str(item.get("remark") or "")[:300] or None,
+                    str(item.get("protocol") or "")[:32] or None,
+                    str(item.get("endpoint_host") or "")[:255] or None,
+                    int(item.get("endpoint_port") or 0) or None,
+                    str(item.get("backend_alias") or "")[:64] or None,
+                    str(item.get("relay_zone") or "")[:64] or None,
+                    str(item.get("physical_zone") or "")[:64] or None,
+                    str(item.get("status") or "unknown")[:32],
+                    item.get("cold_ttfb_ms"), item.get("warm_ttfb_ms"),
+                    str(item.get("target_url") or "")[:500] or None,
+                    str(item.get("error") or "")[:500] or None, result_payload,
+                )
+                db.execute(
+                    """INSERT INTO probe_subscription_results
+                       (report_id,vantage_id,checked_at_ms,panel_id,config_id,remark,
+                        protocol,endpoint_host,endpoint_port,backend_alias,relay_zone,
+                        physical_zone,status,cold_ttfb_ms,warm_ttfb_ms,target_url,error,
+                        payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    values,
+                )
+                db.execute(
+                    """INSERT INTO probe_subscription_latest
+                       (vantage_id,panel_id,config_id,checked_at_ms,payload_json)
+                       VALUES (?,?,?,?,?) ON CONFLICT(vantage_id,panel_id,config_id)
+                       DO UPDATE SET checked_at_ms=excluded.checked_at_ms,
+                         payload_json=excluded.payload_json
+                       WHERE excluded.checked_at_ms>=probe_subscription_latest.checked_at_ms""",
+                    (vantage_id, panel_id, config_id, int(checked_at_ms), result_payload),
+                )
+        return report_id
+
+    def recent_probe_vantage_reports(self, since_ms: int) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM probe_vantage_reports WHERE checked_at_ms>=?
+                   ORDER BY checked_at_ms DESC""",
+                (int(since_ms),),
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = json.loads(item.pop("payload_json") or "{}")
+            item["authoritative"] = bool(item["authoritative"])
+            result.append(item)
+        return result
+
+    @staticmethod
+    def _probe_percentile(values: list[float], percentile: float) -> float | None:
+        if not values:
+            return None
+        ordered = sorted(values)
+        index = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * percentile))))
+        return round(float(ordered[index]), 2)
+
+    def probe_observability(self, *, range_ms: int = 3_600_000,
+                            compact: bool = False) -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        reports = self.recent_probe_vantage_reports(now_ms - max(60_000, range_ms))
+        latest: dict[str, dict[str, Any]] = {}
+        for report in reports:
+            latest.setdefault(str(report["vantage_id"]), report)
+        primary = latest.get("cellular-primary") or next(iter(latest.values()), None)
+        with self.connect() as db:
+            subscription_rows = db.execute(
+                """SELECT * FROM probe_subscription_latest
+                   ORDER BY vantage_id,panel_id,config_id"""
+            ).fetchall()
+        subscriptions = []
+        selected_vantage = str(primary.get("vantage_id")) if primary else "cellular-primary"
+        for row in subscription_rows:
+            if str(row["vantage_id"]) != selected_vantage:
+                continue
+            try:
+                item = json.loads(row["payload_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            item["checked_at_ms"] = int(row["checked_at_ms"])
+            subscriptions.append(item)
+        route_groups: dict[str, list[dict[str, Any]]] = {}
+        for item in subscriptions:
+            alias = str(item.get("backend_alias") or "").strip()
+            if alias:
+                route_groups.setdefault(alias, []).append(item)
+        reachability = self.reachability()
+        base_payload = primary.get("payload") if isinstance((primary or {}).get("payload"), dict) else {}
+        vantage_suppressed = bool((primary or {}).get("suppressed_reason"))
+        for item in subscriptions:
+            relay = reachability.get(str(item.get("relay_zone") or "")) or {}
+            physical = reachability.get(str(item.get("physical_zone") or "")) or {}
+            route_reports = [row for row in (relay, physical) if row]
+            route_failed = any(
+                row.get("path_authoritative") and row.get("path_ok") is not None
+                and not row.get("path_ok")
+                and int(row.get("path_consecutive_failures") or 0) >= 3
+                for row in route_reports
+            )
+            peers = route_groups.get(str(item.get("backend_alias") or ""), [])
+            peer_works = any(
+                peer is not item and peer.get("status") == "ok" for peer in peers
+            )
+            if item.get("status") == "ok":
+                diagnosis = "healthy"
+            elif vantage_suppressed or item.get("status") == "inconclusive":
+                diagnosis = "inconclusive_vantage"
+            elif peer_works:
+                diagnosis = "hostname_or_panel_configuration"
+            elif route_failed:
+                diagnosis = "backend_path"
+            else:
+                diagnosis = "protocol_or_endpoint"
+            item["diagnosis"] = diagnosis
+            item["route_health"] = {
+                "relay_zone": item.get("relay_zone"),
+                "physical_zone": item.get("physical_zone"),
+                "confirmed_failed": route_failed,
+                "same_backend_passing": peer_works,
+            }
+        passing = [row for row in subscriptions if row.get("status") == "ok"]
+        warm = [
+            float(row["warm_ttfb_ms"]) for row in passing
+            if row.get("warm_ttfb_ms") is not None
+        ]
+        panels: dict[str, dict[str, Any]] = {}
+        for row in subscriptions:
+            panel_id = str(row.get("panel_id") or "unknown")
+            panel = panels.setdefault(panel_id, {
+                "panel_id": panel_id, "passing": 0, "total": 0, "results": [],
+            })
+            panel["total"] += 1
+            panel["passing"] += int(row.get("status") == "ok")
+            panel["results"].append(row)
+        panel_values = []
+        for panel in panels.values():
+            values = [
+                float(row["warm_ttfb_ms"]) for row in panel["results"]
+                if row.get("status") == "ok" and row.get("warm_ttfb_ms") is not None
+            ]
+            panel["warm_ttfb_p50_ms"] = self._probe_percentile(values, 0.50)
+            panel["warm_ttfb_p95_ms"] = self._probe_percentile(values, 0.95)
+            if compact:
+                panel.pop("results", None)
+            panel_values.append(panel)
+        base = primary or {}
+        payload = base_payload
+        network = payload.get("network") if isinstance(payload.get("network"), dict) else {}
+        summary = {
+            "state": str(base.get("state") or "unknown"),
+            "authoritative": bool(base.get("authoritative")),
+            "suppressed": bool(base.get("suppressed_reason")),
+            "suppression_reason": base.get("suppressed_reason"),
+            "checked_at_ms": base.get("checked_at_ms"),
+            "duration_ms": base.get("duration_ms"),
+            "controller_latency_ms": base.get("controller_latency_ms"),
+            "domestic": (payload.get("classification") or {}).get("domestic", {
+                "passing": 0, "total": 0,
+            }),
+            "global": (payload.get("classification") or {}).get("global", {
+                "passing": 0, "total": 0,
+            }),
+            "fleet": {
+                "reachable": sum(row.get("path_ok") is True for row in payload.get("results") or []),
+                "tested": sum(row.get("path_ok") is not None for row in payload.get("results") or []),
+            },
+            "subscriptions": {
+                "passing": len(passing), "total": len(subscriptions),
+                "panels_passing": sum(row["passing"] == row["total"] and row["total"] > 0 for row in panel_values),
+                "panels_total": len(panel_values),
+                "warm_ttfb_p50_ms": self._probe_percentile(warm, 0.50),
+                "warm_ttfb_p95_ms": self._probe_percentile(warm, 0.95),
+            },
+            "circuit_breaker": payload.get("circuit_breaker") or {
+                "open": False, "reason": None, "required_vantages": 2,
+                "confirming_vantages": 0,
+            },
+        }
+        if compact:
+            return summary
+        dns_controls = network.get("dns") if isinstance(network.get("dns"), list) else []
+        website_controls = (
+            network.get("websites") if isinstance(network.get("websites"), list) else []
+        )
+        return {
+            "summary": summary,
+            "vantages": [
+                {key: value for key, value in row.items() if key != "payload"}
+                for row in latest.values()
+            ],
+            "history": [
+                {
+                    "vantage_id": row["vantage_id"],
+                    "checked_at_ms": row["checked_at_ms"],
+                    "state": row["state"],
+                    "authoritative": row["authoritative"],
+                    "suppressed_reason": row.get("suppressed_reason"),
+                    "duration_ms": row.get("duration_ms"),
+                }
+                for row in reversed(reports)
+            ],
+            "controls": {
+                "domestic_dns": [row for row in dns_controls if row.get("scope") == "iran"],
+                "global_dns": [row for row in dns_controls if row.get("scope") == "global"],
+                "iranian_websites": [
+                    row for row in website_controls if row.get("scope") == "iran"
+                ],
+                "canaries": network.get("canaries") or [],
+                "controller": network.get("controller") or {},
+            },
+            "zones": payload.get("results") or [],
+            "subscriptions": subscriptions,
+            "subscription_panels": panel_values,
+        }
+
+    def prune_probe_observability(self, retention_hours: int = 24) -> dict[str, int]:
+        cutoff = int(time.time() * 1000) - max(1, retention_hours) * 3_600_000
+        with self.connect() as db:
+            subscription = db.execute(
+                "DELETE FROM probe_subscription_results WHERE checked_at_ms<?", (cutoff,)
+            ).rowcount
+            latest = db.execute(
+                "DELETE FROM probe_subscription_latest WHERE checked_at_ms<?", (cutoff,)
+            ).rowcount
+            reports = db.execute(
+                "DELETE FROM probe_vantage_reports WHERE checked_at_ms<?", (cutoff,)
+            ).rowcount
+        return {
+            "reports": int(reports or 0),
+            "subscription_results": int(subscription or 0),
+            "subscription_latest": int(latest or 0),
+        }
+
+    def vantage_probe_config(self) -> dict[str, Any]:
+        with self.connect() as db:
+            panels = [dict(row) for row in db.execute(
+                """SELECT panel_id,name,monitored_subscription_url
+                   FROM panel_registry
+                   WHERE enabled=1 AND deleted=0
+                     AND monitored_subscription_url IS NOT NULL
+                     AND monitored_subscription_url<>''
+                   ORDER BY panel_number"""
+            ).fetchall()]
+        assignments = self.routing_overview().get("assignments") or []
+        leases = {
+            (str(row["panel_id"]), str(row["host_id"])): row
+            for row in self.endpoint_leases()
+        }
+        endpoints = []
+        zone_targets: dict[str, list[dict[str, Any]]] = {}
+        for row in assignments:
+            key = (str(row["panel_id"]), str(row["host_id"]))
+            lease = leases.get(key) or {}
+            names = lease.get("public_names") or row.get("addresses") or []
+            port = int(lease.get("public_port") or row.get("public_port") or 0)
+            ingress_zone = str(row.get("relay_zone") or row.get("physical_zone") or "")
+            for name in names:
+                host = str(name or "").strip().rstrip(".").lower()
+                if not host or not port:
+                    continue
+                item = {
+                    "panel_id": key[0], "host_id": key[1],
+                    "remark": row.get("remark"), "host": host, "port": port,
+                    "backend_alias": row.get("route_host"),
+                    "relay_zone": row.get("relay_zone"),
+                    "physical_zone": row.get("physical_zone"),
+                    "path_mode": row.get("path_mode"),
+                }
+                endpoints.append(item)
+                targets = zone_targets.setdefault(ingress_zone, [])
+                if len(targets) < 3 and not any(
+                    target["host"] == host and target["port"] == port for target in targets
+                ):
+                    targets.append({
+                        "host": host, "port": port, "panel_id": key[0],
+                        "host_id": key[1],
+                    })
+        return {
+            "generated_at_ms": int(time.time() * 1000),
+            "panels": [
+                {
+                    "panel_id": row["panel_id"], "name": row["name"],
+                    "subscription_url": row["monitored_subscription_url"],
+                }
+                for row in panels
+            ],
+            "endpoints": endpoints,
+            "zone_targets": zone_targets,
+            "xray_targets": [
+                "https://www.youtube.com/generate_204",
+                "https://www.ytimg.com/generate_204",
+                "https://abs.twimg.com/favicons/favicon.ico",
+            ],
+            "required_vantages": 2,
+            "xray_interval_seconds": 120,
+        }
 
     def zone_record(self, zone_id: str) -> dict[str, Any] | None:
         with self.connect() as db:
@@ -5833,6 +6268,9 @@ class Store:
         result["proxy_configured"] = bool(raw_proxy)
         result["proxy_hint"] = proxy_hint(raw_proxy)
         result["dns_token_configured"] = bool(result.pop("dns_api_token", None))
+        result["monitored_subscription_configured"] = bool(
+            result.pop("monitored_subscription_url", None)
+        )
         result["o3_enabled"] = bool(result.get("o3_enabled", 1))
         result["o3_slot"] = result.get("o3_cluster_slot", result.get("o3_slot"))
         return result
@@ -6118,6 +6556,18 @@ class Store:
                         raise ValueError("version target is not present in the latest panel inventory")
             else:
                 version_host_id = old_version_host_id
+            old_monitored_subscription = old["monitored_subscription_url"] if old else None
+            if data.get("clear_monitored_subscription"):
+                monitored_subscription_url = None
+            elif "monitored_subscription_url" in data:
+                monitored_subscription_url = (
+                    str(data.get("monitored_subscription_url") or "").strip()
+                    or old_monitored_subscription
+                )
+                if monitored_subscription_url and not monitored_subscription_url.startswith(("http://", "https://")):
+                    raise ValueError("monitored subscription URL must use http or https")
+            else:
+                monitored_subscription_url = old_monitored_subscription
             if panel_type == "xui":
                 if not external_target:
                     raise ValueError("external panels require a destination hostname or IPv4 address")
@@ -6137,13 +6587,14 @@ class Store:
                             name=?,base_url=?,username=?,password=?,api_token=?,
                             proxy_url=?,
                             dns_provider=?,dns_account_id=?,dns_api_token=?,
-                            verify_tls=?,timeout_seconds=?,panel_type=?,external_target=?,external_slot=?,managed_core_ids=?,version_host_id=?,
+                            verify_tls=?,timeout_seconds=?,panel_type=?,external_target=?,external_slot=?,managed_core_ids=?,version_host_id=?,monitored_subscription_url=?,
                             enabled=1,deleted=0,updated_at=?
                             WHERE panel_id=?""",
                            (values["name"], values["base_url"], values["username"], values["password"],
                             values["api_token"], panel_proxy_url, dns_provider, dns_account_id, dns_api_token,
                             values["verify_tls"], values["timeout_seconds"], panel_type,
-                            external_target, external_slot, managed_core_ids, version_host_id, utc_now(), pid))
+                            external_target, external_slot, managed_core_ids, version_host_id,
+                            monitored_subscription_url, utc_now(), pid))
             else:
                 number = int(db.execute(
                     "SELECT coalesce(max(panel_number),-1)+1 FROM panel_registry"
@@ -6157,14 +6608,16 @@ class Store:
                            (panel_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
                             o3_enabled,o3_state,name,base_url,username,password,api_token,
                             proxy_url,dns_provider,dns_account_id,dns_api_token,verify_tls,timeout_seconds,
-                            panel_type,external_target,external_slot,managed_core_ids,version_host_id,enabled,deleted,created_at,updated_at)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            panel_type,external_target,external_slot,managed_core_ids,version_host_id,
+                            monitored_subscription_url,enabled,deleted,created_at,updated_at)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                            (pid, number, slot if cluster_id == "C" else None,
                             cell_id, cluster_id, slot, 1, "enabled", data["name"],
                             data["base_url"].rstrip("/"), data.get("username"), data.get("password"),
                             data.get("api_token"), panel_proxy_url, dns_provider, dns_account_id, dns_api_token,
                             int(data.get("verify_tls", True)), float(data.get("timeout_seconds", 15)),
-                            panel_type, external_target, external_slot, managed_core_ids, version_host_id, 1, 0, now, now))
+                            panel_type, external_target, external_slot, managed_core_ids, version_host_id,
+                            monitored_subscription_url, 1, 0, now, now))
             if old_version_host_id != version_host_id:
                 db.execute(
                     """INSERT INTO panel_version_state(panel_id,status,updated_at)

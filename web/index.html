@@ -294,6 +294,7 @@
           >
         </section>
         <section id="controllerHostStats" class="controller-host-stats hidden" aria-label="O3 controller host resources"></section>
+        <section id="probeObservability" class="probe-console hidden" aria-label="Iran probe vantage and monitored subscription health" aria-live="polite"></section>
         <section id="domainWorkspace" class="domain-workspace hidden" aria-live="polite">
           <header class="provider-bar">
             <div id="providerTabs" class="provider-tabs" role="tablist" aria-label="Domain provider connections"></div>
@@ -683,6 +684,24 @@
             <label>Timeout seconds</label
             ><input id="formTimeout" type="number" class="field" value="15" />
           </div>
+          <div class="form-section">Probe monitoring</div>
+          <div class="group wide">
+            <label for="formMonitoredSubscription"
+              >Monitored subscription URL <small id="monitoredSubscriptionState">· optional</small></label
+            ><input
+              id="formMonitoredSubscription"
+              type="password"
+              class="field mono"
+              autocomplete="new-password"
+              spellcheck="false"
+              placeholder="https://subscription.example/path/token"
+            /><small id="monitoredSubscriptionHint"
+              >Used by the Iranian Xray vantage. The URL remains secret and is never returned by the API.</small
+            >
+          </div>
+          <label id="monitoredSubscriptionClearRow" class="check-row wide hidden"
+            ><input id="formMonitoredSubscriptionClear" type="checkbox" />Stop monitoring and clear the stored subscription URL</label
+          >
           <div class="form-section">Connection routing</div>
           <div class="group wide proxy-control">
             <label for="formProxy">Outbound API proxy <small>optional</small></label>

@@ -378,23 +378,27 @@ def test_reachability_only_emits_confirmed_block_and_recovery_transitions(tmp_pa
         "id": "sv1", "name": "Server 1", "role": "relay", "node_number": 1,
         "address": "192.0.2.1", "api_url": "http://192.0.2.1:30000", "api_token": "x",
     })
-    failed = [{"zone_id": "sv1", "ssh_ok": False, "agent_ok": True, "error": "timeout"}]
+    failed = [{
+        "zone_id": "sv1", "ssh_ok": False, "agent_ok": True,
+        "path_ok": False, "path_authoritative": True, "error": "timeout",
+    }]
     assert store.save_reachability("cellular-primary", 1, failed) == []
     assert store.save_reachability("cellular-primary", 2, failed) == []
     blocked = store.save_reachability("cellular-primary", 3, failed)
     assert blocked[0]["zone_id"] == "sv1"
     assert blocked[0]["state"] == "blocked"
-    assert blocked[0]["signal"] == "ssh"
-    assert blocked[0]["consecutive_failures"] == 3
+    assert blocked[0]["signal"] == "data-plane"
+    assert blocked[0]["path_consecutive_failures"] == 3
     assert store.save_reachability("cellular-primary", 4, failed) == []
     recovered = store.save_reachability("cellular-primary", 5, [{
         "zone_id": "sv1", "ssh_ok": True, "agent_ok": True, "latency_ms": 12,
+        "path_ok": True, "path_authoritative": True,
     }])
     assert recovered[0]["state"] == "recovered"
     assert recovered[0]["consecutive_successes"] == 1
 
 
-def test_isolated_icmp_blackhole_is_confirmed_but_global_loss_is_inconclusive(tmp_path):
+def test_icmp_alone_is_diagnostic_and_only_data_plane_failure_blocks(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     store.upsert_zone({
         "id": "relay", "name": "Relay", "role": "relay", "node_number": 1,
@@ -411,9 +415,15 @@ def test_isolated_icmp_blackhole_is_confirmed_but_global_loss_is_inconclusive(tm
     isolated = [{**inconclusive[0], "icmp_authoritative": True}]
     assert store.save_reachability("cellular-primary", 5, isolated) == []
     assert store.save_reachability("cellular-primary", 6, isolated) == []
-    blocked = store.save_reachability("cellular-primary", 7, isolated)
+    assert store.save_reachability("cellular-primary", 7, isolated) == []
+    failed_path = [{
+        **isolated[0], "path_ok": False, "path_authoritative": True,
+    }]
+    assert store.save_reachability("cellular-primary", 8, failed_path) == []
+    assert store.save_reachability("cellular-primary", 9, failed_path) == []
+    blocked = store.save_reachability("cellular-primary", 10, failed_path)
     assert blocked[0]["state"] == "blocked"
-    assert blocked[0]["signal"] == "icmp"
+    assert blocked[0]["signal"] == "data-plane"
     assert blocked[0]["packet_loss_pct"] == 100
 
 

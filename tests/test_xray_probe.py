@@ -1,0 +1,43 @@
+import base64
+import json
+import sys
+from pathlib import Path
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from o3_xray_probe import decode_subscription, parse_share_link  # noqa: E402
+
+
+def test_decodes_base64_subscription_and_vless_reality():
+    uri = (
+        "vless://11bfc336-a0cc-4fd4-95be-831579465d3d@example.com:443"
+        "?encryption=none&security=reality&sni=www.example.com&fp=chrome"
+        "&pbk=public-key&sid=01234567&type=tcp#Reality"
+    )
+    encoded = base64.urlsafe_b64encode(uri.encode()).rstrip(b"=")
+    assert decode_subscription(encoded) == [uri]
+    parsed = parse_share_link(uri)
+    assert parsed["protocol"] == "vless"
+    assert parsed["endpoint_host"] == "example.com"
+    assert parsed["outbound"]["streamSettings"]["realitySettings"]["serverName"] == "www.example.com"
+
+
+def test_parses_vmess_and_shadowsocks_links():
+    vmess_payload = {
+        "v": "2", "ps": "VMess WS", "add": "vm.example.com", "port": "443",
+        "id": "11bfc336-a0cc-4fd4-95be-831579465d3d", "aid": "0",
+        "net": "ws", "type": "none", "host": "cdn.example.com", "path": "/ws",
+        "tls": "tls", "sni": "cdn.example.com",
+    }
+    vmess = "vmess://" + base64.urlsafe_b64encode(
+        json.dumps(vmess_payload).encode()
+    ).decode().rstrip("=")
+    parsed = parse_share_link(vmess)
+    assert parsed["protocol"] == "vmess"
+    assert parsed["outbound"]["streamSettings"]["wsSettings"]["path"] == "/ws"
+
+    secret = base64.urlsafe_b64encode(b"chacha20-ietf-poly1305:secret").decode().rstrip("=")
+    parsed = parse_share_link(f"ss://{secret}@ss.example.com:8388#Shadow")
+    assert parsed["protocol"] == "ss"
+    assert parsed["outbound"]["settings"]["servers"][0]["method"] == "chacha20-ietf-poly1305"

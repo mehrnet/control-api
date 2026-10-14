@@ -56,6 +56,11 @@ from .server_providers import ServerProviderError, ServerProviderRegistry
 from .reality import RealityMutationError, RealityMutationService
 from .runtime import WorkerLeadership
 from .ports import AGENT_API_PORT, LEGACY_AGENT_API_PORT, agent_api_url
+from .probes import (
+    PRIMARY_VANTAGE_ID, MASS_CONFIRMATION_WINDOW_MS, active_ingress_zone_ids,
+    classify_vantage, confirming_vantages, correlated_path_failure,
+    path_evidence, report_age_error,
+)
 from . import bedrock
 from .agent_release import load_agent_release
 from .host_stats import ControllerHostSampler
@@ -1598,6 +1603,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 batch_size=20,
             )
             report["event_journals_pruned"] = store.prune_event_journals()
+            report["probe_observability_pruned"] = store.prune_probe_observability(
+                retention_hours=24
+            )
             retention_deletions = {
                 "main.controller_operations": report["operations_pruned"],
                 "main.reconciliation_jobs": report["reconciliation_jobs_pruned"],
@@ -1607,6 +1615,12 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     report["event_journals_pruned"]["notification_delivery_logs"],
                 "main.certificate_events":
                     report["event_journals_pruned"]["certificate_events"],
+                "main.probe_vantage_reports":
+                    report["probe_observability_pruned"]["reports"],
+                "main.probe_subscription_results":
+                    report["probe_observability_pruned"]["subscription_results"],
+                "main.probe_subscription_latest":
+                    report["probe_observability_pruned"]["subscription_latest"],
             }
             store.record_storage_retention(retention_deletions)
             now_ms = int(time.time() * 1000)
@@ -2014,12 +2028,10 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             if transition["state"] == "blocked":
                 signal = str(transition.get("signal") or "reachability")
                 detail = (
-                    f"direct SSH unavailable after {transition['consecutive_failures']} probes"
-                    if signal == "ssh" else
-                    f"SSH and ICMP failed; ICMP loss {transition.get('packet_loss_pct', 100)}%"
-                    if signal == "ssh+icmp" else
-                    f"isolated ICMP blackhole after {transition.get('icmp_consecutive_failures', 3)} probes; "
-                    f"packet loss {transition.get('packet_loss_pct', 100)}%"
+                    f"customer-facing data plane failed after "
+                    f"{transition.get('path_consecutive_failures', 3)} authoritative probes"
+                    if signal == "data-plane" else
+                    "authoritative ingress reachability failed"
                 )
                 lines.append(f"• {name} ({transition['zone_id']}): {detail}")
             else:
@@ -2069,24 +2081,31 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             backends = sorted({str(row.get("physical_zone")) for row in assignments})
             plan = after.get("plan") or {}
             publish_system_step(
-                "system.routing.replanned", title="Replacement route plan built",
-                step="3/4 · replacement plan", status="changed" if changed else "stable",
+                "system.routing.candidate", title="Candidate route plan built",
+                step="3/4 · staged verification", status="verifying" if changed else "stable",
                 details=(
                     f"Plan: #{plan.get('id', '—')}\n"
-                    f"Assignments: {len(assignments)} · changed: {len(changed)}\n"
-                    f"Ingress zones: {len(ingress)} · backend targets: {len(backends)}"
+                    f"Assignments: {len(assignments)}\n"
+                    "No assignment change is active until route, panel, and DNS verification succeeds."
                 ), icon="🗺️",
             )
             failures = report.get("failures") or []
+            active_plan_id = store.active_route_plan_id()
+            candidate_plan_id = int(plan.get("id") or 0)
+            promoted = bool(candidate_plan_id and active_plan_id == candidate_plan_id)
             publish_system_step(
-                "system.remediation.completed", title="Route remediation completed",
-                step="4/4 · reconcile", status="partial" if failures else "healthy",
-                details=(
-                    f"Changed assignments: {len(changed)}\n"
-                    f"Reconciled zones: {len(report.get('zones') or [])}\n"
-                    f"DNS operations: {int((report.get('hosts') or {}).get('dns_records') or 0)}\n"
-                    f"Failures: {len(failures)}"
-                ), icon="⚠️" if failures else "✅",
+                "system.remediation.completed",
+                title="Route remediation promoted" if promoted else "Route candidate rejected",
+                step="4/4 · reconcile", status="healthy" if promoted else "unchanged",
+                details=((
+                    f"Active plan: #{candidate_plan_id}\n"
+                    f"Promoted assignment changes: {len(changed)}\n"
+                    f"DNS operations: {int((report.get('hosts') or {}).get('dns_records') or 0)}"
+                ) if promoted else (
+                    f"Candidate plan: #{candidate_plan_id or '—'}\n"
+                    f"Active plan remains: #{active_plan_id or '—'}\n"
+                    f"Candidate changes applied: 0\nFailures: {len(failures)}"
+                )), icon="✅" if promoted else "⚠️",
             )
             return report
         except Exception as exc:
@@ -2668,6 +2687,7 @@ exec sudo "$tmp"
     def overview(detail: bool = False) -> dict[str, Any]:
         value = store.overview()
         value["controller_host"] = controller_host.sample()
+        value["probe_health"] = store.probe_observability(compact=True)
         value["zones"] = telemetry.public_zones(detail=detail)
         value["operations"] = {
             "workers": store.worker_health(),
@@ -2732,6 +2752,12 @@ exec sudo "$tmp"
     def zones(detail: bool = False) -> dict[str, Any]:
         return {"zones": telemetry.public_zones(detail=detail), "routes": store.route_bindings()}
 
+    @app.get(prefix + "/api/v1/probe/config")
+    def vantage_probe_config() -> dict[str, Any]:
+        value = store.vantage_probe_config()
+        value["zones"] = telemetry.public_zones(detail=False)
+        return value
+
     @app.post(prefix + "/api/v1/reachability/report")
     async def reachability_report(request: Request) -> dict[str, Any]:
         data = await request.json()
@@ -2739,19 +2765,83 @@ exec sudo "$tmp"
         results = data.get("results")
         if not vantage_id or not isinstance(results, list) or len(results) > 64:
             raise HTTPException(status_code=400, detail="invalid reachability report")
+        checked_at_ms = int(data.get("checked_at_ms") or 0)
+        age_error = report_age_error(checked_at_ms)
+        if age_error:
+            raise HTTPException(status_code=409, detail=age_error)
+        recent = store.recent_probe_vantage_reports(
+            checked_at_ms - MASS_CONFIRMATION_WINDOW_MS
+        )
+        previous = next(
+            (row for row in recent if row["vantage_id"] == vantage_id), None
+        )
+        classification = classify_vantage(data)
         known = {str(zone["zone_id"]) for zone in store.zone_connections()}
+
+        endpoint_map = {
+            (
+                str(row.get("panel_id") or ""),
+                str(row.get("host") or "").lower(), int(row.get("port") or 0),
+            ): row
+            for row in store.vantage_probe_config().get("endpoints") or []
+        }
+        xray_results = []
+        xray_by_zone: dict[str, list[bool]] = {}
+        for raw in data.get("xray_results") or []:
+            if not isinstance(raw, dict):
+                continue
+            panel_id = str(raw.get("panel_id") or "")[:100]
+            endpoint_host = str(raw.get("endpoint_host") or "").lower()[:255]
+            endpoint_port = int(raw.get("endpoint_port") or 0)
+            route = endpoint_map.get((panel_id, endpoint_host, endpoint_port)) or {}
+            ingress_zone = str(
+                route.get("relay_zone") or route.get("physical_zone") or ""
+            )
+            item = {
+                "panel_id": panel_id,
+                "config_id": str(raw.get("config_id") or "")[:128],
+                "remark": str(raw.get("remark") or route.get("remark") or "")[:300],
+                "protocol": str(raw.get("protocol") or "")[:32],
+                "endpoint_host": endpoint_host,
+                "endpoint_port": endpoint_port,
+                "backend_alias": route.get("backend_alias"),
+                "relay_zone": route.get("relay_zone"),
+                "physical_zone": route.get("physical_zone"),
+                "path_mode": route.get("path_mode"),
+                "status": str(raw.get("status") or "unknown")[:32],
+                "cold_ttfb_ms": raw.get("cold_ttfb_ms"),
+                "warm_ttfb_ms": raw.get("warm_ttfb_ms"),
+                "target_url": str(raw.get("target_url") or "")[:500],
+                "error": str(raw.get("error") or "")[:500] or None,
+            }
+            if item["panel_id"] and item["config_id"]:
+                xray_results.append(item)
+                if ingress_zone and item["status"] in {"ok", "failed"}:
+                    xray_by_zone.setdefault(ingress_zone, []).append(
+                        item["status"] == "ok"
+                    )
+
         clean = []
         for item in results:
             if not isinstance(item, dict) or str(item.get("zone_id")) not in known:
                 continue
+            zone_id = str(item["zone_id"])
+            xray_checks = xray_by_zone.get(zone_id) or []
             clean.append({
-                "zone_id": str(item["zone_id"]),
+                "zone_id": zone_id,
                 "ssh_ok": bool(item.get("ssh_ok")),
                 "agent_ok": bool(item.get("agent_ok")),
                 "latency_ms": item.get("latency_ms"),
                 "icmp_ok": item.get("icmp_ok") if isinstance(item.get("icmp_ok"), bool) else None,
                 "packet_loss_pct": item.get("packet_loss_pct"),
                 "icmp_latency_ms": item.get("icmp_latency_ms"),
+                "data_plane_ok": (
+                    item.get("data_plane_ok")
+                    if isinstance(item.get("data_plane_ok"), bool) else None
+                ),
+                "data_plane_targets": item.get("data_plane_targets") or [],
+                "xray_ok": any(xray_checks) if xray_checks else None,
+                "xray_checks": len(xray_checks),
                 "error": str(item.get("error") or "")[:300] or None,
             })
         # ICMP is comparative, not absolute. Two responding peers prove an
@@ -2763,8 +2853,79 @@ exec sudo "$tmp"
         icmp_authoritative = canary_ok or responding_peers >= 2
         for item in clean:
             item["icmp_authoritative"] = icmp_authoritative
-        checked_at_ms = int(data.get("checked_at_ms") or time.time() * 1000)
-        transitions = store.save_reachability(vantage_id, checked_at_ms, clean)
+            evidence = path_evidence(
+                item, vantage_authoritative=bool(classification["authoritative"]),
+            )
+            item.update(evidence)
+            item["path_observed_ok"] = evidence["path_ok"]
+            item["path_observed_authoritative"] = evidence["path_authoritative"]
+
+        active_zones = active_ingress_zone_ids(
+            store.routing_overview().get("assignments") or []
+        )
+        circuit = correlated_path_failure(clean, active_zones)
+        confirmations = confirming_vantages(
+            recent, set(circuit["zone_ids"]), exclude_vantage=vantage_id,
+            checked_at_ms=checked_at_ms,
+        ) if circuit["open"] else []
+        suppression_reason = None
+        if not classification["authoritative"]:
+            suppression_reason = "vantage_network_degraded"
+        elif circuit["open"] and not confirmations:
+            suppression_reason = "single_vantage_mass_failure"
+        if suppression_reason:
+            for item in clean:
+                item["path_authoritative"] = False
+
+        if suppression_reason:
+            for item in xray_results:
+                if item["status"] != "ok":
+                    item["status"] = "inconclusive"
+
+        circuit_payload = {
+            **circuit,
+            "reason": "single_vantage_mass_failure" if circuit["open"] else None,
+            "required_vantages": 2,
+            "confirming_vantages": 1 + len(confirmations) if circuit["open"] else 0,
+            "confirmed_by": confirmations,
+        }
+        stored_payload = {
+            "network": data.get("network") or {},
+            "classification": classification,
+            "results": clean,
+            "xray_results": xray_results,
+            "circuit_breaker": circuit_payload,
+        }
+        store.save_probe_vantage_report(
+            vantage_id=vantage_id, checked_at_ms=checked_at_ms,
+            state=str(classification["state"]),
+            authoritative=bool(classification["authoritative"] and not suppression_reason),
+            suppressed_reason=suppression_reason,
+            duration_ms=classification.get("duration_ms"),
+            controller_latency_ms=classification.get("controller_latency_ms"),
+            payload=stored_payload,
+        )
+        previous_state = str((previous or {}).get("state") or "unknown")
+        previous_suppression = (previous or {}).get("suppressed_reason")
+        if previous_state != classification["state"] or previous_suppression != suppression_reason:
+            title = "Probe vantage healthy" if not suppression_reason else "Probe vantage degraded"
+            publish_system_step(
+                "system.vantage.health", title=title,
+                step="probe authority", status=(
+                    "healthy" if not suppression_reason else "suppressed"
+                ),
+                details=(
+                    f"Vantage: {vantage_id}\n"
+                    + ("Routing evidence is authoritative."
+                       if not suppression_reason else
+                       f"Routing evidence suppressed: {suppression_reason}.\n"
+                       "The active route plan remains unchanged.")
+                ), icon="🟢" if not suppression_reason else "⚠️",
+            )
+
+        transitions = []
+        if vantage_id == PRIMARY_VANTAGE_ID:
+            transitions = store.save_reachability(vantage_id, checked_at_ms, clean)
         if transitions:
             store.enqueue_reconciliation(
                 "routing-health", "routing.health", scope_type="routing",
@@ -2780,7 +2941,19 @@ exec sudo "$tmp"
             "icmp_authoritative": icmp_authoritative,
             "responding_peers": responding_peers,
             "vantage_canary_ok": canary_ok,
+            "vantage_state": classification["state"],
+            "authoritative": bool(classification["authoritative"] and not suppression_reason),
+            "suppressed_reason": suppression_reason,
+            "circuit_breaker": circuit_payload,
+            "xray_results": len(xray_results),
         }
+
+    @app.get(prefix + "/api/v1/probe-observability")
+    def probe_observability(range: str = "1h") -> dict[str, Any]:
+        ranges = {"1h": 3_600_000, "6h": 21_600_000, "24h": 86_400_000}
+        if range not in ranges:
+            raise HTTPException(status_code=400, detail="range must be 1h, 6h, or 24h")
+        return store.probe_observability(range_ms=ranges[range])
 
     @app.get(prefix + "/api/v1/routes")
     def route_bindings() -> dict[str, Any]:

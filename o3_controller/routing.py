@@ -55,6 +55,17 @@ def _relay_is_reachable(zone: dict[str, Any], report: dict[str, Any] | None) -> 
     # Missing data remains unknown for legacy nodes; it is not recovery evidence.
     if not report:
         return True
+    # Customer-facing path probes are the routing authority. SSH remains an
+    # administrative diagnostic and may be filtered or degraded independently
+    # of the actual Xray data plane.
+    if "path_authoritative" in report:
+        if report.get("path_authoritative") and (
+            report.get("path_ok") is not None
+            and not report.get("path_ok")
+            and int(report.get("path_consecutive_failures") or 0) >= 3
+        ):
+            return False
+        return True
     # Agent reachability plus authoritative ICMP success proves that the path
     # is live even when SSH authentication or host-key validation fails.  SSH
     # is an administrative signal, not a customer data-plane protocol.
