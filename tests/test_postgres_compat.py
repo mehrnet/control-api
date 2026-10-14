@@ -46,6 +46,14 @@ def test_serial_insert_returns_id():
     assert returning is True
 
 
+def test_probe_vantage_insert_returns_generated_report_id():
+    sql, returning = translate_sql(
+        "INSERT INTO probe_vantage_reports(vantage_id,checked_at_ms) VALUES (?,?)"
+    )
+    assert sql.endswith("RETURNING id")
+    assert returning is True
+
+
 def test_bounded_rowid_delete_uses_ctid():
     sql, _ = translate_sql(
         "DELETE FROM traffic_meter_raw WHERE rowid IN "

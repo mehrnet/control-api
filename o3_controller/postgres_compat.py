@@ -21,7 +21,8 @@ _SERIAL_TABLES = {
     "scans", "changes", "notification_destinations",
     "notification_delivery_logs", "controller_operation_events",
     "certificate_events", "o3_zone_identity_events", "probe_runs",
-    "route_plans", "traffic_meter_anomalies", "access_log_gaps",
+    "probe_vantage_reports", "route_plans", "traffic_meter_anomalies",
+    "access_log_gaps",
 }
 
 _REPLACE_KEYS = {

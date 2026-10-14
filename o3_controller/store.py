@@ -407,8 +407,77 @@ class Store:
                     "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS retire_started_at TEXT",
                     "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS retired_at TEXT",
                     "ALTER TABLE panel_registry ADD COLUMN IF NOT EXISTS proxy_url TEXT",
+                    "ALTER TABLE panel_registry ADD COLUMN IF NOT EXISTS monitored_subscription_url TEXT",
+                    "ALTER TABLE zone_reachability ADD COLUMN IF NOT EXISTS path_ok INTEGER",
+                    "ALTER TABLE zone_reachability ADD COLUMN IF NOT EXISTS path_authoritative INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE zone_reachability ADD COLUMN IF NOT EXISTS path_consecutive_successes INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE zone_reachability ADD COLUMN IF NOT EXISTS path_consecutive_failures INTEGER NOT NULL DEFAULT 0",
                 ):
                     db.execute(statement)
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS probe_vantage_reports (
+                           id BIGSERIAL PRIMARY KEY,
+                           vantage_id TEXT NOT NULL,
+                           checked_at_ms BIGINT NOT NULL,
+                           received_at_ms BIGINT NOT NULL,
+                           state TEXT NOT NULL,
+                           authoritative INTEGER NOT NULL DEFAULT 0,
+                           suppressed_reason TEXT,
+                           duration_ms DOUBLE PRECISION,
+                           controller_latency_ms DOUBLE PRECISION,
+                           payload_json TEXT NOT NULL,
+                           UNIQUE(vantage_id,checked_at_ms)
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS probe_vantage_reports_by_time
+                       ON probe_vantage_reports(checked_at_ms)"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS probe_vantage_reports_by_vantage
+                       ON probe_vantage_reports(vantage_id,checked_at_ms DESC)"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS probe_subscription_results (
+                           report_id BIGINT NOT NULL,
+                           vantage_id TEXT NOT NULL,
+                           checked_at_ms BIGINT NOT NULL,
+                           panel_id TEXT NOT NULL,
+                           config_id TEXT NOT NULL,
+                           remark TEXT,
+                           protocol TEXT,
+                           endpoint_host TEXT,
+                           endpoint_port INTEGER,
+                           backend_alias TEXT,
+                           relay_zone TEXT,
+                           physical_zone TEXT,
+                           status TEXT NOT NULL,
+                           cold_ttfb_ms DOUBLE PRECISION,
+                           warm_ttfb_ms DOUBLE PRECISION,
+                           target_url TEXT,
+                           error TEXT,
+                           payload_json TEXT NOT NULL,
+                           PRIMARY KEY(report_id,panel_id,config_id)
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS probe_subscription_results_by_time
+                       ON probe_subscription_results(checked_at_ms)"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS probe_subscription_results_by_panel
+                       ON probe_subscription_results(panel_id,checked_at_ms DESC)"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS probe_subscription_latest (
+                           vantage_id TEXT NOT NULL,
+                           panel_id TEXT NOT NULL,
+                           config_id TEXT NOT NULL,
+                           checked_at_ms BIGINT NOT NULL,
+                           payload_json TEXT NOT NULL,
+                           PRIMARY KEY(vantage_id,panel_id,config_id)
+                       )"""
+                )
                 db.execute(
                     """UPDATE o3_zones SET lifecycle_state='retired',
                        retired_at=coalesce(retired_at,updated_at)
