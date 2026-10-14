@@ -3058,6 +3058,22 @@ exec sudo "$tmp"
             raise HTTPException(status_code=400, detail="range must be 1h, 6h, or 24h")
         return store.probe_observability(range_ms=ranges[range])
 
+    @app.get(prefix + "/api/v1/probe-observability/subscriptions/history")
+    def probe_subscription_history(range: str = "7d", panel_id: str | None = None,
+                                   config_id: str | None = None) -> dict[str, Any]:
+        ranges = {
+            "24h": 86_400_000, "7d": 7 * 86_400_000,
+            "30d": 30 * 86_400_000, "90d": 90 * 86_400_000,
+            "365d": 365 * 86_400_000,
+        }
+        if range not in ranges:
+            raise HTTPException(
+                status_code=400, detail="range must be 24h, 7d, 30d, 90d, or 365d"
+            )
+        return store.probe_subscription_history(
+            range_ms=ranges[range], panel_id=panel_id, config_id=config_id,
+        )
+
     @app.get(prefix + "/api/v1/routes")
     def route_bindings() -> dict[str, Any]:
         return {"routes": store.route_bindings()}

@@ -570,6 +570,41 @@ class Store:
                        )"""
                 )
                 db.execute(
+                    """CREATE TABLE IF NOT EXISTS probe_subscription_rollups (
+                           granularity TEXT NOT NULL,
+                           bucket_ms BIGINT NOT NULL,
+                           vantage_id TEXT NOT NULL,
+                           panel_id TEXT NOT NULL,
+                           config_id TEXT NOT NULL,
+                           remark TEXT,
+                           protocol TEXT,
+                           endpoint_host TEXT,
+                           endpoint_port INTEGER,
+                           backend_alias TEXT,
+                           relay_zone TEXT,
+                           physical_zone TEXT,
+                           sample_count BIGINT NOT NULL,
+                           ok_count BIGINT NOT NULL,
+                           failed_count BIGINT NOT NULL,
+                           ignored_count BIGINT NOT NULL,
+                           cold_count BIGINT NOT NULL,
+                           cold_sum_ms DOUBLE PRECISION NOT NULL,
+                           cold_min_ms DOUBLE PRECISION,
+                           cold_max_ms DOUBLE PRECISION,
+                           warm_count BIGINT NOT NULL,
+                           warm_sum_ms DOUBLE PRECISION NOT NULL,
+                           warm_min_ms DOUBLE PRECISION,
+                           warm_max_ms DOUBLE PRECISION,
+                           last_status TEXT,
+                           last_checked_at_ms BIGINT NOT NULL,
+                           PRIMARY KEY(granularity,bucket_ms,vantage_id,panel_id,config_id)
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS probe_subscription_rollups_by_panel
+                       ON probe_subscription_rollups(panel_id,granularity,bucket_ms DESC)"""
+                )
+                db.execute(
                     """UPDATE o3_zones SET lifecycle_state='retired',
                        retired_at=coalesce(retired_at,updated_at)
                        WHERE enabled=0 AND lifecycle_state='active'"""
@@ -1388,6 +1423,37 @@ class Store:
                     payload_json TEXT NOT NULL,
                     PRIMARY KEY(vantage_id,panel_id,config_id)
                 );
+                CREATE TABLE IF NOT EXISTS probe_subscription_rollups (
+                    granularity TEXT NOT NULL,
+                    bucket_ms INTEGER NOT NULL,
+                    vantage_id TEXT NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    config_id TEXT NOT NULL,
+                    remark TEXT,
+                    protocol TEXT,
+                    endpoint_host TEXT,
+                    endpoint_port INTEGER,
+                    backend_alias TEXT,
+                    relay_zone TEXT,
+                    physical_zone TEXT,
+                    sample_count INTEGER NOT NULL,
+                    ok_count INTEGER NOT NULL,
+                    failed_count INTEGER NOT NULL,
+                    ignored_count INTEGER NOT NULL,
+                    cold_count INTEGER NOT NULL,
+                    cold_sum_ms REAL NOT NULL,
+                    cold_min_ms REAL,
+                    cold_max_ms REAL,
+                    warm_count INTEGER NOT NULL,
+                    warm_sum_ms REAL NOT NULL,
+                    warm_min_ms REAL,
+                    warm_max_ms REAL,
+                    last_status TEXT,
+                    last_checked_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY(granularity,bucket_ms,vantage_id,panel_id,config_id)
+                );
+                CREATE INDEX IF NOT EXISTS probe_subscription_rollups_by_panel
+                    ON probe_subscription_rollups(panel_id,granularity,bucket_ms DESC);
                 CREATE TABLE IF NOT EXISTS traffic_meter_state (
                     zone_id TEXT NOT NULL,
                     meter_id TEXT NOT NULL,
@@ -5386,8 +5452,217 @@ class Store:
             "subscription_panels": panel_values,
         }
 
-    def prune_probe_observability(self, retention_hours: int = 24) -> dict[str, int]:
-        cutoff = int(time.time() * 1000) - max(1, retention_hours) * 3_600_000
+    @staticmethod
+    def _probe_rollup_rows(rows: list[dict[str, Any]], bucket_ms: int,
+                           *, source_is_rollup: bool = False) -> list[dict[str, Any]]:
+        grouped: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for source in rows:
+            timestamp = int(source.get("bucket_ms") if source_is_rollup
+                            else source.get("checked_at_ms") or 0)
+            bucket = timestamp // bucket_ms * bucket_ms
+            key = (
+                bucket, str(source.get("vantage_id") or ""),
+                str(source.get("panel_id") or ""),
+                str(source.get("config_id") or ""),
+            )
+            item = grouped.setdefault(key, {
+                "bucket_ms": bucket, "vantage_id": key[1], "panel_id": key[2],
+                "config_id": key[3], "remark": None, "protocol": None,
+                "endpoint_host": None, "endpoint_port": None, "backend_alias": None,
+                "relay_zone": None, "physical_zone": None, "sample_count": 0,
+                "ok_count": 0, "failed_count": 0, "ignored_count": 0,
+                "cold_count": 0, "cold_sum_ms": 0.0, "cold_min_ms": None,
+                "cold_max_ms": None, "warm_count": 0, "warm_sum_ms": 0.0,
+                "warm_min_ms": None, "warm_max_ms": None, "last_status": None,
+                "last_checked_at_ms": 0,
+            })
+            for field in ("remark", "protocol", "endpoint_host", "endpoint_port",
+                          "backend_alias", "relay_zone", "physical_zone"):
+                if source.get(field) is not None:
+                    item[field] = source[field]
+            if source_is_rollup:
+                for field in ("sample_count", "ok_count", "failed_count", "ignored_count",
+                              "cold_count", "warm_count"):
+                    item[field] += int(source.get(field) or 0)
+                for field in ("cold_sum_ms", "warm_sum_ms"):
+                    item[field] += float(source.get(field) or 0)
+                for stem in ("cold", "warm"):
+                    low, high = source.get(f"{stem}_min_ms"), source.get(f"{stem}_max_ms")
+                    if low is not None:
+                        item[f"{stem}_min_ms"] = (
+                            float(low) if item[f"{stem}_min_ms"] is None
+                            else min(item[f"{stem}_min_ms"], float(low))
+                        )
+                    if high is not None:
+                        item[f"{stem}_max_ms"] = (
+                            float(high) if item[f"{stem}_max_ms"] is None
+                            else max(item[f"{stem}_max_ms"], float(high))
+                        )
+                checked = int(source.get("last_checked_at_ms") or timestamp)
+            else:
+                status = str(source.get("status") or "unknown").lower()
+                item["sample_count"] += 1
+                item["ok_count"] += int(status == "ok")
+                item["ignored_count"] += int(status == "ignored")
+                item["failed_count"] += int(status not in {"ok", "ignored"})
+                for stem in ("cold", "warm"):
+                    value = source.get(f"{stem}_ttfb_ms")
+                    if value is None:
+                        continue
+                    value = float(value)
+                    item[f"{stem}_count"] += 1
+                    item[f"{stem}_sum_ms"] += value
+                    item[f"{stem}_min_ms"] = (
+                        value if item[f"{stem}_min_ms"] is None
+                        else min(item[f"{stem}_min_ms"], value)
+                    )
+                    item[f"{stem}_max_ms"] = (
+                        value if item[f"{stem}_max_ms"] is None
+                        else max(item[f"{stem}_max_ms"], value)
+                    )
+                checked = int(source.get("checked_at_ms") or timestamp)
+            if checked >= item["last_checked_at_ms"]:
+                item["last_checked_at_ms"] = checked
+                item["last_status"] = source.get("last_status") if source_is_rollup else source.get("status")
+        return list(grouped.values())
+
+    @staticmethod
+    def _write_probe_rollups(db: Any, granularity: str,
+                             rows: list[dict[str, Any]]) -> None:
+        statement = """INSERT INTO probe_subscription_rollups
+            (granularity,bucket_ms,vantage_id,panel_id,config_id,remark,protocol,
+             endpoint_host,endpoint_port,backend_alias,relay_zone,physical_zone,
+             sample_count,ok_count,failed_count,ignored_count,cold_count,cold_sum_ms,
+             cold_min_ms,cold_max_ms,warm_count,warm_sum_ms,warm_min_ms,warm_max_ms,
+             last_status,last_checked_at_ms)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(granularity,bucket_ms,vantage_id,panel_id,config_id)
+            DO UPDATE SET remark=excluded.remark,protocol=excluded.protocol,
+             endpoint_host=excluded.endpoint_host,endpoint_port=excluded.endpoint_port,
+             backend_alias=excluded.backend_alias,relay_zone=excluded.relay_zone,
+             physical_zone=excluded.physical_zone,sample_count=excluded.sample_count,
+             ok_count=excluded.ok_count,failed_count=excluded.failed_count,
+             ignored_count=excluded.ignored_count,cold_count=excluded.cold_count,
+             cold_sum_ms=excluded.cold_sum_ms,cold_min_ms=excluded.cold_min_ms,
+             cold_max_ms=excluded.cold_max_ms,warm_count=excluded.warm_count,
+             warm_sum_ms=excluded.warm_sum_ms,warm_min_ms=excluded.warm_min_ms,
+             warm_max_ms=excluded.warm_max_ms,last_status=excluded.last_status,
+             last_checked_at_ms=excluded.last_checked_at_ms"""
+        values = []
+        for row in rows:
+            values.append((granularity, row["bucket_ms"], row["vantage_id"],
+                           row["panel_id"], row["config_id"], row["remark"],
+                           row["protocol"], row["endpoint_host"], row["endpoint_port"],
+                           row["backend_alias"], row["relay_zone"], row["physical_zone"],
+                           row["sample_count"], row["ok_count"], row["failed_count"],
+                           row["ignored_count"], row["cold_count"], row["cold_sum_ms"],
+                           row["cold_min_ms"], row["cold_max_ms"], row["warm_count"],
+                           row["warm_sum_ms"], row["warm_min_ms"], row["warm_max_ms"],
+                           row["last_status"], row["last_checked_at_ms"]))
+        if values:
+            db.executemany(statement, values)
+
+    def rollup_probe_observability(self, now_ms: int | None = None) -> dict[str, int]:
+        now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        hour_ms, day_ms = 3_600_000, 86_400_000
+        current_hour = now_ms // hour_ms * hour_ms
+        current_day = now_ms // day_ms * day_ms
+        with self.connect() as db:
+            raw = [dict(row) for row in db.execute(
+                """SELECT * FROM probe_subscription_results
+                   WHERE checked_at_ms<? ORDER BY checked_at_ms""", (current_hour,)
+            ).fetchall()]
+            hourly = self._probe_rollup_rows(raw, hour_ms)
+            self._write_probe_rollups(db, "hour", hourly)
+            completed_hours = [dict(row) for row in db.execute(
+                """SELECT * FROM probe_subscription_rollups
+                   WHERE granularity='hour' AND bucket_ms<? ORDER BY bucket_ms""",
+                (current_day,),
+            ).fetchall()]
+            daily = self._probe_rollup_rows(completed_hours, day_ms, source_is_rollup=True)
+            self._write_probe_rollups(db, "day", daily)
+        return {"hourly": len(hourly), "daily": len(daily)}
+
+    def probe_subscription_history(self, *, range_ms: int, panel_id: str | None = None,
+                                   config_id: str | None = None,
+                                   vantage_id: str = "cellular-primary") -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        start_ms = now_ms - max(3_600_000, int(range_ms))
+        granularity = "day" if range_ms > 90 * 86_400_000 else "hour"
+        bucket_ms = 86_400_000 if granularity == "day" else 3_600_000
+        clauses = ["granularity=?", "vantage_id=?", "bucket_ms>=?"]
+        args: list[Any] = [granularity, vantage_id, start_ms // bucket_ms * bucket_ms]
+        if panel_id:
+            clauses.append("panel_id=?")
+            args.append(panel_id)
+        if config_id:
+            clauses.append("config_id=?")
+            args.append(config_id)
+        with self.connect() as db:
+            stored = [dict(row) for row in db.execute(
+                "SELECT * FROM probe_subscription_rollups WHERE " + " AND ".join(clauses)
+                + " ORDER BY bucket_ms,panel_id,config_id", tuple(args)
+            ).fetchall()]
+            raw_clauses = ["vantage_id=?", "checked_at_ms>=?"]
+            raw_args: list[Any] = [vantage_id, max(start_ms, now_ms // bucket_ms * bucket_ms)]
+            if panel_id:
+                raw_clauses.append("panel_id=?")
+                raw_args.append(panel_id)
+            if config_id:
+                raw_clauses.append("config_id=?")
+                raw_args.append(config_id)
+            raw = [dict(row) for row in db.execute(
+                "SELECT * FROM probe_subscription_results WHERE " + " AND ".join(raw_clauses)
+                + " ORDER BY checked_at_ms", tuple(raw_args)
+            ).fetchall()]
+        current = self._probe_rollup_rows(raw, bucket_ms)
+        merged = {
+            (row["bucket_ms"], row["panel_id"], row["config_id"]): row for row in stored
+        }
+        merged.update({
+            (row["bucket_ms"], row["panel_id"], row["config_id"]): row for row in current
+        })
+        series: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in sorted(merged.values(), key=lambda value: (
+                value["panel_id"], value["config_id"], value["bucket_ms"])):
+            key = (str(row["panel_id"]), str(row["config_id"]))
+            item = series.setdefault(key, {
+                "panel_id": key[0], "config_id": key[1], "remark": row.get("remark"),
+                "protocol": row.get("protocol"), "endpoint_host": row.get("endpoint_host"),
+                "endpoint_port": row.get("endpoint_port"), "backend_alias": row.get("backend_alias"),
+                "relay_zone": row.get("relay_zone"), "physical_zone": row.get("physical_zone"),
+                "points": [],
+            })
+            for field in ("remark", "protocol", "endpoint_host", "endpoint_port",
+                          "backend_alias", "relay_zone", "physical_zone"):
+                if row.get(field) is not None:
+                    item[field] = row[field]
+            samples, warm_count = int(row.get("sample_count") or 0), int(row.get("warm_count") or 0)
+            item["points"].append({
+                "bucket_ms": int(row["bucket_ms"]), "samples": samples,
+                "passing": int(row.get("ok_count") or 0),
+                "failing": int(row.get("failed_count") or 0),
+                "ignored": int(row.get("ignored_count") or 0),
+                "success_percent": round(100 * int(row.get("ok_count") or 0) / samples, 2)
+                if samples else None,
+                "warm_ttfb_average_ms": round(float(row.get("warm_sum_ms") or 0) / warm_count, 2)
+                if warm_count else None,
+                "warm_ttfb_min_ms": row.get("warm_min_ms"),
+                "warm_ttfb_max_ms": row.get("warm_max_ms"),
+                "last_status": row.get("last_status"),
+                "last_checked_at_ms": int(row.get("last_checked_at_ms") or 0),
+            })
+        return {
+            "start_ms": start_ms, "end_ms": now_ms, "granularity": granularity,
+            "bucket_ms": bucket_ms, "series": list(series.values()),
+        }
+
+    def prune_probe_observability(self, retention_hours: int = 24,
+                                  hourly_retention_days: int = 90,
+                                  daily_retention_days: int = 730) -> dict[str, int]:
+        now_ms = int(time.time() * 1000)
+        rollups = self.rollup_probe_observability(now_ms)
+        cutoff = now_ms - max(1, retention_hours) * 3_600_000
         with self.connect() as db:
             subscription = db.execute(
                 "DELETE FROM probe_subscription_results WHERE checked_at_ms<?", (cutoff,)
@@ -5398,10 +5673,24 @@ class Store:
             reports = db.execute(
                 "DELETE FROM probe_vantage_reports WHERE checked_at_ms<?", (cutoff,)
             ).rowcount
+            hourly = db.execute(
+                """DELETE FROM probe_subscription_rollups
+                   WHERE granularity='hour' AND bucket_ms<?""",
+                (now_ms - max(1, hourly_retention_days) * 86_400_000,),
+            ).rowcount
+            daily = db.execute(
+                """DELETE FROM probe_subscription_rollups
+                   WHERE granularity='day' AND bucket_ms<?""",
+                (now_ms - max(1, daily_retention_days) * 86_400_000,),
+            ).rowcount
         return {
             "reports": int(reports or 0),
             "subscription_results": int(subscription or 0),
             "subscription_latest": int(latest or 0),
+            "hourly_rollups": int(rollups["hourly"]),
+            "daily_rollups": int(rollups["daily"]),
+            "hourly_pruned": int(hourly or 0),
+            "daily_pruned": int(daily or 0),
         }
 
     def vantage_probe_config(self) -> dict[str, Any]:

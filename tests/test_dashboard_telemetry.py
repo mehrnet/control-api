@@ -65,6 +65,23 @@ def test_nodes_history_has_four_svg_charts_and_shared_controls() -> None:
     assert "/api/v1/telemetry?range=" in html
 
 
+def test_fleet_history_tooltip_uses_server_identity_metadata() -> None:
+    html = dashboard_html()
+
+    assert html.count("function showSharedCursor(") == 1
+    assert "function telemetrySeriesIdentity(series)" in html
+    assert "series?.alias||fallback" in html
+    assert "series?.address||''" in html
+    assert "series?.label||''" in html
+    assert "label!==alias&&label!==address" in html
+    assert "secondary=address?address+(showLabel?` (${label})`:''):showLabel?label:''" in html
+    assert 'class="chart-tooltip-identity"' in html
+    assert 'class="chart-tooltip-value"' in html
+    assert "grid-template-columns:auto minmax(0,1fr) minmax(4.75rem,auto)" in html
+    assert "width:max-content" in html
+    assert "max-width:min(20rem,calc(100vw - 1rem))" in html
+
+
 def test_host_pressure_warnings_are_accessible_and_inspectable() -> None:
     html = dashboard_html()
 

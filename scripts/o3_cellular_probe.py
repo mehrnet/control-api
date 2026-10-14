@@ -34,6 +34,7 @@ ROOT = os.getenv(
 ).rstrip("/")
 VANTAGE_ID = os.getenv("O3_VANTAGE_ID", "cellular-primary").strip()
 XRAY_BIN = os.getenv("O3_XRAY_BIN", "/var/lib/o3/bin/xray-26.3.27")
+XRAY_WORKERS = max(1, min(32, int(os.getenv("O3_XRAY_PROBE_WORKERS", "12"))))
 CACHE_PATH = Path(os.getenv("O3_PROBE_CONFIG_CACHE", "/tmp/o3-vantage-config.json"))
 XRAY_STATE_PATH = Path(os.getenv("O3_XRAY_PROBE_STATE", "/tmp/o3-xray-probe-state.json"))
 IRAN_CONNECTIVITY_CANARIES = ("khamenei.ir", "217.218.127.127", "2.189.44.44")
@@ -350,7 +351,7 @@ def run() -> None:
                 config.get("xray_targets") or [
                     DEFAULT_LATENCY_TARGET, *DEFAULT_AVAILABILITY_TARGETS,
                 ],
-                XRAY_BIN, workers=64,
+                XRAY_BIN, workers=XRAY_WORKERS,
             )
         except Exception as exc:
             # Administrative/probe-runtime faults must remain visible, but
@@ -372,6 +373,7 @@ def run() -> None:
     body = {
         "vantage_id": VANTAGE_ID, "checked_at_ms": checked_at_ms,
         "duration_ms": round((time.monotonic() - cycle_started) * 1000, 2),
+        "xray_probe_workers": XRAY_WORKERS,
         "vantage_canary_ok": canary_ok,
         "vantage_canaries": network["canaries"], "network": network,
         "results": results, "xray_results": xray_results,

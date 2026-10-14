@@ -150,3 +150,40 @@ def test_ignored_configs_keep_source_order_and_do_not_affect_health(tmp_path):
     assert config_rows[0]["diagnosis"] == "ignored"
     assert value["summary"]["subscriptions"]["passing"] == 1
     assert value["summary"]["subscriptions"]["total"] == 1
+
+
+def test_subscription_probe_history_rolls_raw_samples_into_hourly_and_daily_rows(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    now = int(time.time() * 1000)
+    checked = now - 2 * 86_400_000
+    save_report(store, checked, [{
+        "panel_id": "panel-a", "config_id": "config-1", "remark": "Germany",
+        "protocol": "vless", "status": "ok", "warm_ttfb_ms": 120,
+        "cold_ttfb_ms": 240, "endpoint_host": "edge.example", "endpoint_port": 443,
+        "relay_zone": "edge-a", "physical_zone": "server-a",
+    }])
+    save_report(store, checked + 60_000, [{
+        "panel_id": "panel-a", "config_id": "config-1", "remark": "Germany",
+        "protocol": "vless", "status": "failed", "endpoint_host": "edge.example",
+        "endpoint_port": 443, "relay_zone": "edge-a", "physical_zone": "server-a",
+    }])
+
+    first = store.rollup_probe_observability(now)
+    second = store.rollup_probe_observability(now)
+    history = store.probe_subscription_history(
+        range_ms=7 * 86_400_000, panel_id="panel-a", config_id="config-1"
+    )
+
+    assert first == second == {"hourly": 1, "daily": 1}
+    assert history["granularity"] == "hour"
+    assert len(history["series"]) == 1
+    point = history["series"][0]["points"][0]
+    assert point["samples"] == 2
+    assert point["passing"] == 1
+    assert point["failing"] == 1
+    assert point["success_percent"] == 50.0
+    assert point["warm_ttfb_average_ms"] == 120.0
+    with store.connect() as db:
+        assert db.execute(
+            "SELECT count(*) FROM probe_subscription_rollups WHERE granularity='day'"
+        ).fetchone()[0] == 1

@@ -679,10 +679,14 @@ class TelemetryCollector:
         series: dict[str, dict[str, Any]] = {}
         for row in rows:
             zone_id = str(row["zone_id"])
+            metadata = zone_meta.get(zone_id, {})
             item = series.setdefault(zone_id, {
                 "zone_id": zone_id,
-                "name": zone_meta.get(zone_id, {}).get("name", zone_id),
-                "role": zone_meta.get(zone_id, {}).get("role"),
+                "name": metadata.get("name", zone_id),
+                "alias": metadata.get("node_alias") or zone_id,
+                "address": metadata.get("observed_ipv4") or metadata.get("address"),
+                "label": metadata.get("name"),
+                "role": metadata.get("role"),
                 "points": [],
             })
             item["points"].append({key: row[key] for key in row.keys() if key != "zone_id"})
@@ -739,6 +743,10 @@ class TelemetryCollector:
                 item = last_hour.setdefault(zone_id, {
                     "zone_id": zone_id,
                     "name": zone_meta.get(zone_id, {}).get("name", zone_id),
+                    "alias": zone_meta.get(zone_id, {}).get("node_alias") or zone_id,
+                    "address": (zone_meta.get(zone_id, {}).get("observed_ipv4")
+                                or zone_meta.get(zone_id, {}).get("address")),
+                    "label": zone_meta.get(zone_id, {}).get("name"),
                     "role": zone_meta.get(zone_id, {}).get("role"),
                     "points": [],
                 })
