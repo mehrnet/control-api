@@ -14,6 +14,7 @@ if not shutil.which("chromium") or not shutil.which("chromedriver"):
 
 from selenium import webdriver
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.chrome.options import Options
 
@@ -133,6 +134,8 @@ def browser():
 def test_subscription_matrix_is_dense_stable_and_responsive(browser, probe_url: str) -> None:
     browser.set_window_size(1280, 900)
     browser.get(probe_url)
+    browser.execute_script("localStorage.clear()")
+    browser.refresh()
     WebDriverWait(browser, 15).until(
         lambda page: len(page.find_elements(By.CSS_SELECTOR, ".probe-config-row")) == 8
     )
@@ -170,32 +173,112 @@ def test_subscription_matrix_is_dense_stable_and_responsive(browser, probe_url: 
     assert not measured["clipped"]
     assert measured["sourceRows"] == 0
 
-    toggle = browser.find_element(By.ID, "probeBackendToggle")
-    assert not toggle.is_selected()
-    toggle.click()
+    selected = browser.find_element(By.CSS_SELECTOR, ".probe-address-option.selected")
+    assert selected.text == "Censored Address"
+    assert selected.get_attribute("tabindex") == "0"
+    assert [
+        option.get_attribute("tabindex")
+        for option in browser.find_elements(By.CSS_SELECTOR, ".probe-address-option")
+    ] == ["0", "-1", "-1"]
+    censored = browser.find_element(
+        By.CSS_SELECTOR, '.probe-config-row[title*="Frankfurt"] .probe-config-endpoint'
+    )
+    assert censored.text == "****-**.*******.****:443"
+    assert "edge-de.example.test" not in censored.find_element(
+        By.XPATH, "ancestor::article"
+    ).get_attribute("title")
+    placeholder = browser.find_element(
+        By.CSS_SELECTOR, '.probe-config-row[title*="Subscription update"] .probe-config-endpoint'
+    )
+    assert placeholder.text == "always.update.please:443"
+    unsupported = browser.find_element(
+        By.CSS_SELECTOR, '.probe-config-row[title*="Experimental mobile"] .probe-config-endpoint'
+    )
+    assert unsupported.text == "***.*******.****:8443"
+
+    selected.send_keys(Keys.ARROW_RIGHT)
+    original = browser.find_element(
+        By.CSS_SELECTOR, '.probe-config-row[title*="Frankfurt"] .probe-config-endpoint'
+    )
+    assert original.text == "edge-de.example.test:443"
+    assert browser.execute_script(
+        "return document.activeElement.dataset.probeAddressMode"
+    ) == "original"
+    assert browser.execute_script(
+        "return localStorage.getItem('o3-probe-address-mode')"
+    ) == "original"
+
+    browser.switch_to.active_element.send_keys(Keys.ARROW_DOWN)
     backend = browser.find_element(
         By.CSS_SELECTOR, '.probe-config-row[title*="Frankfurt"] .probe-config-endpoint'
     )
     assert backend.text == "ce1g 37.27.253.60:443"
     assert browser.execute_script(
-        "return localStorage.getItem('o3-probe-display-backends')"
-    ) == "1"
+        "return document.activeElement.dataset.probeAddressMode"
+    ) == "edge"
+    assert [
+        option.get_attribute("tabindex")
+        for option in browser.find_elements(By.CSS_SELECTOR, ".probe-address-option")
+    ] == ["-1", "-1", "0"]
+    assert browser.execute_script(
+        "return localStorage.getItem('o3-probe-address-mode')"
+    ) == "edge"
+
+    browser.switch_to.active_element.send_keys(Keys.ARROW_RIGHT)
+    assert browser.execute_script(
+        "return document.activeElement.dataset.probeAddressMode"
+    ) == "censored"
+    browser.switch_to.active_element.send_keys(Keys.ARROW_LEFT)
+    assert browser.execute_script(
+        "return document.activeElement.dataset.probeAddressMode"
+    ) == "edge"
     browser.refresh()
     WebDriverWait(browser, 15).until(
-        lambda page: page.find_element(By.ID, "probeBackendToggle").is_selected()
+        lambda page: page.find_element(
+            By.CSS_SELECTOR, '[data-probe-address-mode="edge"]'
+        ).get_attribute("aria-checked") == "true"
+    )
+
+    browser.execute_script("""
+      localStorage.removeItem('o3-probe-address-mode');
+      localStorage.setItem('o3-probe-display-backends','0');
+    """)
+    browser.refresh()
+    WebDriverWait(browser, 15).until(
+        lambda page: page.find_element(
+            By.CSS_SELECTOR, '[data-probe-address-mode="original"]'
+        ).get_attribute("aria-checked") == "true"
+    )
+    assert browser.execute_script(
+        "return localStorage.getItem('o3-probe-address-mode')"
+    ) == "original"
+
+    browser.execute_script("""
+      localStorage.removeItem('o3-probe-address-mode');
+      localStorage.setItem('o3-probe-display-backends','1');
+    """)
+    browser.refresh()
+    WebDriverWait(browser, 15).until(
+        lambda page: page.find_element(
+            By.CSS_SELECTOR, '[data-probe-address-mode="edge"]'
+        ).get_attribute("aria-checked") == "true"
     )
 
     browser.set_window_size(390, 844)
+    browser.find_element(By.CSS_SELECTOR, ".probe-details > summary").click()
     mobile = browser.execute_script("""
       const rows=[...document.querySelectorAll('.probe-config-row')];
+      const toolbar=document.querySelector('.probe-subscription-toolbar');
       return {
         documentWidth:document.documentElement.scrollWidth,
         viewportWidth:innerWidth,
         columns:new Set(rows.map(row=>Math.round(row.getBoundingClientRect().left))).size,
         minHeight:Math.min(...rows.map(row=>row.getBoundingClientRect().height)),
+        toolbarClipped:toolbar.scrollWidth>toolbar.clientWidth+1,
       };
     """)
     assert mobile["documentWidth"] <= mobile["viewportWidth"] + 1
     assert mobile["columns"] == 1
     assert mobile["minHeight"] >= 53
+    assert not mobile["toolbarClipped"]
     assert not [entry for entry in browser.get_log("browser") if entry["level"] == "SEVERE"]
