@@ -59,7 +59,7 @@ from .ports import AGENT_API_PORT, LEGACY_AGENT_API_PORT, agent_api_url
 from .probes import (
     PRIMARY_VANTAGE_ID, MASS_CONFIRMATION_WINDOW_MS, active_ingress_zone_ids,
     classify_vantage, confirming_vantages, correlated_path_failure,
-    path_evidence, report_age_error,
+    partition_reachability_transitions, path_evidence, report_age_error,
 )
 from . import bedrock
 from .agent_release import load_agent_release
@@ -2926,18 +2926,43 @@ exec sudo "$tmp"
         transitions = []
         if vantage_id == PRIMARY_VANTAGE_ID:
             transitions = store.save_reachability(vantage_id, checked_at_ms, clean)
-        if transitions:
+        active_transitions, candidate_transitions = partition_reachability_transitions(
+            transitions, active_zones,
+        )
+        if candidate_transitions:
+            blocked_candidates = [
+                row for row in candidate_transitions if row.get("state") == "blocked"
+            ]
+            publish_system_step(
+                "system.candidate.reachability",
+                title=("Route candidates quarantined" if blocked_candidates
+                       else "Route candidates restored"),
+                step="candidate health", status=(
+                    "attention" if blocked_candidates else "healthy"
+                ),
+                details=(
+                    f"Vantage: {vantage_id}\n"
+                    f"Candidates changed: {len(candidate_transitions)}\n"
+                    "No active assignment was changed. Unhealthy candidates are "
+                    "excluded from future direct-ingress plans until a successful "
+                    "authoritative probe."
+                ),
+                icon="🛡️" if blocked_candidates else "🟢",
+            )
+        if active_transitions:
             store.enqueue_reconciliation(
                 "routing-health", "routing.health", scope_type="routing",
                 scope_id="fleet", trigger="reachability.transition", priority=90,
-                payload={"transitions": transitions, "vantage_id": vantage_id},
+                payload={"transitions": active_transitions, "vantage_id": vantage_id},
                 reason=(
-                    f"{len(transitions)} reachability transition(s) from {vantage_id}"
+                    f"{len(active_transitions)} active reachability transition(s) from {vantage_id}"
                 ),
             )
         return {
             "status": "recorded", "vantage_id": vantage_id,
             "results": len(clean), "transitions": len(transitions),
+            "active_transitions": len(active_transitions),
+            "candidate_transitions": len(candidate_transitions),
             "icmp_authoritative": icmp_authoritative,
             "responding_peers": responding_peers,
             "vantage_canary_ok": canary_ok,

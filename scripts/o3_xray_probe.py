@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 import os
@@ -68,7 +69,9 @@ def _stream_settings(query: dict[str, list[str]]) -> dict[str, Any]:
             "path": path, "host": host,
         }
     elif network == "tcp":
-        settings["tcpSettings"] = {"header": {"type": first("headerType", "none")}}
+        settings["tcpSettings"] = {
+            "header": {"type": first("headerType", "none") or "none"},
+        }
     sni = first("sni") or first("serverName") or host
     fingerprint = first("fp", "chrome")
     alpn = [part for part in first("alpn").split(",") if part]
@@ -243,6 +246,33 @@ def _https_ttfb(proxy_port: int, url: str, timeout: float = 12.0) -> float:
     return elapsed
 
 
+def build_probe_runtime(configs: list[dict[str, Any]], ports: list[int]) -> dict[str, Any]:
+    inbounds = []
+    outbounds = []
+    rules = []
+    for index, (row, port) in enumerate(zip(configs, ports)):
+        # The same share link can intentionally appear in multiple monitored
+        # panels. Runtime tags are process-local and must remain unique even
+        # when the stable per-panel config identity is duplicated.
+        inbound_tag = f"probe-{index}-{row['config_id']}"
+        outbound = copy.deepcopy(row["outbound"])
+        outbound["tag"] = f"out-{index}-{row['config_id']}"
+        inbounds.append({
+            "tag": inbound_tag, "listen": "127.0.0.1", "port": port,
+            "protocol": "socks", "settings": {"auth": "noauth", "udp": True},
+        })
+        outbounds.append(outbound)
+        rules.append({
+            "type": "field", "inboundTag": [inbound_tag],
+            "outboundTag": outbound["tag"],
+        })
+    return {
+        "log": {"loglevel": "none"}, "inbounds": inbounds,
+        "outbounds": outbounds + [{"tag": "blocked", "protocol": "blackhole"}],
+        "routing": {"domainStrategy": "AsIs", "rules": rules},
+    }
+
+
 def probe_configs(configs: list[dict[str, Any]], targets: list[str], xray_bin: str,
                   *, workers: int = 32) -> list[dict[str, Any]]:
     configs = configs[:500]
@@ -255,25 +285,7 @@ def probe_configs(configs: list[dict[str, Any]], targets: list[str], xray_bin: s
             "status": "unavailable", "error": "Xray probe binary is unavailable",
         } for row in configs]
     ports = _reserve_ports(len(configs))
-    inbounds = []
-    outbounds = []
-    rules = []
-    for row, port in zip(configs, ports):
-        inbound_tag = "probe-" + row["config_id"]
-        inbounds.append({
-            "tag": inbound_tag, "listen": "127.0.0.1", "port": port,
-            "protocol": "socks", "settings": {"auth": "noauth", "udp": True},
-        })
-        outbounds.append(row["outbound"])
-        rules.append({
-            "type": "field", "inboundTag": [inbound_tag],
-            "outboundTag": row["outbound"]["tag"],
-        })
-    runtime = {
-        "log": {"loglevel": "none"}, "inbounds": inbounds,
-        "outbounds": outbounds + [{"tag": "blocked", "protocol": "blackhole"}],
-        "routing": {"domainStrategy": "AsIs", "rules": rules},
-    }
+    runtime = build_probe_runtime(configs, ports)
     with tempfile.TemporaryDirectory(prefix="o3-xray-probe-") as temp:
         path = os.path.join(temp, "config.json")
         with open(path, "w", encoding="utf-8") as handle:

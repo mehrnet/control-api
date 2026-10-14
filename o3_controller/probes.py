@@ -81,6 +81,18 @@ def active_ingress_zone_ids(assignments: list[dict[str, Any]]) -> set[str]:
     return result
 
 
+def partition_reachability_transitions(
+    transitions: list[dict[str, Any]], active_zone_ids: set[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Separate incidents that affect live ingress from standby candidates."""
+    active: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
+    for row in transitions:
+        target = active if str(row.get("zone_id") or "") in active_zone_ids else candidates
+        target.append(row)
+    return active, candidates
+
+
 def path_evidence(item: dict[str, Any], *, vantage_authoritative: bool) -> dict[str, Any]:
     """Classify a user-facing path independently from administrative SSH."""
     raw_path = item.get("data_plane_ok")

@@ -212,6 +212,7 @@ def data_plane_probe(targets: list[dict[str, Any]]) -> tuple[bool | None, list[d
             results.append({
                 "host": target["host"], "port": int(target["port"]),
                 "panel_id": target.get("panel_id"), "host_id": target.get("host_id"),
+                "target_role": target.get("target_role", "active-ingress"),
                 "ok": ok, "latency_ms": latency, "error": error,
             })
     return any(row["ok"] for row in results), results
@@ -282,12 +283,30 @@ def subscription_configs(config: dict[str, Any]) -> tuple[list[dict[str, Any]], 
                     "error": f"{type(payload).__name__}: {str(payload)[:300]}",
                 })
                 continue
+            # Emit an explicit fetch result even for an empty or malformed
+            # subscription. This lets the controller distinguish a reachable
+            # monitor source with no usable configs from a paused, deleted, or
+            # otherwise unreachable subscription endpoint.
+            failures.append({
+                "panel_id": panel_id, "config_id": "subscription-fetch",
+                "remark": "Subscription endpoint", "protocol": "subscription",
+                "endpoint_host": urllib.parse.urlsplit(
+                    str(panel.get("subscription_url") or "")
+                ).hostname,
+                "endpoint_port": 443, "status": "ok",
+            })
             for uri in decode_subscription(payload):
                 parsed = parse_share_link(uri)
                 if parsed:
                     parsed["panel_id"] = panel_id
                     parsed_configs.append(parsed)
-    return parsed_configs, failures
+    # A panel may render the same share link more than once. It represents one
+    # protocol identity for monitoring and one database key; probing it twice
+    # wastes sockets and can produce duplicate report rows.
+    unique: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in parsed_configs:
+        unique[(str(row["panel_id"]), str(row["config_id"]))] = row
+    return list(unique.values()), failures
 
 
 def post_report(body: dict[str, Any]) -> dict[str, Any]:
@@ -315,10 +334,25 @@ def run() -> None:
     xray_results = []
     if xray_due(int(config.get("xray_interval_seconds") or 120)):
         configs, fetch_failures = subscription_configs(config)
-        xray_results = fetch_failures + probe_configs(
-            configs, config.get("xray_targets") or ["https://www.youtube.com/generate_204"],
-            XRAY_BIN, workers=64,
-        )
+        try:
+            protocol_results = probe_configs(
+                configs,
+                config.get("xray_targets") or ["https://www.youtube.com/generate_204"],
+                XRAY_BIN, workers=64,
+            )
+        except Exception as exc:
+            # Administrative/probe-runtime faults must remain visible, but
+            # they must never prevent the network controls and path evidence
+            # from reaching the controller.
+            protocol_results = [{
+                **{key: row[key] for key in (
+                    "panel_id", "config_id", "remark", "protocol",
+                    "endpoint_host", "endpoint_port",
+                )},
+                "status": "unavailable",
+                "error": f"probe runtime failed: {type(exc).__name__}: {str(exc)[:240]}",
+            } for row in configs]
+        xray_results = fetch_failures + protocol_results
         mark_xray_complete()
     checked_at_ms = int(time.time() * 1000)
     canary_ok = any(row.get("ok") is True for row in network["canaries"])

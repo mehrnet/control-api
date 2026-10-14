@@ -1,6 +1,6 @@
 from o3_controller.probes import (
     classify_vantage, confirming_vantages, correlated_path_failure,
-    path_evidence, report_age_error,
+    partition_reachability_transitions, path_evidence, report_age_error,
 )
 
 
@@ -84,3 +84,13 @@ def test_late_and_future_reports_are_rejected():
     assert report_age_error(900_001, now_ms=1_000_000) is not None
     assert report_age_error(1_015_001, now_ms=1_000_000) is not None
     assert report_age_error(950_000, now_ms=1_000_000) is None
+
+
+def test_candidate_transition_does_not_enter_active_remediation():
+    transitions = [
+        {"zone_id": "live", "state": "blocked"},
+        {"zone_id": "standby", "state": "blocked"},
+    ]
+    active, candidates = partition_reachability_transitions(transitions, {"live"})
+    assert [row["zone_id"] for row in active] == ["live"]
+    assert [row["zone_id"] for row in candidates] == ["standby"]

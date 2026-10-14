@@ -4878,8 +4878,26 @@ class Store:
                                   controller_latency_ms: float | None,
                                   payload: dict[str, Any]) -> int:
         received_at_ms = int(time.time() * 1000)
+        raw_subscriptions = payload.get("xray_results") or []
+        deduplicated: dict[tuple[str, str], dict[str, Any]] = {}
+        for item in raw_subscriptions:
+            if not isinstance(item, dict):
+                continue
+            panel_id = str(item.get("panel_id") or "").strip()
+            config_id = str(item.get("config_id") or "").strip()
+            if panel_id and config_id:
+                deduplicated[(panel_id, config_id)] = item
+        subscriptions = list(deduplicated.values())
+        payload = {**payload, "xray_results": subscriptions}
         encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-        subscriptions = payload.get("xray_results") or []
+        observed_configs: dict[str, set[str]] = {}
+        for item in subscriptions:
+            if not isinstance(item, dict):
+                continue
+            panel_id = str(item.get("panel_id") or "").strip()
+            config_id = str(item.get("config_id") or "").strip()
+            if panel_id and config_id:
+                observed_configs.setdefault(panel_id, set()).add(config_id)
         with self.connect() as db:
             cursor = db.execute(
                 """INSERT INTO probe_vantage_reports
@@ -4907,6 +4925,17 @@ class Store:
                 "DELETE FROM probe_subscription_results WHERE report_id=?",
                 (report_id,),
             )
+            # A probe run is an atomic view of each included subscription.
+            # Remove stale configs before inserting the new view; otherwise a
+            # previous successful run can hide a newly paused/deleted monitor.
+            for panel_id, config_ids in observed_configs.items():
+                placeholders = ",".join("?" for _ in config_ids)
+                db.execute(
+                    f"""DELETE FROM probe_subscription_latest
+                        WHERE vantage_id=? AND panel_id=?
+                          AND config_id NOT IN ({placeholders})""",
+                    (vantage_id, panel_id, *sorted(config_ids)),
+                )
             for item in subscriptions:
                 if not isinstance(item, dict):
                     continue
@@ -4986,6 +5015,12 @@ class Store:
                 """SELECT * FROM probe_subscription_latest
                    ORDER BY vantage_id,panel_id,config_id"""
             ).fetchall()
+            panel_names = {
+                str(row["panel_id"]): str(row["name"])
+                for row in db.execute(
+                    "SELECT panel_id,name FROM panel_registry WHERE deleted=0"
+                ).fetchall()
+            }
         subscriptions = []
         selected_vantage = str(primary.get("vantage_id")) if primary else "cellular-primary"
         for row in subscription_rows:
@@ -5019,7 +5054,15 @@ class Store:
             peer_works = any(
                 peer is not item and peer.get("status") == "ok" for peer in peers
             )
-            if item.get("status") == "ok":
+            is_subscription_control = (
+                str(item.get("protocol") or "") == "subscription"
+                or str(item.get("config_id") or "") == "subscription-fetch"
+            )
+            if is_subscription_control and item.get("status") != "ok":
+                diagnosis = "monitoring_subscription_unavailable"
+            elif is_subscription_control:
+                diagnosis = "monitoring_subscription_reachable"
+            elif item.get("status") == "ok":
                 diagnosis = "healthy"
             elif vantage_suppressed or item.get("status") == "inconclusive":
                 diagnosis = "inconclusive_vantage"
@@ -5036,7 +5079,12 @@ class Store:
                 "confirmed_failed": route_failed,
                 "same_backend_passing": peer_works,
             }
-        passing = [row for row in subscriptions if row.get("status") == "ok"]
+        config_results = [
+            row for row in subscriptions
+            if str(row.get("protocol") or "") != "subscription"
+            and str(row.get("config_id") or "") != "subscription-fetch"
+        ]
+        passing = [row for row in config_results if row.get("status") == "ok"]
         warm = [
             float(row["warm_ttfb_ms"]) for row in passing
             if row.get("warm_ttfb_ms") is not None
@@ -5045,15 +5093,37 @@ class Store:
         for row in subscriptions:
             panel_id = str(row.get("panel_id") or "unknown")
             panel = panels.setdefault(panel_id, {
-                "panel_id": panel_id, "passing": 0, "total": 0, "results": [],
+                "panel_id": panel_id,
+                "panel_name": panel_names.get(panel_id, panel_id),
+                "passing": 0, "total": 0, "results": [],
             })
-            panel["total"] += 1
-            panel["passing"] += int(row.get("status") == "ok")
             panel["results"].append(row)
         panel_values = []
         for panel in panels.values():
+            controls = [
+                row for row in panel["results"]
+                if str(row.get("protocol") or "") == "subscription"
+                or str(row.get("config_id") or "") == "subscription-fetch"
+            ]
+            results = [row for row in panel["results"] if row not in controls]
+            panel["total"] = len(results)
+            panel["passing"] = sum(row.get("status") == "ok" for row in results)
+            endpoint = controls[-1] if controls else None
+            panel["subscription_endpoint_ok"] = (
+                endpoint.get("status") == "ok" if endpoint else None
+            )
+            if endpoint and endpoint.get("status") != "ok":
+                panel["monitoring_state"] = "subscription_unavailable"
+            elif not results:
+                panel["monitoring_state"] = "no_results"
+            elif panel["passing"] == panel["total"]:
+                panel["monitoring_state"] = "healthy"
+            elif panel["passing"]:
+                panel["monitoring_state"] = "partial"
+            else:
+                panel["monitoring_state"] = "configs_failed"
             values = [
-                float(row["warm_ttfb_ms"]) for row in panel["results"]
+                float(row["warm_ttfb_ms"]) for row in results
                 if row.get("status") == "ok" and row.get("warm_ttfb_ms") is not None
             ]
             panel["warm_ttfb_p50_ms"] = self._probe_percentile(values, 0.50)
@@ -5083,8 +5153,8 @@ class Store:
                 "tested": sum(row.get("path_ok") is not None for row in payload.get("results") or []),
             },
             "subscriptions": {
-                "passing": len(passing), "total": len(subscriptions),
-                "panels_passing": sum(row["passing"] == row["total"] and row["total"] > 0 for row in panel_values),
+                "passing": len(passing), "total": len(config_results),
+                "panels_passing": sum(row["monitoring_state"] == "healthy" for row in panel_values),
                 "panels_total": len(panel_values),
                 "warm_ttfb_p50_ms": self._probe_percentile(warm, 0.50),
                 "warm_ttfb_p95_ms": self._probe_percentile(warm, 0.95),
@@ -5166,12 +5236,22 @@ class Store:
         }
         endpoints = []
         zone_targets: dict[str, list[dict[str, Any]]] = {}
+        representative_ports: list[dict[str, Any]] = []
+        active_ingress_zones: set[str] = set()
         for row in assignments:
             key = (str(row["panel_id"]), str(row["host_id"]))
             lease = leases.get(key) or {}
             names = lease.get("public_names") or row.get("addresses") or []
             port = int(lease.get("public_port") or row.get("public_port") or 0)
             ingress_zone = str(row.get("relay_zone") or row.get("physical_zone") or "")
+            if ingress_zone:
+                active_ingress_zones.add(ingress_zone)
+            if port and len(representative_ports) < 3 and not any(
+                target["port"] == port for target in representative_ports
+            ):
+                representative_ports.append({
+                    "port": port, "panel_id": key[0], "host_id": key[1],
+                })
             for name in names:
                 host = str(name or "").strip().rstrip(".").lower()
                 if not host or not port:
@@ -5191,8 +5271,28 @@ class Store:
                 ):
                     targets.append({
                         "host": host, "port": port, "panel_id": key[0],
-                        "host_id": key[1],
+                        "host_id": key[1], "target_role": "active-ingress",
                     })
+        # Standby route candidates have no customer hostname pointed at them,
+        # but their staged nftables maps should still accept the same stable
+        # public ports. Probe those candidates by direct address so sequential
+        # failures can quarantine them before the planner needs them. Never mix
+        # these checks into an active ingress zone: a direct-IP success must not
+        # mask a blocked customer-facing hostname.
+        for zone in self.routable_zone_connections():
+            zone_id = str(zone.get("zone_id") or "")
+            if not zone_id or zone_id in active_ingress_zones:
+                continue
+            host = str(zone.get("observed_ipv4") or zone.get("address") or "").strip()
+            if not host:
+                continue
+            zone_targets[zone_id] = [
+                {
+                    **target, "host": host,
+                    "target_role": "standby-candidate",
+                }
+                for target in representative_ports
+            ]
         return {
             "generated_at_ms": int(time.time() * 1000),
             "panels": [

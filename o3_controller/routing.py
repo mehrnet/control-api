@@ -395,15 +395,19 @@ class RoutingOrchestrator:
         zones = [zone for zone in self.store.routable_zone_connections() if _zone_is_routable(zone)]
         zones_by_id = {str(zone["zone_id"]): zone for zone in zones}
         route_bindings = self.store.route_bindings()
+        reachability = self.store.reachability()
         direct_bindings = [
             binding for binding in route_bindings
             if binding.get("role") == "physical"
             and str(binding.get("target_zone")) in zones_by_id
+            and _relay_is_reachable(
+                zones_by_id[str(binding.get("target_zone"))],
+                reachability.get(str(binding.get("target_zone"))),
+            )
         ]
         bound_physical_ids = {
             str(binding["target_zone"]) for binding in direct_bindings
         }
-        reachability = self.store.reachability()
         relay_zones = {
             zone["zone_id"]: zone for zone in zones
             if zone["role"] == "relay" and _node_host(zone)
