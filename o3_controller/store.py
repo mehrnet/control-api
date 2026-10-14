@@ -282,6 +282,15 @@ class Store:
         if self.is_postgres:
             db.execute("SELECT pg_advisory_xact_lock(hashtext('o3-schema-init'))")
 
+    @staticmethod
+    def _postgres_column_exists(db: Any, table: str, column: str) -> bool:
+        return bool(db.execute(
+            """SELECT 1 FROM information_schema.columns
+               WHERE table_schema=current_schema()
+                 AND table_name=? AND column_name=?""",
+            (table, column),
+        ).fetchone())
+
     def database_storage(self) -> dict[str, Any]:
         """Return backend-aware storage accounting for health and overview APIs."""
         if self.is_postgres:
@@ -376,6 +385,17 @@ class Store:
                     raise RuntimeError(
                         "PostgreSQL O3 schema is incomplete: " + ", ".join(missing)
                     )
+                # Introspect before DDL. PostgreSQL takes ACCESS EXCLUSIVE even
+                # for ALTER ... IF NOT EXISTS; repeatedly issuing no-op ALTERs
+                # during blue/green startup can deadlock with a live replica's
+                # normal multi-table transaction.
+                if not self._postgres_column_exists(
+                    db, "zone_telemetry_samples", "uptime_seconds"
+                ):
+                    db.execute(
+                        "ALTER TABLE zone_telemetry_samples "
+                        "ADD COLUMN uptime_seconds DOUBLE PRECISION"
+                    )
                 # PostgreSQL is authoritative after cutover, but Store.init()
                 # historically only validated its bootstrap tables. Keep
                 # additive online migrations here so a blue/green promotion
@@ -411,21 +431,24 @@ class Store:
                            UNIQUE(plan_id,zone_id,config_sha256)
                        )"""
                 )
-                for statement in (
-                    "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS lifecycle_state TEXT NOT NULL DEFAULT 'active'",
-                    "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS lifecycle_detail TEXT",
-                    "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS drain_started_at TEXT",
-                    "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS drained_at TEXT",
-                    "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS retire_started_at TEXT",
-                    "ALTER TABLE o3_zones ADD COLUMN IF NOT EXISTS retired_at TEXT",
-                    "ALTER TABLE panel_registry ADD COLUMN IF NOT EXISTS proxy_url TEXT",
-                    "ALTER TABLE panel_registry ADD COLUMN IF NOT EXISTS monitored_subscription_url TEXT",
-                    "ALTER TABLE zone_reachability ADD COLUMN IF NOT EXISTS path_ok INTEGER",
-                    "ALTER TABLE zone_reachability ADD COLUMN IF NOT EXISTS path_authoritative INTEGER NOT NULL DEFAULT 0",
-                    "ALTER TABLE zone_reachability ADD COLUMN IF NOT EXISTS path_consecutive_successes INTEGER NOT NULL DEFAULT 0",
-                    "ALTER TABLE zone_reachability ADD COLUMN IF NOT EXISTS path_consecutive_failures INTEGER NOT NULL DEFAULT 0",
+                for table, column, declaration in (
+                    ("o3_zones", "lifecycle_state", "TEXT NOT NULL DEFAULT 'active'"),
+                    ("o3_zones", "lifecycle_detail", "TEXT"),
+                    ("o3_zones", "drain_started_at", "TEXT"),
+                    ("o3_zones", "drained_at", "TEXT"),
+                    ("o3_zones", "retire_started_at", "TEXT"),
+                    ("o3_zones", "retired_at", "TEXT"),
+                    ("panel_registry", "proxy_url", "TEXT"),
+                    ("panel_registry", "monitored_subscription_url", "TEXT"),
+                    ("zone_reachability", "path_ok", "INTEGER"),
+                    ("zone_reachability", "path_authoritative", "INTEGER NOT NULL DEFAULT 0"),
+                    ("zone_reachability", "path_consecutive_successes", "INTEGER NOT NULL DEFAULT 0"),
+                    ("zone_reachability", "path_consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
                 ):
-                    db.execute(statement)
+                    if not self._postgres_column_exists(db, table, column):
+                        db.execute(
+                            f"ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+                        )
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS probe_vantage_reports (
                            id BIGSERIAL PRIMARY KEY,

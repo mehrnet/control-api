@@ -128,3 +128,24 @@ def test_sqlite_schema_initialization_does_not_request_postgres_lock():
             raise AssertionError("SQLite must not request a PostgreSQL advisory lock")
 
     store._serialize_schema_init(Connection())
+
+
+def test_postgres_column_introspection_avoids_noop_exclusive_ddl():
+    statements = []
+
+    class Cursor:
+        def fetchone(self):
+            return (1,)
+
+    class Connection:
+        def execute(self, statement, parameters):
+            statements.append((statement, parameters))
+            return Cursor()
+
+    exists = Store._postgres_column_exists(
+        Connection(), "o3_zones", "lifecycle_state"
+    )
+
+    assert exists is True
+    assert statements[0][1] == ("o3_zones", "lifecycle_state")
+    assert "information_schema.columns" in statements[0][0]
