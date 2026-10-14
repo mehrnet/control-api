@@ -351,6 +351,37 @@ def test_immutable_controller_image_is_verified_and_tagged(monkeypatch):
     )
 
 
+def test_controller_image_builds_exact_revision_when_artifact_delivery_fails(
+        tmp_path, monkeypatch):
+    revision = "9" * 40
+    release = tmp_path / "release"
+    release.mkdir()
+    calls = []
+    monkeypatch.setattr(git_deploy, "OCI_IMAGE", "")
+    monkeypatch.setattr(
+        git_deploy, "download_controller_artifact",
+        lambda _revision: (_ for _ in ()).throw(RuntimeError("artifact quota exceeded")),
+    )
+
+    def fake_run(*args, **kwargs):
+        calls.append((args, kwargs))
+        stdout = revision + "\n" if args[:3] == ("docker", "image", "inspect") else ""
+        return type("Result", (), {"stdout": stdout, "returncode": 0})()
+
+    monkeypatch.setattr(git_deploy, "run", fake_run)
+
+    image = git_deploy.prepare_controller_image(revision, release)
+
+    assert image == f"o3-controller:{revision}"
+    build, options = calls[0]
+    assert build[:6] == (
+        "docker", "build", "-f", "Dockerfile.o3", "--target", "runtime",
+    )
+    assert f"O3_GIT_REVISION={revision}" in build
+    assert f"org.opencontainers.image.revision={revision}" in build
+    assert options["cwd"] == release
+
+
 def test_deploy_uses_prebuilt_image_without_local_build(tmp_path, monkeypatch):
     release = tmp_path / "release"
     (release / "scripts").mkdir(parents=True)
@@ -359,7 +390,7 @@ def test_deploy_uses_prebuilt_image_without_local_build(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(
         git_deploy, "prepare_controller_image",
-        lambda _revision: f"o3-controller:{revision}",
+        lambda _revision, _release=None: f"o3-controller:{revision}",
     )
     monkeypatch.setattr(
         git_deploy, "run",

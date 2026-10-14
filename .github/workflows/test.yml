@@ -80,7 +80,12 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - uses: actions/upload-artifact@v4
+      - name: Upload immutable controller image
+        uses: actions/upload-artifact@v4
+        # GitHub recalculates artifact quota only every 6-12 hours. The
+        # production deployer can build this exact tested revision locally
+        # when the otherwise-successful image upload is temporarily refused.
+        continue-on-error: true
         with:
           name: o3-controller-${{ github.sha }}
           path: /tmp/o3-controller.tar

@@ -449,7 +449,7 @@ def validate_release(release: Path, revision: str) -> None:
         )
 
 
-def prepare_controller_image(revision: str) -> str | None:
+def prepare_controller_image(revision: str, release: Path | None = None) -> str | None:
     local = f"o3-controller:{revision}"
     remote = f"{OCI_IMAGE}:{revision}" if OCI_IMAGE else ""
     pulled = False
@@ -458,7 +458,21 @@ def prepare_controller_image(revision: str) -> str | None:
     if pulled:
         run("docker", "tag", remote, local)
     else:
-        download_controller_artifact(revision)
+        try:
+            download_controller_artifact(revision)
+        except Exception:
+            if release is None:
+                raise
+            # Artifact storage is a delivery optimization, not a production
+            # availability dependency. Build the exact CI-tested Git revision
+            # on the host when GitHub temporarily refuses or cannot serve the
+            # immutable tarball (for example while quota is being recalculated).
+            run(
+                "docker", "build", "-f", "Dockerfile.o3", "--target", "runtime",
+                "--build-arg", f"O3_GIT_REVISION={revision}",
+                "--label", f"org.opencontainers.image.revision={revision}",
+                "-t", local, ".", cwd=release,
+            )
     observed = run(
         "docker", "image", "inspect", "--format",
         '{{ index .Config.Labels "org.opencontainers.image.revision" }}',
@@ -528,7 +542,7 @@ def download_controller_artifact(revision: str) -> None:
 
 
 def deploy_release(release: Path, revision: str, *, dry_run: bool) -> None:
-    image = prepare_controller_image(revision) if not dry_run else None
+    image = prepare_controller_image(revision, release) if not dry_run else None
     command = [
         "python3", str(release / "scripts/deploy_o3_blue_green.py"),
         "deploy", "--build-id", revision,
