@@ -17,6 +17,16 @@ def test_panel_polling_keeps_registry_rows_and_commits_responses_atomically():
     assert javascript.index("state=nextState") > javascript.index("nextState.route_assignments=")
 
 
+def test_monitored_subscription_uses_skipped_as_display_copy_only():
+    javascript = (Path(__file__).parents[1]/'web/assets/app.js').read_text()
+
+    assert "state:'Skipped'" in javascript
+    assert "probePanelMetric('Skipped',ignored||'—')" in javascript
+    assert "state:'Ignored'" not in javascript
+    assert "probePanelMetric('Ignored'" not in javascript
+    assert "==='ignored'" in javascript
+
+
 def test_static_web_serving_and_api_boundaries(tmp_path, monkeypatch):
     web = tmp_path/'web'
     (web/'assets').mkdir(parents=True)
