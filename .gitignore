@@ -27,3 +27,5 @@ config/o3.deploy.yaml
 
 o3_controller.pre-*/
 o3-agent.pre-*/
+.probe-comparisons/
+tools/xray-probe-go/o3-xray-probe-go
