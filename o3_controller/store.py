@@ -5073,8 +5073,11 @@ class Store:
                 for row in route_reports
             )
             peers = route_groups.get(str(item.get("backend_alias") or ""), [])
+            connection_id = str(item.get("connection_id") or item.get("config_id") or "")
             peer_works = any(
-                peer is not item and peer.get("status") == "ok" for peer in peers
+                str(peer.get("connection_id") or peer.get("config_id") or "")
+                != connection_id and peer.get("status") == "ok"
+                for peer in peers
             )
             is_subscription_control = (
                 str(item.get("protocol") or "") == "subscription"

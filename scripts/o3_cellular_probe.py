@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import random
 import re
@@ -300,17 +301,16 @@ def subscription_configs(config: dict[str, Any]) -> tuple[list[dict[str, Any]], 
                 if parsed:
                     parsed["panel_id"] = panel_id
                     parsed["subscription_index"] = subscription_index
+                    parsed["config_id"] = hashlib.sha256(
+                        f"{panel_id}\0{subscription_index}\0{uri}".encode()
+                    ).hexdigest()[:20]
                     if parsed.get("display_state") == "ignored":
                         failures.append(parsed)
                     else:
                         parsed_configs.append(parsed)
-    # A panel may render the same share link more than once. It represents one
-    # protocol identity for monitoring and one database key; probing it twice
-    # wastes sockets and can produce duplicate report rows.
-    unique: dict[tuple[str, str], dict[str, Any]] = {}
-    for row in parsed_configs:
-        unique.setdefault((str(row["panel_id"]), str(row["config_id"])), row)
-    return list(unique.values()), failures
+    # Preserve every delivered display row. probe_configs() deduplicates the
+    # expensive execution by connection_id and fans the outcome back out.
+    return parsed_configs, failures
 
 
 def post_report(body: dict[str, Any]) -> dict[str, Any]:
@@ -350,7 +350,8 @@ def run() -> None:
             # from reaching the controller.
             protocol_results = [{
                 **{key: row[key] for key in (
-                    "panel_id", "config_id", "remark", "protocol",
+                    "panel_id", "config_id", "connection_id", "remark", "protocol",
+                    "transport", "security",
                     "endpoint_host", "endpoint_port", "subscription_index",
                 ) if key in row},
                 "status": "unavailable",

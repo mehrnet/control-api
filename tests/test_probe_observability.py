@@ -99,17 +99,19 @@ def test_probe_config_checks_active_hostname_but_standby_candidate_by_ip(tmp_pat
     }]
 
 
-def test_duplicate_config_identity_is_stored_once(tmp_path):
+def test_display_rows_sharing_a_connection_are_preserved(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     now = int(time.time() * 1000)
-    duplicate = {
-        "panel_id": "panel-a", "config_id": "same-config",
-        "protocol": "vless", "status": "failed",
-    }
-    save_report(store, now, [duplicate, {**duplicate, "status": "ok"}])
+    duplicate = {"panel_id": "panel-a", "connection_id": "same-connection",
+                 "protocol": "vless", "status": "ok"}
+    save_report(store, now, [
+        {**duplicate, "config_id": "display-a", "remark": "Primary", "subscription_index": 0},
+        {**duplicate, "config_id": "display-b", "remark": "Backup", "subscription_index": 1},
+    ])
     panel = store.probe_observability()["subscription_panels"][0]
-    assert panel["total"] == 1
-    assert panel["passing"] == 1
+    assert panel["total"] == 2
+    assert panel["passing"] == 2
+    assert [row["remark"] for row in panel["results"]] == ["Primary", "Backup"]
 
 
 def test_ignored_configs_keep_source_order_and_do_not_affect_health(tmp_path):

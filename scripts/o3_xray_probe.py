@@ -115,15 +115,76 @@ def is_monitorable_endpoint(host: str | None) -> bool:
     return endpoint_ignore_reason(host) is None
 
 
+def _ignored_share_link(
+    raw: str,
+    *,
+    protocol: str,
+    remark: str,
+    config_id: str,
+    connection_id: str,
+    reason: str,
+    parsed: urllib.parse.SplitResult | None = None,
+) -> dict[str, Any]:
+    """Keep a delivered but non-executable subscription row visible."""
+    host = ""
+    port = 0
+    transport = ""
+    security = ""
+    if parsed is not None:
+        try:
+            host = str(parsed.hostname or "")
+            port = int(parsed.port or 0)
+        except ValueError:
+            pass
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        transport = str((query.get("type") or [""])[0]).lower()
+        security = str((query.get("security") or [""])[0]).lower()
+    return {
+        "config_id": config_id,
+        "connection_id": connection_id,
+        "remark": remark,
+        "protocol": protocol,
+        "endpoint_host": host,
+        "endpoint_port": port,
+        "transport": transport,
+        "security": security,
+        "display_state": "ignored",
+        "ignore_reason": reason,
+        "status": "ignored",
+    }
+
+
 def parse_share_link(uri: str, *, include_ignored: bool = False) -> dict[str, Any] | None:
     raw = uri.strip()
-    parsed = urllib.parse.urlsplit(raw)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        if not include_ignored:
+            return None
+        protocol = raw.split("://", 1)[0].lower()
+        connection_id = hashlib.sha256(raw.split("#", 1)[0].encode()).hexdigest()[:16]
+        return _ignored_share_link(
+            raw, protocol=protocol, remark="",
+            config_id=hashlib.sha256(raw.encode()).hexdigest()[:16],
+            connection_id=connection_id, reason="invalid_configuration",
+        )
     protocol = parsed.scheme.lower()
     remark = urllib.parse.unquote(parsed.fragment or "")
-    config_id = hashlib.sha256(raw.split("#", 1)[0].encode()).hexdigest()[:16]
+    # A connection can be rendered more than once with different labels.  The
+    # canonical identity is deliberately fragment-free; callers assign a
+    # display-row config_id after they know the subscription position.
+    connection_id = hashlib.sha256(raw.split("#", 1)[0].encode()).hexdigest()[:16]
+    config_id = hashlib.sha256(raw.encode()).hexdigest()[:16]
     if protocol == "vmess":
         try:
             payload = json.loads(_b64decode(raw[len("vmess://"):].split("#", 1)[0]))
+            canonical_payload = {key: value for key, value in payload.items() if key != "ps"}
+            connection_id = hashlib.sha256(
+                ("vmess:" + json.dumps(
+                    canonical_payload, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=False,
+                )).encode()
+            ).hexdigest()[:16]
             host, port = str(payload["add"]), int(payload["port"])
             query = {
                 "type": [str(payload.get("net") or "tcp")],
@@ -144,7 +205,13 @@ def parse_share_link(uri: str, *, include_ignored: bool = False) -> dict[str, An
             }
             remark = remark or str(payload.get("ps") or "")
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
-            return None
+            if not include_ignored:
+                return None
+            return _ignored_share_link(
+                raw, protocol=protocol, remark=remark, config_id=config_id,
+                connection_id=connection_id, reason="invalid_configuration",
+                parsed=parsed,
+            )
     elif protocol in {"vless", "trojan"}:
         try:
             host, port = str(parsed.hostname), int(parsed.port or 443)
@@ -168,7 +235,13 @@ def parse_share_link(uri: str, *, include_ignored: bool = False) -> dict[str, An
                 "streamSettings": _stream_settings(query),
             }
         except (TypeError, ValueError):
-            return None
+            if not include_ignored:
+                return None
+            return _ignored_share_link(
+                raw, protocol=protocol, remark=remark, config_id=config_id,
+                connection_id=connection_id, reason="invalid_configuration",
+                parsed=parsed,
+            )
     elif protocol == "ss":
         value = raw[len("ss://"):].split("#", 1)[0]
         try:
@@ -185,36 +258,42 @@ def parse_share_link(uri: str, *, include_ignored: bool = False) -> dict[str, An
                 "password": urllib.parse.unquote(password),
             }]}}
         except (TypeError, ValueError, UnicodeDecodeError):
-            return None
+            if not include_ignored:
+                return None
+            return _ignored_share_link(
+                raw, protocol=protocol, remark=remark, config_id=config_id,
+                connection_id=connection_id, reason="invalid_configuration",
+                parsed=parsed,
+            )
     else:
         if not include_ignored:
             return None
-        try:
-            host, port = str(parsed.hostname or ""), int(parsed.port or 443)
-        except ValueError:
-            return None
-        if not protocol or not host:
-            return None
-        return {
-            "config_id": config_id, "remark": remark, "protocol": protocol,
-            "endpoint_host": host, "endpoint_port": port,
-            "display_state": "ignored", "ignore_reason": "unsupported_protocol",
-            "status": "ignored",
-        }
+        return _ignored_share_link(
+            raw, protocol=protocol, remark=remark, config_id=config_id,
+            connection_id=connection_id, reason="unsupported_protocol",
+            parsed=parsed,
+        )
+    stream = outbound.get("streamSettings") or {}
+    transport = str(stream.get("network") or "").lower()
+    security = str(stream.get("security") or "").lower()
     ignore_reason = endpoint_ignore_reason(host)
     if ignore_reason:
         if not include_ignored:
             return None
         return {
-            "config_id": config_id, "remark": remark, "protocol": protocol,
+            "config_id": config_id, "connection_id": connection_id,
+            "remark": remark, "protocol": protocol,
             "endpoint_host": host, "endpoint_port": port,
+            "transport": transport, "security": security,
             "display_state": "ignored", "ignore_reason": ignore_reason,
             "status": "ignored",
         }
-    outbound["tag"] = "out-" + config_id
+    outbound["tag"] = "out-" + connection_id
     return {
-        "config_id": config_id, "remark": remark, "protocol": protocol,
+        "config_id": config_id, "connection_id": connection_id,
+        "remark": remark, "protocol": protocol,
         "endpoint_host": host, "endpoint_port": port, "outbound": outbound,
+        "transport": transport, "security": security,
     }
 
 
@@ -319,14 +398,15 @@ def build_probe_runtime(configs: list[dict[str, Any]], ports: list[int]) -> dict
     }
 
 
-def probe_configs(configs: list[dict[str, Any]], targets: list[str], xray_bin: str,
-                  *, workers: int = 32) -> list[dict[str, Any]]:
+def _probe_unique_configs(configs: list[dict[str, Any]], targets: list[str], xray_bin: str,
+                          *, workers: int = 32) -> list[dict[str, Any]]:
     configs = configs[:500]
     if not configs:
         return []
     if not os.path.isfile(xray_bin) or not os.access(xray_bin, os.X_OK):
         return [{
-            **{key: row[key] for key in ("panel_id", "config_id", "remark", "protocol",
+            **{key: row[key] for key in ("panel_id", "config_id", "connection_id",
+                                         "remark", "protocol", "transport", "security",
                                          "endpoint_host", "endpoint_port",
                                          "subscription_index") if key in row},
             "status": "unavailable", "error": "Xray probe binary is unavailable",
@@ -355,7 +435,8 @@ def probe_configs(configs: list[dict[str, Any]], targets: list[str], xray_bin: s
             def test(index: int) -> dict[str, Any]:
                 row, port = configs[index], ports[index]
                 result = {
-                    **{key: row[key] for key in ("panel_id", "config_id", "remark", "protocol",
+                    **{key: row[key] for key in ("panel_id", "config_id", "connection_id",
+                                                 "remark", "protocol", "transport", "security",
                                                  "endpoint_host", "endpoint_port",
                                                  "subscription_index") if key in row},
                 }
@@ -405,3 +486,45 @@ def probe_configs(configs: list[dict[str, Any]], targets: list[str], xray_bin: s
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 process.kill()
+
+
+def probe_configs(configs: list[dict[str, Any]], targets: list[str], xray_bin: str,
+                  *, workers: int = 32) -> list[dict[str, Any]]:
+    """Probe canonical connections once and fan results out to display rows."""
+    display_rows = configs[:500]
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    probe_rows: list[dict[str, Any]] = []
+    for row in display_rows:
+        connection_id = str(row.get("connection_id") or row.get("config_id") or "")
+        key = (str(row.get("panel_id") or ""), connection_id)
+        if key not in groups:
+            groups[key] = []
+            canonical = {**row, "config_id": connection_id, "connection_id": connection_id}
+            probe_rows.append(canonical)
+        groups[key].append(row)
+    outcomes = _probe_unique_configs(probe_rows, targets, xray_bin, workers=workers)
+    by_connection = {
+        (str(row.get("panel_id") or ""), str(row.get("connection_id") or row.get("config_id") or "")): row
+        for row in outcomes
+    }
+    results: list[dict[str, Any]] = []
+    for row in display_rows:
+        connection_id = str(row.get("connection_id") or row.get("config_id") or "")
+        outcome = by_connection.get((str(row.get("panel_id") or ""), connection_id), {})
+        result = {
+            key: value for key, value in outcome.items()
+            if key not in {"config_id", "remark", "subscription_index"}
+        }
+        result.update({
+            key: row[key] for key in (
+                "panel_id", "config_id", "connection_id", "remark", "protocol",
+                "transport", "security", "endpoint_host", "endpoint_port",
+                "subscription_index",
+            ) if key in row
+        })
+        results.append(result)
+    return sorted(results, key=lambda row: (
+        str(row.get("panel_id") or ""),
+        int(row.get("subscription_index") or 0),
+        str(row.get("config_id") or ""),
+    ))

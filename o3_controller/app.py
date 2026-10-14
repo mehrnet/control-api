@@ -69,6 +69,19 @@ from .host_stats import ControllerHostSampler
 logger = logging.getLogger("o3.controller")
 
 
+def resolve_probe_endpoint(candidates: list[dict[str, Any]]) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+    """Resolve endpoint attribution only when every candidate agrees."""
+    signatures: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for candidate in candidates:
+        signature = tuple(candidate.get(key) for key in (
+            "backend_alias", "relay_zone", "physical_zone", "path_mode",
+        ))
+        signatures.setdefault(signature, candidate)
+    route = next(iter(signatures.values())) if len(signatures) == 1 else {}
+    state = "matched" if route else "ambiguous" if candidates else "unmatched"
+    return route, state, list(signatures.values())
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or load_settings()
     agent_dist_root = Path(os.getenv("O3_AGENT_DIST", "/app/agent_dist"))
@@ -2778,30 +2791,36 @@ exec sudo "$tmp"
         classification = classify_vantage(data)
         known = {str(zone["zone_id"]) for zone in store.zone_connections()}
 
-        endpoint_map = {
-            (
+        endpoint_map: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+        for row in store.vantage_probe_config().get("endpoints") or []:
+            key = (
                 str(row.get("panel_id") or ""),
                 str(row.get("host") or "").lower(), int(row.get("port") or 0),
-            ): row
-            for row in store.vantage_probe_config().get("endpoints") or []
-        }
+            )
+            endpoint_map.setdefault(key, []).append(row)
         xray_results = []
-        xray_by_zone: dict[str, list[bool]] = {}
+        xray_by_zone: dict[str, dict[str, bool]] = {}
         for raw in data.get("xray_results") or []:
             if not isinstance(raw, dict):
                 continue
             panel_id = str(raw.get("panel_id") or "")[:100]
             endpoint_host = str(raw.get("endpoint_host") or "").lower()[:255]
             endpoint_port = int(raw.get("endpoint_port") or 0)
-            route = endpoint_map.get((panel_id, endpoint_host, endpoint_port)) or {}
+            candidates = endpoint_map.get((panel_id, endpoint_host, endpoint_port)) or []
+            route, attribution_state, route_candidates = resolve_probe_endpoint(candidates)
             ingress_zone = str(
                 route.get("relay_zone") or route.get("physical_zone") or ""
             )
             item = {
                 "panel_id": panel_id,
                 "config_id": str(raw.get("config_id") or "")[:128],
+                "connection_id": str(
+                    raw.get("connection_id") or raw.get("config_id") or ""
+                )[:128],
                 "remark": str(raw.get("remark") or route.get("remark") or "")[:300],
                 "protocol": str(raw.get("protocol") or "")[:32],
+                "transport": str(raw.get("transport") or "")[:32],
+                "security": str(raw.get("security") or "")[:32],
                 "endpoint_host": endpoint_host,
                 "endpoint_port": endpoint_port,
                 "backend_alias": route.get("backend_alias"),
@@ -2816,21 +2835,31 @@ exec sudo "$tmp"
                 "subscription_index": raw.get("subscription_index"),
                 "display_state": str(raw.get("display_state") or "")[:32] or None,
                 "ignore_reason": str(raw.get("ignore_reason") or "")[:128] or None,
+                "attribution_state": attribution_state,
+                "route_candidates": [
+                    {
+                        key: candidate.get(key) for key in (
+                            "backend_alias", "relay_zone", "physical_zone", "path_mode",
+                        )
+                    }
+                    for candidate in route_candidates
+                ][:10] if attribution_state == "ambiguous" else [],
             }
             if item["panel_id"] and item["config_id"]:
                 xray_results.append(item)
                 if (ingress_zone and item.get("display_state") != "ignored"
                         and item["status"] in {"ok", "failed"}):
-                    xray_by_zone.setdefault(ingress_zone, []).append(
-                        item["status"] == "ok"
-                    )
+                    evidence_id = f'{item["panel_id"]}\0{item["connection_id"]}'
+                    xray_by_zone.setdefault(ingress_zone, {})[
+                        evidence_id
+                    ] = item["status"] == "ok"
 
         clean = []
         for item in results:
             if not isinstance(item, dict) or str(item.get("zone_id")) not in known:
                 continue
             zone_id = str(item["zone_id"])
-            xray_checks = xray_by_zone.get(zone_id) or []
+            xray_checks = list((xray_by_zone.get(zone_id) or {}).values())
             clean.append({
                 "zone_id": zone_id,
                 "ssh_ok": bool(item.get("ssh_ok")),

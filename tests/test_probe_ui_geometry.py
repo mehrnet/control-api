@@ -34,6 +34,7 @@ def probe_fixture() -> dict[str, object]:
     sanly_results = [
         {"config_id": "subscription-fetch", "protocol": "subscription", "status": "ok"},
         {"config_id": "a", "subscription_index": 0, "protocol": "vless",
+         "transport": "tcp", "security": "reality", "relay_zone": "relay-a",
          "remark": "DE · Frankfurt Reality", "endpoint_host": "edge-de.example.test",
          "endpoint_port": 443, "status": "ok", "warm_ttfb_ms": 182},
         {"config_id": "b", "subscription_index": 1, "protocol": "trojan",
@@ -72,7 +73,10 @@ def probe_fixture() -> dict[str, object]:
          "warm_ttfb_p50_ms": 221, "warm_ttfb_p95_ms": 221, "results": second_results},
     ]
     overview = {
-        "last_scan": None, "panels": [], "nodes": [], "zones": [], "inbounds": [],
+        "last_scan": None, "panels": [], "nodes": [], "zones": [{
+            "zone_id": "relay-a", "node_alias": "ce1g",
+            "observed_ipv4": "37.27.253.60", "role": "relay",
+        }], "inbounds": [],
         "hosts": [], "changes": [], "scan_history": [], "operation_history": [],
         "reconciliation_jobs": [], "probe_health": summary,
     }
@@ -151,7 +155,8 @@ def test_subscription_matrix_is_dense_stable_and_responsive(browser, probe_url: 
           .filter(row=>row.textContent.includes('Subscription endpoint')).length,
       };
     """)
-    assert measured["panelWidth"] >= measured["listWidth"] - 20
+    assert measured["panelWidth"] <= 672
+    assert measured["panelWidth"] < measured["listWidth"]
     assert measured["rowCount"] == 6
     assert measured["columns"] == 2
     assert measured["order"][:3] == [
@@ -164,6 +169,21 @@ def test_subscription_matrix_is_dense_stable_and_responsive(browser, probe_url: 
     assert any(" fail" in latency for latency in measured["latency"])
     assert not measured["clipped"]
     assert measured["sourceRows"] == 0
+
+    toggle = browser.find_element(By.ID, "probeBackendToggle")
+    assert not toggle.is_selected()
+    toggle.click()
+    backend = browser.find_element(
+        By.CSS_SELECTOR, '.probe-config-row[title*="Frankfurt"] .probe-config-endpoint'
+    )
+    assert backend.text == "ce1g 37.27.253.60:443"
+    assert browser.execute_script(
+        "return localStorage.getItem('o3-probe-display-backends')"
+    ) == "1"
+    browser.refresh()
+    WebDriverWait(browser, 15).until(
+        lambda page: page.find_element(By.ID, "probeBackendToggle").is_selected()
+    )
 
     browser.set_window_size(390, 844)
     mobile = browser.execute_script("""
