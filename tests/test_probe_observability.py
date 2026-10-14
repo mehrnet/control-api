@@ -110,3 +110,41 @@ def test_duplicate_config_identity_is_stored_once(tmp_path):
     panel = store.probe_observability()["subscription_panels"][0]
     assert panel["total"] == 1
     assert panel["passing"] == 1
+
+
+def test_ignored_configs_keep_source_order_and_do_not_affect_health(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    now = int(time.time() * 1000)
+    save_report(store, now, [
+        {
+            "panel_id": "panel-a", "config_id": "subscription-fetch",
+            "protocol": "subscription", "status": "ok",
+        },
+        {
+            "panel_id": "panel-a", "config_id": "second",
+            "protocol": "trojan", "status": "ok", "warm_ttfb_ms": 420,
+            "subscription_index": 1,
+        },
+        {
+            "panel_id": "panel-a", "config_id": "placeholder",
+            "protocol": "vless", "status": "ignored",
+            "display_state": "ignored", "ignore_reason": "placeholder_endpoint",
+            "endpoint_host": "always.update.please", "endpoint_port": 443,
+            "subscription_index": 0,
+        },
+    ])
+
+    value = store.probe_observability()
+    panel = value["subscription_panels"][0]
+    config_rows = [
+        row for row in panel["results"]
+        if row["config_id"] != "subscription-fetch"
+    ]
+    assert [row["config_id"] for row in config_rows] == ["placeholder", "second"]
+    assert panel["ignored"] == 1
+    assert panel["passing"] == 1
+    assert panel["total"] == 1
+    assert panel["monitoring_state"] == "healthy"
+    assert config_rows[0]["diagnosis"] == "ignored"
+    assert value["summary"]["subscriptions"]["passing"] == 1
+    assert value["summary"]["subscriptions"]["total"] == 1

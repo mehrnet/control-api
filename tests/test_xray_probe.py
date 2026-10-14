@@ -75,3 +75,32 @@ def test_ignores_loopback_and_placeholder_subscription_entries():
         "vless://11bfc336-a0cc-4fd4-95be-831579465d3d@always.update.please:443"
         "?encryption=none&type=tcp#Version"
     ) is None
+
+
+def test_reports_safe_display_metadata_for_ignored_and_unsupported_entries():
+    ignored = parse_share_link(
+        "vless://11bfc336-a0cc-4fd4-95be-831579465d3d@version.always.update.please:443"
+        "?encryption=none&type=tcp#Update%20notice",
+        include_ignored=True,
+    )
+    assert ignored == {
+        "config_id": ignored["config_id"],
+        "remark": "Update notice",
+        "protocol": "vless",
+        "endpoint_host": "version.always.update.please",
+        "endpoint_port": 443,
+        "display_state": "ignored",
+        "ignore_reason": "placeholder_endpoint",
+        "status": "ignored",
+    }
+    assert "outbound" not in ignored
+
+    unsupported = parse_share_link(
+        "hysteria2://secret@edge.example.com:8443#Experimental",
+        include_ignored=True,
+    )
+    assert unsupported["protocol"] == "hysteria2"
+    assert unsupported["endpoint_host"] == "edge.example.com"
+    assert unsupported["endpoint_port"] == 8443
+    assert unsupported["display_state"] == "ignored"
+    assert unsupported["ignore_reason"] == "unsupported_protocol"

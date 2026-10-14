@@ -93,20 +93,29 @@ def _stream_settings(query: dict[str, list[str]]) -> dict[str, Any]:
     return settings
 
 
+def endpoint_ignore_reason(host: str | None) -> str | None:
+    """Explain why a decoded endpoint must be displayed but never executed."""
+    value = str(host or "").strip().rstrip(".").lower()
+    if value in {"", "localhost", "localhost.localdomain"}:
+        return "local_endpoint"
+    if value == "always.update.please":
+        return "placeholder_endpoint"
+    if value.endswith(".always.update.please"):
+        return "placeholder_endpoint"
+    try:
+        if ipaddress.ip_address(value).is_loopback:
+            return "loopback_endpoint"
+    except ValueError:
+        pass
+    return None
+
+
 def is_monitorable_endpoint(host: str | None) -> bool:
     """Return false for subscription metadata disguised as proxy links."""
-    value = str(host or "").strip().rstrip(".").lower()
-    if value in {"", "localhost", "localhost.localdomain", "always.update.please"}:
-        return False
-    if value.endswith(".always.update.please"):
-        return False
-    try:
-        return not ipaddress.ip_address(value).is_loopback
-    except ValueError:
-        return True
+    return endpoint_ignore_reason(host) is None
 
 
-def parse_share_link(uri: str) -> dict[str, Any] | None:
+def parse_share_link(uri: str, *, include_ignored: bool = False) -> dict[str, Any] | None:
     raw = uri.strip()
     parsed = urllib.parse.urlsplit(raw)
     protocol = parsed.scheme.lower()
@@ -178,9 +187,30 @@ def parse_share_link(uri: str) -> dict[str, Any] | None:
         except (TypeError, ValueError, UnicodeDecodeError):
             return None
     else:
-        return None
-    if not is_monitorable_endpoint(host):
-        return None
+        if not include_ignored:
+            return None
+        try:
+            host, port = str(parsed.hostname or ""), int(parsed.port or 443)
+        except ValueError:
+            return None
+        if not protocol or not host:
+            return None
+        return {
+            "config_id": config_id, "remark": remark, "protocol": protocol,
+            "endpoint_host": host, "endpoint_port": port,
+            "display_state": "ignored", "ignore_reason": "unsupported_protocol",
+            "status": "ignored",
+        }
+    ignore_reason = endpoint_ignore_reason(host)
+    if ignore_reason:
+        if not include_ignored:
+            return None
+        return {
+            "config_id": config_id, "remark": remark, "protocol": protocol,
+            "endpoint_host": host, "endpoint_port": port,
+            "display_state": "ignored", "ignore_reason": ignore_reason,
+            "status": "ignored",
+        }
     outbound["tag"] = "out-" + config_id
     return {
         "config_id": config_id, "remark": remark, "protocol": protocol,
@@ -297,7 +327,8 @@ def probe_configs(configs: list[dict[str, Any]], targets: list[str], xray_bin: s
     if not os.path.isfile(xray_bin) or not os.access(xray_bin, os.X_OK):
         return [{
             **{key: row[key] for key in ("panel_id", "config_id", "remark", "protocol",
-                                         "endpoint_host", "endpoint_port")},
+                                         "endpoint_host", "endpoint_port",
+                                         "subscription_index") if key in row},
             "status": "unavailable", "error": "Xray probe binary is unavailable",
         } for row in configs]
     ports = _reserve_ports(len(configs))
@@ -325,7 +356,8 @@ def probe_configs(configs: list[dict[str, Any]], targets: list[str], xray_bin: s
                 row, port = configs[index], ports[index]
                 result = {
                     **{key: row[key] for key in ("panel_id", "config_id", "remark", "protocol",
-                                                 "endpoint_host", "endpoint_port")},
+                                                 "endpoint_host", "endpoint_port",
+                                                 "subscription_index") if key in row},
                 }
                 attempts = []
                 ordered_targets = [
@@ -362,7 +394,11 @@ def probe_configs(configs: list[dict[str, Any]], targets: list[str], xray_bin: s
                 futures = [pool.submit(test, index) for index in range(len(configs))]
                 for future in as_completed(futures):
                     results.append(future.result())
-            return results
+            return sorted(results, key=lambda row: (
+                str(row.get("panel_id") or ""),
+                int(row.get("subscription_index") or 0),
+                str(row.get("config_id") or ""),
+            ))
         finally:
             process.terminate()
             try:

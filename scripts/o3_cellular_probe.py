@@ -295,17 +295,21 @@ def subscription_configs(config: dict[str, Any]) -> tuple[list[dict[str, Any]], 
                 ).hostname,
                 "endpoint_port": 443, "status": "ok",
             })
-            for uri in decode_subscription(payload):
-                parsed = parse_share_link(uri)
+            for subscription_index, uri in enumerate(decode_subscription(payload)):
+                parsed = parse_share_link(uri, include_ignored=True)
                 if parsed:
                     parsed["panel_id"] = panel_id
-                    parsed_configs.append(parsed)
+                    parsed["subscription_index"] = subscription_index
+                    if parsed.get("display_state") == "ignored":
+                        failures.append(parsed)
+                    else:
+                        parsed_configs.append(parsed)
     # A panel may render the same share link more than once. It represents one
     # protocol identity for monitoring and one database key; probing it twice
     # wastes sockets and can produce duplicate report rows.
     unique: dict[tuple[str, str], dict[str, Any]] = {}
     for row in parsed_configs:
-        unique[(str(row["panel_id"]), str(row["config_id"]))] = row
+        unique.setdefault((str(row["panel_id"]), str(row["config_id"])), row)
     return list(unique.values()), failures
 
 
@@ -347,8 +351,8 @@ def run() -> None:
             protocol_results = [{
                 **{key: row[key] for key in (
                     "panel_id", "config_id", "remark", "protocol",
-                    "endpoint_host", "endpoint_port",
-                )},
+                    "endpoint_host", "endpoint_port", "subscription_index",
+                ) if key in row},
                 "status": "unavailable",
                 "error": f"probe runtime failed: {type(exc).__name__}: {str(exc)[:240]}",
             } for row in configs]

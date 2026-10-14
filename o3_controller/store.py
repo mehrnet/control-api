@@ -4886,7 +4886,18 @@ class Store:
             panel_id = str(item.get("panel_id") or "").strip()
             config_id = str(item.get("config_id") or "").strip()
             if panel_id and config_id:
-                deduplicated[(panel_id, config_id)] = item
+                key = (panel_id, config_id)
+                previous = deduplicated.get(key)
+                if previous is not None:
+                    indexes = [
+                        int(value) for value in (
+                            previous.get("subscription_index"), item.get("subscription_index")
+                        ) if str(value).isdigit()
+                    ]
+                    item = {**item}
+                    if indexes:
+                        item["subscription_index"] = min(indexes)
+                deduplicated[key] = item
         subscriptions = list(deduplicated.values())
         payload = {**payload, "xray_results": subscriptions}
         encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
@@ -5032,6 +5043,13 @@ class Store:
                 continue
             item["checked_at_ms"] = int(row["checked_at_ms"])
             subscriptions.append(item)
+        subscriptions.sort(key=lambda item: (
+            str(item.get("panel_id") or ""),
+            -1 if str(item.get("config_id") or "") == "subscription-fetch" else 0,
+            int(item.get("subscription_index"))
+            if str(item.get("subscription_index", "")).isdigit() else 2_147_483_647,
+            str(item.get("config_id") or ""),
+        ))
         route_groups: dict[str, list[dict[str, Any]]] = {}
         for item in subscriptions:
             alias = str(item.get("backend_alias") or "").strip()
@@ -5041,6 +5059,10 @@ class Store:
         base_payload = primary.get("payload") if isinstance((primary or {}).get("payload"), dict) else {}
         vantage_suppressed = bool((primary or {}).get("suppressed_reason"))
         for item in subscriptions:
+            is_ignored = (
+                str(item.get("display_state") or "").lower() == "ignored"
+                or str(item.get("status") or "").lower() == "ignored"
+            )
             relay = reachability.get(str(item.get("relay_zone") or "")) or {}
             physical = reachability.get(str(item.get("physical_zone") or "")) or {}
             route_reports = [row for row in (relay, physical) if row]
@@ -5058,7 +5080,9 @@ class Store:
                 str(item.get("protocol") or "") == "subscription"
                 or str(item.get("config_id") or "") == "subscription-fetch"
             )
-            if is_subscription_control and item.get("status") != "ok":
+            if is_ignored:
+                diagnosis = "ignored"
+            elif is_subscription_control and item.get("status") != "ok":
                 diagnosis = "monitoring_subscription_unavailable"
             elif is_subscription_control:
                 diagnosis = "monitoring_subscription_reachable"
@@ -5083,6 +5107,8 @@ class Store:
             row for row in subscriptions
             if str(row.get("protocol") or "") != "subscription"
             and str(row.get("config_id") or "") != "subscription-fetch"
+            and str(row.get("display_state") or "").lower() != "ignored"
+            and str(row.get("status") or "").lower() != "ignored"
         ]
         passing = [row for row in config_results if row.get("status") == "ok"]
         warm = [
@@ -5106,15 +5132,22 @@ class Store:
                 or str(row.get("config_id") or "") == "subscription-fetch"
             ]
             results = [row for row in panel["results"] if row not in controls]
-            panel["total"] = len(results)
-            panel["passing"] = sum(row.get("status") == "ok" for row in results)
+            ignored = [
+                row for row in results
+                if str(row.get("display_state") or "").lower() == "ignored"
+                or str(row.get("status") or "").lower() == "ignored"
+            ]
+            probed = [row for row in results if row not in ignored]
+            panel["total"] = len(probed)
+            panel["passing"] = sum(row.get("status") == "ok" for row in probed)
+            panel["ignored"] = len(ignored)
             endpoint = controls[-1] if controls else None
             panel["subscription_endpoint_ok"] = (
                 endpoint.get("status") == "ok" if endpoint else None
             )
             if endpoint and endpoint.get("status") != "ok":
                 panel["monitoring_state"] = "subscription_unavailable"
-            elif not results:
+            elif not probed:
                 panel["monitoring_state"] = "no_results"
             elif panel["passing"] == panel["total"]:
                 panel["monitoring_state"] = "healthy"
@@ -5123,7 +5156,7 @@ class Store:
             else:
                 panel["monitoring_state"] = "configs_failed"
             values = [
-                float(row["warm_ttfb_ms"]) for row in results
+                float(row["warm_ttfb_ms"]) for row in probed
                 if row.get("status") == "ok" and row.get("warm_ttfb_ms") is not None
             ]
             panel["warm_ttfb_p50_ms"] = self._probe_percentile(values, 0.50)

@@ -2813,10 +2813,14 @@ exec sudo "$tmp"
                 "warm_ttfb_ms": raw.get("warm_ttfb_ms"),
                 "target_url": str(raw.get("target_url") or "")[:500],
                 "error": str(raw.get("error") or "")[:500] or None,
+                "subscription_index": raw.get("subscription_index"),
+                "display_state": str(raw.get("display_state") or "")[:32] or None,
+                "ignore_reason": str(raw.get("ignore_reason") or "")[:128] or None,
             }
             if item["panel_id"] and item["config_id"]:
                 xray_results.append(item)
-                if ingress_zone and item["status"] in {"ok", "failed"}:
+                if (ingress_zone and item.get("display_state") != "ignored"
+                        and item["status"] in {"ok", "failed"}):
                     xray_by_zone.setdefault(ingress_zone, []).append(
                         item["status"] == "ok"
                     )
@@ -2879,7 +2883,7 @@ exec sudo "$tmp"
 
         if suppression_reason:
             for item in xray_results:
-                if item["status"] != "ok":
+                if item.get("display_state") != "ignored" and item["status"] != "ok":
                     item["status"] = "inconclusive"
 
         circuit_payload = {

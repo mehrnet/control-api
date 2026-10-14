@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+import json
+import shutil
+
+import pytest
+
+from o3_controller.dashboard import dashboard_html
+
+
+selenium = pytest.importorskip("selenium")
+if not shutil.which("chromium") or not shutil.which("chromedriver"):
+    pytest.skip("Chromium geometry checks require chromium and chromedriver", allow_module_level=True)
+
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.chrome.options import Options
+
+
+def probe_fixture() -> dict[str, object]:
+    summary = {
+        "state": "healthy", "authoritative": True, "checked_at_ms": 4_000_000_000_000,
+        "duration_ms": 812, "controller_latency_ms": 46,
+        "domestic": {"passing": 4, "total": 4},
+        "global": {"passing": 2, "total": 2},
+        "fleet": {"reachable": 4, "tested": 4},
+        "subscriptions": {
+            "passing": 5, "total": 7, "panels_passing": 1, "panels_total": 2,
+            "warm_ttfb_p50_ms": 342, "warm_ttfb_p95_ms": 1240,
+        },
+        "circuit_breaker": {"open": False, "required_vantages": 2, "confirming_vantages": 2},
+    }
+    sanly_results = [
+        {"config_id": "subscription-fetch", "protocol": "subscription", "status": "ok"},
+        {"config_id": "a", "subscription_index": 0, "protocol": "vless",
+         "remark": "DE · Frankfurt Reality", "endpoint_host": "edge-de.example.test",
+         "endpoint_port": 443, "status": "ok", "warm_ttfb_ms": 182},
+        {"config_id": "b", "subscription_index": 1, "protocol": "trojan",
+         "remark": "FI · Helsinki primary", "endpoint_host": "fi-long-edge.example.test",
+         "endpoint_port": 8443, "status": "ok", "warm_ttfb_ms": 612},
+        {"config_id": "c", "subscription_index": 2, "protocol": "vmess",
+         "remark": "NL · Amsterdam fallback", "endpoint_host": "nl.example.test",
+         "endpoint_port": 443, "status": "failed", "error": "TLS handshake timed out"},
+        {"config_id": "d", "subscription_index": 3, "protocol": "vless",
+         "remark": "Subscription update notice", "endpoint_host": "always.update.please",
+         "endpoint_port": 443, "status": "ignored", "display_state": "ignored",
+         "ignore_reason": "placeholder_endpoint"},
+        {"config_id": "e", "subscription_index": 4, "protocol": "ss",
+         "remark": "DE · Shadowsocks", "endpoint_host": "ss.example.test",
+         "endpoint_port": 8388, "status": "ok", "warm_ttfb_ms": 1040},
+        {"config_id": "f", "subscription_index": 5, "protocol": "hysteria2",
+         "remark": "Experimental mobile profile", "endpoint_host": "hy2.example.test",
+         "endpoint_port": 8443, "status": "ignored", "display_state": "ignored",
+         "ignore_reason": "unsupported_protocol"},
+    ]
+    second_results = [
+        {"config_id": "subscription-fetch", "protocol": "subscription", "status": "ok"},
+        {"config_id": "g", "subscription_index": 0, "protocol": "vless",
+         "remark": "Direct · Berlin", "endpoint_host": "berlin.example.test",
+         "endpoint_port": 443, "status": "ok", "warm_ttfb_ms": 221},
+        {"config_id": "h", "subscription_index": 1, "protocol": "trojan",
+         "remark": "Direct · Nuremberg", "endpoint_host": "nue.example.test",
+         "endpoint_port": 443, "status": "failed", "error": "connection refused"},
+    ]
+    panels = [
+        {"panel_id": "sanly", "panel_name": "Sanly", "monitoring_state": "partial",
+         "subscription_endpoint_ok": True, "passing": 3, "total": 4, "ignored": 2,
+         "warm_ttfb_p50_ms": 612, "warm_ttfb_p95_ms": 1040, "results": sanly_results},
+        {"panel_id": "mehr", "panel_name": "Mehr Core", "monitoring_state": "partial",
+         "subscription_endpoint_ok": True, "passing": 1, "total": 2, "ignored": 0,
+         "warm_ttfb_p50_ms": 221, "warm_ttfb_p95_ms": 221, "results": second_results},
+    ]
+    overview = {
+        "last_scan": None, "panels": [], "nodes": [], "zones": [], "inbounds": [],
+        "hosts": [], "changes": [], "scan_history": [], "operation_history": [],
+        "reconciliation_jobs": [], "probe_health": summary,
+    }
+    return {
+        "overview": overview, "panels": {"panels": []},
+        "routing": {"plan": None, "assignments": [], "probe_runs": [], "probe_results": []},
+        "egress": {"endpoints": [], "route_destinations": [], "coverage": {}},
+        "traffic": {"panels": [], "routes": [], "zones": []},
+        "live": {"samples": [], "sample_seconds": 30},
+        "release": {"zones": []},
+        "detail": {"summary": summary, "history": [], "controls": {}, "zones": [],
+                   "subscriptions": sanly_results + second_results,
+                   "subscription_panels": panels},
+    }
+
+
+@pytest.fixture(scope="module")
+def probe_url(tmp_path_factory: pytest.TempPathFactory) -> str:
+    payload = json.dumps(probe_fixture()).replace("</", "<\\/")
+    mock = f"""<script>
+    const __probeFixture={payload};
+    window.fetch=async function(input){{
+      const url=String(input); let value;
+      if(url.includes('/probe-observability')) value=__probeFixture.detail;
+      else if(url.includes('/traffic/live')) value=__probeFixture.live;
+      else if(url.includes('/traffic')) value=__probeFixture.traffic;
+      else if(url.includes('/releases/current')) value=__probeFixture.release;
+      else if(url.includes('/egress')) value=__probeFixture.egress;
+      else if(url.includes('/routing')) value=__probeFixture.routing;
+      else if(url.includes('/panels')) value=__probeFixture.panels;
+      else value=__probeFixture.overview;
+      return {{ok:true,status:200,json:async()=>structuredClone(value),text:async()=>JSON.stringify(value)}};
+    }};
+    </script>"""
+    html = dashboard_html().replace("<script>", mock + "<script>", 1)
+    path = tmp_path_factory.mktemp("o3-probe-ui") / "index.html"
+    path.write_text(html)
+    return path.as_uri() + "#overview"
+
+
+@pytest.fixture(scope="module")
+def browser():
+    options = Options()
+    options.binary_location = shutil.which("chromium")
+    options.add_argument("--headless")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-gpu")
+    options.set_capability("goog:loggingPrefs", {"browser": "ALL"})
+    driver = webdriver.Chrome(options=options)
+    yield driver
+    driver.quit()
+
+
+def test_subscription_matrix_is_dense_stable_and_responsive(browser, probe_url: str) -> None:
+    browser.set_window_size(1280, 900)
+    browser.get(probe_url)
+    WebDriverWait(browser, 15).until(
+        lambda page: len(page.find_elements(By.CSS_SELECTOR, ".probe-config-row")) == 8
+    )
+    browser.find_element(By.CSS_SELECTOR, ".probe-details > summary").click()
+    measured = browser.execute_script("""
+      const panel=document.querySelector('.probe-panel');
+      const list=document.querySelector('.probe-panel-list');
+      const rows=[...panel.querySelectorAll('.probe-config-row')];
+      const rects=rows.map(row=>row.getBoundingClientRect());
+      return {
+        panelWidth:panel.getBoundingClientRect().width,
+        listWidth:list.getBoundingClientRect().width,
+        rowCount:rows.length,
+        columns:new Set(rects.map(rect=>Math.round(rect.left))).size,
+        order:rows.map(row=>row.querySelector('.probe-config-copy b').textContent.trim()),
+        states:rows.map(row=>row.className),
+        latency:rows.map(row=>row.querySelector('.probe-config-latency').className),
+        clipped:rows.some(row=>row.scrollWidth>row.clientWidth+1),
+        sourceRows:[...document.querySelectorAll('.probe-config-row')]
+          .filter(row=>row.textContent.includes('Subscription endpoint')).length,
+      };
+    """)
+    assert measured["panelWidth"] >= measured["listWidth"] - 20
+    assert measured["rowCount"] == 6
+    assert measured["columns"] == 2
+    assert measured["order"][:3] == [
+        "DE · Frankfurt Reality", "FI · Helsinki primary", "NL · Amsterdam fallback",
+    ]
+    assert sum("ignored" in state for state in measured["states"]) == 2
+    assert sum("failed" in state for state in measured["states"]) == 1
+    assert any(" good" in latency for latency in measured["latency"])
+    assert any(" warn" in latency for latency in measured["latency"])
+    assert any(" fail" in latency for latency in measured["latency"])
+    assert not measured["clipped"]
+    assert measured["sourceRows"] == 0
+
+    browser.set_window_size(390, 844)
+    mobile = browser.execute_script("""
+      const rows=[...document.querySelectorAll('.probe-config-row')];
+      return {
+        documentWidth:document.documentElement.scrollWidth,
+        viewportWidth:innerWidth,
+        columns:new Set(rows.map(row=>Math.round(row.getBoundingClientRect().left))).size,
+        minHeight:Math.min(...rows.map(row=>row.getBoundingClientRect().height)),
+      };
+    """)
+    assert mobile["documentWidth"] <= mobile["viewportWidth"] + 1
+    assert mobile["columns"] == 1
+    assert mobile["minHeight"] >= 53
+    assert not [entry for entry in browser.get_log("browser") if entry["level"] == "SEVERE"]
