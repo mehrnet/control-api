@@ -298,7 +298,9 @@
             </button>
           </header>
           <div id="panelContent" class="panel-content" role="tabpanel" tabindex="-1">
-            <div class="domain-state loading"><span class="domain-spinner"></span><strong>Loading panel workspace</strong><span>Preparing current inventory and capabilities…</span></div>
+            <div class="loading-shell loading-shell-panel" role="status" aria-label="Loading panel workspace" aria-busy="true">
+              <div class="skeleton skeleton-nav"></div><div class="skeleton-metric-grid"><i></i><i></i><i></i><i></i></div><div class="skeleton skeleton-table"></div>
+            </div>
           </div>
         </section>
         <section id="domainWorkspace" class="domain-workspace hidden" aria-live="polite">
@@ -309,7 +311,9 @@
             </button>
           </header>
           <div id="domainContent" class="domain-content">
-            <div class="domain-state loading"><span class="domain-spinner"></span><strong>Loading provider connections</strong><span>Preparing domain inventory…</span></div>
+            <div class="loading-shell loading-shell-domains" role="status" aria-label="Loading domain providers" aria-busy="true">
+              <div class="skeleton skeleton-summary"></div><div class="skeleton skeleton-list"></div><div class="skeleton skeleton-list short"></div>
+            </div>
           </div>
         </section>
         <section id="serverWorkspace" class="server-workspace hidden" aria-live="polite">
@@ -320,7 +324,9 @@
             </button>
           </header>
           <div id="serverContent" class="server-content" role="tabpanel" tabindex="-1">
-            <div class="domain-state loading"><span class="domain-spinner"></span><strong>Loading cloud connections</strong><span>Preparing server inventory…</span></div>
+            <div class="loading-shell loading-shell-servers" role="status" aria-label="Loading cloud providers" aria-busy="true">
+              <div class="skeleton skeleton-toolbar"></div><div class="skeleton skeleton-table tall"></div>
+            </div>
           </div>
         </section>
         <section id="nodeObservability" class="observability hidden">
@@ -406,8 +412,8 @@
               role="status"
               aria-live="polite"
             >
-              <span class="topology-loader" aria-hidden="true"></span>
-              <strong>Loading infrastructure…</strong>
+              <span class="ui-spinner large" aria-hidden="true"></span>
+              <span class="sr-only">Loading infrastructure</span>
             </div>
             <div id="topologyShell" class="topology-shell">
               <div
@@ -498,7 +504,7 @@
               <div>
                 <span class="section-kicker">Immutable deployment ledger</span>
                 <h2 id="planArchiveTitle">Plan archive</h2>
-                <p id="planArchiveSummary">Loading retained routing plans…</p>
+                <p id="planArchiveSummary" aria-live="polite"></p>
               </div>
               <button id="refreshPlanArchive" class="ghost compact" type="button" aria-label="Refresh plan archive" title="Refresh plan archive">
                 <svg class="icon"><use href="#refresh" /></svg><span>Refresh</span>
@@ -506,7 +512,7 @@
             </header>
             <div id="planArchiveStatus" class="plan-archive-status" role="status" aria-live="polite"></div>
             <div id="planArchiveList" class="plan-ledger" aria-busy="true">
-              <div class="plan-state loading"><span class="domain-spinner"></span><strong>Reading immutable history</strong><span>Loading retained routing plans and exact snapshots…</span></div>
+              <div class="loading-shell loading-shell-ledger" role="status" aria-label="Loading retained routing plans"><div class="skeleton skeleton-row"></div><div class="skeleton skeleton-row"></div><div class="skeleton skeleton-row short"></div></div>
             </div>
             <footer id="planArchiveFooter" class="plan-archive-footer hidden">
               <button id="loadMorePlans" class="ghost compact" type="button">Load older plans</button>
