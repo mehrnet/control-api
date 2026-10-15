@@ -140,6 +140,8 @@ class PanelClient:
             raise PanelError(f"{self.config.id}: authentication failed: {exc}") from exc
 
     def get(self, path: str) -> Any:
+        if not self.token:
+            self.authenticate()
         return self._request(path)
 
     def request_json(self, path: str, method: str = "GET",

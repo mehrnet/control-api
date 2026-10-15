@@ -35,6 +35,32 @@ def test_managed_user_listing_is_one_paginated_safe_read():
     }]
 
 
+def test_managed_resource_read_authenticates_lazily_once():
+    class Client(PanelClient):
+        def __init__(self):
+            super().__init__(panel())
+            self.auth_calls = 0
+            self.requests = []
+
+        def authenticate(self):
+            self.auth_calls += 1
+            self.token = "token"
+
+        def _request(self, path, method="GET", body=None):
+            self.requests.append((path, self.token))
+            return {"users": [], "total": 0}
+
+    client = Client()
+    adapter = PanelResourceAdapter(client, "pasarguard")
+    adapter.list_resource("users", {"limit": 1})
+    adapter.list_resource("users", {"limit": 1})
+    assert client.auth_calls == 1
+    assert client.requests == [
+        ("/api/users?limit=1&offset=0", "token"),
+        ("/api/users?limit=1&offset=0", "token"),
+    ]
+
+
 def test_pasarguard_user_action_uses_one_native_batch_write():
     class Client(PanelClient):
         def __init__(self):
