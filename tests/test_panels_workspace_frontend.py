@@ -37,6 +37,77 @@ def test_panel_workspace_has_mobile_resource_navigation():
     assert "@media(max-width:46rem)" in css
 
 
+def test_panel_selector_uses_compact_health_first_command_capsules():
+    javascript = (ROOT / "web/assets/app.js").read_text()
+    css = (ROOT / "web/assets/app.css").read_text()
+
+    markup = javascript[javascript.index("function panelTabsMarkup()"):
+                        javascript.index("async function loadPanelContract")]
+    assert 'class="panel-tab-capsule panel-provider-tab ${active?' in markup
+    assert markup.index('provider-health-dot ${status}') < markup.index('<b>${esc(panel.name')
+    assert "panelAdapterLabel" not in markup
+    assert "contract?.adapter" not in markup
+    assert 'data-panel-info="${esc(panel.panel_id)}"' in markup
+    assert 'data-panel-edit-quick="${esc(panel.panel_id)}"' in markup
+    assert "function panelTabActionsMarkup(panel)" in markup
+    assert ".panel-tab-capsule{display:inline-flex" in css
+    assert "border-radius:999px" in css
+
+
+def test_panel_capsule_actions_preserve_navigation_and_accessibility():
+    javascript = (ROOT / "web/assets/app.js").read_text()
+
+    assert 'role="tab" aria-controls="panelContent"' in javascript
+    assert 'aria-selected="${active}" tabindex="${active?' in javascript
+    assert 'aria-label="View information for ${esc(panel.name||panel.panel_id)}"' in javascript
+    assert 'aria-label="Edit ${esc(panel.name||panel.panel_id)}"' in javascript
+    assert "event.stopPropagation();panelInfoOpenedFromWorkspace=true" in javascript
+    assert "!suppressRouteNavigation&&!preserveWorkspaceRoute" in javascript
+    assert "event.stopPropagation();openForm" in javascript
+    assert "panelTabKeydown(event,index,tabs)" in javascript
+    assert "event.key==='Home'" in javascript
+    assert "event.key==='End'" in javascript
+    assert "scrollIntoView({block:'nearest',inline:'nearest'})" in javascript
+
+
+def test_panel_resource_tabs_are_compact_grouped_and_mobile_safe():
+    css = (ROOT / "web/assets/app.css").read_text()
+
+    assert ".panel-resource-nav{grid-area:nav;display:flex;align-items:center" in css
+    assert "width:100%;max-width:100%;overflow-x:auto" in css
+    assert ".panel-resource-tab.active{background:var(--accent)" in css
+    assert ".panel-resource-tab.limited" in css
+    assert ".panel-resource-warning" in css
+    assert ".panel-tab-action{width:2.75rem;min-width:2.75rem;height:2.75rem}" in css
+    assert ".panel-provider-bar>.primary span{display:none}" in css
+    assert "contain:inline-size" in css
+    assert "mask-image:linear-gradient" in css
+    assert ".panel-tabs-viewport::-webkit-scrollbar,.panel-resource-nav::-webkit-scrollbar" in css
+    assert "scrollbar-width:none" in css
+
+
+def test_panel_tablist_owns_only_tabs_and_identity_is_not_repeated():
+    html = (ROOT / "web/index.html").read_text()
+    javascript = (ROOT / "web/assets/app.js").read_text()
+
+    assert 'id="panelTabsViewport" class="panel-tabs-viewport"' in html
+    assert 'id="panelTabActions" class="panel-tab-actions hidden" role="toolbar"' in html
+    assert 'id="panelTabs" class="provider-tabs" role="tablist"' in html
+    markup = javascript[javascript.index("function panelTabsMarkup()"):
+                        javascript.index("async function loadPanelContract")]
+    assert 'role="group"' not in markup
+    assert '<div class="panel-tab-capsule' not in markup
+    assert "function positionPanelTabActions()" in javascript
+    assert "active.offsetLeft+active.offsetWidth-actions.offsetWidth" in javascript
+    assert "new ResizeObserver(positionPanelTabActions).observe($('panelTabsViewport'))" in javascript
+    workspace = javascript[javascript.index("function renderPanelWorkspace()"):
+                           javascript.index("function setupPanelWorkspace()")]
+    assert "panel-workspace-identity" not in workspace
+    assert '<h2>Overview</h2>' in javascript
+    assert "control room" not in javascript[javascript.index("function panelOverviewMarkup"):
+                                             javascript.index("function panelMonitoringMarkup")]
+
+
 def test_panel_adapter_resources_use_paginated_contract_endpoints():
     javascript = (ROOT / "web/assets/app.js").read_text()
 

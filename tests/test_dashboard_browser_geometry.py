@@ -303,7 +303,7 @@ def test_panel_clean_route_tracks_back_forward_and_unknown_state(browser, dashbo
     WebDriverWait(browser, 5).until(lambda page: "panels/p00000/inbounds" in page.current_url)
     assert browser.find_element(By.CSS_SELECTOR, ".panel-resource-content h2").text == "Inbounds"
     browser.back()
-    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.CSS_SELECTOR, ".panel-command-deck h2").text == "Panel 0")
+    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.CSS_SELECTOR, ".panel-command-deck h2").text == "Overview")
     browser.forward()
     WebDriverWait(browser, 5).until(lambda page: page.find_element(By.CSS_SELECTOR, ".panel-resource-content h2").text == "Inbounds")
 

@@ -282,9 +282,12 @@
         <section id="panelRouteNotice" class="panel-route-notice hidden" role="alert"></section>
         <section id="panelWorkspace" class="panel-workspace hidden" aria-live="polite">
           <header class="provider-bar panel-provider-bar">
-            <div id="panelTabs" class="provider-tabs" role="tablist" aria-label="Panel connections"></div>
-            <button id="addPanelWorkspace" class="primary" type="button">
-              <svg class="icon"><use href="#plus" /></svg>Add panel
+            <div id="panelTabsViewport" class="panel-tabs-viewport">
+              <div id="panelTabs" class="provider-tabs" role="tablist" aria-label="Panel connections"></div>
+              <div id="panelTabActions" class="panel-tab-actions hidden" role="toolbar"></div>
+            </div>
+            <button id="addPanelWorkspace" class="primary" type="button" aria-label="Add panel">
+              <svg class="icon"><use href="#plus" /></svg><span>Add panel</span>
             </button>
           </header>
           <div id="panelContent" class="panel-content" role="tabpanel" tabindex="-1">
