@@ -87,3 +87,62 @@ def test_live_audit_retires_untracked_owned_node_only(tmp_path, monkeypatch, cap
     assert output == [{
         "panel_id": "disabled-panel", "container": "", "status": "orphan-retired", "node_id": "1"
     }]
+
+
+def test_registration_reuses_one_panel_session_and_verifies_once(tmp_path, monkeypatch, capsys):
+    module = load_module()
+    database = tmp_path / "o3.sqlite3"
+    registrations = tmp_path / "registrations.json"
+    registrations.write_text(json.dumps([
+        {"panel_id": "p", "container": "p-a", "kind": "pasarguard",
+         "body": {"name": "O3 a", "address": "node.test", "port": 61001},
+         "management_ports": []},
+        {"panel_id": "p", "container": "p-b", "kind": "pasarguard",
+         "body": {"name": "O3 b", "address": "node.test", "port": 61002},
+         "management_ports": []},
+    ]))
+    db = sqlite3.connect(database)
+    db.executescript(
+        """
+        CREATE TABLE o3_zones(zone_id TEXT, role TEXT, address TEXT);
+        INSERT INTO o3_zones VALUES('sv1','physical','node.test');
+        CREATE TABLE panel_registry(
+          panel_id TEXT, enabled INTEGER, deleted INTEGER, panel_type TEXT,
+          api_token TEXT, username TEXT, password TEXT, base_url TEXT
+        );
+        INSERT INTO panel_registry VALUES('p',1,0,'managed','','u','p','https://panel');
+        """
+    )
+    db.commit()
+    db.close()
+    live_nodes = []
+    auth_calls = []
+    list_calls = []
+    bulk_calls = []
+    monkeypatch.setattr(module, "authenticate", lambda panel: auth_calls.append("auth") or "token")
+    monkeypatch.setattr(module, "probe_management_ports", lambda *_: None)
+
+    def fake_request(base, token, path, method="GET", value=None):
+        if path == "/api/nodes":
+            list_calls.append(path)
+            return {"nodes": [dict(node) for node in live_nodes]}
+        if path == "/api/node" and method == "POST":
+            node = {**value, "id": len(live_nodes) + 1}
+            live_nodes.append(node)
+            return dict(node)
+        if path == "/api/nodes/bulk/reconnect":
+            bulk_calls.append(value)
+            return {"count": len(value["ids"])}
+        raise AssertionError((path, method, value))
+
+    monkeypatch.setattr(module, "request", fake_request)
+    monkeypatch.setattr(sys, "argv", [
+        str(SCRIPT), "--db", str(database), "--registrations", str(registrations),
+        "--zone-id", "sv1", "--update-existing-by-name",
+    ])
+    module.main()
+
+    assert auth_calls == ["auth"]
+    assert list_calls == ["/api/nodes", "/api/nodes"]
+    assert bulk_calls == [{"ids": [1, 2]}]
+    assert [item["status"] for item in json.loads(capsys.readouterr().out)] == ["created", "created"]

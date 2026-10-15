@@ -120,20 +120,20 @@ def test_pasarguard_reconcile_uses_live_array_shape_after_panel_migration():
             super().__init__(
                 PanelConfig(id="p", name="P", base_url="https://p.test"), token="token"
             )
-            self.document = {
-                "7372": {
+            self.document = [
+                {
                     "id": 7372, "remark": "DE", "priority": 7372,
                     "address": ["old.test"], "sni": ["sni.test"], "host": [],
                     "port": 8443,
                 }
-            }
+            ]
 
-        def read_hosts(self, host_ids):
-            return {host_id: dict(self.document[host_id]) for host_id in host_ids}
+        def get(self, path):
+            return [dict(row) for row in self.document]
 
-        def update_host(self, host_id, value):
-            assert isinstance(value["address"], list)
-            self.document[host_id] = value
+        def put_json(self, path, value, timeout_seconds=None):
+            assert isinstance(value[0]["address"], list)
+            self.document = value
             return value
 
     client = Client()
@@ -142,4 +142,4 @@ def test_pasarguard_reconcile_uses_live_array_shape_after_panel_migration():
     })
 
     assert desired["7372"]["address"] == ["alias-one.test", "alias-two.test"]
-    assert client.document["7372"]["port"] == 39231
+    assert client.document[0]["port"] == 39231

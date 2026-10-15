@@ -9,7 +9,7 @@ import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .config import PanelConfig
@@ -83,20 +83,27 @@ def flatten_marzban_hosts(value: dict[str, Any]) -> list[dict[str, Any]]:
 class PanelClient:
     config: PanelConfig
     token: str | None = None
+    _opener: Any = field(init=False, repr=False)
+    _context: ssl.SSLContext = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._context = ssl.create_default_context()
+        if not self.config.verify_tls:
+            self._context.check_hostname = False
+            self._context.verify_mode = ssl.CERT_NONE
+        self._opener = build_proxy_opener(self.config.proxy_url, context=self._context)
 
     def _request(self, path: str, method: str = "GET", body: bytes | None = None) -> Any:
         headers = {"Accept": "application/json", "User-Agent": PANEL_USER_AGENT}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         request = urllib.request.Request(
             f"{self.config.base_url}{path}", headers=headers, method=method, data=body
         )
-        context = ssl.create_default_context()
-        if not self.config.verify_tls:
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
         try:
-            with build_proxy_opener(self.config.proxy_url, context=context).open(
+            with self._opener.open(
                 request, timeout=self.config.timeout_seconds
             ) as response:
                 raw = response.read()
@@ -123,12 +130,8 @@ class PanelClient:
             },
             method="POST",
         )
-        context = ssl.create_default_context()
-        if not self.config.verify_tls:
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
         try:
-            with build_proxy_opener(self.config.proxy_url, context=context).open(
+            with self._opener.open(
                 request, timeout=self.config.timeout_seconds
             ) as response:
                 payload = json.loads(response.read())
@@ -139,12 +142,19 @@ class PanelClient:
     def get(self, path: str) -> Any:
         return self._request(path)
 
+    def request_json(self, path: str, method: str = "GET",
+                     value: Any = None) -> Any:
+        if not self.token:
+            self.authenticate()
+        body = None if value is None else json.dumps(value, separators=(",", ":")).encode()
+        return self._request(path, method=method, body=body)
+
     def delete(self, path: str) -> Any:
         if not self.token:
             self.authenticate()
         return self._request(path, method="DELETE")
 
-    def put_json(self, path: str, value: dict[str, Any],
+    def put_json(self, path: str, value: Any,
                  timeout_seconds: int | float | None = None) -> Any:
         body = json.dumps(value, separators=(",", ":")).encode()
         headers = {
@@ -156,12 +166,8 @@ class PanelClient:
         request = urllib.request.Request(
             f"{self.config.base_url}{path}", headers=headers, method="PUT", data=body
         )
-        context = ssl.create_default_context()
-        if not self.config.verify_tls:
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
         try:
-            with build_proxy_opener(self.config.proxy_url, context=context).open(
+            with self._opener.open(
                 request, timeout=timeout_seconds or self.config.timeout_seconds,
             ) as response:
                 raw = response.read()
@@ -219,10 +225,9 @@ class PanelClient:
     def bulk_update_hosts(self, values: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         """Apply one panel-local host transaction and return rollback values.
 
-        Marzban exposes its complete host map as one resource, so updating it
-        once avoids repeatedly downloading and rewriting the same document.
-        PasarGuard hosts remain serialized because its API addresses them
-        individually and does not provide a transactional bulk endpoint.
+        Marzban and PasarGuard both expose their complete host collection as
+        one writable resource. Build and validate the full replacement in
+        memory, then issue exactly one PUT.
         """
         if not values:
             return {}
@@ -260,19 +265,30 @@ class PanelClient:
             self.put_json("/api/hosts", updated, timeout_seconds=max(120, self.config.timeout_seconds))
             return prior
 
-        prior = self.read_hosts(list(values))
-        applied = []
-        try:
-            for host_id, value in values.items():
-                self.update_host(host_id, value)
-                applied.append(host_id)
-        except Exception:
-            for host_id in reversed(applied):
-                try:
-                    self.update_host(host_id, prior[host_id])
-                except Exception:
-                    pass
-            raise
+        document = self.get("/api/hosts")
+        if not isinstance(document, list):
+            raise PanelError(f"{self.config.id}: PasarGuard returned an invalid host list")
+        wanted = {str(host_id): value for host_id, value in values.items()}
+        prior: dict[str, dict[str, Any]] = {}
+        updated: list[dict[str, Any]] = []
+        for current in document:
+            if not isinstance(current, dict):
+                raise PanelError(f"{self.config.id}: PasarGuard returned an invalid host")
+            host_id = str(current.get("id"))
+            if host_id not in wanted:
+                updated.append(current)
+                continue
+            prior[host_id] = current
+            payload = {
+                key: value for key, value in wanted[host_id].items()
+                if not str(key).startswith("_")
+            }
+            updated.append(payload)
+        missing = sorted(set(wanted) - set(prior))
+        if missing:
+            raise PanelError(f"{self.config.id}: PasarGuard hosts no longer exist: {', '.join(missing)}")
+        if updated != document:
+            self.put_json("/api/hosts", updated, timeout_seconds=max(120, self.config.timeout_seconds))
         return prior
 
     def reconcile_hosts(self, changes: dict[str, dict[str, Any]]) -> tuple[
@@ -329,38 +345,41 @@ class PanelClient:
                 )
             return prior, desired
 
-        prior = self.read_hosts(list(changes))
-        desired = {}
-        applied: list[str] = []
-        try:
-            for host_id, patch in changes.items():
-                current = prior[host_id]
-                # PasarGuard represents multi-value host fields as arrays,
-                # while Marzban uses comma-separated scalars. A panel can be
-                # migrated after O3 captured its rollback snapshot, so shape
-                # patches according to the live API resource rather than the
-                # historical snapshot that selected the alias.
-                patch = dict(patch)
-                for field in ("address", "sni", "host"):
-                    if isinstance(current.get(field), list) and not isinstance(
-                        patch.get(field), list
-                    ) and patch.get(field) is not None:
-                        patch[field] = [
-                            value.strip() for value in str(patch[field]).split(",")
-                            if value.strip()
-                        ]
-                updated = {**current, **patch}
-                desired[host_id] = updated
-                if updated != current:
-                    self.update_host(host_id, updated)
-                    applied.append(host_id)
-        except Exception:
-            for host_id in reversed(applied):
-                try:
-                    self.update_host(host_id, prior[host_id])
-                except Exception:
-                    pass
-            raise
+        document = self.get("/api/hosts")
+        if not isinstance(document, list):
+            raise PanelError(f"{self.config.id}: PasarGuard returned an invalid host list")
+        wanted = {str(host_id): dict(patch) for host_id, patch in changes.items()}
+        prior: dict[str, dict[str, Any]] = {}
+        desired: dict[str, dict[str, Any]] = {}
+        replacement: list[dict[str, Any]] = []
+        for current in document:
+            if not isinstance(current, dict):
+                raise PanelError(f"{self.config.id}: PasarGuard returned an invalid host")
+            host_id = str(current.get("id"))
+            if host_id not in wanted:
+                replacement.append(current)
+                continue
+            patch = wanted[host_id]
+            for field in ("address", "sni", "host"):
+                if (isinstance(current.get(field), list)
+                        and patch.get(field) is not None
+                        and not isinstance(patch.get(field), list)):
+                    patch[field] = [
+                        item.strip() for item in str(patch[field]).split(",") if item.strip()
+                    ]
+            before = dict(current)
+            after = {**before, **patch}
+            prior[host_id] = before
+            desired[host_id] = after
+            replacement.append(after)
+        missing = sorted(set(wanted) - set(prior))
+        if missing:
+            raise PanelError(f"{self.config.id}: PasarGuard hosts no longer exist: {', '.join(missing)}")
+        if replacement != document:
+            self.put_json(
+                "/api/hosts", replacement,
+                timeout_seconds=max(120, self.config.timeout_seconds),
+            )
         return prior, desired
 
     def read_hosts(self, host_ids: list[str]) -> dict[str, dict[str, Any]]:

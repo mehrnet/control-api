@@ -35,19 +35,23 @@ def test_permission_projection_is_sanitized_and_defaults_to_deny():
     assert "api_token" not in scoped and "username" not in scoped
 
 
-def test_contract_omits_managed_nodes_for_external_panel_and_denies_user_mutation():
+def test_contract_omits_managed_nodes_for_external_panel_and_exposes_safe_adapter_actions():
     contract = build_panel_contract(config("xui"), {})
     resources = {resource["id"]: resource for resource in contract["resources"]}
     assert contract["adapter"] == "xui"
     assert "nodes" not in resources
-    assert resources["users"]["access"] == "unavailable"
-    assert resources["users"]["operations"] == []
+    assert resources["users"]["access"] == "write"
+    assert resources["users"]["operations"] == ["read", "enable", "disable"]
+    assert resources["users"]["batch_mode"] == "serialized"
     assert contract["permissions"] == {
         "mode": "adapter-auth", "authoritative": True, "granted": ["*"],
         "scopes": {}, "role_name": "authenticated session", "source": "adapter_session",
     }
     hosts = next(action for action in contract["actions"] if action["id"] == "hosts.manage")
     assert hosts["authority"] == "upstream" and hosts["enabled"] is True
+    actions = {action["id"]: action for action in contract["actions"]}
+    assert actions["users.disable"]["batch_mode"] == "serialized"
+    assert actions["inbounds.enable"]["enabled"] is True
 
 
 def test_pasarguard_contract_exposes_controller_owned_o3_actions_separately():
@@ -63,11 +67,15 @@ def test_pasarguard_contract_exposes_controller_owned_o3_actions_separately():
     assert resources["nodes"]["operations"] == ["read", "o3.toggle", "profiles.manage"]
     action_ids = {action["id"] for action in contract["actions"]}
     assert {"o3.panel.toggle", "o3.core.toggle", "o3.inbound.toggle", "profiles.manage"} <= action_ids
-    controller_actions = [action for action in contract["actions"] if action["id"] != "hosts.manage"]
+    controller_actions = [action for action in contract["actions"] if action["authority"] == "controller"]
     assert all(action["authority"] == "controller" for action in controller_actions)
     hosts = next(action for action in contract["actions"] if action["id"] == "hosts.manage")
     assert hosts == {"id": "hosts.manage", "resource": "routing", "enabled": True,
                      "authority": "upstream", "reason": None}
+    actions = {action["id"]: action for action in contract["actions"]}
+    assert actions["users.enable"]["enabled"] is False
+    assert actions["hosts.disable"]["enabled"] is True
+    assert actions["hosts.disable"]["batch_mode"] == "native"
 
 
 def test_external_contract_disables_managed_runtime_actions_with_reasons():

@@ -190,16 +190,35 @@ def main() -> None:
         raise SystemExit(f"physical zone unavailable: {args.zone_id}")
     zone_address = str(zone["address"])
     results = []
-    for registration in registrations:
+    panel_sessions: dict[str, dict[str, Any]] = {}
+    pending_verifications: list[dict[str, Any]] = []
+
+    def panel_session(panel_id: str) -> dict[str, Any]:
+        """Authenticate and fetch nodes once for every panel in this pass."""
+        key = str(panel_id)
+        if key in panel_sessions:
+            return panel_sessions[key]
         panel = db.execute(
             "SELECT * FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0",
-            (registration["panel_id"],),
+            (panel_id,),
         ).fetchone()
         if panel is None:
-            raise SystemExit(f"panel unavailable: {registration['panel_id']}")
+            raise RuntimeError(f"panel unavailable: {panel_id}")
         token = authenticate(panel)
         listed = request(panel["base_url"], token, "/api/nodes")
         nodes = listed.get("nodes", []) if isinstance(listed, dict) else listed
+        session = {"panel": panel, "token": token, "nodes": list(nodes or [])}
+        panel_sessions[key] = session
+        return session
+
+    for registration in registrations:
+        try:
+            session = panel_session(str(registration["panel_id"]))
+        except RuntimeError as exc:
+            raise SystemExit(str(exc)) from exc
+        panel = session["panel"]
+        token = session["token"]
+        nodes = session["nodes"]
         body = registration["body"]
         try:
             probe_management_ports(str(body["address"]), registration)
@@ -244,45 +263,16 @@ def main() -> None:
                 continue
             results.append({"panel_id": panel["panel_id"], "container": registration["container"],
                             "status": "updated", "node_id": updated.get("id", update_target.get("id"))})
-            try:
-                confirmed = request(panel["base_url"], token, "/api/nodes")
-                confirmed_nodes = confirmed.get("nodes", []) if isinstance(confirmed, dict) else confirmed
-                live = next(
-                    (node for node in confirmed_nodes if str(node.get("id")) == str(
-                        updated.get("id", update_target.get("id"))
-                    )),
-                    None,
-                )
-                if live is None or not endpoint_matches(live, body):
-                    raise RuntimeError("panel did not retain the new management endpoint")
-            except Exception as exc:
-                legacy_body = registration.get("legacy_body")
-                if legacy_body:
-                    try:
-                        request(
-                            panel["base_url"], token,
-                            f"/api/node/{update_target['id']}", "PUT", legacy_body,
-                        )
-                    except Exception:
-                        pass
-                results[-1] = {
-                    "panel_id": panel["panel_id"], "container": registration["container"],
-                    "status": "error", "node_id": update_target.get("id"),
-                    "detail": f"new endpoint verification failed; legacy endpoint restored: {exc}",
-                }
-                continue
-            db.execute(
-                """INSERT OR REPLACE INTO o3_panel_node_registrations
-                   (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
-                   VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
-                (args.zone_id, panel["panel_id"], registration["container"],
-                 str(updated.get("id", update_target.get("id"))), body["name"], int(body["port"])),
-            )
-            reconnect_if_needed(
-                panel, token, registration,
-                str(updated.get("id", update_target.get("id"))),
-            )
-            mark_management_switched(db, args.zone_id, registration)
+            node_id = str(updated.get("id", update_target.get("id")))
+            session["nodes"] = [
+                ({**node, **body, **updated} if str(node.get("id")) == node_id else node)
+                for node in nodes
+            ]
+            pending_verifications.append({
+                "panel_id": str(panel["panel_id"]), "node_id": node_id,
+                "body": body, "legacy_body": registration.get("legacy_body"),
+                "result_index": len(results) - 1, "registration": registration,
+            })
             continue
         if existing:
             results.append({"panel_id": panel["panel_id"], "container": registration["container"],
@@ -307,15 +297,86 @@ def main() -> None:
             continue
         results.append({"panel_id": panel["panel_id"], "container": registration["container"],
                         "status": "created", "node_id": created.get("id")})
-        db.execute(
-            """INSERT OR REPLACE INTO o3_panel_node_registrations
-               (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
-               VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
-            (args.zone_id, panel["panel_id"], registration["container"],
-             str(created.get("id")), body["name"], int(body["port"])),
-        )
-        reconnect_if_needed(panel, token, registration, str(created.get("id")))
-        mark_management_switched(db, args.zone_id, registration)
+        session["nodes"].append({**body, **created})
+        pending_verifications.append({
+            "panel_id": str(panel["panel_id"]), "node_id": str(created.get("id")),
+            "body": body, "legacy_body": None,
+            "result_index": len(results) - 1, "registration": registration,
+        })
+    # Verify all changed nodes with one fresh inventory read per panel. This
+    # replaces the previous one-full-list-read-per-container pattern.
+    changed_panels = {item["panel_id"] for item in pending_verifications}
+    for panel_id in changed_panels:
+        session = panel_sessions[panel_id]
+        reconnect_ids: list[str] = []
+        try:
+            confirmed = request(session["panel"]["base_url"], session["token"], "/api/nodes")
+            confirmed_nodes = confirmed.get("nodes", []) if isinstance(confirmed, dict) else confirmed
+            session["nodes"] = list(confirmed_nodes or [])
+        except Exception as exc:
+            for pending in pending_verifications:
+                if pending["panel_id"] == panel_id:
+                    results[pending["result_index"]] = {
+                        "panel_id": panel_id,
+                        "container": pending["registration"]["container"],
+                        "status": "error", "node_id": pending["node_id"],
+                        "detail": f"panel node batch verification failed: {exc}",
+                    }
+            continue
+        for pending in pending_verifications:
+            if pending["panel_id"] != panel_id:
+                continue
+            live = next(
+                (node for node in session["nodes"]
+                 if str(node.get("id")) == pending["node_id"]),
+                None,
+            )
+            if live is not None and endpoint_matches(live, pending["body"]):
+                db.execute(
+                    """INSERT OR REPLACE INTO o3_panel_node_registrations
+                       (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
+                       VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+                    (args.zone_id, panel_id, pending["registration"]["container"],
+                     pending["node_id"], pending["body"]["name"],
+                     int(pending["body"]["port"])),
+                )
+                if str(pending["registration"].get("kind") or "") == "pasarguard":
+                    reconnect_ids.append(pending["node_id"])
+                mark_management_switched(db, args.zone_id, pending["registration"])
+                continue
+            legacy_body = pending.get("legacy_body")
+            if legacy_body:
+                try:
+                    request(
+                        session["panel"]["base_url"], session["token"],
+                        f"/api/node/{pending['node_id']}", "PUT", legacy_body,
+                    )
+                except Exception:
+                    pass
+            results[pending["result_index"]] = {
+                "panel_id": panel_id,
+                "container": pending["registration"]["container"],
+                "status": "error", "node_id": pending["node_id"],
+                "detail": "new endpoint verification failed; legacy endpoint restored",
+            }
+        if reconnect_ids:
+            try:
+                if all(node_id.isdigit() for node_id in reconnect_ids):
+                    request(
+                        session["panel"]["base_url"], session["token"],
+                        "/api/nodes/bulk/reconnect", "POST",
+                        {"ids": [int(node_id) for node_id in reconnect_ids]},
+                    )
+                else:
+                    for node_id in reconnect_ids:
+                        request(
+                            session["panel"]["base_url"], session["token"],
+                            f"/api/node/{node_id}/reconnect", "POST",
+                        )
+            except Exception as exc:
+                for pending in pending_verifications:
+                    if pending["panel_id"] == panel_id and pending["node_id"] in reconnect_ids:
+                        results[pending["result_index"]]["reconnect_warning"] = str(exc)
 
     desired_keys = {(str(item["panel_id"]), str(item["container"])) for item in registrations}
     stale = db.execute(
@@ -326,17 +387,18 @@ def main() -> None:
         key = (str(tracked["panel_id"]), str(tracked["container_name"]))
         if key in desired_keys:
             continue
-        panel = db.execute(
-            "SELECT * FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0",
-            (tracked["panel_id"],),
-        ).fetchone()
-        if panel is None:
+        try:
+            session = panel_session(str(tracked["panel_id"]))
+        except RuntimeError:
             results.append({"panel_id": tracked["panel_id"], "container": tracked["container_name"],
                             "status": "error", "detail": "panel unavailable for node retirement"})
             continue
+        panel = session["panel"]
         try:
-            token = authenticate(panel)
-            request(panel["base_url"], token, f"/api/node/{tracked['remote_node_id']}", "DELETE")
+            request(
+                panel["base_url"], session["token"],
+                f"/api/node/{tracked['remote_node_id']}", "DELETE",
+            )
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, socket.timeout) as exc:
             if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
                 db.execute(
@@ -356,6 +418,10 @@ def main() -> None:
             "DELETE FROM o3_panel_node_registrations WHERE zone_id=? AND panel_id=? AND container_name=?",
             (args.zone_id, tracked["panel_id"], tracked["container_name"]),
         )
+        session["nodes"] = [
+            node for node in session["nodes"]
+            if str(node.get("id")) != str(tracked["remote_node_id"])
+        ]
         results.append({"panel_id": panel["panel_id"], "container": tracked["container_name"],
                         "status": "retired", "node_id": tracked["remote_node_id"]})
 
@@ -376,9 +442,9 @@ def main() -> None:
     ).fetchall()
     for panel in panels:
         try:
-            token = authenticate(panel)
-            listed = request(panel["base_url"], token, "/api/nodes")
-            nodes = listed.get("nodes", []) if isinstance(listed, dict) else listed
+            session = panel_session(str(panel["panel_id"]))
+            token = session["token"]
+            nodes = session["nodes"]
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, socket.timeout) as exc:
             detail = (exc.read().decode("utf-8", "replace")[:1000]
                       if isinstance(exc, urllib.error.HTTPError) else str(exc))

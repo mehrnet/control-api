@@ -71,6 +71,7 @@ from .incarnations import (
     IncarnationError, IncarnationService, identity_from_headers, valid_boot_id,
 )
 from .panel_contracts import build_panel_contract
+from .panel_adapters import PanelResourceAdapter
 
 
 logger = logging.getLogger("o3.controller")
@@ -4673,6 +4674,85 @@ exec sudo "$tmp"
         if config is None:
             raise HTTPException(status_code=404, detail="panel not found")
         return build_panel_contract(config, store.latest_panel_snapshot(panel_id))
+
+    @app.get(prefix + "/api/v1/panels/{panel_id}/resources/{resource}")
+    async def panel_resource(panel_id: str, resource: str, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        config = store.panel_config(panel_id)
+        if config is None:
+            raise HTTPException(status_code=404, detail="panel not found")
+        contract = build_panel_contract(config, store.latest_panel_snapshot(panel_id))
+        resource_contract = next(
+            (item for item in contract.get("resources", []) if item.get("id") == resource),
+            None,
+        )
+        if resource_contract is None or resource_contract.get("access") == "unavailable":
+            raise HTTPException(
+                status_code=403,
+                detail=(resource_contract or {}).get("reason") or "resource is unavailable",
+            )
+        if resource == "inbounds" and contract.get("adapter") != "xui":
+            rows = [
+                row for row in store.overview().get("inbounds", [])
+                if str(row.get("panel_id")) == panel_id
+            ]
+            return {
+                "resource": resource, "adapter": contract.get("adapter"),
+                "items": rows, "total": len(rows), "offset": 0, "limit": len(rows),
+            }
+        query = {key: value for key, value in request.query_params.items()}
+        adapter_resource = "hosts" if resource == "routing" else resource
+        try:
+            result = await run_in_threadpool(
+                PanelResourceAdapter(
+                    panel_client(config), str(contract.get("adapter") or "unknown")
+                ).list_resource,
+                adapter_resource, query,
+            )
+            if resource == "routing":
+                result["resource"] = "routing"
+            return result
+        except (PanelError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post(prefix + "/api/v1/panels/{panel_id}/actions")
+    async def panel_batch_action(panel_id: str, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        config = store.panel_config(panel_id)
+        if config is None:
+            raise HTTPException(status_code=404, detail="panel not found")
+        try:
+            data = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="invalid action request") from exc
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="action request must be an object")
+        resource = str(data.get("resource") or "").strip()
+        operation = str(data.get("action") or "").strip()
+        ids = data.get("ids")
+        params = data.get("params") or {}
+        if not resource or not operation or not isinstance(ids, list) or not isinstance(params, dict):
+            raise HTTPException(status_code=400, detail="resource, action and ids are required")
+        contract = build_panel_contract(config, store.latest_panel_snapshot(panel_id))
+        action_id = f"{resource}.{operation}"
+        action_contract = next(
+            (item for item in contract.get("actions", []) if item.get("id") == action_id),
+            None,
+        )
+        if not action_contract or action_contract.get("authority") != "upstream" or not action_contract.get("enabled"):
+            raise HTTPException(
+                status_code=403,
+                detail=(action_contract or {}).get("reason") or "panel action is not authorized",
+            )
+        try:
+            return await run_in_threadpool(
+                PanelResourceAdapter(
+                    panel_client(config), str(contract.get("adapter") or "unknown")
+                ).batch_action,
+                resource, operation, ids, params,
+            )
+        except (PanelError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post(prefix + "/api/v1/panels/{panel_id}/test")
     async def test_panel_connection(panel_id: str) -> dict[str, Any]:

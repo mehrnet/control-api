@@ -93,45 +93,73 @@ def build_panel_contract(config: PanelConfig, snapshot: dict[str, Any] | None = 
                        "scopes": {}, "role_name": "authenticated session",
                        "source": "adapter_session"}
     granted = set(permissions["granted"])
+    def permits(name: str) -> bool:
+        return permissions["authoritative"] and ("*" in granted or name in granted)
+
     hosts_manage = permissions["authoritative"] and (
-        external or "*" in granted or adapter == "pasarguard" and "hosts.update" in granted
+        external or "*" in granted or "hosts.update" in granted
     )
     hosts_reason = None if hosts_manage else (
         "PasarGuard role permission hosts.update is required."
         if adapter == "pasarguard" else
         "The authenticated panel session does not grant host updates."
     )
+    users_read = external or permits("users.read")
+    users_write = external or permits("users.update")
+    users_reset = not external and permits("users.reset_usage")
+    users_revoke = not external and permits("users.revoke_sub")
+    users_delete = not external and permits("users.delete")
+    users_reason = None if users_read else "The upstream role requires users.read."
     resources = [
         {"id": "overview", "label": "Overview", "icon": "panel", "access": "read",
          "operations": ["read"], "reason": None},
         {"id": "monitoring", "label": "Monitoring / Health", "icon": "meter",
          "access": "read", "operations": ["read"], "reason": None},
-        {"id": "users", "label": "Users", "icon": "users", "access": "unavailable",
-         "operations": [], "reason": "User operations are not registered for this adapter yet."},
+        {"id": "users", "label": "Users", "icon": "users",
+         "access": "write" if users_write else "read" if users_read else "unavailable",
+         "operations": (["read"] if users_read else []) + (
+             ["enable", "disable"] if users_write else []
+         ) + (["reset"] if users_reset else []) + (
+             ["revoke"] if users_revoke else []
+         ) + (["delete"] if users_delete else []), "reason": users_reason,
+         "batch_mode": "serialized" if external else "native" if adapter == "pasarguard" else "adaptive"},
         {"id": "inbounds", "label": "Inbounds", "icon": "inbounds", "access": "write",
-         "operations": ["read", "o3.toggle"] if not external else ["read"], "reason": None},
+         "operations": ["read", "o3.toggle"] if not external else ["read", "enable", "disable"],
+         "reason": None, "batch_mode": "serialized" if external else "document"},
     ]
     if not external:
         resources.append({"id": "nodes", "label": "Nodes / O3", "icon": "nodes", "access": "write",
-                          "operations": ["read", "o3.toggle", "profiles.manage"], "reason": None})
+                          "operations": ["read", "o3.toggle", "profiles.manage"] + (
+                              ["enable", "disable", "reset", "update"] if permits("nodes.update") else []
+                          ) + (["reconnect"] if permits("nodes.reconnect") else []) + (
+                              ["delete"] if permits("nodes.delete") else []
+                          ),
+                          "reason": None, "batch_mode": "native"})
     resources.extend([
         {"id": "routing", "label": "Routing & hosts", "icon": "route",
          "access": "write" if hosts_manage else "read",
-         "operations": ["read", "hosts.manage"] if hosts_manage else ["read"],
-         "reason": hosts_reason},
+         "operations": (["read", "hosts.manage", "enable", "disable"] + (
+             ["delete"] if not external else []
+         )) if hosts_manage else ["read"],
+         "reason": hosts_reason,
+         "batch_mode": "serialized" if external else "document" if adapter == "marzban" else "native"},
         {"id": "access", "label": "Access activity", "icon": "meter", "access": "read",
          "operations": ["read"], "reason": None},
         {"id": "settings", "label": "Settings", "icon": "settings", "access": "write",
          "operations": ["panel.test", "panel.scan", "panel.edit", "automation.manage"], "reason": None},
     ])
     def action(action_id: str, resource: str, *, enabled: bool = True,
-               reason: str | None = None, authority: str = "controller") -> dict[str, Any]:
+               reason: str | None = None, authority: str = "controller",
+               batch_mode: str | None = None) -> dict[str, Any]:
         # These mutations change controller-owned desired state or credentials.
         # They do not imply an unverified upstream permission. Upstream writes
         # must be added explicitly with authority="upstream" and a verified
         # scope before they may be enabled.
-        return {"id": action_id, "resource": resource, "enabled": enabled,
-                "authority": authority, "reason": reason}
+        result = {"id": action_id, "resource": resource, "enabled": enabled,
+                  "authority": authority, "reason": reason}
+        if batch_mode:
+            result["batch_mode"] = batch_mode
+        return result
 
     actions = [
         action("panel.test", "overview"),
@@ -150,5 +178,59 @@ def build_panel_contract(config: PanelConfig, snapshot: dict[str, Any] | None = 
         action("profiles.manage", "nodes", enabled=not external,
                reason="Ratio profiles apply only to managed panel nodes." if external else None),
     ]
-    return {"version": 1, "panel_id": config.id, "adapter": adapter,
+    adapter_batch = "serialized" if external else "native" if adapter == "pasarguard" else "adaptive"
+    for operation in ("enable", "disable"):
+        actions.append(action(
+            f"users.{operation}", "users", enabled=users_write,
+            reason=None if users_write else "The upstream role requires users.update.",
+            authority="upstream", batch_mode=adapter_batch,
+        ))
+    actions.extend([
+        action("users.reset", "users", enabled=users_reset,
+               reason=None if users_reset else (
+                   "3x-ui does not expose a safe bulk traffic reset."
+                   if external else "The upstream role requires users.reset_usage."
+               ),
+               authority="upstream", batch_mode=adapter_batch),
+        action("users.revoke", "users", enabled=users_revoke,
+               reason=None if users_revoke else (
+                   "3x-ui does not expose a safe bulk subscription revoke."
+                   if external else "The upstream role requires users.revoke_sub."
+               ),
+               authority="upstream", batch_mode=adapter_batch),
+        action("users.delete", "users", enabled=users_delete,
+               reason=None if users_delete else (
+                   "3x-ui user deletion is not exposed by this adapter."
+                   if external else "The upstream role requires users.delete."
+               ), authority="upstream", batch_mode=adapter_batch),
+    ])
+    for operation in ("enable", "disable", "delete"):
+        enabled = hosts_manage and (operation != "delete" or not external)
+        actions.append(action(
+            f"hosts.{operation}", "routing", enabled=enabled,
+            reason=(hosts_reason if not hosts_manage else
+                    "3x-ui host deletion is not exposed by this adapter."
+                    if operation == "delete" and external else None), authority="upstream",
+            batch_mode="serialized" if external else "document" if adapter == "marzban" else "native",
+        ))
+    if external:
+        for operation in ("enable", "disable"):
+            actions.append(action(
+                f"inbounds.{operation}", "inbounds", authority="upstream",
+                batch_mode="serialized",
+            ))
+    else:
+        for operation, permission in (
+            ("enable", "nodes.update"), ("disable", "nodes.update"),
+            ("reset", "nodes.update"), ("update", "nodes.update"),
+            ("reconnect", "nodes.reconnect"),
+            ("delete", "nodes.delete"),
+        ):
+            allowed = permits(permission)
+            actions.append(action(
+                f"nodes.{operation}", "nodes", enabled=allowed,
+                reason=None if allowed else f"The upstream role requires {permission}.",
+                authority="upstream", batch_mode="native",
+            ))
+    return {"version": 2, "panel_id": config.id, "adapter": adapter,
             "permissions": permissions, "resources": resources, "actions": actions}

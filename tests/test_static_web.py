@@ -90,7 +90,7 @@ def test_static_web_serving_and_api_boundaries(tmp_path, monkeypatch):
         status,_,body = await request('GET','/app/api/v1/panels/panel/contract',accept='application/json')
         assert status == 200
         contract = json.loads(body)
-        assert contract['panel_id'] == 'panel' and contract['version'] == 1
+        assert contract['panel_id'] == 'panel' and contract['version'] == 2
         assert contract['permissions']['authoritative'] is False
         status,_,body = await request(
             'PUT','/app/api/v1/hosts/panel/host-1/managed',{'managed': True},
