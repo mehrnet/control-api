@@ -1,5 +1,5 @@
 from o3_controller.probes import (
-    classify_vantage, confirming_vantages, correlated_path_failure,
+    advance_notice_state, classify_vantage, confirming_vantages, correlated_path_failure,
     partition_reachability_transitions, path_evidence, report_age_error,
 )
 
@@ -42,6 +42,29 @@ def test_non_ipv4_probe_can_never_authorize_route_changes():
         assert classification["state"] == "degraded"
         assert classification["authoritative"] is False
         assert "probe did not confirm IPv4-only execution" in classification["reasons"]
+
+
+def test_operator_notice_requires_three_stable_reports():
+    state, publish = advance_notice_state(None, "healthy")
+    assert publish is False
+
+    state, publish = advance_notice_state(state, "vantage_network_degraded")
+    assert publish is False
+    assert state["count"] == 1
+    state, publish = advance_notice_state(state, "vantage_network_degraded")
+    assert publish is False
+    assert state["count"] == 2
+    state, publish = advance_notice_state(state, "vantage_network_degraded")
+    assert publish is True
+    assert state["announced"] == "vantage_network_degraded"
+
+    state, publish = advance_notice_state(state, "healthy")
+    assert publish is False
+    state, publish = advance_notice_state(state, "vantage_network_degraded")
+    assert publish is False
+    assert state == {
+        "announced": "vantage_network_degraded", "pending": "", "count": 0,
+    }
 
 
 def test_degraded_vantage_cannot_authorize_path_failure():

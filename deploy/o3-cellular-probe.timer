@@ -3,7 +3,9 @@ Description=Probe O3 ingress reachability every 30 seconds
 
 [Timer]
 OnBootSec=10s
-OnUnitActiveSec=30s
+# Space cycles from completion. Long subscription probes must not cause an
+# immediate catch-up run and a misleading back-to-back health transition.
+OnUnitInactiveSec=30s
 AccuracySec=3s
 Unit=o3-cellular-probe.service
 

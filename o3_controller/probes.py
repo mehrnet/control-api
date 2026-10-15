@@ -13,6 +13,26 @@ MASS_FAILURE_MIN_ZONES = 3
 MASS_FAILURE_RATIO = 0.60
 MASS_CONFIRMATION_WINDOW_MS = 150_000
 PRIMARY_VANTAGE_ID = "cellular-primary"
+NOTICE_STABILITY_REPORTS = 3
+
+
+def advance_notice_state(
+    state: dict[str, Any] | None,
+    observed: str,
+    threshold: int = NOTICE_STABILITY_REPORTS,
+) -> tuple[dict[str, Any], bool]:
+    """Debounce operator notices without delaying routing safety decisions."""
+    current = dict(state or {})
+    announced = str(current.get("announced") or "")
+    if not announced:
+        return {"announced": observed, "pending": "", "count": 0}, False
+    if observed == announced:
+        return {"announced": announced, "pending": "", "count": 0}, False
+    pending = str(current.get("pending") or "")
+    count = int(current.get("count") or 0) + 1 if pending == observed else 1
+    if count < max(1, int(threshold)):
+        return {"announced": announced, "pending": observed, "count": count}, False
+    return {"announced": observed, "pending": "", "count": 0}, True
 
 
 def report_age_error(checked_at_ms: int, now_ms: int | None = None) -> str | None:

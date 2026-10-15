@@ -5009,7 +5009,8 @@ class Store:
                 old_path_failures = int(old[12] or 0) if old else 0
                 was_blocked = bool(
                     old and old_path_authoritative and old_path_ok is not None
-                    and not int(old_path_ok) and old_path_failures >= 3
+                    and not int(old_path_ok)
+                    and (old_path_failures >= 3 or old_path_successes > 0)
                 )
                 if path_authoritative and path_ok is not None:
                     path_successes = (
@@ -5018,9 +5019,18 @@ class Store:
                     path_failures = (
                         old_path_failures + 1 if contiguous and not path_ok else int(not path_ok)
                     )
-                    stored_path_ok = path_ok
+                    # Candidate state is deliberately symmetric: three
+                    # authoritative failures quarantine it, and three
+                    # authoritative successes restore it. A single lucky
+                    # packet must not make an unstable route eligible again.
+                    is_blocked = bool(
+                        (not was_blocked and not path_ok and path_failures >= 3)
+                        or (was_blocked and not (path_ok and path_successes >= 3))
+                    )
+                    # Keep the effective blocked state separate from the
+                    # successful recovery samples while hysteresis is pending.
+                    stored_path_ok = 0 if is_blocked else path_ok
                     stored_path_authoritative = 1
-                    is_blocked = bool(not path_ok and path_failures >= 3)
                 else:
                     # A degraded vantage or an inconclusive probe breaks the
                     # consecutive-failure window. It must never accumulate

@@ -390,12 +390,16 @@ def test_reachability_only_emits_confirmed_block_and_recovery_transitions(tmp_pa
     assert blocked[0]["signal"] == "data-plane"
     assert blocked[0]["path_consecutive_failures"] == 3
     assert store.save_reachability("cellular-primary", 4, failed) == []
-    recovered = store.save_reachability("cellular-primary", 5, [{
+    healthy = [{
         "zone_id": "sv1", "ssh_ok": True, "agent_ok": True, "latency_ms": 12,
         "path_ok": True, "path_authoritative": True,
-    }])
+    }]
+    assert store.save_reachability("cellular-primary", 5, healthy) == []
+    assert store.save_reachability("cellular-primary", 6, healthy) == []
+    recovered = store.save_reachability("cellular-primary", 7, healthy)
     assert recovered[0]["state"] == "recovered"
-    assert recovered[0]["consecutive_successes"] == 1
+    assert recovered[0]["consecutive_successes"] == 3
+    assert store.reachability()["sv1"]["path_consecutive_successes"] == 3
 
 
 def test_icmp_alone_is_diagnostic_and_only_data_plane_failure_blocks(tmp_path):

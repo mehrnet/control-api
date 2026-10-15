@@ -61,7 +61,7 @@ from .runtime import WorkerLeadership
 from .ports import AGENT_API_PORT, LEGACY_AGENT_API_PORT, agent_api_url
 from .probes import (
     PRIMARY_VANTAGE_ID, MASS_CONFIRMATION_WINDOW_MS, active_ingress_zone_ids,
-    classify_vantage, confirming_vantages, correlated_path_failure,
+    advance_notice_state, classify_vantage, confirming_vantages, correlated_path_failure,
     partition_reachability_transitions, path_evidence, report_age_error,
 )
 from . import bedrock
@@ -2830,11 +2830,15 @@ exec sudo "$tmp"
         recent = store.recent_probe_vantage_reports(
             checked_at_ms - MASS_CONFIRMATION_WINDOW_MS
         )
-        previous = next(
-            (row for row in recent if row["vantage_id"] == vantage_id), None
-        )
         classification = classify_vantage(data)
-        known = {str(zone["zone_id"]) for zone in store.zone_connections()}
+        zone_rows = store.zone_connections()
+        known = {str(zone["zone_id"]) for zone in zone_rows}
+        zone_names = {
+            str(zone["zone_id"]): str(
+                zone.get("node_alias") or zone.get("name") or zone["zone_id"]
+            )
+            for zone in zone_rows
+        }
 
         endpoint_map: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
         for row in store.vantage_probe_config().get("endpoints") or []:
@@ -2987,9 +2991,13 @@ exec sudo "$tmp"
             controller_latency_ms=classification.get("controller_latency_ms"),
             payload=stored_payload,
         )
-        previous_state = str((previous or {}).get("state") or "unknown")
-        previous_suppression = (previous or {}).get("suppressed_reason")
-        if previous_state != classification["state"] or previous_suppression != suppression_reason:
+        notice_key = f"probe_notice_state:{vantage_id}"
+        observed_notice_state = str(suppression_reason or "healthy")
+        notice_state, publish_notice = advance_notice_state(
+            store.controller_setting(notice_key, {}), observed_notice_state,
+        )
+        store.save_controller_setting(notice_key, notice_state)
+        if publish_notice:
             title = "Probe vantage healthy" if not suppression_reason else "Probe vantage degraded"
             publish_system_step(
                 "system.vantage.health", title=title,
@@ -3015,6 +3023,19 @@ exec sudo "$tmp"
             blocked_candidates = [
                 row for row in candidate_transitions if row.get("state") == "blocked"
             ]
+            restored_candidates = [
+                row for row in candidate_transitions if row.get("state") == "recovered"
+            ]
+            blocked_names = [
+                zone_names.get(str(row.get("zone_id") or ""),
+                               str(row.get("zone_id") or "unknown"))
+                for row in blocked_candidates
+            ]
+            restored_names = [
+                zone_names.get(str(row.get("zone_id") or ""),
+                               str(row.get("zone_id") or "unknown"))
+                for row in restored_candidates
+            ]
             publish_system_step(
                 "system.candidate.reachability",
                 title=("Route candidates quarantined" if blocked_candidates
@@ -3025,9 +3046,11 @@ exec sudo "$tmp"
                 details=(
                     f"Vantage: {vantage_id}\n"
                     f"Candidates changed: {len(candidate_transitions)}\n"
+                    f"Quarantined: {', '.join(blocked_names) or 'none'}\n"
+                    f"Restored: {', '.join(restored_names) or 'none'}\n"
                     "No active assignment was changed. Unhealthy candidates are "
-                    "excluded from future direct-ingress plans until a successful "
-                    "authoritative probe."
+                    "excluded from future direct-ingress plans until three consecutive "
+                    "authoritative probes succeed."
                 ),
                 icon="🛡️" if blocked_candidates else "🟢",
             )
