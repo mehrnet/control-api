@@ -81,25 +81,31 @@ def mobile_browser():
     driver.quit()
 
 
-def test_mobile_navigation_and_expanded_records_are_viewport_contained(
-    mobile_browser, domains_url: str
+@pytest.mark.parametrize("viewport_width", [768, 375])
+def test_responsive_navigation_and_expanded_records_are_viewport_contained(
+    mobile_browser, domains_url: str, viewport_width: int
 ) -> None:
+    mobile_browser.set_window_size(viewport_width, 812)
     mobile_browser.get(domains_url)
     WebDriverWait(mobile_browser, 15).until(
         lambda page: len(page.find_elements(By.CSS_SELECTOR, ".domain-card")) == 1
     )
-    mobile_browser.find_element(By.CSS_SELECTOR, ".domain-summary").click()
-    WebDriverWait(mobile_browser, 15).until(
-        lambda page: len(page.find_elements(By.CSS_SELECTOR, ".record-table tbody tr")) == 2
-    )
+    if len(mobile_browser.find_elements(By.CSS_SELECTOR, ".record-table tbody tr")) != 2:
+        mobile_browser.find_element(By.CSS_SELECTOR, ".domain-summary").click()
+        WebDriverWait(mobile_browser, 15).until(
+            lambda page: len(page.find_elements(By.CSS_SELECTOR, ".record-table tbody tr")) == 2
+        )
 
     measured = mobile_browser.execute_script("""
-      const nav=document.querySelector('.nav-center').getBoundingClientRect();
-      const links=[...document.querySelectorAll('.nav-center [data-page]')].map(item=>{
+      const desktopNav=document.querySelector('.nav-center');
+      const nav=document.querySelector('.bottom-nav').getBoundingClientRect();
+      const links=[...document.querySelectorAll('.bottom-nav [data-page]')].map(item=>{
         const rect=item.getBoundingClientRect();
         const labelElement=item.querySelector('.nav-label');
+        const labelRect=labelElement.getBoundingClientRect();
         return {left:rect.left,right:rect.right,top:rect.top,bottom:rect.bottom,
           label:labelElement?.textContent.trim(),labelClipped:labelElement.scrollWidth>labelElement.clientWidth+1,
+          labelDisplay:getComputedStyle(labelElement).display,labelWidth:labelRect.width,labelHeight:labelRect.height,
           display:getComputedStyle(item).display};
       });
       const wrap=document.querySelector('.record-table-wrap');
@@ -112,7 +118,10 @@ def test_mobile_navigation_and_expanded_records_are_viewport_contained(
           scrollWidth:element.scrollWidth,overflowX:getComputedStyle(element).overflowX};
       }
       return {innerWidth,innerHeight,documentWidth:document.documentElement.scrollWidth,
-        bodyWidth:document.body.scrollWidth,nav:{top:nav.top,bottom:nav.bottom,left:nav.left,right:nav.right},
+        bodyWidth:document.body.scrollWidth,desktopDisplay:getComputedStyle(desktopNav).display,
+        activeStates:[...document.querySelectorAll('[data-primary-nav] [data-page="domains"]')].map(item=>({active:item.classList.contains('active'),current:item.getAttribute('aria-current')})),
+        nav:{top:nav.top,bottom:nav.bottom,left:nav.left,right:nav.right,
+          position:getComputedStyle(document.querySelector('.bottom-nav')).position},
         links,wrap:{left:wrapRect.left,right:wrapRect.right,clientWidth:wrap.clientWidth,
           scrollWidth:wrap.scrollWidth},boxes};
     """)
@@ -120,12 +129,21 @@ def test_mobile_navigation_and_expanded_records_are_viewport_contained(
     assert [item["label"] for item in measured["links"]] == [
         "Overview", "Panels", "Domains", "Servers", "Operations",
     ]
+    assert measured["desktopDisplay"] == "none"
+    assert measured["nav"]["position"] == "static"
+    assert measured["activeStates"] == [
+        {"active": True, "current": "page"},
+        {"active": True, "current": "page"},
+    ]
     assert measured["nav"]["top"] > measured["innerHeight"] / 2
     assert measured["nav"]["bottom"] <= measured["innerHeight"] + 1
     assert measured["nav"]["left"] >= 0
     assert measured["nav"]["right"] <= measured["innerWidth"] + 1
     assert all(
         item["display"] != "none"
+        and item["labelDisplay"] != "none"
+        and item["labelWidth"] > 0
+        and item["labelHeight"] > 0
         and item["labelClipped"] is False
         and item["left"] >= 0
         and item["right"] <= measured["innerWidth"] + 1

@@ -484,3 +484,17 @@ body[data-page="panels"] .content,.panel-workspace,.panel-provider-bar,.panel-pr
 .panel-external-summary article{display:grid;gap:.3rem;padding:.75rem;background:color-mix(in srgb,var(--card) 96%,var(--accent))}.panel-external-summary span{color:var(--muted);font-size:.62rem}.panel-external-summary strong{overflow-wrap:anywhere;font:700 .72rem var(--mono)}
 @media(max-width:46rem){.panel-usage-strip,.panel-access-diagnostics>div,.panel-external-summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:30rem){.panel-usage-strip,.panel-access-diagnostics>div,.panel-external-summary{grid-template-columns:1fr}}
+
+/* Mehrnet shell navigation and compact panel-account capsules */
+.nav-center{padding:0;border-radius:0;background:transparent}.nav-center a.active{box-shadow:none}.bottom-nav{display:none}
+.panel-provider-bar .provider-tabs{gap:.3rem}.panel-tab-capsule{min-height:2.05rem}.panel-provider-tab{gap:0;padding:.36rem .1rem .36rem .62rem}.panel-tab-edit{width:1.82rem;min-width:1.82rem;border-left:0}.panel-tab-edit .icon{width:.78rem;height:.78rem}
+@media(max-width:52rem){
+  .nav-container{grid-template-columns:1fr auto}.nav-center{display:none}.nav-right{grid-column:2}
+  .bottom-nav{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));flex:none;width:100%;padding:.25rem .25rem calc(.25rem + env(safe-area-inset-bottom));border-top:1px solid var(--border);background:var(--bg)}
+  .bottom-nav a{display:flex;min-width:0;min-height:3.25rem;align-items:center;justify-content:center;flex-direction:column;gap:.15rem;padding:.32rem .1rem;border-radius:var(--r2);color:var(--muted);font-size:.6rem;line-height:1;text-align:center;text-decoration:none}
+  .bottom-nav .nav-label{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .bottom-nav a:hover,.bottom-nav a.active{background:var(--accent-soft);color:var(--accent)}.bottom-nav a:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}.bottom-nav .icon{width:1.05rem;height:1.05rem}
+  .page{padding-bottom:0}
+}
+@media(max-width:42rem){.nav-center{display:none;position:static}.page{padding-bottom:0}}
+@media(max-width:30rem){.panel-tab-capsule{min-height:2.75rem}.panel-provider-tab{min-height:2.75rem;padding-inline:.72rem .12rem}.panel-tab-edit{width:2.75rem;min-width:2.75rem;height:2.75rem}}

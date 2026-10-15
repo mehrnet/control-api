@@ -179,6 +179,27 @@ def test_every_panel_has_permanent_edit_action(browser, tmp_path, width) -> None
     assert all(item == {"tabs": 1, "edits": 1, "nested": False} for item in geometry)
 
 
+def test_desktop_panel_capsules_are_short_and_tightly_joined(browser, tmp_path) -> None:
+    browser.set_window_size(1440, 800)
+    browser.get(_panel_dashboard(tmp_path) + "#panels/p003/")
+    WebDriverWait(browser, 10).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".panel-tab-edit")) == 8)
+
+    geometry = browser.execute_script("""
+      const capsule=document.querySelector('#panelTabs>.panel-tab-capsule');
+      const tab=capsule.querySelector('[role=tab]').getBoundingClientRect();
+      const label=capsule.querySelector('b').getBoundingClientRect();
+      const edit=capsule.querySelector('.panel-tab-edit').getBoundingClientRect();
+      return {height:capsule.getBoundingClientRect().height,gap:edit.left-label.right,
+        tabRight:tab.right,editLeft:edit.left,editWidth:edit.width,
+        divider:getComputedStyle(capsule.querySelector('.panel-tab-edit')).borderLeftWidth};
+    """)
+    assert geometry["height"] <= 34
+    assert geometry["gap"] <= 4
+    assert abs(geometry["tabRight"] - geometry["editLeft"]) <= 1
+    assert 27 <= geometry["editWidth"] <= 31
+    assert geometry["divider"] == "0px"
+
+
 def test_panel_scroll_controls_follow_directional_overflow(browser, tmp_path) -> None:
     browser.set_window_size(480, 800)
     browser.get(_panel_dashboard(tmp_path) + "#panels/p000/")

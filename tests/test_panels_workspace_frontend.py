@@ -58,14 +58,16 @@ def test_contract_resource_icons_exist_in_inline_svg_sprite():
         assert f'<symbol id="{icon}" viewBox="0 0 24 24">' in html
 
 
-def test_panel_selector_uses_compact_health_first_command_capsules():
+def test_panel_selector_uses_compact_command_capsules_without_status_chrome():
     javascript = (ROOT / "web/assets/app.js").read_text()
     css = (ROOT / "web/assets/app.css").read_text()
 
     markup = javascript[javascript.index("function panelTabsMarkup()"):
                         javascript.index("async function loadPanelContract")]
     assert 'class="panel-tab-capsule ${active?' in markup
-    assert markup.index('provider-health-dot ${status}') < markup.index('<b>${esc(name)')
+    assert "provider-health-dot" not in markup
+    assert "healthy" not in markup
+    assert "degraded" not in markup
     assert "panelAdapterLabel" not in markup
     assert "contract?.adapter" not in markup
     assert 'data-panel-edit-quick="${esc(panel.panel_id)}"' in markup
@@ -74,6 +76,23 @@ def test_panel_selector_uses_compact_health_first_command_capsules():
     assert "data-panel-info" not in markup
     assert ".panel-tab-capsule{display:inline-flex" in css
     assert "border-radius:999px" in css
+    assert ".panel-tab-capsule{min-height:2.05rem}" in css
+    assert ".panel-tab-edit{width:1.82rem;min-width:1.82rem;border-left:0}" in css
+
+
+def test_primary_navigation_has_unboxed_desktop_and_dedicated_mobile_rail():
+    html = (ROOT / "web/index.html").read_text()
+    javascript = (ROOT / "web/assets/app.js").read_text()
+    css = (ROOT / "web/assets/app.css").read_text()
+
+    assert html.count("data-primary-nav") == 2
+    assert 'class="bottom-nav" data-primary-nav' in html
+    assert "document.querySelectorAll('[data-primary-nav] [data-page]')" in javascript
+    assert ".nav-center{padding:0;border-radius:0;background:transparent}" in css
+    assert ".nav-center a.active{box-shadow:none}" in css
+    assert ".bottom-nav{display:grid;grid-template-columns:repeat(5,minmax(0,1fr))" in css
+    assert ".bottom-nav .nav-label{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" in css
+    assert ".page{padding-bottom:0}" in css
 
 
 def test_panel_capsule_actions_preserve_navigation_and_accessibility():

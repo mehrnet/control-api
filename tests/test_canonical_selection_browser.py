@@ -62,11 +62,19 @@ def browser():
     driver.quit()
 
 
+def _click_primary_nav(browser, page: str) -> None:
+    browser.execute_script(
+        "[...document.querySelectorAll('[data-primary-nav] [data-page]')]"
+        ".find(item=>item.dataset.page===arguments[0]&&item.offsetParent!==null).click()",
+        page,
+    )
+
+
 def test_provider_collection_routes_canonicalize_and_preserve_history(browser, tmp_path) -> None:
     url = _dashboard(tmp_path, populated=True)
     browser.get(url + "#overview/visualizer")
 
-    browser.find_element(By.CSS_SELECTOR, '[data-page="domains"]').click()
+    _click_primary_nav(browser, "domains")
     WebDriverWait(browser, 10).until(lambda page: page.current_url.endswith("#domains/d0a001"))
     assert browser.find_element(By.CSS_SELECTOR, '[data-provider-tab="domain-1"]').get_attribute("aria-selected") == "true"
 
@@ -77,7 +85,7 @@ def test_provider_collection_routes_canonicalize_and_preserve_history(browser, t
     browser.forward()
     WebDriverWait(browser, 5).until(lambda page: page.current_url.endswith("#domains/d0a002"))
 
-    browser.find_element(By.CSS_SELECTOR, '[data-page="servers"]').click()
+    _click_primary_nav(browser, "servers")
     WebDriverWait(browser, 10).until(lambda page: page.current_url.endswith("#servers/s0a001"))
     assert browser.find_element(By.CSS_SELECTOR, '[data-server-provider-tab="server-1"]').get_attribute("aria-selected") == "true"
 
@@ -93,10 +101,10 @@ def test_explicit_new_is_reserved_and_empty_collections_use_new(browser, tmp_pat
     WebDriverWait(browser, 10).until(lambda page: page.current_url.endswith("#domains/new"))
     assert "Connect your first domain provider" in browser.find_element(By.ID, "domainContent").text
 
-    browser.find_element(By.CSS_SELECTOR, '[data-page="servers"]').click()
+    _click_primary_nav(browser, "servers")
     WebDriverWait(browser, 10).until(lambda page: page.current_url.endswith("#servers/new"))
     assert "Connect your first cloud provider" in browser.find_element(By.ID, "serverContent").text
 
-    browser.find_element(By.CSS_SELECTOR, '[data-page="panels"]').click()
+    _click_primary_nav(browser, "panels")
     WebDriverWait(browser, 10).until(lambda page: page.current_url.endswith("#panels/new"))
     assert not browser.find_element(By.ID, "panelRouteNotice").is_displayed()
