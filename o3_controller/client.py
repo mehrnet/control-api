@@ -519,6 +519,7 @@ class PanelClient:
         is_pasarguard = isinstance(raw_nodes, dict) and isinstance(raw_nodes.get("nodes"), list)
         if is_pasarguard:
             result["nodes"] = raw_nodes["nodes"]
+        result["adapter"] = "pasarguard" if is_pasarguard else "marzban"
 
         # PasarGuard's regular core endpoints serialize complete Xray configs,
         # including every client.  Never call them.  The simple endpoint gives

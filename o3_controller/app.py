@@ -70,6 +70,7 @@ from .host_stats import ControllerHostSampler
 from .incarnations import (
     IncarnationError, IncarnationService, identity_from_headers, valid_boot_id,
 )
+from .panel_contracts import build_panel_contract
 
 
 logger = logging.getLogger("o3.controller")
@@ -3754,6 +3755,28 @@ exec sudo "$tmp"
 
     @app.put(prefix + "/api/v1/hosts/{panel_id}/{host_id}/managed")
     async def set_host_managed(panel_id: str, host_id: str, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        config = store.panel_config(panel_id)
+        if config is None:
+            raise HTTPException(status_code=404, detail="panel not found")
+        contract = build_panel_contract(config, store.latest_panel_snapshot(panel_id))
+        action = next(
+            (item for item in contract.get("actions", []) if item.get("id") == "hosts.manage"),
+            None,
+        )
+        permissions = contract.get("permissions") or {}
+        allowed = bool(
+            action
+            and action.get("enabled") is True
+            and action.get("authority") == "upstream"
+            and permissions.get("authoritative") is True
+        )
+        if not allowed:
+            reason = action.get("reason") if action else None
+            raise HTTPException(
+                status_code=403,
+                detail=reason or "host management is not authorized for this panel",
+            )
         data = await request.json()
         if not isinstance(data.get("managed"), bool):
             raise HTTPException(status_code=400, detail="managed must be true or false")
@@ -4642,6 +4665,14 @@ exec sudo "$tmp"
     @app.get(prefix + "/api/v1/panels")
     def panels() -> dict[str, Any]:
         return {"panels": store.panel_registry()}
+
+    @app.get(prefix + "/api/v1/panels/{panel_id}/contract")
+    def panel_contract(panel_id: str, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        config = store.panel_config(panel_id)
+        if config is None:
+            raise HTTPException(status_code=404, detail="panel not found")
+        return build_panel_contract(config, store.latest_panel_snapshot(panel_id))
 
     @app.post(prefix + "/api/v1/panels/{panel_id}/test")
     async def test_panel_connection(panel_id: str) -> dict[str, Any]:

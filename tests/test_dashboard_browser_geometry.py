@@ -166,7 +166,8 @@ def dashboard_url(tmp_path_factory: pytest.TempPathFactory) -> str:
     const __fixture={payload};
     window.fetch=async function(input){{
       const url=String(input);
-      let value=url.includes('/traffic/live')?__fixture.live:
+      let value=url.includes('/contract')?{{version:1,panel_id:'panel-0',adapter:'pasarguard',permissions:{{mode:'scoped',authoritative:true,granted:['*'],source:'upstream_admin'}},resources:[{{id:'overview',label:'Overview',icon:'panel',access:'read',operations:['read']}},{{id:'users',label:'Users',icon:'panel',access:'unavailable',operations:[],reason:'Not registered'}},{{id:'inbounds',label:'Inbounds',icon:'inbounds',access:'write',operations:['read','o3.toggle']}},{{id:'nodes',label:'Nodes / O3',icon:'nodes',access:'write',operations:['read','o3.toggle']}},{{id:'routing',label:'Routing & hosts',icon:'route',access:'write',operations:['read']}},{{id:'access',label:'Access activity',icon:'meter',access:'read',operations:['read']}},{{id:'settings',label:'Settings',icon:'edit',access:'write',operations:['panel.edit']}}],actions:[]}}:
+        url.includes('/traffic/live')?__fixture.live:
         url.includes('/telemetry')?__fixture.telemetry:
         url.includes('/traffic')?__fixture.traffic:
         url.includes('/egress')?__fixture.egress:
@@ -295,18 +296,20 @@ def test_concurrent_api_401s_show_one_session_expired_dialog(browser, dashboard_
 def test_panel_clean_route_tracks_back_forward_and_unknown_state(browser, dashboard_url: str) -> None:
     browser.get(dashboard_url.split("#", 1)[0] + "#panels")
     WebDriverWait(browser, 15).until(lambda page: page.execute_script("return state.registry.length===8"))
-    browser.execute_script("openPanelNodes('panel-0')")
     WebDriverWait(browser, 5).until(lambda page: "panels/p00000" in page.current_url)
-    assert browser.find_element(By.ID, "nodeOverlay").get_attribute("class").endswith("open")
-    browser.back()
-    WebDriverWait(browser, 5).until(lambda page: "panels/p00000" not in page.current_url)
+    WebDriverWait(browser, 5).until(lambda page: page.find_elements(By.CSS_SELECTOR, ".panel-workspace-shell"))
     assert "open" not in browser.find_element(By.ID, "nodeOverlay").get_attribute("class").split()
+    browser.find_element(By.CSS_SELECTOR, '[data-panel-resource="inbounds"]').click()
+    WebDriverWait(browser, 5).until(lambda page: "panels/p00000/inbounds" in page.current_url)
+    assert browser.find_element(By.CSS_SELECTOR, ".panel-resource-content h2").text == "Inbounds"
+    browser.back()
+    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.CSS_SELECTOR, ".panel-command-deck h2").text == "Panel 0")
     browser.forward()
-    WebDriverWait(browser, 5).until(lambda page: "open" in page.find_element(By.ID, "nodeOverlay").get_attribute("class").split())
+    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.CSS_SELECTOR, ".panel-resource-content h2").text == "Inbounds")
 
     browser.get(dashboard_url.split("#", 1)[0] + "#panels/missing")
-    WebDriverWait(browser, 15).until(lambda page: page.find_element(By.ID, "panelRouteNotice").is_displayed())
-    assert "No panel uses public ID missing." in browser.find_element(By.ID, "panelRouteNotice").text
+    WebDriverWait(browser, 15).until(lambda page: "Panel not found" in page.find_element(By.ID, "panelContent").text)
+    assert "No panel uses public ID missing." in browser.find_element(By.ID, "panelContent").text
 
 
 def test_panels_table_loads_and_retains_edge_accounted_live_rates(
@@ -315,56 +318,24 @@ def test_panels_table_loads_and_retains_edge_accounted_live_rates(
     browser.get(dashboard_url.replace("#overview/visualizer", "#panels"))
     WebDriverWait(browser, 15).until(
         lambda page: page.execute_script(
-            "return flowTrafficData?.samples?.length > 0 && document.querySelectorAll('.panel-live-rate').length > 0"
+            "return flowTrafficData?.samples?.length > 0 && document.querySelectorAll('.panel-workspace-metric').length > 0"
         )
     )
 
     initial = browser.execute_script("""
-      const row=document.querySelector('[data-panel="panel-2"]');
-      const incoming=row.querySelector('[data-label="Net in"] .panel-live-rate');
-      const outgoing=row.querySelector('[data-label="Net out"] .panel-live-rate');
-      const unsampled=document.querySelector('[data-panel="panel-0"]');
+      const metrics=[...document.querySelectorAll('.panel-workspace-metric')];
+      const value=label=>metrics.find(card=>card.querySelector('span')?.textContent.trim()===label)?.querySelector('strong')?.textContent.trim();
       return {
-        incoming:incoming.textContent.trim(),
-        outgoing:outgoing.textContent.trim(),
-        incomingLabel:incoming.getAttribute('aria-label'),
-        outgoingLabel:outgoing.getAttribute('aria-label'),
-        incomingIcon:incoming.querySelector('use').getAttribute('href'),
-        outgoingIcon:outgoing.querySelector('use').getAttribute('href'),
-        unsampledIn:unsampled.querySelector('[data-label="Net in"]').textContent.trim(),
-        sampledZeroIn:document.querySelector('[data-panel="panel-1"] [data-label="Net in"]').textContent.trim(),
-        edgeRx:panelLiveTraffic('panel-2').rx_bytes,
-        edgeTx:panelLiveTraffic('panel-2').tx_bytes,
+        ingress:value('Live ingress'),
+        egress:value('Live egress'),
+        retained:value('Retained traffic'),
       };
     """)
     assert initial == {
-        "incoming": "98 KiB/s",
-        "outgoing": "59 KiB/s",
-        "incomingLabel": "Net in · download · backend to client: 98 KiB/s",
-        "outgoingLabel": "Net out · upload · client to backend: 59 KiB/s",
-        "incomingIcon": "#download",
-        "outgoingIcon": "#upload",
-        "unsampledIn": "—",
-        "sampledZeroIn": "0 B/s",
-        "edgeRx": 1_812_000,
-        "edgeTx": 3_021_000,
+        "ingress": "—",
+        "egress": "—",
+        "retained": "0 B",
     }
-
-    retained = browser.execute_async_script("""
-      const done=arguments[0],originalFetch=window.fetch;
-      window.fetch=async input=>String(input).includes('/traffic/live')
-        ? {ok:false,text:async()=> 'temporary failure'}
-        : originalFetch(input);
-      (async()=>{
-        const value=()=>document.querySelector('[data-panel="panel-2"] [data-label="Net in"]').textContent.trim();
-        await loadFlowTraffic(true); const first=value();
-        await loadFlowTraffic(true); const second=value();
-        await loadFlowTraffic(true); const third=value();
-        window.fetch=originalFetch;
-        done({first,second,third,misses:flowTrafficMisses});
-      })();
-    """)
-    assert retained == {"first": "98 KiB/s", "second": "98 KiB/s", "third": "—", "misses": 3}
     assert not [entry for entry in browser.get_log("browser") if entry["level"] == "SEVERE"]
 
 

@@ -73,8 +73,11 @@ def probe_fixture() -> dict[str, object]:
          "subscription_endpoint_ok": True, "passing": 1, "total": 2, "ignored": 0,
          "warm_ttfb_p50_ms": 221, "warm_ttfb_p95_ms": 221, "results": second_results},
     ]
+    registry = {"panel_id": "sanly", "short_id": "sanly", "name": "Sanly",
+                "panel_type": "managed", "base_url": "https://panel.example",
+                "monitored_subscription_configured": True}
     overview = {
-        "last_scan": None, "panels": [], "nodes": [], "zones": [{
+        "last_scan": None, "panels": [{"panel_id": "sanly", "status": "ok"}], "nodes": [], "zones": [{
             "zone_id": "relay-a", "node_alias": "ce1g",
             "observed_ipv4": "37.27.253.60", "role": "relay",
         }], "inbounds": [],
@@ -82,7 +85,7 @@ def probe_fixture() -> dict[str, object]:
         "reconciliation_jobs": [], "probe_health": summary,
     }
     return {
-        "overview": overview, "panels": {"panels": []},
+        "overview": overview, "panels": {"panels": [registry]},
         "routing": {"plan": None, "assignments": [], "probe_runs": [], "probe_results": []},
         "egress": {"endpoints": [], "route_destinations": [], "coverage": {}},
         "traffic": {"panels": [], "routes": [], "zones": []},
@@ -101,7 +104,8 @@ def probe_url(tmp_path_factory: pytest.TempPathFactory) -> str:
     const __probeFixture={payload};
     window.fetch=async function(input){{
       const url=String(input); let value;
-      if(url.includes('/probe-observability')) value=__probeFixture.detail;
+      if(url.includes('/panels/sanly/contract')) value={{version:1,panel_id:'sanly',adapter:'pasarguard',permissions:{{mode:'scoped',authoritative:true,granted:[],scopes:{{}},role_name:'monitor',source:'upstream_admin'}},resources:[{{id:'overview',label:'Overview',icon:'panel',access:'read',operations:['read'],reason:null}},{{id:'monitoring',label:'Monitoring / Health',icon:'meter',access:'read',operations:['read'],reason:null}}],actions:[]}};
+      else if(url.includes('/probe-observability')) value=__probeFixture.detail;
       else if(url.includes('/traffic/live')) value=__probeFixture.live;
       else if(url.includes('/traffic')) value=__probeFixture.traffic;
       else if(url.includes('/releases/current')) value=__probeFixture.release;
@@ -137,9 +141,12 @@ def test_subscription_matrix_is_dense_stable_and_responsive(browser, probe_url: 
     browser.execute_script("localStorage.clear()")
     browser.refresh()
     WebDriverWait(browser, 15).until(
-        lambda page: len(page.find_elements(By.CSS_SELECTOR, ".probe-config-row")) == 8
+        lambda page: bool(page.find_elements(By.CSS_SELECTOR, '[data-panel-resource="monitoring"]'))
     )
-    browser.find_element(By.CSS_SELECTOR, ".probe-details > summary").click()
+    browser.find_element(By.CSS_SELECTOR, '[data-panel-resource="monitoring"]').click()
+    WebDriverWait(browser, 15).until(
+        lambda page: len(page.find_elements(By.CSS_SELECTOR, ".panel-monitoring-detail .probe-config-row")) == 6
+    )
     measured = browser.execute_script("""
       const panel=document.querySelector('.probe-panel');
       const list=document.querySelector('.probe-panel-list');
@@ -154,7 +161,7 @@ def test_subscription_matrix_is_dense_stable_and_responsive(browser, probe_url: 
         states:rows.map(row=>row.className),
         latency:rows.map(row=>row.querySelector('.probe-config-latency').className),
         clipped:rows.some(row=>row.scrollWidth>row.clientWidth+1),
-        sourceRows:[...document.querySelectorAll('.probe-config-row')]
+        sourceRows:[...document.querySelectorAll('.panel-monitoring-detail .probe-config-row')]
           .filter(row=>row.textContent.includes('Subscription endpoint')).length,
       };
     """)
@@ -290,7 +297,6 @@ def test_subscription_matrix_is_dense_stable_and_responsive(browser, probe_url: 
     )
 
     browser.set_window_size(390, 844)
-    browser.find_element(By.CSS_SELECTOR, ".probe-details > summary").click()
     mobile = browser.execute_script("""
       const rows=[...document.querySelectorAll('.probe-config-row')];
       const toolbar=document.querySelector('.probe-subscription-toolbar');
@@ -313,9 +319,14 @@ def test_configuration_health_is_owned_by_panels_registry(browser, probe_url: st
     browser.set_window_size(1280, 900)
     browser.get(probe_url)
     WebDriverWait(browser, 15).until(
-        lambda page: len(page.find_elements(By.CSS_SELECTOR, ".probe-config-row")) == 8
+        lambda page: bool(page.find_elements(By.CSS_SELECTOR, '[data-panel-resource="monitoring"]'))
     )
-    assert browser.find_element(By.ID, "probeObservability").is_displayed()
+    browser.find_element(By.CSS_SELECTOR, '[data-panel-resource="monitoring"]').click()
+    WebDriverWait(browser, 15).until(
+        lambda page: len(page.find_elements(By.CSS_SELECTOR, ".panel-monitoring-detail .probe-config-row")) == 6
+    )
+    assert not browser.find_element(By.ID, "probeObservability").is_displayed()
+    assert browser.find_element(By.CSS_SELECTOR, ".panel-monitoring-detail").is_displayed()
 
     browser.execute_script("setWorkspace('overview','visualizer')")
     WebDriverWait(browser, 10).until(
@@ -331,5 +342,6 @@ def test_configuration_health_is_owned_by_panels_registry(browser, probe_url: st
 
     browser.execute_script("setWorkspace('panels','panels')")
     WebDriverWait(browser, 10).until(
-        lambda page: page.find_element(By.ID, "probeObservability").is_displayed()
+        lambda page: page.find_element(By.ID, "panelWorkspace").is_displayed()
     )
+    assert not browser.find_element(By.ID, "probeObservability").is_displayed()

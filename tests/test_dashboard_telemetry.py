@@ -126,7 +126,7 @@ def test_primary_navigation_and_workspace_subsections_are_consolidated() -> None
     for page in ("overview", "panels", "domains", "servers", "operations"):
         assert f'data-page="{page}"' in html
     assert '<a data-page="infrastructure"' not in html
-    for section in ("Visualizer", "Graphs", "Registry", "Inbounds", "Domains & hosts", "Routing & DNS", "Logs"):
+    for section in ("Visualizer", "Graphs", "Inbounds", "Routing & hosts", "Routing & DNS", "Logs"):
         assert section in html
     assert "if(page==='overview')return[['visualizer','Visualizer'],['graphs','Graphs']]" in html
     assert "function setWorkspace(" in html
@@ -196,7 +196,7 @@ def test_overview_visualizer_graphs_and_panel_health_have_stable_ownership() -> 
     assert "function renderRouteHealth(" in html
     assert 'body[data-page="overview"][data-section="visualizer"] #topologyMode' in html
     assert 'body[data-page="overview"][data-section="graphs"] #graphsWorkspace' in html
-    assert 'body[data-page="panels"][data-section="panels"] #probeObservability' in html
+    assert 'body[data-page="panels"] #probeObservability' in html
     assert "setupOverviewComposition(){/* Components now have stable page ownership" in html
     assert "if(first==='infrastructure')return'/overview/visualizer/'" in html
     assert "navigatePath('/overview/visualizer/',{replace:true})" in html

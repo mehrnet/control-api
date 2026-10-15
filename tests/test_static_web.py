@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from o3_controller.app import create_app
-from o3_controller.config import Settings
+from o3_controller.config import PanelConfig, Settings
 
 
 def test_panel_polling_keeps_registry_rows_and_commits_responses_atomically():
@@ -37,7 +37,8 @@ def test_static_web_serving_and_api_boundaries(tmp_path, monkeypatch):
     (web/'assets/escape.js').symlink_to(tmp_path/'secret.js')
     monkeypatch.setenv('O3_WEB_ROOT',str(web))
     settings = Settings(root_uuid='00000000-0000-4000-8000-000000000123',
-        database_path=tmp_path/'db.sqlite3',scan_interval_seconds=0,panels=(),
+        database_path=tmp_path/'db.sqlite3',scan_interval_seconds=0,
+        panels=(PanelConfig(id='panel',name='Panel',base_url='https://panel.example'),),
         public_url='https://test',controller_cidrs='127.0.0.1/32',
         account_id='7av4zn3',account_secret='A'*43)
     app = create_app(settings)
@@ -86,4 +87,15 @@ def test_static_web_serving_and_api_boundaries(tmp_path, monkeypatch):
         assert (await request('GET','/.env'))[0] == 404
         assert (await request('GET','/app/api/v1/missing',accept='application/json'))[0] == 404
         assert (await request('GET','/app/api/v1/domain-providers',accept='application/json'))[0] == 200
+        status,_,body = await request('GET','/app/api/v1/panels/panel/contract',accept='application/json')
+        assert status == 200
+        contract = json.loads(body)
+        assert contract['panel_id'] == 'panel' and contract['version'] == 1
+        assert contract['permissions']['authoritative'] is False
+        status,_,body = await request(
+            'PUT','/app/api/v1/hosts/panel/host-1/managed',{'managed': True},
+            accept='application/json',
+        )
+        assert status == 403
+        assert 'does not grant host updates' in json.loads(body)['detail']
     asyncio.run(check())

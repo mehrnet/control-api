@@ -68,6 +68,7 @@ def compact_panel_snapshot(result: dict[str, Any], panel_number: int) -> dict[st
     """Keep scan metadata once; resources live in their normalized tables."""
     return {
         "panel_number": panel_number,
+        "adapter": result.get("adapter"),
         "panel": redact(result.get("panel") or {}),
         "panel_probe": redact(result.get("panel_probe") or {}),
         "errors": list(result.get("errors") or []),
@@ -6794,6 +6795,25 @@ class Store:
             managed_core_ids=(tuple(json.loads(row["managed_core_ids"]))
                               if row["managed_core_ids"] is not None else None),
         )
+
+    def latest_panel_snapshot(self, panel_id: str) -> dict[str, Any]:
+        """Read one compact published panel snapshot without loading fleet inventory."""
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT ps.payload FROM panel_snapshots ps
+                   JOIN scans s ON s.id=ps.scan_id
+                   WHERE ps.panel_id=? AND s.finished_at IS NOT NULL
+                     AND s.status IN ('ok','degraded')
+                   ORDER BY ps.scan_id DESC LIMIT 1""",
+                (panel_id,),
+            ).fetchone()
+        if row is None:
+            return {}
+        try:
+            value = json.loads(row["payload"] or "{}")
+        except (TypeError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
 
     def panel_proxy_url(self, panel_id: str) -> str:
         with self.connect() as db:

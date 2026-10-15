@@ -280,6 +280,17 @@
         ></nav>
         <section id="probeObservability" class="probe-console hidden" aria-label="Iran probe vantage and monitored subscription health" aria-live="polite"></section>
         <section id="panelRouteNotice" class="panel-route-notice hidden" role="alert"></section>
+        <section id="panelWorkspace" class="panel-workspace hidden" aria-live="polite">
+          <header class="provider-bar panel-provider-bar">
+            <div id="panelTabs" class="provider-tabs" role="tablist" aria-label="Panel connections"></div>
+            <button id="addPanelWorkspace" class="primary" type="button">
+              <svg class="icon"><use href="#plus" /></svg>Add panel
+            </button>
+          </header>
+          <div id="panelContent" class="panel-content" role="tabpanel" tabindex="-1">
+            <div class="domain-state loading"><span class="domain-spinner"></span><strong>Loading panel workspace</strong><span>Preparing current inventory and capabilities…</span></div>
+          </div>
+        </section>
         <section id="domainWorkspace" class="domain-workspace hidden" aria-live="polite">
           <header class="provider-bar">
             <div id="providerTabs" class="provider-tabs" role="tablist" aria-label="Domain provider connections"></div>
