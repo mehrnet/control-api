@@ -5010,7 +5010,6 @@ class Store:
                 was_blocked = bool(
                     old and old_path_authoritative and old_path_ok is not None
                     and not int(old_path_ok)
-                    and (old_path_failures >= 3 or old_path_successes > 0)
                 )
                 if path_authoritative and path_ok is not None:
                     path_successes = (
@@ -5029,7 +5028,11 @@ class Store:
                     )
                     # Keep the effective blocked state separate from the
                     # successful recovery samples while hysteresis is pending.
-                    stored_path_ok = 0 if is_blocked else path_ok
+                    # NULL means a failure is still below the quarantine
+                    # threshold. Zero is reserved for the effective blocked
+                    # state, so it can be persisted without re-deriving state
+                    # from counters that reset during recovery hysteresis.
+                    stored_path_ok = 0 if is_blocked else (1 if path_ok else None)
                     stored_path_authoritative = 1
                 else:
                     # A degraded vantage or an inconclusive probe breaks the

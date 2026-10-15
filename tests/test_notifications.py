@@ -384,6 +384,7 @@ def test_reachability_only_emits_confirmed_block_and_recovery_transitions(tmp_pa
     }]
     assert store.save_reachability("cellular-primary", 1, failed) == []
     assert store.save_reachability("cellular-primary", 2, failed) == []
+    assert store.reachability()["sv1"]["path_ok"] is None
     blocked = store.save_reachability("cellular-primary", 3, failed)
     assert blocked[0]["zone_id"] == "sv1"
     assert blocked[0]["state"] == "blocked"
@@ -396,10 +397,18 @@ def test_reachability_only_emits_confirmed_block_and_recovery_transitions(tmp_pa
     }]
     assert store.save_reachability("cellular-primary", 5, healthy) == []
     assert store.save_reachability("cellular-primary", 6, healthy) == []
+    assert store.reachability()["sv1"]["path_ok"] == 0
     recovered = store.save_reachability("cellular-primary", 7, healthy)
     assert recovered[0]["state"] == "recovered"
     assert recovered[0]["consecutive_successes"] == 3
     assert store.reachability()["sv1"]["path_consecutive_successes"] == 3
+
+    # A fresh failure series must not emit duplicate quarantine transitions
+    # before it reaches the threshold again.
+    assert store.save_reachability("cellular-primary", 8, failed) == []
+    assert store.save_reachability("cellular-primary", 9, failed) == []
+    blocked_again = store.save_reachability("cellular-primary", 10, failed)
+    assert [row["state"] for row in blocked_again] == ["blocked"]
 
 
 def test_icmp_alone_is_diagnostic_and_only_data_plane_failure_blocks(tmp_path):
