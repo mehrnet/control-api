@@ -156,7 +156,9 @@ def test_ignored_configs_keep_source_order_and_do_not_affect_health(tmp_path):
 def test_subscription_probe_history_rolls_raw_samples_into_hourly_and_daily_rows(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     now = int(time.time() * 1000)
-    checked = now - 2 * 86_400_000
+    # Keep both samples within one deterministic UTC hour. Using `now - 2d`
+    # made this test cross an hour boundary whenever CI started at xx:59.
+    checked = ((now - 2 * 86_400_000) // 3_600_000) * 3_600_000 + 10 * 60_000
     save_report(store, checked, [{
         "panel_id": "panel-a", "config_id": "config-1", "remark": "Germany",
         "protocol": "vless", "status": "ok", "warm_ttfb_ms": 120,
