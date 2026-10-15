@@ -178,7 +178,7 @@ def dashboard_url(tmp_path_factory: pytest.TempPathFactory) -> str:
     html = dashboard_html().replace("<script>", mock + "<script>", 1)
     path = tmp_path_factory.mktemp("o3-browser") / "index.html"
     path.write_text(html)
-    return path.as_uri() + "#infrastructure"
+    return path.as_uri() + "#overview/visualizer"
 
 
 @pytest.fixture()
@@ -209,7 +209,7 @@ def wait_for_graph(driver) -> None:
 def test_panels_table_loads_and_retains_edge_accounted_live_rates(
     browser, dashboard_url: str
 ) -> None:
-    browser.get(dashboard_url.replace("#infrastructure", "#panels"))
+    browser.get(dashboard_url.replace("#overview/visualizer", "#panels"))
     WebDriverWait(browser, 15).until(
         lambda page: page.execute_script(
             "return flowTrafficData?.samples?.length > 0 && document.querySelectorAll('.panel-live-rate').length > 0"
@@ -489,11 +489,11 @@ def test_zone_card_identity_rail_and_hardware_inspector(browser, dashboard_url: 
         assert value in result["inspector"]
 
 
-def test_infrastructure_filter_dialog_and_zone_management(browser, dashboard_url: str) -> None:
+def test_visualizer_filter_dialog_and_zone_management(browser, dashboard_url: str) -> None:
     browser.set_window_size(1440, 1000)
     browser.get(dashboard_url)
     wait_for_graph(browser)
-    browser.execute_script("setWorkspace('infrastructure')")
+    browser.execute_script("setWorkspace('overview','visualizer')")
 
     assert browser.find_elements(By.CSS_SELECTOR, "[data-infra-panel]") == []
     assert browser.find_elements(By.ID, "containersMode") == []
@@ -1099,144 +1099,63 @@ def test_panel_customer_sources_are_traffic_sorted_and_destination_filtered(brow
     )
 
 
-def test_overview_is_a_compact_live_operations_surface(browser, dashboard_url: str) -> None:
+def test_overview_visualizer_owns_full_topology_and_controls(browser, dashboard_url: str) -> None:
     browser.set_window_size(1440, 1000)
-    browser.get(dashboard_url.replace("#infrastructure", "#overview"))
+    browser.get(dashboard_url)
     wait_for_graph(browser)
+
+    assert browser.find_elements(By.CSS_SELECTOR, '[data-page="infrastructure"]') == []
+    assert browser.find_element(By.CSS_SELECTOR, '[data-workspace-section="visualizer"]').is_displayed()
     assert browser.find_element(By.ID, "topologyMode").is_displayed()
-    assert browser.find_elements(By.ID, "overviewIntro") == []
-    assert browser.find_elements(By.ID, "openLiveFlow") == []
-    assert len(browser.find_elements(By.CSS_SELECTOR, "#fleetStrip .fleet-command-item")) == 4
-    assert browser.find_element(By.ID, "routeHealth").is_displayed()
-    assert browser.find_element(By.ID, "controllerHostStats").is_displayed()
-    assert browser.find_element(By.ID, "historyWorkspace").is_displayed()
-    assert browser.find_element(By.ID, "probeObservability").is_displayed()
-    assert not browser.find_element(By.ID, "infraFilter").is_displayed()
-    assert browser.find_elements(By.ID, "fleetRings") == []
-    assert len(browser.find_elements(By.CSS_SELECTOR, "[data-history-metric]")) == 4
-
-    compact = browser.execute_script("""
-      const viewport=document.getElementById('topologyViewport').getBoundingClientRect();
-      const cards=[...document.querySelectorAll('#topologyWorld .overview-node')];
-      const rects=cards.map(card=>card.getBoundingClientRect());
-      return {
-        cards:cards.length,
-        allNodes:topologyGraph.nodes.length,
-        endpoints:topologyGraph.nodes.filter(node=>node.type==='endpoint').length,
-        scale:topologyView.scale,
-        clipped:rects.filter(rect=>rect.left<viewport.left-1||rect.right>viewport.right+1||rect.top<viewport.top-1||rect.bottom>viewport.bottom+1).length,
-        maxRows:Math.max(...cards.map(card=>card.children.length)),
-        scanParent:document.getElementById('scan').parentElement.id,
-        helper:getComputedStyle(document.querySelector('.topology-flow-note')).display,
-        historyHeight:document.getElementById('historyBody').getBoundingClientRect().height,
-        probeEmpty:document.getElementById('probeObservability').classList.contains('is-empty'),
-        probeDetails:document.querySelectorAll('#probeObservability .probe-details').length,
-      };
-    """)
-    assert compact["cards"] == compact["allNodes"]
-    assert compact["endpoints"] <= 5
-    assert compact["scale"] >= 0.7
-    assert compact["clipped"] == 0
-    assert compact["maxRows"] == 3
-    assert compact["scanParent"] == "fleetStrip"
-    assert compact["helper"] == "none"
-    assert compact["historyHeight"] <= 90
-    assert compact["probeEmpty"] is True
-    assert compact["probeDetails"] == 0
+    assert browser.find_element(By.ID, "infraFilter").is_displayed()
+    assert browser.find_element(By.ID, "infraAddZone").is_displayed()
+    assert browser.find_element(By.ID, "scan").is_displayed()
+    assert browser.find_element(By.ID, "topologyInspector") is not None
+    assert not browser.find_element(By.ID, "graphsWorkspace").is_displayed()
+    assert not browser.find_element(By.ID, "probeObservability").is_displayed()
+    assert browser.execute_script("return usesCompactTopology()") is False
 
 
-def test_overview_tablet_topology_is_bounded_and_exceptions_follow_immediately(
-    browser, dashboard_url: str
-) -> None:
-    browser.set_window_size(768, 900)
-    browser.get(dashboard_url.replace("#infrastructure", "#overview"))
-    wait_for_graph(browser)
-    result = browser.execute_script("""
-      const mode=document.getElementById('topologyMode').getBoundingClientRect();
-      const shell=document.getElementById('topologyShell').getBoundingClientRect();
-      const viewport=document.getElementById('topologyViewport').getBoundingClientRect();
-      const rail=document.getElementById('overviewStatusRail').getBoundingClientRect();
-      return {
-        modeHeight:mode.height,
-        shellHeight:shell.height,
-        viewportHeight:viewport.height,
-        railGap:rail.top-mode.bottom,
-        viewportWidth:document.documentElement.clientWidth,
-        documentWidth:document.documentElement.scrollWidth,
-      };
-    """)
-    assert 520 <= result["modeHeight"] <= 640
-    assert 520 <= result["shellHeight"] <= 640
-    assert 520 <= result["viewportHeight"] <= 640
-    assert 0 <= result["railGap"] <= 24
-    assert result["documentWidth"] <= result["viewportWidth"] + 1
-
-
-def test_overview_reflows_to_a_single_operational_column_on_mobile(browser, dashboard_url: str) -> None:
-    browser.set_window_size(390, 844)
-    browser.get(dashboard_url.replace("#infrastructure", "#overview"))
-    wait_for_graph(browser)
-    result = browser.execute_script("""
-      const ids=['fleetStrip','topologyMode','overviewStatusRail','historyWorkspace','probeObservability'];
-      const boxes=ids.map(id=>({id,rect:document.getElementById(id).getBoundingClientRect()}));
-      return {
-        boxes:boxes.map(item=>({id:item.id,left:item.rect.left,right:item.rect.right,top:item.rect.top,width:item.rect.width})),
-        viewport:document.documentElement.clientWidth,
-        scrollWidth:document.documentElement.scrollWidth,
-        columns:getComputedStyle(document.querySelector('.probe-heatmap')).gridTemplateColumns,
-      };
-    """)
-    assert result["scrollWidth"] <= result["viewport"] + 1
-    assert [box["id"] for box in sorted(result["boxes"], key=lambda box: box["top"])] == [
-        "fleetStrip", "topologyMode", "overviewStatusRail", "historyWorkspace", "probeObservability"
-    ]
-    assert all(box["left"] >= 0 and box["right"] <= result["viewport"] + 1 for box in result["boxes"])
-
-
-def test_overview_and_infrastructure_switch_without_shared_layout_leakage(browser, dashboard_url: str) -> None:
+def test_graphs_and_visualizer_switch_without_layout_leakage(browser, dashboard_url: str) -> None:
     browser.set_window_size(1440, 1000)
-    browser.get(dashboard_url.replace("#infrastructure", "#overview"))
+    browser.get(dashboard_url)
     wait_for_graph(browser)
+    browser.execute_script("infraFilters.panel='panel-0';updateFilterButton()")
 
-    browser.find_element(By.CSS_SELECTOR, '[data-page="infrastructure"]').click()
-    WebDriverWait(browser, 10).until(
-        lambda page: page.find_element(By.ID, "historyWorkspace").get_attribute("data-mode") == "infrastructure"
-    )
-    infrastructure = browser.execute_script("""
-      return {
-        routeParent:document.getElementById('routeHealth').parentElement.id,
-        routePrevious:document.getElementById('routeHealth').previousElementSibling.id,
-        railDisplay:getComputedStyle(document.getElementById('overviewStatusRail')).display,
-        filterVisible:!!document.getElementById('infraFilter').offsetParent,
-        metrics:[...document.querySelectorAll('[data-history-metric]')].map(node=>node.dataset.historyMetric),
-      };
-    """)
-    assert infrastructure == {
-        "routeParent": "nodeObservability",
-        "routePrevious": "historyWorkspace",
-        "railDisplay": "none",
-        "filterVisible": True,
-        "metrics": ["usage", "diagnostics"],
-    }
+    browser.find_element(By.CSS_SELECTOR, '[data-workspace-section="graphs"]').click()
+    WebDriverWait(browser, 10).until(lambda page: page.find_element(By.ID, "graphsWorkspace").is_displayed())
+    assert not browser.find_element(By.ID, "topologyMode").is_displayed()
+    assert browser.find_element(By.ID, "fleetRings").is_displayed()
+    assert browser.find_element(By.ID, "historyWorkspace").get_attribute("data-mode") == "graphs"
+    assert [node.get_attribute("data-history-metric") for node in browser.find_elements(By.CSS_SELECTOR, "[data-history-metric]")] == ["usage", "diagnostics"]
 
-    browser.find_element(By.CSS_SELECTOR, '[data-page="overview"]').click()
-    WebDriverWait(browser, 10).until(
-        lambda page: page.find_element(By.ID, "historyWorkspace").get_attribute("data-mode") == "overview"
-    )
-    overview = browser.execute_script("""
-      return {
-        routeParent:document.getElementById('routeHealth').parentElement.id,
-        controllerParent:document.getElementById('controllerHostStats').parentElement.id,
-        filterVisible:!!document.getElementById('infraFilter').offsetParent,
-        metrics:[...document.querySelectorAll('[data-history-metric]')].map(node=>node.dataset.historyMetric),
-      };
+    browser.find_element(By.CSS_SELECTOR, '[data-workspace-section="visualizer"]').click()
+    WebDriverWait(browser, 10).until(lambda page: page.find_element(By.ID, "topologyMode").is_displayed())
+    WebDriverWait(browser, 10).until(lambda page: page.execute_script("return topologyView.scale > 0"))
+    assert browser.execute_script("return infraFilters.panel") == "panel-0"
+    assert browser.find_element(By.ID, "infraFilterCount").text == "1"
+    assert not browser.find_element(By.ID, "graphsWorkspace").is_displayed()
+
+
+def test_legacy_infrastructure_hash_canonicalizes_to_visualizer(browser, dashboard_url: str) -> None:
+    browser.set_window_size(1200, 900)
+    browser.get(dashboard_url.replace("#overview/visualizer", "#infrastructure"))
+    wait_for_graph(browser)
+    WebDriverWait(browser, 10).until(lambda page: "#overview/visualizer" in page.current_url)
+    assert browser.find_element(By.ID, "topologyMode").is_displayed()
+    assert "active" in browser.find_element(By.CSS_SELECTOR, '[data-workspace-section="visualizer"]').get_attribute("class")
+
+
+def test_visualizer_is_bounded_on_mobile(browser, dashboard_url: str) -> None:
+    browser.set_window_size(390, 844)
+    browser.get(dashboard_url)
+    wait_for_graph(browser)
+    result = browser.execute_script("""
+      const shell=document.getElementById('topologyShell').getBoundingClientRect();
+      return {shellHeight:shell.height,viewport:document.documentElement.clientWidth,scrollWidth:document.documentElement.scrollWidth};
     """)
-    assert overview == {
-        "routeParent": "overviewStatusRail",
-        "controllerParent": "overviewStatusRail",
-        "filterVisible": False,
-        "metrics": ["traffic", "cpu", "ram", "quality"],
-    }
+    assert 500 <= result["shellHeight"] <= 710
+    assert result["scrollWidth"] <= result["viewport"] + 1
 
 
 def test_outbound_accounting_conserves_in_all_and_selected_panel_views(browser, dashboard_url: str) -> None:
@@ -1352,7 +1271,7 @@ def test_dashboard_interactions_leave_browser_console_clean(browser, dashboard_u
     browser.set_window_size(1280, 900)
     browser.get(dashboard_url)
     wait_for_graph(browser)
-    browser.execute_script("setWorkspace('infrastructure')")
+    browser.execute_script("setWorkspace('overview','visualizer')")
     browser.execute_script("infraFilters.panel='panel-2';renderObservability()")
     WebDriverWait(browser, 10).until(
         lambda page: page.execute_script("return infraFilters.panel") == "panel-2"

@@ -115,7 +115,7 @@ def probe_url(tmp_path_factory: pytest.TempPathFactory) -> str:
     html = dashboard_html().replace("<script>", mock + "<script>", 1)
     path = tmp_path_factory.mktemp("o3-probe-ui") / "index.html"
     path.write_text(html)
-    return path.as_uri() + "#overview"
+    return path.as_uri() + "#panels"
 
 
 @pytest.fixture(scope="module")
@@ -307,3 +307,29 @@ def test_subscription_matrix_is_dense_stable_and_responsive(browser, probe_url: 
     assert mobile["minHeight"] >= 53
     assert not mobile["toolbarClipped"]
     assert not [entry for entry in browser.get_log("browser") if entry["level"] == "SEVERE"]
+
+
+def test_configuration_health_is_owned_by_panels_registry(browser, probe_url: str) -> None:
+    browser.set_window_size(1280, 900)
+    browser.get(probe_url)
+    WebDriverWait(browser, 15).until(
+        lambda page: len(page.find_elements(By.CSS_SELECTOR, ".probe-config-row")) == 8
+    )
+    assert browser.find_element(By.ID, "probeObservability").is_displayed()
+
+    browser.execute_script("setWorkspace('overview','visualizer')")
+    WebDriverWait(browser, 10).until(
+        lambda page: page.find_element(By.ID, "topologyMode").is_displayed()
+    )
+    assert not browser.find_element(By.ID, "probeObservability").is_displayed()
+
+    browser.execute_script("setWorkspace('overview','graphs')")
+    WebDriverWait(browser, 10).until(
+        lambda page: page.find_element(By.ID, "graphsWorkspace").is_displayed()
+    )
+    assert not browser.find_element(By.ID, "probeObservability").is_displayed()
+
+    browser.execute_script("setWorkspace('panels','panels')")
+    WebDriverWait(browser, 10).until(
+        lambda page: page.find_element(By.ID, "probeObservability").is_displayed()
+    )

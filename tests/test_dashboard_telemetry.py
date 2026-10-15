@@ -111,7 +111,7 @@ def test_fleet_history_can_switch_to_diagnostic_metrics() -> None:
     assert 'data-history-metric="diagnostics"' in html
     assert 'aria-pressed="true" data-history-metric="usage"' in html
     assert "setAttribute('aria-pressed',String(active))" in html
-    assert "historyMetricGroup=mode==='overview'?'traffic':'usage'" in html
+    assert "historyMetricGroup='usage'" in html
     assert "historyMetricGroup=b.dataset.historyMetric" in html
     for key in (
         "cpu_pressure_avg10", "retransmits_per_second",
@@ -120,13 +120,15 @@ def test_fleet_history_can_switch_to_diagnostic_metrics() -> None:
         assert key in html
 
 
-def test_four_workspace_navigation_keeps_operational_subsections() -> None:
+def test_primary_navigation_and_workspace_subsections_are_consolidated() -> None:
     html = dashboard_html()
 
-    for page in ("overview", "panels", "infrastructure", "operations"):
+    for page in ("overview", "panels", "domains", "servers", "operations"):
         assert f'data-page="{page}"' in html
-    for section in ("Registry", "Inbounds", "Domains & hosts", "Routing & DNS", "Logs"):
+    assert '<a data-page="infrastructure"' not in html
+    for section in ("Visualizer", "Graphs", "Registry", "Inbounds", "Domains & hosts", "Routing & DNS", "Logs"):
         assert section in html
+    assert "if(page==='overview')return[['visualizer','Visualizer'],['graphs','Graphs']]" in html
     assert "function setWorkspace(" in html
     assert "data-workspace-section" in html
 
@@ -175,7 +177,7 @@ def test_complete_zone_lifecycle_actions_remain_wired() -> None:
     assert "Delete permanently" in html
 
 
-def test_overview_and_infrastructure_have_distinct_compositions() -> None:
+def test_overview_visualizer_graphs_and_panel_health_have_stable_ownership() -> None:
     html = dashboard_html()
 
     assert 'id="routeHealth"' in html
@@ -186,23 +188,27 @@ def test_overview_and_infrastructure_have_distinct_compositions() -> None:
     assert 'data-obs-mode=' not in html
     assert 'data-infra-panel=' not in html
     assert 'id="trafficWorkspace"' not in html
-    assert 'body[data-page="infrastructure"] #fleetStrip' in html
+    assert 'id="graphsWorkspace"' in html
     assert "function renderRouteHealth(" in html
-    assert 'body[data-page="overview"] #topologyMode' in html
-    assert 'body[data-page="overview"] #overviewStatusRail' in html
-    assert 'body[data-page="overview"] #infraFilterDialog{display:none!important}' in html
-    assert "if(page==='overview')" in html
+    assert 'body[data-page="overview"][data-section="visualizer"] #topologyMode' in html
+    assert 'body[data-page="overview"][data-section="graphs"] #graphsWorkspace' in html
+    assert 'body[data-page="panels"][data-section="panels"] #probeObservability' in html
+    assert "setupOverviewComposition(){/* Components now have stable page ownership" in html
+    assert "initialPage==='infrastructure'" in html
+    assert "history.replaceState(null,'','#overview/visualizer')" in html
+    assert "Open in Visualizer" in html
+    assert "setWorkspace('overview','visualizer')" in html
 
 
-def test_overview_uses_one_trend_while_infrastructure_retains_usage_rings() -> None:
+def test_graphs_owns_detailed_fleet_history_and_usage_rings() -> None:
     html = dashboard_html()
 
-    assert "mode==='infrastructure'?'<div id=\"fleetRings\"" in html
+    assert 'data-mode="graphs"' in html
     assert "function renderFleetRings()" in html
     assert "function ringSegments(items)" in html
-    assert 'data-history-metric="traffic"' in html
-    assert 'data-history-metric="quality"' in html
-    assert 'class="chart-grid unified"' in html
+    assert 'data-history-metric="usage"' in html
+    assert 'data-history-metric="diagnostics"' in html
+    assert "if(!isGraphs()||historyLoading" in html
     for label in ("Fleet CPU", "Fleet memory", "Panel traffic", "Zone traffic"):
         assert label in html
     assert 'class="fleet-ring-track"' in html
@@ -230,7 +236,7 @@ def test_zone_cards_and_mobile_hosts_surface_primary_actions() -> None:
     assert "label:'Retire'" in html
     assert 'body[data-section="hosts"] #standardTable' in html
     assert 'content:attr(data-label)' in html
-    assert "scrollPositions.set(workspaceKey()" in html
+    assert "scrollPositions.set(currentKey" in html
 
 
 def test_topology_cards_are_the_primary_live_operational_surface() -> None:
@@ -378,7 +384,7 @@ def test_flow_cards_surface_retained_traffic_and_resource_totals() -> None:
     assert "stale_containers:" in html
     assert 'role="group" tabindex="0" class="topology-node composite-zone' in html
     assert "if(view==='panels')render()" in html
-    assert "page==='infrastructure'){renderTopology();renderFleetRings()}" in html
+    assert "else if(isVisualizer())renderTopology();else if(isGraphs())renderFleetRings()" in html
 
 
 def test_redundant_exact_counter_and_zone_registry_surfaces_are_removed() -> None:

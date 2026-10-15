@@ -209,9 +209,6 @@
             ><a data-page="servers"
               ><svg class="icon"><use href="#nodes" /></svg
               ><span class="nav-label">Servers</span></a
-            ><a data-page="infrastructure"
-              ><svg class="icon"><use href="#nodes" /></svg
-              ><span class="nav-label">Infrastructure</span></a
             ><a data-page="operations"
               ><svg class="icon"><use href="#changes" /></svg
               ><span class="nav-label">Operations</span></a
@@ -281,7 +278,6 @@
           class="workspace-tabs"
           aria-label="Page sections"
         ></nav>
-        <section id="controllerHostStats" class="controller-host-stats hidden" aria-label="O3 controller host resources"></section>
         <section id="probeObservability" class="probe-console hidden" aria-label="Iran probe vantage and monitored subscription health" aria-live="polite"></section>
         <section id="domainWorkspace" class="domain-workspace hidden" aria-live="polite">
           <header class="provider-bar">
@@ -452,6 +448,9 @@
               </aside>
             </div>
           </div>
+        </section>
+        <section id="graphsWorkspace" class="graphs-workspace hidden" aria-label="Fleet telemetry and retained history">
+          <section id="controllerHostStats" class="controller-host-stats hidden" aria-label="O3 controller host resources"></section>
         </section>
         <section id="routingSummary" class="routing-summary hidden">
           <div id="routingStrip" class="fleet-strip"></div>
@@ -1221,7 +1220,7 @@
           <button id="closeO3Node" class="icon-btn" type="button" aria-label="Close O³ node details"><svg class="icon"><use href="#x" /></svg></button>
         </header>
         <div id="o3NodeModalBody" class="o3-node-modal-body"></div>
-        <footer class="modal-actions"><button id="openO3NodeInfrastructure" class="ghost" type="button"><svg class="icon"><use href="#nodes" /></svg>Open in Infrastructure</button><button id="cancelO3Node" class="primary" type="button">Done</button></footer>
+        <footer class="modal-actions"><button id="openO3NodeInfrastructure" class="ghost" type="button"><svg class="icon"><use href="#nodes" /></svg>Open in Visualizer</button><button id="cancelO3Node" class="primary" type="button">Done</button></footer>
       </section>
     </div>
     <div id="planOverlay" class="overlay">
