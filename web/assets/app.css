@@ -360,6 +360,15 @@ body[data-page="overview"][data-section="visualizer"] #zoneAttribution{display:n
 body[data-page="overview"][data-section="visualizer"] .obs-toolbar{order:1;justify-content:flex-start}
 body[data-page="overview"][data-section="visualizer"] .obs-toolbar #pollStatus{margin-left:auto}
 body[data-page="overview"][data-section="visualizer"] #topologyMode{order:2;width:100%}
+body[data-page="overview"][data-section="visualizer"] #topologyMode{position:relative}
+body[data-page="overview"][data-section="visualizer"] #topologyMode.is-initializing .topology-shell{visibility:hidden;pointer-events:none}
+body[data-page="overview"][data-section="visualizer"] #nodeObservability.visualizer-initializing .obs-toolbar{visibility:hidden;pointer-events:none}
+.topology-initial-loading{position:absolute;inset:0;z-index:6;display:grid;place-content:center;justify-items:center;gap:.72rem;border:1px solid var(--border);border-radius:var(--r3);background:var(--card);color:var(--muted);text-align:center}
+.topology-initial-loading[hidden]{display:none}.topology-initial-loading strong{color:var(--text);font-size:var(--sm);font-weight:650;letter-spacing:-.01em}
+.topology-loader{position:relative;width:2rem;height:2rem;border:.16rem solid var(--overlay2);border-top-color:var(--success);border-radius:50%;animation:topology-loader-spin .85s linear infinite}
+.topology-loader:after{content:"";position:absolute;inset:.24rem;border:.12rem solid transparent;border-bottom-color:var(--accent);border-radius:50%}
+@keyframes topology-loader-spin{to{transform:rotate(1turn)}}
+@media(prefers-reduced-motion:reduce){.topology-loader{animation:none;border-top-color:var(--success);border-right-color:var(--accent)}}
 body[data-page="overview"][data-section="visualizer"] .filter-dialog #panelFilter{display:block!important;width:100%}
 body[data-page="overview"][data-section="graphs"] #graphsWorkspace{display:grid}
 body[data-page="overview"][data-section="graphs"] #controllerHostStats{display:grid}

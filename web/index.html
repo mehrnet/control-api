@@ -378,7 +378,16 @@
               </footer>
             </form>
           </dialog>
-          <div id="topologyMode">
+          <div id="topologyMode" class="is-initializing" aria-busy="true">
+            <div
+              id="topologyInitialLoading"
+              class="topology-initial-loading"
+              role="status"
+              aria-live="polite"
+            >
+              <span class="topology-loader" aria-hidden="true"></span>
+              <strong>Loading infrastructure…</strong>
+            </div>
             <div id="topologyShell" class="topology-shell">
               <div
                 id="topologyViewport"

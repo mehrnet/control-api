@@ -181,6 +181,36 @@ def dashboard_url(tmp_path_factory: pytest.TempPathFactory) -> str:
     return path.as_uri() + "#overview/visualizer"
 
 
+@pytest.fixture(scope="module")
+def delayed_visualizer_url(tmp_path_factory: pytest.TempPathFactory) -> str:
+    payload = json.dumps(topology_fixture()).replace("</", "<\\/")
+    mock = f"""<script>
+    const __fixture={payload};
+    window.__holdVisualizerTraffic=true;
+    window.__visualizerTrafficWaiters=[];
+    window.__releaseVisualizerTraffic=function(){{
+      window.__holdVisualizerTraffic=false;
+      window.__visualizerTrafficWaiters.splice(0).forEach(resolve=>resolve());
+    }};
+    window.fetch=async function(input){{
+      const url=String(input);
+      if((url.includes('/traffic/live')||url.includes('/traffic?range=total'))&&window.__holdVisualizerTraffic)
+        await new Promise(resolve=>window.__visualizerTrafficWaiters.push(resolve));
+      let value=url.includes('/traffic/live')?__fixture.live:
+        url.includes('/telemetry')?__fixture.telemetry:
+        url.includes('/traffic')?__fixture.traffic:
+        url.includes('/egress')?__fixture.egress:
+        url.includes('/routing')?__fixture.routing:
+        url.includes('/panels')?__fixture.panels:__fixture.overview;
+      return {{ok:true,json:async()=>structuredClone(value),text:async()=>JSON.stringify(value)}};
+    }};
+    </script>"""
+    html = dashboard_html().replace("<script>", mock + "<script>", 1)
+    path = tmp_path_factory.mktemp("o3-delayed-visualizer") / "index.html"
+    path.write_text(html)
+    return path.as_uri() + "#overview/visualizer"
+
+
 @pytest.fixture()
 def browser():
     options = Options()
@@ -204,6 +234,38 @@ def wait_for_graph(driver) -> None:
           });
         """)
     )
+
+
+def test_visualizer_reveals_atomically_and_stays_visible_during_refresh(
+    browser, delayed_visualizer_url: str
+) -> None:
+    browser.get(delayed_visualizer_url)
+    WebDriverWait(browser, 10).until(
+        lambda page: page.find_element(By.ID, "topologyInitialLoading").is_displayed()
+    )
+    mode = browser.find_element(By.ID, "topologyMode")
+    assert mode.get_attribute("aria-busy") == "true"
+    assert browser.find_elements(By.CSS_SELECTOR, ".topology-node[data-resource]") == []
+    assert browser.execute_script(
+        "return getComputedStyle(document.getElementById('topologyShell')).visibility"
+    ) == "hidden"
+
+    browser.execute_script("window.__releaseVisualizerTraffic()")
+    wait_for_graph(browser)
+    assert not browser.find_element(By.ID, "topologyInitialLoading").is_displayed()
+    assert mode.get_attribute("aria-busy") == "false"
+    initial_nodes = len(browser.find_elements(By.CSS_SELECTOR, ".topology-node[data-resource]"))
+
+    browser.execute_script(
+        "window.__holdVisualizerTraffic=true; window.__visualizerTrafficWaiters=[]; pollController()"
+    )
+    WebDriverWait(browser, 10).until(
+        lambda page: page.execute_script("return window.__visualizerTrafficWaiters.length===1")
+    )
+    assert not browser.find_element(By.ID, "topologyInitialLoading").is_displayed()
+    assert mode.get_attribute("aria-busy") == "false"
+    assert len(browser.find_elements(By.CSS_SELECTOR, ".topology-node[data-resource]")) == initial_nodes
+    browser.execute_script("window.__releaseVisualizerTraffic()")
 
 
 def test_concurrent_api_401s_show_one_session_expired_dialog(browser, dashboard_url: str) -> None:

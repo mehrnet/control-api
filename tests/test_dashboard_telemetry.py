@@ -180,6 +180,10 @@ def test_complete_zone_lifecycle_actions_remain_wired() -> None:
 def test_overview_visualizer_graphs_and_panel_health_have_stable_ownership() -> None:
     html = dashboard_html()
 
+    assert 'id="topologyInitialLoading"' in html
+    assert 'class="topology-initial-loading"' in html
+    assert "if(!visualizerInitialized)return" in html
+    assert "await loadFlowTraffic();if(generation!==visualizerLoadGeneration)return" in html
     assert 'id="routeHealth"' in html
     assert 'id="infraHistoryToggle"' not in html
     assert 'id="infraFilter"' in html
