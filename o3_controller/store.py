@@ -386,6 +386,7 @@ class Store:
                     raise RuntimeError(
                         "PostgreSQL O3 schema is incomplete: " + ", ".join(missing)
                     )
+                ensure_public_ids(db, "panel_registry", "panel_id")
                 # Introspect before DDL. PostgreSQL takes ACCESS EXCLUSIVE even
                 # for ALTER ... IF NOT EXISTS; repeatedly issuing no-op ALTERs
                 # during blue/green startup can deadlock with a live replica's

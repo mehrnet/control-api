@@ -1,3 +1,4 @@
+import inspect
 import re
 
 from o3_controller.config import PanelConfig
@@ -48,3 +49,9 @@ def test_existing_table_is_backfilled_and_indexed(tmp_path):
         second = dict(db.execute("SELECT id,short_id FROM legacy_resources WHERE id='a'").fetchone())
         assert first == second
         assert len({row[0] for row in db.execute("SELECT short_id FROM legacy_resources")}) == 2
+
+
+def test_postgres_init_path_runs_panel_public_id_migration():
+    source = inspect.getsource(Store.init)
+    migration = source.index('ensure_public_ids(db, "panel_registry", "panel_id")')
+    assert migration < source.index("\n            return")
