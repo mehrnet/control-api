@@ -43,13 +43,14 @@ def test_panel_selector_uses_compact_health_first_command_capsules():
 
     markup = javascript[javascript.index("function panelTabsMarkup()"):
                         javascript.index("async function loadPanelContract")]
-    assert 'class="panel-tab-capsule panel-provider-tab ${active?' in markup
-    assert markup.index('provider-health-dot ${status}') < markup.index('<b>${esc(panel.name')
+    assert 'class="panel-tab-capsule ${active?' in markup
+    assert markup.index('provider-health-dot ${status}') < markup.index('<b>${esc(name)')
     assert "panelAdapterLabel" not in markup
     assert "contract?.adapter" not in markup
-    assert 'data-panel-info="${esc(panel.panel_id)}"' in markup
     assert 'data-panel-edit-quick="${esc(panel.panel_id)}"' in markup
-    assert "function panelTabActionsMarkup(panel)" in markup
+    assert 'role="presentation"' in markup
+    assert 'class="panel-tab-edit"' in markup
+    assert "data-panel-info" not in markup
     assert ".panel-tab-capsule{display:inline-flex" in css
     assert "border-radius:999px" in css
 
@@ -59,10 +60,7 @@ def test_panel_capsule_actions_preserve_navigation_and_accessibility():
 
     assert 'role="tab" aria-controls="panelContent"' in javascript
     assert 'aria-selected="${active}" tabindex="${active?' in javascript
-    assert 'aria-label="View information for ${esc(panel.name||panel.panel_id)}"' in javascript
-    assert 'aria-label="Edit ${esc(panel.name||panel.panel_id)}"' in javascript
-    assert "event.stopPropagation();panelInfoOpenedFromWorkspace=true" in javascript
-    assert "!suppressRouteNavigation&&!preserveWorkspaceRoute" in javascript
+    assert 'aria-label="Edit ${esc(name)}"' in javascript
     assert "event.stopPropagation();openForm" in javascript
     assert "panelTabKeydown(event,index,tabs)" in javascript
     assert "event.key==='Home'" in javascript
@@ -78,7 +76,7 @@ def test_panel_resource_tabs_are_compact_grouped_and_mobile_safe():
     assert ".panel-resource-tab.active{background:var(--accent)" in css
     assert ".panel-resource-tab.limited" in css
     assert ".panel-resource-warning" in css
-    assert ".panel-tab-action{width:2.75rem;min-width:2.75rem;height:2.75rem}" in css
+    assert ".panel-tab-edit,.panel-tabs-scroll{width:2.75rem;min-width:2.75rem;height:2.75rem}" in css
     assert ".panel-provider-bar>.primary span{display:none}" in css
     assert "contain:inline-size" in css
     assert "mask-image:linear-gradient" in css
@@ -91,21 +89,35 @@ def test_panel_tablist_owns_only_tabs_and_identity_is_not_repeated():
     javascript = (ROOT / "web/assets/app.js").read_text()
 
     assert 'id="panelTabsViewport" class="panel-tabs-viewport"' in html
-    assert 'id="panelTabActions" class="panel-tab-actions hidden" role="toolbar"' in html
+    assert 'id="panelTabsPrevious"' in html
+    assert 'id="panelTabsNext"' in html
     assert 'id="panelTabs" class="provider-tabs" role="tablist"' in html
     markup = javascript[javascript.index("function panelTabsMarkup()"):
                         javascript.index("async function loadPanelContract")]
-    assert 'role="group"' not in markup
-    assert '<div class="panel-tab-capsule' not in markup
-    assert "function positionPanelTabActions()" in javascript
-    assert "active.offsetLeft+active.offsetWidth-actions.offsetWidth" in javascript
-    assert "new ResizeObserver(positionPanelTabActions).observe($('panelTabsViewport'))" in javascript
+    assert 'role="presentation"' in markup
+    assert '<div class="panel-tab-capsule' in markup
+    assert "function updatePanelTabScrollControls()" in javascript
+    assert "viewport.scrollWidth-viewport.clientWidth" in javascript
+    assert "new ResizeObserver(updatePanelTabScrollControls)" in javascript
     workspace = javascript[javascript.index("function renderPanelWorkspace()"):
                            javascript.index("function setupPanelWorkspace()")]
     assert "panel-workspace-identity" not in workspace
     assert '<h2>Overview</h2>' in javascript
     assert "control room" not in javascript[javascript.index("function panelOverviewMarkup"):
                                              javascript.index("function panelMonitoringMarkup")]
+
+
+def test_panel_workspace_retires_inventory_modal_and_adds_lazy_parity_resources():
+    html = (ROOT / "web/index.html").read_text()
+    javascript = (ROOT / "web/assets/app.js").read_text()
+
+    assert 'id="nodeOverlay"' not in html
+    assert "openPanelNodes" not in javascript
+    assert "panelTrafficMarkup" in javascript
+    assert "panelLogsMarkup" in javascript
+    assert "loadPanelLazyResource" in javascript
+    assert "lazyControllers.get(requestKey)?.abort()" in javascript
+    assert "/operations?limit=100" in javascript
 
 
 def test_panel_adapter_resources_use_paginated_contract_endpoints():

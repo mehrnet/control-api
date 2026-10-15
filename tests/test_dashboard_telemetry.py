@@ -151,14 +151,18 @@ def test_root_operator_can_inspect_and_queue_verified_plan_rollbacks() -> None:
 def test_domain_management_is_first_class_and_reversible() -> None:
     html = dashboard_html()
 
-    for label in ("Original", "Active", "Route", "DNS", "Management"):
-        assert f"<th>{label}</th>" in html
+    for label in (
+        "Original endpoint", "Active endpoint", "Public route", "DNS",
+        "Status / O³",
+    ):
+        assert repr(label) in html or f"'{label}'" in html
     assert 'id="hostPanelFilter"' in html
     assert 'id="hostManagedFilter"' in html
     assert 'id="hostHealthFilter"' in html
     assert "original_address" in html
     assert "original_port" in html
-    assert "Managed · revert" in html
+    assert "O³ managed · revert" in html
+    assert "function panelRoutingMarkup(" in html
     assert "/api/v1/hosts/" in html
 
 
@@ -302,12 +306,12 @@ def test_access_activity_supports_sorting_and_user_facing_inbound_hosts() -> Non
         "identity", "source", "destination", "inbound", "network",
         "connection_count", "last_seen_ms",
     ):
-        assert f'data-access-sort="{key}"' in html
+        assert f"['{key}'" in html
     assert "function sortedAccessRows(" in html
-    assert "function renderAccessSortState(" in html
-    assert "function accessInboundHosts(" in html
+    assert "function panelAccessSortControls(" in html
+    assert "function workspaceAccessMarkup(" in html
     assert "host.managed_address??host.address??host.original_address" in html
-    assert 'class="access-inbound"' in html
+    assert "Mapped inbound endpoint" in html
     assert "download=sampled?compactRate(t.tx_rate):empty" in html
     assert "upload=sampled?compactRate(t.rx_rate):empty" in html
     assert html.index("trafficRateMarkup('download',download)") < html.index("trafficRateMarkup('upload',upload)")

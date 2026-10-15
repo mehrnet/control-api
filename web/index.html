@@ -282,9 +282,16 @@
         <section id="panelRouteNotice" class="panel-route-notice hidden" role="alert"></section>
         <section id="panelWorkspace" class="panel-workspace hidden" aria-live="polite">
           <header class="provider-bar panel-provider-bar">
-            <div id="panelTabsViewport" class="panel-tabs-viewport">
-              <div id="panelTabs" class="provider-tabs" role="tablist" aria-label="Panel connections"></div>
-              <div id="panelTabActions" class="panel-tab-actions hidden" role="toolbar"></div>
+            <div class="panel-tabs-frame">
+              <button id="panelTabsPrevious" class="panel-tabs-scroll previous hidden" type="button" aria-label="Scroll to previous panels" disabled>
+                <svg class="icon"><use href="#chevron" /></svg>
+              </button>
+              <div id="panelTabsViewport" class="panel-tabs-viewport">
+                <div id="panelTabs" class="provider-tabs" role="tablist" aria-label="Panel connections"></div>
+              </div>
+              <button id="panelTabsNext" class="panel-tabs-scroll next hidden" type="button" aria-label="Scroll to next panels" disabled>
+                <svg class="icon"><use href="#chevron" /></svg>
+              </button>
             </div>
             <button id="addPanelWorkspace" class="primary" type="button" aria-label="Add panel">
               <svg class="icon"><use href="#plus" /></svg><span>Add panel</span>
@@ -921,180 +928,6 @@
         <div class="modal-actions">
           <button id="cancelZoneLifecycle" class="ghost" type="button">Cancel</button>
           <button id="confirmZoneLifecycle" class="primary" type="button">Continue</button>
-        </div>
-      </section>
-    </div>
-    <div id="nodeOverlay" class="overlay">
-      <section class="modal node-modal">
-        <header class="modal-head">
-          <div>
-            <h2 id="nodeTitle">Panel inventory</h2>
-            <p id="nodeSummary"></p>
-          </div>
-          <button id="closeNodes" class="icon-btn">
-            <svg class="icon"><use href="#x" /></svg>
-          </button>
-        </header>
-        <div class="node-content">
-          <section id="externalSummary" class="external-summary hidden">
-            <div class="external-summary-head">
-              <span class="badge accent">External · 3x-ui</span
-              ><strong>Direct relay destination</strong>
-            </div>
-            <p>
-              Traffic flows directly from the selected relay to this target. O³
-              does not create or route through managed containers for this
-              panel.
-            </p>
-            <div class="external-facts">
-              <div class="external-fact">
-                <span>Data plane</span><b>relay → target</b>
-              </div>
-              <div class="external-fact">
-                <span>External target</span><b id="externalSummaryTarget">—</b>
-              </div>
-              <div class="external-fact">
-                <span>Destination slot</span><b id="externalSummarySlot">—</b>
-              </div>
-            </div>
-          </section>
-          <section class="inventory-section">
-            <div class="section-head">
-              <h3>Panel nodes</h3>
-              <span id="nodeCount"></span>
-            </div>
-            <div class="table-card">
-              <div class="scroll">
-                <table class="data">
-                  <thead>
-                    <tr>
-                      <th>Node</th>
-                      <th>Address</th>
-                      <th>Port</th>
-                      <th>Status</th>
-                    </tr>
-                  </thead>
-                  <tbody id="nodeBody"></tbody>
-                </table>
-              </div>
-            </div>
-          </section>
-          <section id="profileSection" class="inventory-section">
-            <div class="section-head">
-              <div>
-                <h3>O³ ratio nodes</h3>
-                <span class="muted"
-                  >Separate node instances and accounting weights</span
-                >
-              </div>
-              <button id="addProfile" class="ghost">Add ratio node</button>
-            </div>
-            <div class="table-card">
-              <div class="scroll">
-                <table class="data">
-                  <thead>
-                    <tr>
-                      <th>Profile</th>
-                      <th>Ratio</th>
-                      <th>Assigned inbounds</th>
-                      <th>Fallback</th>
-                      <th></th>
-                    </tr>
-                  </thead>
-                  <tbody id="profileBody"></tbody>
-                </table>
-              </div>
-            </div>
-          </section>
-          <section class="inventory-section">
-            <div class="section-head">
-              <h3>Inbounds</h3>
-              <span id="inboundCount"></span>
-            </div>
-            <div class="table-card">
-              <div class="scroll">
-                <table class="data inbound-data">
-                  <thead>
-                    <tr>
-                      <th>Core</th>
-                      <th>ID</th>
-                      <th>Tag</th>
-                      <th>Protocol</th>
-                      <th>Port</th>
-                      <th>Security</th>
-                    </tr>
-                  </thead>
-                  <tbody id="panelInboundBody"></tbody>
-                </table>
-              </div>
-            </div>
-          </section>
-          <section id="panelAccessSection" class="inventory-section access-activity" aria-labelledby="panelAccessTitle">
-            <div class="access-activity-head">
-              <div>
-                <div class="access-title-line">
-                  <svg class="icon" aria-hidden="true"><use href="#target" /></svg>
-                  <h3 id="panelAccessTitle">Access activity</h3>
-                </div>
-                <span class="muted">Observed identities, sources, and destination connection counters</span>
-              </div>
-              <div id="panelAccessRange" class="access-range" role="group" aria-label="Access activity time range">
-                <button type="button" class="active" data-access-hours="1" aria-pressed="true">1h</button>
-                <button type="button" data-access-hours="6" aria-pressed="false">6h</button>
-                <button type="button" data-access-hours="24" aria-pressed="false">24h</button>
-              </div>
-            </div>
-            <div id="panelAccessSummary" class="access-summary" aria-live="polite"></div>
-            <div id="panelAccessState" class="access-state" aria-live="polite"></div>
-            <div id="panelAccessTable" class="table-card access-table-card hidden">
-              <div class="scroll access-table-scroll">
-                <table class="data access-table">
-                  <thead>
-                    <tr>
-                      <th><button type="button" class="access-sort" data-access-sort="identity" aria-label="Sort by identity">Identity<span aria-hidden="true"></span></button></th>
-                      <th><button type="button" class="access-sort" data-access-sort="source" aria-label="Sort by source">Source<span aria-hidden="true"></span></button></th>
-                      <th><button type="button" class="access-sort" data-access-sort="destination" aria-label="Sort by destination">Destination<span aria-hidden="true"></span></button></th>
-                      <th><button type="button" class="access-sort" data-access-sort="inbound" aria-label="Sort by inbound">Inbound<span aria-hidden="true"></span></button></th>
-                      <th><button type="button" class="access-sort" data-access-sort="network" aria-label="Sort by network">Network<span aria-hidden="true"></span></button></th>
-                      <th><button type="button" class="access-sort" data-access-sort="connection_count" aria-label="Sort by connection count">Connections<span aria-hidden="true"></span></button></th>
-                      <th><button type="button" class="access-sort" data-access-sort="last_seen_ms" aria-label="Sort by last seen time">Last seen / zones<span aria-hidden="true"></span></button></th>
-                    </tr>
-                  </thead>
-                  <tbody id="panelAccessBody"></tbody>
-                </table>
-              </div>
-            </div>
-            <div id="panelAccessCoverage" class="access-coverage">
-              <svg class="icon" aria-hidden="true"><use href="#info" /></svg>
-              <span>Attribution comes from Xray access events. Pre-auth edge and NAT attempts are not included yet.</span>
-            </div>
-          </section>
-          <section class="inventory-section">
-            <div class="section-head">
-              <div>
-                <h3>Domains &amp; hosts</h3>
-                <span class="muted">Original and active O³ routing</span>
-              </div>
-              <span id="panelHostCount"></span>
-            </div>
-            <div class="table-card">
-              <div class="scroll">
-                <table class="data inbound-data">
-                  <thead>
-                    <tr>
-                      <th>Host / inbound</th>
-                      <th>Original</th>
-                      <th>Active</th>
-                      <th>Route</th>
-                      <th>DNS</th>
-                      <th>Management</th>
-                    </tr>
-                  </thead>
-                  <tbody id="panelHostBody"></tbody>
-                </table>
-              </div>
-            </div>
-          </section>
         </div>
       </section>
     </div>

@@ -27,6 +27,17 @@ def test_operation_journal_tracks_stages_and_redacts_secrets(tmp_path):
     assert operation["events"][1]["details"]["api_token"] == "<redacted>"
 
 
+def test_operation_journal_filters_by_indexed_panel_id(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    wanted = store.start_operation("panel.scan", panel_id="panel-a")
+    store.start_operation("panel.scan", panel_id="panel-b")
+
+    operations = store.operations(panel_id="panel-a")
+
+    assert [operation["id"] for operation in operations] == [wanted]
+    assert operations[0]["panel_id"] == "panel-a"
+
+
 def test_interrupted_operations_are_visible_after_restart(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     operation_id = store.start_operation("inventory.scan", trigger="operator")

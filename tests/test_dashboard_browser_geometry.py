@@ -298,7 +298,7 @@ def test_panel_clean_route_tracks_back_forward_and_unknown_state(browser, dashbo
     WebDriverWait(browser, 15).until(lambda page: page.execute_script("return state.registry.length===8"))
     WebDriverWait(browser, 5).until(lambda page: "panels/p00000" in page.current_url)
     WebDriverWait(browser, 5).until(lambda page: page.find_elements(By.CSS_SELECTOR, ".panel-workspace-shell"))
-    assert "open" not in browser.find_element(By.ID, "nodeOverlay").get_attribute("class").split()
+    assert not browser.find_elements(By.ID, "nodeOverlay")
     browser.find_element(By.CSS_SELECTOR, '[data-panel-resource="inbounds"]').click()
     WebDriverWait(browser, 5).until(lambda page: "panels/p00000/inbounds" in page.current_url)
     assert browser.find_element(By.CSS_SELECTOR, ".panel-resource-content h2").text == "Inbounds"
@@ -382,16 +382,74 @@ def test_host_mapping_uses_safe_external_links_without_linking_ips(
     assert ":31450" in host_cell["text"]
     assert "original · xyz.velqixa.ir:3350" in host_cell["text"]
 
-    modal = browser.execute_script("""
+    workspace = browser.execute_script("""
       state.hosts=[{panel_id:'fardad',host_id:'host-1',remark:'Premium FR',
         address:'xyz.velqixa.ir',port:3350,managed_address:'route4.o3.w4r.app',managed_port:31450,
         original_address:'xyz.velqixa.ir',original_port:3350,o3_managed:true,o3_manageable:true}];
       state.registry=[{panel_id:'fardad',dns_token_configured:true}];
-      renderPanelHosts('fardad');
-      return {links:[...document.querySelectorAll('#panelHostBody .host-link')].map(a=>a.hostname),
-        toggles:document.querySelectorAll('#panelHostBody .manage-toggle').length};
+      const root=document.createElement('div');
+      root.innerHTML=panelRoutingMarkup({panel_id:'fardad',dns_token_configured:true},{
+        adapter:'pasarguard',permissions:{authoritative:true},resources:[{id:'routing',operations:['read']}],
+        actions:[{id:'hosts.manage',authority:'upstream',enabled:true}]
+      });
+      return {links:[...root.querySelectorAll('.host-link')].map(a=>a.hostname),
+        toggles:root.querySelectorAll('.manage-toggle').length};
     """)
-    assert modal == {"links": ["xyz.velqixa.ir", "route4.o3.w4r.app"], "toggles": 1}
+    assert workspace == {
+        "links": ["xyz.velqixa.ir", "route4.o3.w4r.app", "route4.o3.w4r.app"],
+        "toggles": 1,
+    }
+
+
+def test_panel_traffic_renders_real_shared_public_hosts(browser, dashboard_url: str) -> None:
+    browser.get(dashboard_url)
+    rendered = browser.execute_script("""
+      const root=document.createElement('div');
+      root.innerHTML=trafficWorkspaceMarkup({
+        panels:[{panel_id:'fardad',rx_bytes:1024,tx_bytes:2048}],
+        routes:[{panel_id:'fardad',public_port:33118,inbound_tag:'fr-shadow',
+          protocol:'shadowsocks',rx_bytes:1024,tx_bytes:2048,rx_packets:3,tx_packets:4,
+          hosts:[
+            {host_id:'h1',remark:'France',route_host:'3b59.donyumvps.tr'},
+            {host_id:'h2',remark:'Backup France',route_host:'7aa1.donyumvps.tr'},
+            {host_id:'h3',remark:'Duplicate',route_host:'3b59.donyumvps.tr'}
+          ]}],coverage:{online:1,total:1}
+      },{panel_id:'fardad'});
+      return {hosts:[...root.querySelectorAll('.panel-route-hosts .host-link')].map(link=>link.hostname),
+        text:root.textContent};
+    """)
+    assert rendered["hosts"] == ["3b59.donyumvps.tr", "7aa1.donyumvps.tr"]
+    assert "France" in rendered["text"]
+    assert "Backup France" in rendered["text"]
+    assert "33118" in rendered["text"]
+
+
+def test_panel_routing_distinguishes_all_dns_readiness_states(browser, dashboard_url: str) -> None:
+    browser.get(dashboard_url)
+    states = browser.execute_script("""
+      const render=(dns_status,token,last_error='')=>{
+        state.route_assignments=[];
+        state.hosts=[{panel_id:'fardad',host_id:'host-1',remark:'FR',address:'fr.example.test',
+          port:443,o3_managed:true,o3_manageable:true,dns_status,last_error}];
+        const root=document.createElement('div');
+        root.innerHTML=panelRoutingMarkup({panel_id:'fardad',dns_token_configured:token},{
+          adapter:'pasarguard',permissions:{authoritative:true},resources:[{id:'routing',operations:['read']}],
+          actions:[{id:'hosts.manage',authority:'upstream',enabled:true}]
+        });
+        const cell=root.querySelector('tbody tr td:nth-child(7)');
+        return {label:cell.querySelector('.badge').textContent.trim(),detail:cell.querySelector('small').textContent.trim()};
+      };
+      return {
+        ready:render('verified',true),
+        failed:render('failed',true),
+        configured:render('',true),
+        unconfigured:render('',false)
+      };
+    """)
+    assert states["ready"]["label"] == "ready"
+    assert states["failed"] == {"label": "error", "detail": "failed"}
+    assert states["configured"]["label"] == "configured / unverified"
+    assert states["unconfigured"]["label"] == "unconfigured"
 
 
 def geometry(driver, selector: str):

@@ -2768,6 +2768,21 @@ exec sudo "$tmp"
             raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
         return {"operations": store.operations(limit=limit, include_events=True)}
 
+    @app.get(prefix + "/api/v1/panels/{panel_id}/operations")
+    def panel_operations(panel_id: str, request: Request,
+                         limit: int = 100) -> dict[str, Any]:
+        require_account_session(request)
+        if store.panel_config(panel_id) is None:
+            raise HTTPException(status_code=404, detail="panel not found")
+        if limit < 1 or limit > 200:
+            raise HTTPException(status_code=400, detail="limit must be between 1 and 200")
+        return {
+            "panel_id": panel_id,
+            "operations": store.operations(
+                limit=limit, include_events=True, panel_id=panel_id,
+            ),
+        }
+
     @app.get(prefix + "/api/v1/reconciliation-jobs")
     def reconciliation_jobs(request: Request, limit: int = 100) -> dict[str, Any]:
         require_account_session(request)

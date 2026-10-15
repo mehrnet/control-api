@@ -10,7 +10,8 @@ def test_domains_workspace_uses_provider_apis_and_preserves_panel_hosts() -> Non
     assert 'id="addProvider"' in html
     assert "'/api/v1/domain-providers'" in html
     assert "page==='domains'" in html
-    assert 'Domains &amp; hosts' in html
+    assert "function renderDomainsWorkspace(" in html
+    assert "function providerPanelChips(" in html
     assert '/api/v1/hosts/' in html
 
 

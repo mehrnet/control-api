@@ -8597,12 +8597,17 @@ class Store:
             )
         return len(rows)
 
-    def operations(self, limit: int = 100, *, include_events: bool = True) -> list[dict[str, Any]]:
+    def operations(self, limit: int = 100, *, include_events: bool = True,
+                   panel_id: str | None = None) -> list[dict[str, Any]]:
         with self.connect() as db:
+            where = " WHERE panel_id=?" if panel_id else ""
+            args: tuple[Any, ...] = ((str(panel_id),) if panel_id else ()) + (
+                max(1, min(int(limit), 500)),
+            )
             rows = db.execute(
-                """SELECT * FROM controller_operations
-                   ORDER BY requested_at DESC LIMIT ?""",
-                (max(1, min(int(limit), 500)),),
+                "SELECT * FROM controller_operations" + where
+                + " ORDER BY requested_at DESC LIMIT ?",
+                args,
             ).fetchall()
             result = []
             for row in rows:

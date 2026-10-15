@@ -52,6 +52,9 @@ def test_contract_omits_managed_nodes_for_external_panel_and_exposes_safe_adapte
     actions = {action["id"]: action for action in contract["actions"]}
     assert actions["users.disable"]["batch_mode"] == "serialized"
     assert actions["inbounds.enable"]["enabled"] is True
+    assert {"traffic", "logs"} <= set(resources)
+    assert resources["traffic"]["access"] == "read"
+    assert resources["logs"]["access"] == "read"
 
 
 def test_pasarguard_contract_exposes_controller_owned_o3_actions_separately():
