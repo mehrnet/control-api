@@ -194,8 +194,8 @@ def test_overview_visualizer_graphs_and_panel_health_have_stable_ownership() -> 
     assert 'body[data-page="overview"][data-section="graphs"] #graphsWorkspace' in html
     assert 'body[data-page="panels"][data-section="panels"] #probeObservability' in html
     assert "setupOverviewComposition(){/* Components now have stable page ownership" in html
-    assert "initialPage==='infrastructure'" in html
-    assert "history.replaceState(null,'','#overview/visualizer')" in html
+    assert "if(first==='infrastructure')return'/overview/visualizer/'" in html
+    assert "navigatePath('/overview/visualizer/',{replace:true})" in html
     assert "Open in Visualizer" in html
     assert "setWorkspace('overview','visualizer')" in html
 

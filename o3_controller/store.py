@@ -17,6 +17,7 @@ from .egress import normalize_egress, resolve_bindings
 from .topology import DEFAULT_CELL_ID, DEFAULT_CLUSTER_ID
 from .postgres_compat import PostgresConnection, create_pool
 from .proxy import proxy_hint, proxy_value
+from .public_ids import allocate_public_id, ensure_public_ids
 
 
 SECRET_FIELDS = {
@@ -766,6 +767,7 @@ class Store:
                 );
                 CREATE TABLE IF NOT EXISTS panel_registry (
                     panel_id TEXT PRIMARY KEY,
+                    short_id TEXT,
                     panel_number INTEGER NOT NULL UNIQUE,
                     o3_slot INTEGER UNIQUE,
                     o3_enabled INTEGER NOT NULL DEFAULT 1,
@@ -2047,6 +2049,7 @@ class Store:
             for column, declaration in panel_migrations.items():
                 if column not in panel_columns:
                     db.execute(f"ALTER TABLE panel_registry ADD COLUMN {column} {declaration}")
+            ensure_public_ids(db, "panel_registry", "panel_id")
             version_columns = {row[1] for row in db.execute(
                 "PRAGMA table_info(panel_version_state)"
             )}
@@ -6698,12 +6701,12 @@ class Store:
                 now = utc_now()
                 db.execute(
                     """INSERT INTO panel_registry
-                       (panel_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
+                       (panel_id,short_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
                         o3_enabled,o3_state,name,base_url,username,password,api_token,
                         proxy_url,verify_tls,timeout_seconds,panel_type,external_target,external_slot,managed_core_ids,
                         enabled,deleted,created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (panel.id, number, slot if cluster_id == "C" else None,
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (panel.id, allocate_public_id(db, "panel_registry"), number, slot if cluster_id == "C" else None,
                      cell_id, cluster_id, slot, 1, "enabled", panel.name, panel.base_url,
                      panel.username, panel.password,
                      panel.api_token, panel.proxy_url, int(panel.verify_tls), panel.timeout_seconds, panel.panel_type,
@@ -7682,13 +7685,13 @@ class Store:
                 cell_id, cluster_id, slot = placement
                 now = utc_now()
                 db.execute("""INSERT INTO panel_registry
-                           (panel_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
+                           (panel_id,short_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
                             o3_enabled,o3_state,name,base_url,username,password,api_token,
                             proxy_url,dns_provider,dns_account_id,dns_api_token,verify_tls,timeout_seconds,
                             panel_type,external_target,external_slot,managed_core_ids,version_host_id,
                             monitored_subscription_url,enabled,deleted,created_at,updated_at)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                           (pid, number, slot if cluster_id == "C" else None,
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           (pid, allocate_public_id(db, "panel_registry"), number, slot if cluster_id == "C" else None,
                             cell_id, cluster_id, slot, 1, "enabled", data["name"],
                             data["base_url"].rstrip("/"), data.get("username"), data.get("password"),
                             data.get("api_token"), panel_proxy_url, dns_provider, dns_account_id, dns_api_token,

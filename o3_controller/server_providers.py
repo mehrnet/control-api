@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from .proxy import build_proxy_opener, proxy_hint, proxy_value
+from .public_ids import allocate_public_id, ensure_public_ids
 from .server_contracts import (
     ServerContractError, ServerContractRegistry, contract_fields, option_label, value_at,
 )
@@ -1071,6 +1072,7 @@ class ServerProviderRegistry:
             }
             if "refreshing_until" not in cache_columns:
                 db.execute("ALTER TABLE server_provider_resource_cache ADD COLUMN refreshing_until TEXT")
+            ensure_public_ids(db, "server_providers", "id")
 
     @staticmethod
     def identity(kind: str, token: str, project_id: str, config: dict[str, Any] | None = None,
@@ -1201,9 +1203,9 @@ class ServerProviderRegistry:
         try:
             with self.store.connect() as db:
                 db.execute("""INSERT INTO server_providers
-                    (id,name,type,api_token,project_id,proxy_url,config_json,credentials_json,
+                    (id,short_id,name,type,api_token,project_id,proxy_url,config_json,credentials_json,
                      credential_digest,created_at,updated_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (provider_id, name, kind, token, project_id,
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (provider_id, allocate_public_id(db, "server_providers"), name, kind, token, project_id,
                     configured_proxy, json.dumps(config, separators=(",", ":")),
                     json.dumps(credentials, separators=(",", ":")), digest, now, now))
         except Exception as exc:

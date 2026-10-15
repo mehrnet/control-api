@@ -12,6 +12,7 @@ from typing import Any
 
 from .dns import CloudflareClient, normalize_name
 from .proxy import proxy_hint, proxy_value
+from .public_ids import allocate_public_id, ensure_public_ids
 from .store import Store, utc_now
 
 
@@ -56,6 +57,7 @@ class ProviderRegistry:
             columns = {r['name'] for r in db.execute('PRAGMA table_info(domain_providers)')}
             if 'proxy_url' not in columns:
                 db.execute("ALTER TABLE domain_providers ADD COLUMN proxy_url TEXT NOT NULL DEFAULT ''")
+            ensure_public_ids(db, 'domain_providers', 'id')
 
     def token(self, provider_id: str) -> str:
         with self.store.connect() as db:
@@ -79,7 +81,7 @@ class ProviderRegistry:
 
     def list(self) -> list[dict[str, Any]]:
         with self.store.connect() as db:
-            rows = db.execute('''SELECT id,name,type,account_id,proxy_url,created_at,updated_at,last_synced_at
+            rows = db.execute('''SELECT id,short_id,name,type,account_id,proxy_url,created_at,updated_at,last_synced_at
                                  FROM domain_providers ORDER BY name,id''').fetchall()
             links = db.execute('SELECT panel_id,provider_id FROM panel_domain_providers ORDER BY panel_id').fetchall()
         result = []
@@ -108,8 +110,8 @@ class ProviderRegistry:
             pid = old['id'] if old else uuid.uuid4().hex
             now = utc_now()
             db.execute('''INSERT OR IGNORE INTO domain_providers
-                (id,name,type,account_id,api_token,proxy_url,credential_digest,created_at,updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?)''', (pid,name,kind,account,token,configured_proxy,digest,now,now))
+                (id,short_id,name,type,account_id,api_token,proxy_url,credential_digest,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?)''', (pid,allocate_public_id(db, 'domain_providers'),name,kind,account,token,configured_proxy,digest,now,now))
         return next(row for row in self.list() if row['id'] == pid)
 
     def link(self, panel_id: str, provider_id: str, *, connected: bool = True) -> None:
@@ -236,8 +238,8 @@ class ProviderRegistry:
                     pid = old['id'] if old else uuid.uuid4().hex
                     now = utc_now()
                     db.execute('''INSERT OR IGNORE INTO domain_providers
-                        (id,name,type,account_id,api_token,proxy_url,credential_digest,created_at,updated_at)
-                        VALUES (?,?,?,?,?,?,?,?,?)''', (pid, 'Cloudflare · '+row['panel_id'], 'cloudflare',
+                        (id,short_id,name,type,account_id,api_token,proxy_url,credential_digest,created_at,updated_at)
+                        VALUES (?,?,?,?,?,?,?,?,?,?)''', (pid, allocate_public_id(db, 'domain_providers'), 'Cloudflare · '+row['panel_id'], 'cloudflare',
                         row['dns_account_id'], row['dns_api_token'],'',digest,now,now))
                     db.execute('INSERT OR IGNORE INTO panel_domain_providers VALUES (?,?)', (row['panel_id'],pid))
                     db.execute('INSERT OR IGNORE INTO provider_legacy_imports VALUES (?,?,?)', (row['panel_id'],pid,now))

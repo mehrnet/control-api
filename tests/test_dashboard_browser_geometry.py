@@ -21,7 +21,7 @@ from selenium.webdriver.chrome.options import Options
 
 def topology_fixture() -> dict[str, object]:
     panels = [
-        {"panel_id": f"panel-{index}", "name": f"Panel {index}", "status": "ok", "panel_number": index}
+        {"panel_id": f"panel-{index}", "short_id": f"p{index:05d}", "name": f"Panel {index}", "status": "ok", "panel_number": index}
         for index in range(8)
     ]
     zones: list[dict[str, object]] = []
@@ -204,6 +204,47 @@ def wait_for_graph(driver) -> None:
           });
         """)
     )
+
+
+def test_concurrent_api_401s_show_one_session_expired_dialog(browser, dashboard_url: str) -> None:
+    browser.get(dashboard_url)
+    wait_for_graph(browser)
+    browser.execute_async_script("""
+      const done=arguments[0];
+      nativeFetch=async()=>({status:401,ok:false,text:async()=> 'expired'});
+      Promise.all([
+        fetch(root+'/api/v1/overview'),
+        fetch(root+'/api/v1/panels'),
+        fetch(root+'/api/v1/routing')
+      ]).then(()=>done());
+    """)
+    dialogs = browser.find_elements(By.ID, "sessionExpired")
+    assert len(dialogs) == 1
+    assert dialogs[0].find_element(By.TAG_NAME, "h2").text == "Your session has expired."
+    assert dialogs[0].find_element(By.TAG_NAME, "a").get_attribute("href").endswith("/")
+    assert browser.execute_script("""
+      const login=document.querySelector('#sessionExpired a');
+      login.focus();
+      for(let index=0;index<4;index++) document.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',bubbles:true}));
+      return sessionExpired && pollTimer === null && document.querySelector('.page').inert && document.activeElement===login;
+    """)
+
+
+def test_panel_clean_route_tracks_back_forward_and_unknown_state(browser, dashboard_url: str) -> None:
+    browser.get(dashboard_url.split("#", 1)[0] + "#panels")
+    WebDriverWait(browser, 15).until(lambda page: page.execute_script("return state.registry.length===8"))
+    browser.execute_script("openPanelNodes('panel-0')")
+    WebDriverWait(browser, 5).until(lambda page: "panels/p00000" in page.current_url)
+    assert browser.find_element(By.ID, "nodeOverlay").get_attribute("class").endswith("open")
+    browser.back()
+    WebDriverWait(browser, 5).until(lambda page: "panels/p00000" not in page.current_url)
+    assert "open" not in browser.find_element(By.ID, "nodeOverlay").get_attribute("class").split()
+    browser.forward()
+    WebDriverWait(browser, 5).until(lambda page: "open" in page.find_element(By.ID, "nodeOverlay").get_attribute("class").split())
+
+    browser.get(dashboard_url.split("#", 1)[0] + "#panels/missing")
+    WebDriverWait(browser, 15).until(lambda page: page.find_element(By.ID, "panelRouteNotice").is_displayed())
+    assert "No panel uses public ID missing." in browser.find_element(By.ID, "panelRouteNotice").text
 
 
 def test_panels_table_loads_and_retains_edge_accounted_live_rates(

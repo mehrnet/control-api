@@ -79,6 +79,9 @@ def test_static_web_serving_and_api_boundaries(tmp_path, monkeypatch):
         assert login[0] == 200 and json.loads(login[2])['redirect'] == '/'
         assert (await request('GET','/'))[2] == b'<html>Dashboard</html>'
         assert (await request('GET','/domains'))[2] == b'<html>Dashboard</html>'
+        assert (await request('GET','/panels/abc123/'))[2] == b'<html>Dashboard</html>'
+        assert (await request('GET','/domains/abc123/'))[2] == b'<html>Dashboard</html>'
+        assert (await request('GET','/servers/abc123/'))[2] == b'<html>Dashboard</html>'
         assert (await request('GET','/index.html'))[2] == b'<html>Dashboard</html>'
         assert (await request('GET','/.env'))[0] == 404
         assert (await request('GET','/app/api/v1/missing',accept='application/json'))[0] == 404
