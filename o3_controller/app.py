@@ -532,7 +532,7 @@ echo "Progress: journalctl -fu o3-bootstrap.service"
                 targets = []
                 for peer in peers:
                     parsed = urllib.parse.urlsplit(str(peer["api_url"]))
-                    targets.append({"id": peer["zone_id"], "address": parsed.hostname or peer["address"],
+                    targets.append({"id": peer["zone_id"], "address": _node_connect_ipv4(peer),
                                     "port": parsed.port or AGENT_API_PORT})
                 body = json.dumps({"job_id": f"classify-{zone_id}", "samples": 3,
                                    "timeout_ms": 1200, "parallelism": 3, "targets": targets}).encode()

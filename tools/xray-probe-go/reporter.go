@@ -92,13 +92,24 @@ func envOr(key, fallback string) string {
 func directHTTPClient(timeout time.Duration) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	transport.DialContext = ipv4DialContext
 	return &http.Client{Transport: transport, Timeout: timeout}
 }
 
 func controlHTTPClient(timeout time.Duration) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = http.ProxyFromEnvironment
+	transport.DialContext = ipv4DialContext
 	return &http.Client{Transport: transport, Timeout: timeout}
+}
+
+func ipv4DialContext(ctx context.Context, _ string, address string) (net.Conn, error) {
+	// The Iranian customer path is IPv4-only. A successful IPv6 connection is
+	// not evidence that a node, hostname, or controller is reachable by users.
+	// Constrain every reporter HTTP/TCP socket to IPv4 so AAAA records can never
+	// influence health classification or route planning.
+	dialer := &net.Dialer{}
+	return dialer.DialContext(ctx, "tcp4", address)
 }
 
 func fetchJSON(client *http.Client, endpoint string, destination any) (float64, error) {
@@ -192,7 +203,7 @@ func truncateError(err error, length int) string {
 
 func tcpProbe(host string, port int, timeout time.Duration) (bool, *float64, string) {
 	started := time.Now()
-	connection, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), timeout)
+	connection, err := net.DialTimeout("tcp4", net.JoinHostPort(host, strconv.Itoa(port)), timeout)
 	if err != nil {
 		return false, nil, truncateError(err, 250)
 	}
@@ -209,7 +220,7 @@ var (
 func icmpProbe(host string) (any, any, any, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "ping", "-n", "-c", "3", "-W", "2", host).CombinedOutput()
+	output, err := exec.CommandContext(ctx, "ping", "-4", "-n", "-c", "3", "-W", "2", host).CombinedOutput()
 	text := string(output)
 	match := packetLossPattern.FindStringSubmatch(text)
 	if len(match) < 2 {
@@ -245,7 +256,7 @@ func dnsControlProbe(name, address, scope string) map[string]any {
 	}
 	packet = append(packet, 0, 0, 1, 0, 1)
 	started := time.Now()
-	connection, err := net.DialTimeout("udp", net.JoinHostPort(address, "53"), 3*time.Second)
+	connection, err := net.DialTimeout("udp4", net.JoinHostPort(address, "53"), 3*time.Second)
 	if err == nil {
 		defer connection.Close()
 		_ = connection.SetDeadline(time.Now().Add(3 * time.Second))
@@ -343,6 +354,7 @@ func sshProbe(host string) (bool, any, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	arguments := []string{
+		"-4",
 		"-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ConnectionAttempts=1",
 		"-o", "ProxyCommand=none", "-o", "ProxyJump=none", "-o", "ControlMaster=no",
 		"-o", "ControlPath=none", "-o", "StrictHostKeyChecking=accept-new",
@@ -799,7 +811,8 @@ func runReporter(arguments []string) error {
 	}
 	body := map[string]any{
 		"vantage_id": options.VantageID, "checked_at_ms": checkedAt,
-		"duration_ms": roundedMS(time.Since(cycleStarted)), "xray_probe_workers": options.Workers,
+		"address_family": "ipv4",
+		"duration_ms":    roundedMS(time.Since(cycleStarted)), "xray_probe_workers": options.Workers,
 		"vantage_canary_ok": canaryOK, "vantage_canaries": network["canaries"],
 		"network": network, "results": zoneRows, "xray_results": xrayRows,
 	}

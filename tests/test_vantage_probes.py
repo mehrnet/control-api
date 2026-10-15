@@ -6,6 +6,7 @@ from o3_controller.probes import (
 
 def healthy_report():
     return {
+        "address_family": "ipv4",
         "network": {
             "duration_ms": 2100,
             "controller": {"ok": True, "latency_ms": 180},
@@ -31,6 +32,16 @@ def test_vantage_requires_independent_domestic_and_global_controls():
     classification = classify_vantage(value)
     assert classification["state"] == "degraded"
     assert classification["authoritative"] is False
+
+
+def test_non_ipv4_probe_can_never_authorize_route_changes():
+    for family in (None, "ipv6", "dual-stack"):
+        value = healthy_report()
+        value["address_family"] = family
+        classification = classify_vantage(value)
+        assert classification["state"] == "degraded"
+        assert classification["authoritative"] is False
+        assert "probe did not confirm IPv4-only execution" in classification["reasons"]
 
 
 def test_degraded_vantage_cannot_authorize_path_failure():

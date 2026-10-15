@@ -54,6 +54,21 @@ DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 CONTROL_OPENER = urllib.request.build_opener()
 
 
+_SYSTEM_GETADDRINFO = socket.getaddrinfo
+
+
+def _ipv4_getaddrinfo(host: str | bytes | None, port: str | int | None,
+                      family: int = 0, type: int = 0, proto: int = 0,
+                      flags: int = 0) -> list[tuple[Any, ...]]:
+    """Keep the legacy reporter strictly on the Iranian IPv4 data plane."""
+    requested_family = socket.AF_INET if family in {0, socket.AF_UNSPEC} else family
+    rows = _SYSTEM_GETADDRINFO(host, port, requested_family, type, proto, flags)
+    return [row for row in rows if row[0] == socket.AF_INET]
+
+
+socket.getaddrinfo = _ipv4_getaddrinfo
+
+
 def tcp(host: str, port: int, timeout: float = 4.0) -> tuple[bool, float | None, str | None]:
     started = time.monotonic()
     try:
@@ -66,7 +81,7 @@ def tcp(host: str, port: int, timeout: float = 4.0) -> tuple[bool, float | None,
 def icmp(host: str) -> tuple[bool | None, float | None, float | None, str | None]:
     try:
         result = subprocess.run(
-            ["ping", "-n", "-c", "3", "-W", "2", host],
+            ["ping", "-4", "-n", "-c", "3", "-W", "2", host],
             capture_output=True, text=True, timeout=9,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -193,7 +208,7 @@ def ssh_probe(host: str) -> tuple[bool, float | None, str | None]:
     started = time.monotonic()
     try:
         result = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+            ["ssh", "-4", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
              "-o", "ConnectionAttempts=1", "-o", "ProxyCommand=none",
              "-o", "ProxyJump=none", "-o", "ControlMaster=no",
              "-o", "ControlPath=none", "-o", "StrictHostKeyChecking=accept-new",
@@ -372,6 +387,7 @@ def run() -> None:
     canary_ok = any(row.get("ok") is True for row in network["canaries"])
     body = {
         "vantage_id": VANTAGE_ID, "checked_at_ms": checked_at_ms,
+        "address_family": "ipv4",
         "duration_ms": round((time.monotonic() - cycle_started) * 1000, 2),
         "xray_probe_workers": XRAY_WORKERS,
         "vantage_canary_ok": canary_ok,

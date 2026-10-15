@@ -5773,6 +5773,7 @@ class Store:
             ]
         return {
             "generated_at_ms": int(time.time() * 1000),
+            "address_family": "ipv4",
             "panels": [
                 {
                     "panel_id": row["panel_id"], "name": row["name"],

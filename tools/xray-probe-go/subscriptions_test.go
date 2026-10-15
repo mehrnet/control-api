@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"testing"
+
+	"github.com/xtls/xray-core/core"
 )
 
 func TestDecodeSubscriptionAndParseVLESSReality(t *testing.T) {
@@ -122,5 +124,44 @@ func TestProbeResultPreservesDiagnosticContract(t *testing.T) {
 func TestMinimumUsesFastestSample(t *testing.T) {
 	if value := minimum([]float64{184.5, 121.25, 162.0}); value != 121.25 {
 		t.Fatalf("expected fastest warm sample, got %v", value)
+	}
+}
+
+func TestRuntimeForcesIPv4WithoutDroppingSocketOptions(t *testing.T) {
+	payload, _, err := runtimeConfig([]inputConfig{{Outbound: json.RawMessage(`{
+		"protocol":"vless",
+		"streamSettings":{"sockopt":{"tcpKeepAliveIdle":90}}
+	}`)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err := json.Unmarshal(payload, &document); err != nil {
+		t.Fatal(err)
+	}
+	outbound := document["outbounds"].([]any)[0].(map[string]any)
+	stream := outbound["streamSettings"].(map[string]any)
+	sockopt := stream["sockopt"].(map[string]any)
+	if sockopt["domainStrategy"] != "UseIPv4" {
+		t.Fatalf("runtime did not force IPv4: %#v", sockopt)
+	}
+	if sockopt["tcpKeepAliveIdle"] != float64(90) {
+		t.Fatalf("runtime dropped existing socket options: %#v", sockopt)
+	}
+}
+
+func TestIPv4OnlyRuntimeIsAcceptedByXray(t *testing.T) {
+	payload, _, err := runtimeConfig([]inputConfig{{
+		Outbound: json.RawMessage(`{"protocol":"freedom","settings":{}}`),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance, err := core.StartInstance("json", payload)
+	if err != nil {
+		t.Fatalf("Xray rejected IPv4-only runtime: %v", err)
+	}
+	if err := instance.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

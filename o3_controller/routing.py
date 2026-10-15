@@ -105,12 +105,19 @@ def _node_host(zone: dict[str, Any], legacy_route: int | None = None) -> str | N
 
 def _target_endpoint(zone: dict[str, Any]) -> tuple[str, int]:
     parsed = urllib.parse.urlsplit(zone["api_url"])
-    host = parsed.hostname or zone["address"]
-    try:
-        address = str(ipaddress.ip_address(host))
-    except ValueError:
-        address = socket.gethostbyname(zone["address"])
-    return address, parsed.port or AGENT_API_PORT
+    for host in (parsed.hostname, zone.get("observed_ipv4"), zone.get("address")):
+        if not host:
+            continue
+        try:
+            address = ipaddress.ip_address(str(host))
+        except ValueError:
+            try:
+                address = ipaddress.ip_address(socket.gethostbyname(str(host)))
+            except (OSError, ValueError):
+                continue
+        if address.version == 4:
+            return str(address), parsed.port or AGENT_API_PORT
+    raise ValueError(f"zone {zone.get('zone_id')} has no usable IPv4 endpoint")
 
 
 def _coalesced_group_keys(identity_sets: list[set[str]]) -> list[str]:

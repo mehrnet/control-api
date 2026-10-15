@@ -49,7 +49,9 @@ class ZoneDNSManager:
             if not candidate:
                 continue
             try:
-                return str(ipaddress.ip_address(candidate))
+                address = ipaddress.ip_address(candidate)
+                if address.version == 4:
+                    return str(address)
             except ValueError:
                 continue
         for candidate in candidates:
@@ -59,16 +61,15 @@ class ZoneDNSManager:
                 return socket.gethostbyname(candidate)
             except OSError:
                 continue
-        raise ZoneDNSError("zone address or API URL must contain a resolvable IP address")
+        raise ZoneDNSError("zone address or API URL must contain a resolvable IPv4 address")
 
     @staticmethod
     def desired_records(zone: dict[str, Any]) -> list[dict[str, Any]]:
         target = ZoneDNSManager._target_ip(zone)
-        address_type = "AAAA" if ipaddress.ip_address(target).version == 6 else "A"
         alias = str(zone.get("node_alias") or "").strip().lower()
         if len(alias) != 4 or not alias.isalnum():
             raise ZoneDNSError("zone has no valid stable node alias")
-        return [{"type": address_type, "name": f"n-{alias}.o3.w4r.app",
+        return [{"type": "A", "name": f"n-{alias}.o3.w4r.app",
                  "content": target, "ttl": 1, "proxied": False}]
 
     @staticmethod
@@ -226,13 +227,12 @@ class ZoneDNSManager:
         # Compatibility aliases are never created for new nodes, but aliases
         # already owned by O3 remain live and follow a verified IP move.
         target = self._target_ip(zone)
-        address_type = "AAAA" if ipaddress.ip_address(target).version == 6 else "A"
         stable_name = normalize_name(desired[0]["name"])
         for row in self.store.zone_dns_records(str(zone["zone_id"])):
             fqdn = normalize_name(str(row["fqdn"]))
             if fqdn == stable_name:
                 continue
-            desired.append({"type": address_type, "name": fqdn, "content": target,
+            desired.append({"type": "A", "name": fqdn, "content": target,
                             "ttl": 1, "proxied": False})
         return self._sync_records(str(zone["zone_id"]), desired)
 
@@ -279,12 +279,11 @@ class ZoneDNSManager:
             owner = str(zone["zone_id"])
             desired = self.desired_records(zone)
             target = self._target_ip(zone)
-            address_type = "AAAA" if ipaddress.ip_address(target).version == 6 else "A"
             stable = normalize_name(desired[0]["name"])
             for row in self.store.zone_dns_records(owner):
                 fqdn = normalize_name(str(row["fqdn"]))
                 if fqdn != stable:
-                    desired.append({"type": address_type, "name": fqdn, "content": target,
+                    desired.append({"type": "A", "name": fqdn, "content": target,
                                     "ttl": 1, "proxied": False})
             desired_by_owner[owner] = [_record_value(row) for row in desired]
         for number in route_numbers:

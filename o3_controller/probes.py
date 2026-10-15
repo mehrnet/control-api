@@ -42,6 +42,8 @@ def classify_vantage(data: dict[str, Any]) -> dict[str, Any]:
     iran_web_ok = sum(row.get("ok") is True for row in iran_web)
 
     reasons: list[str] = []
+    if str(data.get("address_family") or "").lower() != "ipv4":
+        reasons.append("probe did not confirm IPv4-only execution")
     if not network:
         reasons.append("probe does not report vantage controls")
     if not controller_ok:

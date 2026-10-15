@@ -83,6 +83,18 @@ def test_server_dns_is_created_updated_and_deleted(tmp_path):
     assert cloudflare.values == {}
 
 
+def test_server_dns_never_uses_ipv6_as_an_ingress_target(tmp_path):
+    store = configured_store(tmp_path)
+    manager = ZoneDNSManager(store, client_factory=lambda *_: FakeCloudflare())
+    zone = register_zone(store, {
+        "zone_id": "v6-only", "node_number": 1, "role": "physical",
+        "address": "2001:db8::10", "api_url": "http://[2001:db8::10]:63003",
+    })
+
+    with pytest.raises(ZoneDNSError, match="resolvable IPv4"):
+        manager.desired_records(zone)
+
+
 def test_relay_address_and_route_binding_are_owned_independently(tmp_path):
     store = configured_store(tmp_path)
     cloudflare = FakeCloudflare()

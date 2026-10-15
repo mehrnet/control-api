@@ -453,6 +453,9 @@ def build_probe_runtime(configs: list[dict[str, Any]], ports: list[int]) -> dict
         inbound_tag = f"probe-{index}-{row['config_id']}"
         outbound = copy.deepcopy(row["outbound"])
         outbound["tag"] = f"out-{index}-{row['config_id']}"
+        stream = outbound.setdefault("streamSettings", {})
+        sockopt = stream.setdefault("sockopt", {})
+        sockopt["domainStrategy"] = "UseIPv4"
         inbounds.append({
             "tag": inbound_tag, "listen": "127.0.0.1", "port": port,
             "protocol": "socks", "settings": {"auth": "noauth", "udp": True},

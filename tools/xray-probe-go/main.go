@@ -101,6 +101,20 @@ func runtimeConfig(rows []inputConfig) ([]byte, []string, error) {
 		}
 		tag := fmt.Sprintf("probe-%d", index)
 		value["tag"] = tag
+		stream, _ := value["streamSettings"].(map[string]any)
+		if stream == nil {
+			stream = map[string]any{}
+		}
+		sockopt, _ := stream["sockopt"].(map[string]any)
+		if sockopt == nil {
+			sockopt = map[string]any{}
+		}
+		// Subscription endpoints are evaluated from an Iranian IPv4 vantage.
+		// Preserve every existing socket option while ensuring Xray never treats
+		// a reachable AAAA endpoint as evidence that the customer path is healthy.
+		sockopt["domainStrategy"] = "UseIPv4"
+		stream["sockopt"] = sockopt
+		value["streamSettings"] = stream
 		outbounds = append(outbounds, value)
 		tags = append(tags, tag)
 	}

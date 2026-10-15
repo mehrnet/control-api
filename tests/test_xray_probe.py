@@ -61,6 +61,10 @@ def test_runtime_tags_remain_unique_for_shared_subscription_configs():
     outbound_tags = [item["tag"] for item in runtime["outbounds"]]
     assert len(set(inbound_tags)) == 2
     assert len(set(outbound_tags)) == 3
+    assert all(
+        item["streamSettings"]["sockopt"]["domainStrategy"] == "UseIPv4"
+        for item in runtime["outbounds"][:-1]
+    )
 
 
 def test_ignores_loopback_and_placeholder_subscription_entries():
