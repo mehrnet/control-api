@@ -388,7 +388,9 @@ def test_flow_cards_surface_retained_traffic_and_resource_totals() -> None:
     assert "stale_containers:" in html
     assert 'role="group" tabindex="0" class="topology-node composite-zone' in html
     assert "if(view==='panels')render()" in html
-    assert "else if(isVisualizer())renderTopology();else if(isGraphs())renderFleetRings()" in html
+    assert "else if(isGraphs())renderFleetRings()" in html
+    assert "if(!visualizerInitialized){visualizerInitialized=true;topologyReady=false;render()}" in html
+    assert "else if(isVisualizer())renderTopology()" in html
 
 
 def test_redundant_exact_counter_and_zone_registry_surfaces_are_removed() -> None:
