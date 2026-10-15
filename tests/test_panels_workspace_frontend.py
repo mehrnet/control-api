@@ -37,6 +37,27 @@ def test_panel_workspace_has_mobile_resource_navigation():
     assert "@media(max-width:46rem)" in css
 
 
+def test_panel_account_tabs_scroll_with_the_document():
+    css = (ROOT / "web/assets/app.css").read_text()
+
+    provider_rule = css[css.index(".panel-provider-bar{position:"):
+                        css.index(".panel-tabs-frame{")]
+    assert "position:static" in provider_rule
+    assert "position:sticky" not in provider_rule
+    assert "position:fixed" not in provider_rule
+
+
+def test_contract_resource_icons_exist_in_inline_svg_sprite():
+    html = (ROOT / "web/index.html").read_text()
+    expected = {
+        "overview", "activity", "users", "inbounds", "nodes", "routing",
+        "traffic", "access", "logs", "settings",
+    }
+
+    for icon in expected:
+        assert f'<symbol id="{icon}" viewBox="0 0 24 24">' in html
+
+
 def test_panel_selector_uses_compact_health_first_command_capsules():
     javascript = (ROOT / "web/assets/app.js").read_text()
     css = (ROOT / "web/assets/app.css").read_text()

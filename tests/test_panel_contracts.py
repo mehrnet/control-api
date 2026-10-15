@@ -13,6 +13,37 @@ def test_adapter_detection_uses_explicit_xui_and_scan_marker():
     assert panel_adapter(config(), {"panel": {"role": "admin"}}) == "marzban"
 
 
+def test_resource_icons_are_complete_and_semantically_distinct():
+    expected = {
+        "overview": "overview",
+        "monitoring": "activity",
+        "users": "users",
+        "inbounds": "inbounds",
+        "nodes": "nodes",
+        "routing": "routing",
+        "traffic": "traffic",
+        "access": "access",
+        "logs": "logs",
+        "settings": "settings",
+    }
+    for adapter, snapshot in (
+        ("marzban", {"adapter": "marzban"}),
+        ("managed", {"adapter": "pasarguard"}),
+    ):
+        resources = {
+            item["id"]: item["icon"]
+            for item in build_panel_contract(config(adapter), snapshot)["resources"]
+        }
+        assert resources == expected
+        assert len(set(resources.values())) == len(resources)
+
+    xui_resources = {
+        item["id"]: item["icon"]
+        for item in build_panel_contract(config("xui"), {})["resources"]
+    }
+    assert xui_resources == {key: value for key, value in expected.items() if key != "nodes"}
+
+
 def test_permission_projection_is_sanitized_and_defaults_to_deny():
     unknown = safe_permissions({"username": "admin", "password": "never-return-this"})
     assert unknown == {

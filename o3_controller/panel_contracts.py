@@ -111,9 +111,9 @@ def build_panel_contract(config: PanelConfig, snapshot: dict[str, Any] | None = 
     users_delete = not external and permits("users.delete")
     users_reason = None if users_read else "The upstream role requires users.read."
     resources = [
-        {"id": "overview", "label": "Overview", "icon": "panel", "access": "read",
+        {"id": "overview", "label": "Overview", "icon": "overview", "access": "read",
          "operations": ["read"], "reason": None},
-        {"id": "monitoring", "label": "Monitoring / Health", "icon": "meter",
+        {"id": "monitoring", "label": "Monitoring / Health", "icon": "activity",
          "access": "read", "operations": ["read"], "reason": None},
         {"id": "users", "label": "Users", "icon": "users",
          "access": "write" if users_write else "read" if users_read else "unavailable",
@@ -136,16 +136,16 @@ def build_panel_contract(config: PanelConfig, snapshot: dict[str, Any] | None = 
                           ),
                           "reason": None, "batch_mode": "native"})
     resources.extend([
-        {"id": "routing", "label": "Routing & hosts", "icon": "route",
+        {"id": "routing", "label": "Routing & hosts", "icon": "routing",
          "access": "write" if hosts_manage else "read",
          "operations": (["read", "hosts.manage", "enable", "disable"] + (
              ["delete"] if not external else []
          )) if hosts_manage else ["read"],
          "reason": hosts_reason,
          "batch_mode": "serialized" if external else "document" if adapter == "marzban" else "native"},
-        {"id": "traffic", "label": "Traffic / Usage", "icon": "meter", "access": "read",
+        {"id": "traffic", "label": "Traffic / Usage", "icon": "traffic", "access": "read",
          "operations": ["read"], "reason": None},
-        {"id": "access", "label": "Access activity", "icon": "meter", "access": "read",
+        {"id": "access", "label": "Access activity", "icon": "access", "access": "read",
          "operations": ["read"], "reason": None},
         {"id": "logs", "label": "Logs", "icon": "logs", "access": "read",
          "operations": ["read"], "reason": None},

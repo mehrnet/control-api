@@ -46,16 +46,16 @@ def _panel_dashboard(tmp_path) -> str:
         adapter:'pasarguard',
         permissions:{{authoritative:true,mode:'admin',granted:[]}},
         resources:[
-          {{id:'overview',label:'Overview',icon:'panel',access:'read'}},
-          {{id:'monitoring',label:'Monitoring',icon:'meter',access:'read'}},
+          {{id:'overview',label:'Overview',icon:'overview',access:'read'}},
+          {{id:'monitoring',label:'Monitoring',icon:'activity',access:'read'}},
           {{id:'users',label:'Users',icon:'users',access:'read'}},
           {{id:'inbounds',label:'Inbounds',icon:'inbounds',access:'read'}},
-          {{id:'nodes',label:'Nodes / O3',icon:'container',access:'read'}},
-          {{id:'routing',label:'Routing & hosts',icon:'route',access:'read'}},
-          {{id:'traffic',label:'Traffic / Usage',icon:'meter',access:'read'}},
-          {{id:'access',label:'Access activity',icon:'key',access:'unavailable',reason:'Not supported'}},
+          {{id:'nodes',label:'Nodes / O3',icon:'nodes',access:'read'}},
+          {{id:'routing',label:'Routing & hosts',icon:'routing',access:'read'}},
+          {{id:'traffic',label:'Traffic / Usage',icon:'traffic',access:'read'}},
+          {{id:'access',label:'Access activity',icon:'access',access:'unavailable',reason:'Not supported'}},
           {{id:'logs',label:'Logs',icon:'logs',access:'read'}},
-          {{id:'settings',label:'Settings',icon:'edit',access:'read'}}
+          {{id:'settings',label:'Settings',icon:'settings',access:'read'}}
         ],
         actions:[]
       }};
@@ -95,6 +95,42 @@ def test_panel_edit_preserves_exact_resource_route(browser, tmp_path) -> None:
     assert browser.current_url == original_url
     assert browser.find_element(By.CSS_SELECTOR, '[data-panel-workspace-tab="p000"]').get_attribute("aria-selected") == "true"
     assert not browser.find_elements(By.CSS_SELECTOR, "[data-panel-info], #nodeOverlay")
+
+
+def test_panel_bar_scrolls_with_document_and_resource_icons_render(browser, tmp_path) -> None:
+    browser.set_window_size(1280, 720)
+    browser.get(_panel_dashboard(tmp_path) + "#panels/p000/")
+    WebDriverWait(browser, 10).until(
+        lambda page: len(page.find_elements(By.CSS_SELECTOR, ".panel-resource-tab > .icon > use")) == 10
+    )
+
+    icons = browser.execute_script("""
+      return [...document.querySelectorAll('.panel-resource-tab > .icon')].map(icon=>({
+        href:icon.querySelector('use').getAttribute('href'),
+        width:icon.getBoundingClientRect().width,
+        height:icon.getBoundingClientRect().height
+      }));
+    """)
+    assert [icon["href"] for icon in icons] == [
+        "#overview", "#activity", "#users", "#inbounds", "#nodes",
+        "#routing", "#traffic", "#access", "#logs", "#settings",
+    ]
+    assert all(icon["width"] > 0 and icon["height"] > 0 for icon in icons)
+
+    start = browser.execute_script(
+        "return document.querySelector('.panel-provider-bar').getBoundingClientRect().top"
+    )
+    browser.execute_script(
+        "const spacer=document.createElement('div');spacer.style.height='1400px';document.querySelector('.panel-workspace').append(spacer)"
+    )
+    browser.execute_script("const content=document.querySelector('.content');content.scrollTop=content.scrollHeight")
+    WebDriverWait(browser, 5).until(
+        lambda page: page.execute_script("return document.querySelector('.content').scrollTop") > 0
+    )
+    end = browser.execute_script(
+        "return document.querySelector('.panel-provider-bar').getBoundingClientRect().top"
+    )
+    assert end < start
 
 
 def test_mobile_panel_workspace_contains_horizontal_rails(browser, tmp_path) -> None:
