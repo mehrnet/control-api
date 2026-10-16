@@ -14,6 +14,7 @@ if not shutil.which("chromium") or not shutil.which("chromedriver"):
 
 from selenium import webdriver
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.chrome.options import Options
 
@@ -88,6 +89,32 @@ def test_provider_collection_routes_canonicalize_and_preserve_history(browser, t
     _click_primary_nav(browser, "servers")
     WebDriverWait(browser, 10).until(lambda page: page.current_url.endswith("#servers/s0a001"))
     assert browser.find_element(By.CSS_SELECTOR, '[data-server-provider-tab="server-1"]').get_attribute("aria-selected") == "true"
+
+
+def test_domain_and_server_provider_tabs_support_keyboard_selection(browser, tmp_path) -> None:
+    browser.get(_dashboard(tmp_path, populated=True) + "#domains/d0a001")
+    domain_first = WebDriverWait(browser, 10).until(
+        lambda page: page.find_element(By.CSS_SELECTOR, '[data-provider-tab="domain-1"]')
+    )
+    domain_first.send_keys(Keys.ARROW_RIGHT)
+    WebDriverWait(browser, 5).until(lambda page: page.current_url.endswith("#domains/d0a002"))
+    domain_second = browser.find_element(By.CSS_SELECTOR, '[data-provider-tab="domain-2"]')
+    assert domain_second.get_attribute("aria-selected") == "true"
+    WebDriverWait(browser, 5).until(
+        lambda page: page.switch_to.active_element.get_attribute("data-provider-tab") == "domain-2"
+    )
+
+    _click_primary_nav(browser, "servers")
+    server_first = WebDriverWait(browser, 10).until(
+        lambda page: page.find_element(By.CSS_SELECTOR, '[data-server-provider-tab="server-1"]')
+    )
+    server_first.send_keys(Keys.END)
+    WebDriverWait(browser, 5).until(lambda page: page.current_url.endswith("#servers/s0a002"))
+    server_second = browser.find_element(By.CSS_SELECTOR, '[data-server-provider-tab="server-2"]')
+    assert server_second.get_attribute("aria-selected") == "true"
+    WebDriverWait(browser, 5).until(
+        lambda page: page.switch_to.active_element.get_attribute("data-server-provider-tab") == "server-2"
+    )
 
 
 def test_explicit_new_is_reserved_and_empty_collections_use_new(browser, tmp_path) -> None:

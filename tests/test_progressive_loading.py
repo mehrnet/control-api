@@ -39,6 +39,62 @@ def test_atomic_loading_uses_an_icon_only_accessible_spinner():
     assert 'aria-hidden="true"' in javascript[javascript.index("function spinnerMarkup("):javascript.index("function skeletonRows(")]
 
 
+def test_account_workspaces_share_panel_capsules_and_overflow_controls():
+    html, javascript, css = frontend_sources()
+
+    for viewport, previous, following in (
+        ("providerTabsViewport", "domainTabsPrevious", "domainTabsNext"),
+        ("serverProviderTabsViewport", "serverTabsPrevious", "serverTabsNext"),
+    ):
+        assert f'id="{viewport}" class="panel-tabs-viewport"' in html
+        assert f'id="{previous}" class="panel-tabs-scroll previous hidden"' in html
+        assert f'id="{following}" class="panel-tabs-scroll next hidden"' in html
+    assert javascript.count('class="panel-tab-capsule ${active?') >= 3
+    assert 'data-domain-provider-edit="${esc(provider.id)}"' in javascript
+    assert 'data-server-provider-edit="${esc(id)}"' in javascript
+    assert "function setupAccountTabStrip(" in javascript
+    assert ".panel-provider-bar{--panel-tab-height:2.05rem}" in css
+
+
+def test_unresolved_panel_metrics_and_monitoring_use_spinners_not_fake_values():
+    _, javascript, css = frontend_sources()
+
+    assert "totalTrafficState={loading:false,resolved:false,error:null}" in javascript
+    assert "retainedTraffic=state.traffic" in javascript
+    assert "if(retainedTraffic!==undefined)nextState.traffic=retainedTraffic" in javascript
+    assert "function panelTraffic(id){return(state.traffic?.panels||[]).find(x=>x.panel_id===id)||null}" in javascript
+    assert "waiting=retained&&!totalTrafficState.resolved&&!totalTrafficState.error" in javascript
+    assert "unavailable=retained&&!totalTrafficState.resolved&&Boolean(totalTrafficState.error)" in javascript
+    assert "detail=unavailable?'Traffic unavailable':note" in javascript
+    assert "display=waiting?spinnerMarkup(`Loading ${label.toLowerCase()}`,'small'):esc(unavailable?'—':value)" in javascript
+    assert "traffic?trafficBytes(total):'—'" in javascript
+    assert "Loading retained traffic" not in javascript
+    assert "Awaiting monitored subscription results for this panel." not in javascript
+    assert "Awaiting probe results." not in javascript
+    assert "summary=panels.length?esc(" in javascript
+    assert "spinnerMarkup('Loading monitored subscription results for this panel','small')" in javascript
+    assert ".panel-workspace-metric.metric-loading strong{display:grid;place-items:center" in css
+    assert ".panel-workspace-metric.metric-unavailable" in css
+
+
+def test_account_tab_keyboard_ids_and_reveal_behavior_match_selection_lifecycle():
+    _, javascript, _ = frontend_sources()
+
+    keyboard = javascript[javascript.index("function handleTablistKeyboard("):
+                          javascript.index("function wireServerWorkspace(")]
+    assert "dataset.providerTab" in keyboard
+    assert "dataset.serverProviderTab" in keyboard
+    assert "activate(tabId(tabs[next]),true)" in keyboard
+    strip = javascript[javascript.index("function setupAccountTabStrip("):
+                       javascript.index("function setupDomainWorkspace(")]
+    assert "new MutationObserver(update)" in strip
+    assert "scrollIntoView" not in strip
+    domain_select = javascript[javascript.index("async function selectDomainProvider("):
+                               javascript.index("async function loadProviderDomains(")]
+    assert "focus=false" in domain_select
+    assert "requestAnimationFrame(reveal)" in domain_select
+
+
 def test_retained_data_refreshes_locally_instead_of_being_deleted():
     _, javascript, _ = frontend_sources()
 

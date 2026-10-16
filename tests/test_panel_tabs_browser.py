@@ -72,6 +72,79 @@ def _panel_dashboard(tmp_path) -> str:
     return path.as_uri()
 
 
+def _failed_traffic_dashboard(tmp_path) -> str:
+    panel = {
+        "panel_id": "traffic-failure-panel",
+        "short_id": "fail01",
+        "name": "Traffic failure panel",
+        "panel_type": "pasarguard",
+        "base_url": "https://panel.example.test",
+        "status": "ok",
+    }
+    payload = json.dumps({"panel": panel}).replace("</", "<\\/")
+    mock = f"""<script>
+    const __trafficFailureFixture={payload};
+    function __response(value,ok=true,status=200){{return {{ok,status,json:async()=>structuredClone(value),text:async()=>ok?JSON.stringify(value):'telemetry unavailable'}}}}
+    window.fetch=async function(input){{
+      const url=String(input),panel=__trafficFailureFixture.panel;
+      if(url.endsWith('/panels')) return __response({{panels:[panel]}});
+      if(url.includes('/panels/')&&url.endsWith('/contract')) return __response({{
+        adapter:'pasarguard',permissions:{{authoritative:true,mode:'admin',granted:[]}},
+        resources:[{{id:'overview',label:'Overview',icon:'overview',access:'read'}}],actions:[]
+      }});
+      if(url.includes('/traffic/live')) return __response({{samples:[],sample_seconds:30}});
+      if(url.includes('/traffic?range=total')) return __response({{}},false,503);
+      if(url.includes('/routing')) return __response({{plan:null,assignments:[],probe_runs:[],probe_results:[]}});
+      if(url.includes('/egress')) return __response({{endpoints:[],route_destinations:[],coverage:{{}}}});
+      if(url.includes('/releases/current')) return __response({{zones:[]}});
+      return __response({{last_scan:null,panels:[panel],nodes:[],zones:[],inbounds:[],hosts:[],changes:[],scan_history:[]}});
+    }};
+    </script>"""
+    path = tmp_path / "failed-traffic.html"
+    path.write_text(dashboard_html().replace("<script>", mock + "<script>", 1))
+    return path.as_uri() + "#panels/fail01/"
+
+
+def _retained_traffic_dashboard(tmp_path) -> str:
+    panel = {
+        "panel_id": "retained-traffic-panel",
+        "short_id": "keep01",
+        "name": "Retained traffic panel",
+        "panel_type": "pasarguard",
+        "base_url": "https://panel.example.test",
+        "status": "ok",
+    }
+    payload = json.dumps({"panel": panel}).replace("</", "<\\/")
+    mock = f"""<script>
+    const __retainedTrafficFixture={payload};
+    window.__trafficRequestCount=0;
+    window.__resolveTrafficRefresh=null;
+    function __response(value,ok=true,status=200){{return {{ok,status,json:async()=>structuredClone(value),text:async()=>ok?JSON.stringify(value):'telemetry unavailable'}}}}
+    window.fetch=async function(input){{
+      const url=String(input),panel=__retainedTrafficFixture.panel;
+      if(url.endsWith('/panels')) return __response({{panels:[panel]}});
+      if(url.includes('/panels/')&&url.endsWith('/contract')) return __response({{
+        adapter:'pasarguard',permissions:{{authoritative:true,mode:'admin',granted:[]}},
+        resources:[{{id:'overview',label:'Overview',icon:'overview',access:'read'}}],actions:[]
+      }});
+      if(url.includes('/traffic/live')) return __response({{samples:[],sample_seconds:30}});
+      if(url.includes('/traffic?range=total')) {{
+        window.__trafficRequestCount+=1;
+        if(window.__trafficRequestCount===1) return __response({{panels:[{{panel_id:panel.panel_id,rx_bytes:4194304,tx_bytes:2097152}}]}});
+        if(window.__trafficRequestCount===2) return new Promise(resolve=>{{window.__resolveTrafficRefresh=()=>resolve(__response({{}},false,503))}});
+        return __response({{panels:[]}});
+      }}
+      if(url.includes('/routing')) return __response({{plan:null,assignments:[],probe_runs:[],probe_results:[]}});
+      if(url.includes('/egress')) return __response({{endpoints:[],route_destinations:[],coverage:{{}}}});
+      if(url.includes('/releases/current')) return __response({{zones:[]}});
+      return __response({{last_scan:null,panels:[panel],nodes:[],zones:[],inbounds:[],hosts:[],changes:[],scan_history:[]}});
+    }};
+    </script>"""
+    path = tmp_path / "retained-traffic.html"
+    path.write_text(dashboard_html().replace("<script>", mock + "<script>", 1))
+    return path.as_uri() + "#panels/keep01/"
+
+
 @pytest.fixture()
 def browser():
     options = Options()
@@ -95,6 +168,56 @@ def test_panel_edit_preserves_exact_resource_route(browser, tmp_path) -> None:
     assert browser.current_url == original_url
     assert browser.find_element(By.CSS_SELECTOR, '[data-panel-workspace-tab="p000"]').get_attribute("aria-selected") == "true"
     assert not browser.find_elements(By.CSS_SELECTOR, "[data-panel-info], #nodeOverlay")
+
+
+def test_failed_first_traffic_request_never_renders_a_genuine_zero(browser, tmp_path) -> None:
+    browser.get(_failed_traffic_dashboard(tmp_path))
+    metric = WebDriverWait(browser, 10).until(
+        lambda page: next(
+            (
+                item for item in page.find_elements(By.CSS_SELECTOR, ".panel-workspace-metric")
+                if "Retained traffic" in item.text and "Traffic unavailable" in item.text
+            ),
+            None,
+        )
+    )
+
+    assert "0 B" not in metric.text
+    assert metric.find_element(By.TAG_NAME, "strong").text == "—"
+    assert "metric-unavailable" in metric.get_attribute("class")
+
+
+def test_retained_traffic_survives_inventory_refresh_and_failure_then_missing_row_is_dash(browser, tmp_path) -> None:
+    browser.get(_retained_traffic_dashboard(tmp_path))
+
+    def retained_metric(page):
+        return next(
+            item for item in page.find_elements(By.CSS_SELECTOR, ".panel-workspace-metric")
+            if "Retained traffic" in item.text
+        )
+
+    WebDriverWait(browser, 10).until(
+        lambda page: retained_metric(page).find_element(By.TAG_NAME, "strong").text == "6.0 MiB"
+    )
+
+    browser.execute_script("window.__refreshPromise=load()")
+    WebDriverWait(browser, 10).until(
+        lambda page: page.execute_script("return window.__trafficRequestCount") == 2
+    )
+    assert retained_metric(browser).find_element(By.TAG_NAME, "strong").text == "6.0 MiB"
+
+    browser.execute_script("window.__resolveTrafficRefresh()")
+    WebDriverWait(browser, 10).until(
+        lambda page: page.execute_script("return totalTrafficState.error") == "telemetry unavailable"
+    )
+    assert retained_metric(browser).find_element(By.TAG_NAME, "strong").text == "6.0 MiB"
+
+    browser.execute_script("window.__refreshPromise=load()")
+    WebDriverWait(browser, 10).until(
+        lambda page: page.execute_script("return window.__trafficRequestCount") == 3
+        and retained_metric(page).find_element(By.TAG_NAME, "strong").text == "—"
+    )
+    assert "0 B" not in retained_metric(browser).text
 
 
 def test_panel_bar_scrolls_with_document_and_resource_icons_render(browser, tmp_path) -> None:

@@ -335,7 +335,7 @@ def test_panels_table_loads_and_retains_edge_accounted_live_rates(
     assert initial == {
         "ingress": "—",
         "egress": "—",
-        "retained": "0 B",
+        "retained": "—",
     }
     assert not [entry for entry in browser.get_log("browser") if entry["level"] == "SEVERE"]
 

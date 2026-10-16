@@ -342,10 +342,20 @@
           </div>
         </section>
         <section id="domainWorkspace" class="domain-workspace hidden" aria-live="polite">
-          <header class="provider-bar">
-            <div id="providerTabs" class="provider-tabs" role="tablist" aria-label="Domain provider connections"></div>
+          <header class="provider-bar panel-provider-bar account-provider-bar">
+            <div class="panel-tabs-frame">
+              <button id="domainTabsPrevious" class="panel-tabs-scroll previous hidden" type="button" aria-label="Scroll to previous domain providers" disabled>
+                <svg class="icon"><use href="#chevron" /></svg>
+              </button>
+              <div id="providerTabsViewport" class="panel-tabs-viewport">
+                <div id="providerTabs" class="provider-tabs" role="tablist" aria-label="Domain provider connections"></div>
+              </div>
+              <button id="domainTabsNext" class="panel-tabs-scroll next hidden" type="button" aria-label="Scroll to next domain providers" disabled>
+                <svg class="icon"><use href="#chevron" /></svg>
+              </button>
+            </div>
             <button id="addProvider" class="primary" type="button">
-              <svg class="icon"><use href="#plus" /></svg>Add provider
+              <svg class="icon"><use href="#plus" /></svg><span>Add provider</span>
             </button>
           </header>
           <div id="domainContent" class="domain-content">
@@ -355,10 +365,20 @@
           </div>
         </section>
         <section id="serverWorkspace" class="server-workspace hidden" aria-live="polite">
-          <header class="provider-bar server-provider-bar">
-            <div id="serverProviderTabs" class="provider-tabs" role="tablist" aria-label="Cloud infrastructure provider connections"></div>
+          <header class="provider-bar panel-provider-bar account-provider-bar server-provider-bar">
+            <div class="panel-tabs-frame">
+              <button id="serverTabsPrevious" class="panel-tabs-scroll previous hidden" type="button" aria-label="Scroll to previous server providers" disabled>
+                <svg class="icon"><use href="#chevron" /></svg>
+              </button>
+              <div id="serverProviderTabsViewport" class="panel-tabs-viewport">
+                <div id="serverProviderTabs" class="provider-tabs" role="tablist" aria-label="Cloud infrastructure provider connections"></div>
+              </div>
+              <button id="serverTabsNext" class="panel-tabs-scroll next hidden" type="button" aria-label="Scroll to next server providers" disabled>
+                <svg class="icon"><use href="#chevron" /></svg>
+              </button>
+            </div>
             <button id="addServerProvider" class="primary" type="button">
-              <svg class="icon"><use href="#plus" /></svg>Add provider
+              <svg class="icon"><use href="#plus" /></svg><span>Add provider</span>
             </button>
           </header>
           <div id="serverContent" class="server-content" role="tabpanel" tabindex="-1">
