@@ -1,6 +1,8 @@
 import json
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from o3_controller.routing import (
     RoutingOrchestrator, _coalesced_group_keys, _zone_is_routable,
 )
@@ -394,6 +396,29 @@ def test_plan_can_remove_every_o3_scope(tmp_path):
     result = RoutingOrchestrator(store).build_plan(run_id)
     assert result["assignments"] == []
     assert result["plan"]["summary"]["managed_hosts"] == 0
+
+
+def test_degraded_panel_scan_cannot_withdraw_active_routes(tmp_path):
+    store, run_id = seed(tmp_path)
+    active = RoutingOrchestrator(store).build_plan(run_id)
+    assert len(active["assignments"]) == 12
+    now = utc_now()
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO scans(id,started_at,finished_at,status,error) VALUES (2,?,?,?,?)",
+            (now, now, "degraded", "panel: temporary API failure"),
+        )
+        db.execute(
+            """INSERT INTO panel_snapshots
+               (scan_id,panel_id,name,status,payload,error) VALUES (?,?,?,?,?,?)""",
+            (2, "panel", "Panel", "degraded", "{}", "temporary API failure"),
+        )
+
+    with pytest.raises(ValueError, match="refusing route loss from degraded inventory"):
+        store.save_route_plan(run_id, 2, [], {"managed_hosts": 0})
+
+    assert store.routing_overview()["plan"]["id"] == active["plan"]["id"]
+    assert len(store.routing_overview()["assignments"]) == 12
 
 
 def test_managed_host_keeps_public_port_without_pinning_legacy_physical_digit(tmp_path):

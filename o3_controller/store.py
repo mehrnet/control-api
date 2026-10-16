@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import time
 import os
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -4368,6 +4369,39 @@ class Store:
         assignment_hash = self.route_assignment_hash(assignments)
         evaluated_at = utc_now()
         with self.connect() as db:
+            # A panel adapter failure produces a deliberately partial inventory
+            # generation.  Never interpret that omission as an operator asking
+            # us to withdraw the panel's existing routes.  Explicit scope/panel
+            # disables are represented by an OK scan and remain removable.
+            active = db.execute(
+                "SELECT id FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if active is not None:
+                proposed_counts = Counter(
+                    str(item.get("panel_id") or "") for item in assignments
+                )
+                degraded = db.execute(
+                    """SELECT ps.panel_id,ps.status,ps.error
+                       FROM panel_snapshots ps
+                       JOIN panel_registry p ON p.panel_id=ps.panel_id
+                       WHERE ps.scan_id=? AND ps.status!='ok'
+                         AND p.enabled=1 AND p.deleted=0 AND p.o3_enabled=1""",
+                    (int(scan_id),),
+                ).fetchall()
+                for panel in degraded:
+                    previous_count = int(db.execute(
+                        """SELECT count(*) FROM route_assignments
+                           WHERE plan_id=? AND panel_id=?""",
+                        (int(active["id"]), str(panel["panel_id"])),
+                    ).fetchone()[0])
+                    proposed_count = proposed_counts[str(panel["panel_id"])]
+                    if previous_count and proposed_count < previous_count:
+                        detail = str(panel["error"] or panel["status"] or "scan degraded")
+                        raise ValueError(
+                            "refusing route loss from degraded inventory for "
+                            f"{panel['panel_id']}: proposed {proposed_count}, "
+                            f"active {previous_count}; {detail}"
+                        )
             latest = db.execute(
                 """SELECT * FROM route_plans
                    WHERE status IN ('active','preview') ORDER BY id DESC LIMIT 1"""
@@ -4389,9 +4423,6 @@ class Store:
                          int(latest["id"])),
                     )
                     return int(latest["id"])
-            active = db.execute(
-                "SELECT id FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"
-            ).fetchone()
             cursor = db.execute(
                 """INSERT INTO route_plans
                    (probe_run_id,scan_id,created_at,status,summary,assignment_hash,
