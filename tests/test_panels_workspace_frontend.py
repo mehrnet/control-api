@@ -24,7 +24,7 @@ def test_panel_navigation_and_capabilities_are_contract_driven():
     assert "/contract`" in javascript
     assert "(contract.resources||[]).map" in javascript
     assert "resource.access==='unavailable'" in javascript
-    assert "Unknown upstream mutations are disabled." in javascript
+    assert "Read-only fallback" in javascript
     assert "panelWorkspaceState" in javascript
 
 
@@ -151,9 +151,23 @@ def test_panel_tablist_owns_only_tabs_and_identity_is_not_repeated():
     workspace = javascript[javascript.index("function renderPanelWorkspace()"):
                            javascript.index("function setupPanelWorkspace()")]
     assert "panel-workspace-identity" not in workspace
-    assert '<h2>Overview</h2>' in javascript
+    assert 'class="panel-command-deck"' not in javascript
+    assert 'class="panel-action-rail"' in javascript
+    assert 'aria-label="Panel actions"' in javascript
     assert "control room" not in javascript[javascript.index("function panelOverviewMarkup"):
                                              javascript.index("function panelMonitoringMarkup")]
+
+
+def test_panel_resource_heads_are_compact_icon_led_and_accessible():
+    javascript = (ROOT / "web/assets/app.js").read_text()
+    css = (ROOT / "web/assets/app.css").read_text()
+
+    assert "function panelSectionHead(icon,label,actions='')" in javascript
+    assert 'class="panel-section-title"' in javascript
+    assert "<span class=\"panel-eyebrow\">" not in javascript
+    assert 'aria-label="${esc(label)}"' in javascript
+    assert ".panel-section-title>.icon" in css
+    assert ".panel-section-title h2,.panel-section-title h3" in css
 
 
 def test_panel_workspace_retires_inventory_modal_and_adds_lazy_parity_resources():

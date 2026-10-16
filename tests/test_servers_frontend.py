@@ -177,6 +177,17 @@ def test_server_ledger_is_account_first_and_visually_quiet():
     assert '<div class="heading">' not in html
 
 
+def test_server_account_head_is_replaced_by_compact_ledger_actions():
+    script = (ROOT / "web/assets/app.js").read_text()
+    styles = (ROOT / "web/assets/app.css").read_text()
+
+    assert 'class="server-account-head"' not in script
+    assert "serverProviderActions(provider,true,true)" in script
+    assert 'aria-label="Provider account actions"' in script
+    assert 'aria-label="${esc(busy?`${label} in progress`:label)}"' in script
+    assert ".server-provider-actions.icon-only" in styles
+
+
 def test_o3_node_modal_is_scoped_and_uses_existing_icon_contract():
     html = (ROOT / "web/index.html").read_text()
     script = (ROOT / "web/assets/app.js").read_text()

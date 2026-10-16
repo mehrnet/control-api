@@ -36,7 +36,8 @@ def test_tabs_topology_and_server_ledger_have_one_authoritative_geometry_layer()
 
 
 def test_initial_capability_loads_use_shape_aware_skeletons() -> None:
-    assert "header+loadingSkeletonMarkup('servers','Loading servers')" in JS
+    assert "return rail+loadingSkeletonMarkup('servers','Loading servers')" in JS
+    assert "header+loadingSkeletonMarkup('servers','Loading servers')" not in JS
     assert "loadingSkeletonMarkup('panel','Loading panel capabilities')" in JS
     assert "content.innerHTML=loadingSkeletonMarkup('servers','Loading cloud connections')" in JS
 

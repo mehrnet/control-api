@@ -15,6 +15,16 @@ def test_domains_workspace_uses_provider_apis_and_preserves_panel_hosts() -> Non
     assert '/api/v1/hosts/' in html
 
 
+def test_domain_account_identity_is_not_repeated_and_actions_stay_accessible() -> None:
+    html = dashboard_html()
+
+    assert 'class="provider-overview"' not in html
+    assert 'class="workspace-action-rail domain-account-actions"' in html
+    assert 'aria-label="Domain provider actions"' in html
+    assert 'id="discoverProvider" aria-label="Sync domains"' in html
+    assert 'id="editProvider" aria-label="Edit domain provider"' in html
+
+
 def test_provider_credentials_are_explicitly_revealed_and_cleared() -> None:
     html = dashboard_html()
 

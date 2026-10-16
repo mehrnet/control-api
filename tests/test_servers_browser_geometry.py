@@ -442,7 +442,7 @@ def test_hetzner_billing_context_and_catalog_price_are_unambiguous(browser, serv
     WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, "#serverProviderTabs [role=tab]")) == 2)
     browser.find_element(By.CSS_SELECTOR, '[data-server-provider-tab="cloud-2"]').click()
     WebDriverWait(browser, 15).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".server-ledger-row")) == 1)
-    account = browser.find_element(By.CSS_SELECTOR, ".server-account-head .server-billing-meta")
+    account = browser.find_element(By.CSS_SELECTOR, ".server-ledger-toolbar .server-billing-meta")
     assert account.text == "$\nVAT 20%\nCurrent catalog"
     assert "USD account" in account.get_attribute("title")
     assert "Legacy billed prices are not exposed" in account.get_attribute("title")
@@ -472,7 +472,7 @@ def test_hetzner_billing_context_and_catalog_price_are_unambiguous(browser, serv
 
     browser.set_window_size(375, 812)
     geometry = browser.execute_script("""
-      const head=document.querySelector('.server-account-head').getBoundingClientRect();
+      const head=document.querySelector('.server-ledger-toolbar').getBoundingClientRect();
       const detail=document.querySelector('.server-ledger-details').getBoundingClientRect();
       return {documentWidth:document.documentElement.scrollWidth,innerWidth,
         head:{left:head.left,right:head.right},detail:{left:detail.left,right:detail.right}};
