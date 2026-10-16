@@ -805,15 +805,15 @@ class XUIClient:
         return re.sub(r"^n\d+-", "", tag, count=1)
 
     @staticmethod
-    def _xui_client_state(clients: list[dict[str, Any]]) -> tuple[str, ...]:
+    def _xui_client_state(
+        clients: list[dict[str, Any]], protocol: str = "",
+    ) -> tuple[str, ...]:
         # Membership order is not semantically relevant and some 3x-ui builds
         # normalize omitted values and timestamps after a write. Compare only
         # the client contract that affects authentication, limits and runtime;
         # database bookkeeping must not make every scan rewrite every worker.
         string_fields = (
-            "id", "security", "password", "flow", "auth", "privateKey",
-            "publicKey", "preSharedKey", "forwardedPorts", "secret", "adTag",
-            "email", "subId", "group", "comment", "trafficReset",
+            "email", "subId", "group", "comment", "trafficReset", "adTag",
         )
         integer_fields = (
             "keepAlive", "limitIp", "totalGB", "expiryTime", "tgId", "reset",
@@ -824,6 +824,23 @@ class XUIClient:
             projected: dict[str, Any] = {
                 field: str(client.get(field) or "") for field in string_fields
             }
+            protocol_fields = {
+                "vless": ("id", "flow"),
+                "vmess": ("id", "security"),
+                "trojan": ("password",),
+                "shadowsocks": ("password", "method"),
+                "hysteria2": ("auth",),
+                "tuic": ("id", "password"),
+                "wireguard": (
+                    "privateKey", "publicKey", "preSharedKey", "forwardedPorts",
+                ),
+            }.get(str(protocol or "").lower(), (
+                "id", "security", "password", "flow", "auth", "privateKey",
+                "publicKey", "preSharedKey", "forwardedPorts", "secret",
+            ))
+            projected.update({
+                field: str(client.get(field) or "") for field in protocol_fields
+            })
             projected.update({
                 field: int(client.get(field) or 0) for field in integer_fields
             })
@@ -890,7 +907,10 @@ class XUIClient:
             checked += 1
             source_clients = self._xui_clients(source)
             worker_clients = self._xui_clients(worker)
-            if self._xui_client_state(source_clients) == self._xui_client_state(worker_clients):
+            protocol = str(source.get("protocol") or worker.get("protocol") or "")
+            if self._xui_client_state(source_clients, protocol) == self._xui_client_state(
+                worker_clients, protocol
+            ):
                 continue
             inbound_id = worker.get("id")
             if inbound_id is None:
@@ -906,8 +926,8 @@ class XUIClient:
             }
             changed = {
                 key for key in desired.keys() & actual.keys()
-                if self._xui_client_state([desired[key]])
-                != self._xui_client_state([actual[key]])
+                if self._xui_client_state([desired[key]], protocol)
+                != self._xui_client_state([actual[key]], protocol)
             }
             detach = sorted(
                 str(actual[key].get("email") or "").strip()

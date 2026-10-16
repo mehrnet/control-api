@@ -175,7 +175,8 @@ def test_xui_native_scan_ignores_storage_timestamps_and_default_encoding():
          "protocol": "vless", "excludeFromSub": True,
          "settings": {"clients": [
              {"email": "same", "id": "one", "enable": True,
-              "flow": None, "resetDay": 0, "updated_at": 2},
+              "flow": None, "password": "generated-but-unused",
+              "resetDay": 0, "updated_at": 2},
          ]}},
     ])
 
