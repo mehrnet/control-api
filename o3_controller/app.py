@@ -2455,6 +2455,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         return {
             "authenticated": authenticated,
             "account_id": settings.account_id if authenticated else None,
+            "role": "root" if authenticated else None,
+            "capabilities": ["admin"] if authenticated else [],
         }
 
     @app.post("/auth/login")
@@ -2746,20 +2748,40 @@ exec sudo "$tmp"
     @app.get(prefix + "/api/v1/overview")
     def overview(detail: bool = False) -> dict[str, Any]:
         value = store.overview()
-        value["controller_host"] = controller_host.sample()
         value["probe_health"] = store.probe_observability(compact=True)
         value["zones"] = telemetry.public_zones(detail=detail)
-        value["operations"] = {
+        return value
+
+    @app.get(prefix + "/api/v1/admin/system")
+    def admin_system(request: Request) -> dict[str, Any]:
+        require_root_session(request)
+        storage = store.database_storage()
+        release = store.agent_release_overview()
+        release["controller_revision"] = settings.build_id
+        try:
+            release["served_agent_release"] = current_agent_release()["release"]
+        except RuntimeError as exc:
+            release["served_agent_release"] = None
+            release["release_error"] = str(exc)
+        return {
+            "controller_host": controller_host.sample(),
             "workers": store.worker_health(),
-            "recent": store.operations(limit=30, include_events=True),
+            "operations": store.operations(limit=30, include_events=True),
             "queue": {
                 "summary": store.reconciliation_queue_summary(),
                 "jobs": store.reconciliation_jobs(limit=100),
             },
-            **{key: value for key, value in store.database_storage().items()
-               if key in {"engine", "database_bytes", "wal_bytes"}},
+            "storage": storage,
+            "release": release,
         }
-        return value
+
+    @app.get(prefix + "/api/v1/admin/telemetry")
+    def admin_telemetry(request: Request, range: str = "1h") -> dict[str, Any]:
+        require_root_session(request)
+        try:
+            return telemetry.history(range)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get(prefix + "/api/v1/operations")
     def operations(request: Request, limit: int = 100) -> dict[str, Any]:
@@ -3142,7 +3164,8 @@ exec sudo "$tmp"
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get(prefix + "/api/v1/telemetry")
-    def telemetry_history(range: str = "1h") -> dict[str, Any]:
+    def telemetry_history(request: Request, range: str = "1h") -> dict[str, Any]:
+        require_root_session(request)
         try:
             return telemetry.history(range)
         except ValueError as exc:
@@ -3271,6 +3294,9 @@ exec sudo "$tmp"
     def require_account_session(request: Request) -> None:
         if not valid_session_cookie(request.cookies.get(session_cookie)):
             raise HTTPException(status_code=401, detail="authentication required")
+
+    def require_root_session(request: Request) -> None:
+        require_account_session(request)
 
     @app.get(prefix + "/api/v1/settings/access-logs")
     def access_log_settings(request: Request) -> dict[str, Any]:

@@ -166,7 +166,8 @@ def dashboard_url(tmp_path_factory: pytest.TempPathFactory) -> str:
     const __fixture={payload};
     window.fetch=async function(input){{
       const url=String(input);
-      let value=url.includes('/contract')?{{version:1,panel_id:'panel-0',adapter:'pasarguard',permissions:{{mode:'scoped',authoritative:true,granted:['*'],source:'upstream_admin'}},resources:[{{id:'overview',label:'Overview',icon:'panel',access:'read',operations:['read']}},{{id:'users',label:'Users',icon:'panel',access:'unavailable',operations:[],reason:'Not registered'}},{{id:'inbounds',label:'Inbounds',icon:'inbounds',access:'write',operations:['read','o3.toggle']}},{{id:'nodes',label:'Nodes / O3',icon:'nodes',access:'write',operations:['read','o3.toggle']}},{{id:'routing',label:'Routing & hosts',icon:'route',access:'write',operations:['read']}},{{id:'access',label:'Access activity',icon:'meter',access:'read',operations:['read']}},{{id:'settings',label:'Settings',icon:'edit',access:'write',operations:['panel.edit']}}],actions:[]}}:
+      let value=url.includes('/auth/session')?{{authenticated:true,account_id:'root',role:'root',capabilities:['admin']}}:
+        url.includes('/contract')?{{version:1,panel_id:'panel-0',adapter:'pasarguard',permissions:{{mode:'scoped',authoritative:true,granted:['*'],source:'upstream_admin'}},resources:[{{id:'overview',label:'Overview',icon:'panel',access:'read',operations:['read']}},{{id:'users',label:'Users',icon:'panel',access:'unavailable',operations:[],reason:'Not registered'}},{{id:'inbounds',label:'Inbounds',icon:'inbounds',access:'write',operations:['read','o3.toggle']}},{{id:'nodes',label:'Nodes / O3',icon:'nodes',access:'write',operations:['read','o3.toggle']}},{{id:'routing',label:'Routing & hosts',icon:'route',access:'write',operations:['read']}},{{id:'access',label:'Access activity',icon:'meter',access:'read',operations:['read']}},{{id:'settings',label:'Settings',icon:'edit',access:'write',operations:['panel.edit']}}],actions:[]}}:
         url.includes('/traffic/live')?__fixture.live:
         url.includes('/telemetry')?__fixture.telemetry:
         url.includes('/traffic')?__fixture.traffic:
@@ -1237,7 +1238,7 @@ def test_overview_visualizer_owns_full_topology_and_controls(browser, dashboard_
     wait_for_graph(browser)
 
     assert browser.find_elements(By.CSS_SELECTOR, '[data-page="infrastructure"]') == []
-    assert browser.find_element(By.CSS_SELECTOR, '[data-workspace-section="visualizer"]').is_displayed()
+    assert browser.find_elements(By.CSS_SELECTOR, '[data-workspace-section="visualizer"]') == []
     assert browser.find_element(By.ID, "topologyMode").is_displayed()
     assert browser.find_element(By.ID, "infraFilter").is_displayed()
     assert browser.find_element(By.ID, "infraAddZone").is_displayed()
@@ -1254,19 +1255,50 @@ def test_graphs_and_visualizer_switch_without_layout_leakage(browser, dashboard_
     wait_for_graph(browser)
     browser.execute_script("infraFilters.panel='panel-0';updateFilterButton()")
 
-    browser.find_element(By.CSS_SELECTOR, '[data-workspace-section="graphs"]').click()
+    browser.find_element(By.CSS_SELECTOR, '.nav-center [data-page="admin"]').click()
+    WebDriverWait(browser, 10).until(lambda page: page.find_element(By.ID, "adminSystemWorkspace").is_displayed())
+    browser.find_element(By.CSS_SELECTOR, '[data-workspace-section="telemetry"]').click()
     WebDriverWait(browser, 10).until(lambda page: page.find_element(By.ID, "graphsWorkspace").is_displayed())
     assert not browser.find_element(By.ID, "topologyMode").is_displayed()
     assert browser.find_element(By.ID, "fleetRings").is_displayed()
     assert browser.find_element(By.ID, "historyWorkspace").get_attribute("data-mode") == "graphs"
     assert [node.get_attribute("data-history-metric") for node in browser.find_elements(By.CSS_SELECTOR, "[data-history-metric]")] == ["usage", "diagnostics"]
 
-    browser.find_element(By.CSS_SELECTOR, '[data-workspace-section="visualizer"]').click()
+    browser.find_element(By.CSS_SELECTOR, '.nav-center [data-page="overview"]').click()
     WebDriverWait(browser, 10).until(lambda page: page.find_element(By.ID, "topologyMode").is_displayed())
     WebDriverWait(browser, 10).until(lambda page: page.execute_script("return topologyView.scale > 0"))
     assert browser.execute_script("return infraFilters.panel") == "panel-0"
     assert browser.find_element(By.ID, "infraFilterCount").text == "1"
     assert not browser.find_element(By.ID, "graphsWorkspace").is_displayed()
+
+
+def test_admin_navigation_is_capability_driven_and_mobile_safe(browser, dashboard_url: str) -> None:
+    browser.set_window_size(390, 844)
+    browser.get(dashboard_url)
+    wait_for_graph(browser)
+
+    admin = browser.find_element(By.CSS_SELECTOR, '.bottom-nav [data-page="admin"]')
+    assert admin.is_displayed()
+    nav = browser.execute_script("""
+      const rail=document.querySelector('.bottom-nav');
+      const links=[...rail.querySelectorAll('[data-page]:not(.hidden)')];
+      return {count:links.length,width:rail.scrollWidth,client:rail.clientWidth,
+        labels:links.map(link=>link.querySelector('.nav-label').textContent.trim())};
+    """)
+    assert nav["count"] == 6
+    assert nav["width"] <= nav["client"] + 1
+    assert nav["labels"][-1] == "Admin"
+
+    admin.click()
+    WebDriverWait(browser, 10).until(
+        lambda page: page.find_element(By.ID, "adminSystemWorkspace").is_displayed()
+    )
+    assert browser.find_element(By.CSS_SELECTOR, '[data-workspace-section="system"]').is_displayed()
+    assert browser.find_element(By.CSS_SELECTOR, '[data-workspace-section="telemetry"]').is_displayed()
+
+    browser.execute_script("sessionPrincipal={authenticated:true,role:'operator',capabilities:[]};renderCapabilityNavigation();setWorkspace('admin','system')")
+    WebDriverWait(browser, 5).until(lambda page: page.execute_script("return page==='overview'"))
+    assert not browser.find_element(By.CSS_SELECTOR, '.bottom-nav [data-page="admin"]').is_displayed()
 
 
 def test_legacy_infrastructure_hash_canonicalizes_to_visualizer(browser, dashboard_url: str) -> None:
@@ -1275,7 +1307,16 @@ def test_legacy_infrastructure_hash_canonicalizes_to_visualizer(browser, dashboa
     wait_for_graph(browser)
     WebDriverWait(browser, 10).until(lambda page: "#overview/visualizer" in page.current_url)
     assert browser.find_element(By.ID, "topologyMode").is_displayed()
-    assert "active" in browser.find_element(By.CSS_SELECTOR, '[data-workspace-section="visualizer"]').get_attribute("class")
+    assert browser.find_elements(By.CSS_SELECTOR, '[data-workspace-section="visualizer"]') == []
+    assert "active" in browser.find_element(By.CSS_SELECTOR, '.nav-center [data-page="overview"]').get_attribute("class")
+
+
+def test_legacy_overview_graphs_hash_canonicalizes_to_root_admin(browser, dashboard_url: str) -> None:
+    browser.set_window_size(1200, 900)
+    browser.get(dashboard_url.replace("#overview/visualizer", "#overview/graphs"))
+    WebDriverWait(browser, 10).until(lambda page: "#admin/telemetry" in page.current_url)
+    WebDriverWait(browser, 10).until(lambda page: page.find_element(By.ID, "graphsWorkspace").is_displayed())
+    assert "active" in browser.find_element(By.CSS_SELECTOR, '[data-workspace-section="telemetry"]').get_attribute("class")
 
 
 def test_visualizer_is_bounded_on_mobile(browser, dashboard_url: str) -> None:

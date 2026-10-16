@@ -195,6 +195,51 @@ def test_login_issues_hardened_cookie_and_protects_app_alias(tmp_path: Path) -> 
     assert json.loads(body) == {"panels": []}
 
 
+def test_root_session_exposes_admin_capability_and_protects_admin_apis(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    for path in (
+        "/app/api/v1/admin/system",
+        f"/{ROOT_UUID}/api/v1/admin/system",
+        f"/{ROOT_UUID}/api/v1/admin/telemetry",
+        f"/{ROOT_UUID}/api/v1/telemetry",
+    ):
+        status, _, body = request(app, "GET", path)
+        assert status == 401
+        assert json.loads(body)["detail"] == "authentication required"
+
+    session = sign_in(app)
+    cookie = {"cookie": f"o3_session={session}"}
+    status, _, body = request(app, "GET", "/auth/session", headers=cookie)
+    assert status == 200
+    assert json.loads(body) == {
+        "authenticated": True,
+        "account_id": ACCOUNT_ID,
+        "role": "root",
+        "capabilities": ["admin"],
+    }
+
+    for path in (
+        "/app/api/v1/admin/system",
+        f"/{ROOT_UUID}/api/v1/admin/system",
+        "/app/api/v1/admin/telemetry?range=1h",
+    ):
+        status, _, _ = request(app, "GET", path, headers=cookie)
+        assert status == 200
+
+
+def test_general_overview_omits_root_only_controller_state(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    status, _, body = request(app, "GET", f"/{ROOT_UUID}/api/v1/overview")
+    assert status == 200
+    payload = json.loads(body)
+    assert "controller_host" not in payload
+    assert "operations" not in payload
+    assert "workers" not in payload
+    assert "queue" not in payload
+    assert "database_bytes" not in payload
+    assert "wal_bytes" not in payload
+
+
 def test_invalid_or_tampered_credentials_never_open_account_alias(tmp_path: Path) -> None:
     app = create_app(settings(tmp_path))
     status, _, body = request(app, "POST", "/auth/login", body={

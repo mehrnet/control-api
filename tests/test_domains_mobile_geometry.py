@@ -99,7 +99,7 @@ def test_responsive_navigation_and_expanded_records_are_viewport_contained(
     measured = mobile_browser.execute_script("""
       const desktopNav=document.querySelector('.nav-center');
       const nav=document.querySelector('.bottom-nav').getBoundingClientRect();
-      const links=[...document.querySelectorAll('.bottom-nav [data-page]')].map(item=>{
+      const links=[...document.querySelectorAll('.bottom-nav [data-page]:not(.hidden)')].map(item=>{
         const rect=item.getBoundingClientRect();
         const labelElement=item.querySelector('.nav-label');
         const labelRect=labelElement.getBoundingClientRect();

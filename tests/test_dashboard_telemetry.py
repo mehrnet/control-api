@@ -62,7 +62,7 @@ def test_nodes_history_has_four_svg_charts_and_shared_controls() -> None:
     assert "hiddenSeries" in html
     assert "chartSegments" in html
     assert "online_count" in html
-    assert "/api/v1/telemetry?range=" in html
+    assert "/api/v1/admin/telemetry?range=" in html
 
 
 def test_fleet_history_tooltip_uses_server_identity_metadata() -> None:
@@ -123,12 +123,13 @@ def test_fleet_history_can_switch_to_diagnostic_metrics() -> None:
 def test_primary_navigation_and_workspace_subsections_are_consolidated() -> None:
     html = dashboard_html()
 
-    for page in ("overview", "panels", "domains", "servers", "operations"):
+    for page in ("overview", "panels", "domains", "servers", "operations", "admin"):
         assert f'data-page="{page}"' in html
     assert '<a data-page="infrastructure"' not in html
-    for section in ("Visualizer", "Graphs", "Inbounds", "Routing & hosts", "Routing & DNS", "Logs"):
+    for section in ("System", "Telemetry", "Inbounds", "Routing & hosts", "Routing & DNS", "Logs"):
         assert section in html
-    assert "if(page==='overview')return[['visualizer','Visualizer'],['graphs','Graphs']]" in html
+    assert "if(page==='admin')return[['system','System'],['telemetry','Telemetry']]" in html
+    assert "if(page==='overview')return[['visualizer','Visualizer'],['graphs','Graphs']]" not in html
     assert "function setWorkspace(" in html
     assert "data-workspace-section" in html
 
@@ -203,7 +204,10 @@ def test_overview_visualizer_graphs_and_panel_health_have_stable_ownership() -> 
     assert 'id="graphsWorkspace"' in html
     assert "function renderRouteHealth(" in html
     assert 'body[data-page="overview"][data-section="visualizer"] #topologyMode' in html
-    assert 'body[data-page="overview"][data-section="graphs"] #graphsWorkspace' in html
+    assert "isGraphs=()=>page==='admin'&&adminSection==='telemetry'" in html
+    assert 'id="adminWorkspace"' in html
+    assert 'id="adminSystemWorkspace"' in html
+    assert 'body[data-page="admin"][data-section="telemetry"] #graphsWorkspace' in html
     assert 'body[data-page="panels"] #probeObservability' in html
     assert "setupOverviewComposition(){/* Components now have stable page ownership" in html
     assert "if(first==='infrastructure')return'/overview/visualizer/'" in html
@@ -212,7 +216,7 @@ def test_overview_visualizer_graphs_and_panel_health_have_stable_ownership() -> 
     assert "setWorkspace('overview','visualizer')" in html
 
 
-def test_graphs_owns_detailed_fleet_history_and_usage_rings() -> None:
+def test_admin_telemetry_owns_detailed_fleet_history_and_usage_rings() -> None:
     html = dashboard_html()
 
     assert 'data-mode="graphs"' in html

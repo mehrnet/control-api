@@ -1,10 +1,19 @@
 from pathlib import Path
+import base64
+import hashlib
+import hmac
+import time
 
 import pytest
 from fastapi import HTTPException
+from starlette.requests import Request
 
 from o3_controller.app import create_app
 from o3_controller.config import Settings
+
+
+ACCOUNT_ID = "telemetry-root"
+ACCOUNT_SECRET = "T" * 43
 
 
 def settings(tmp_path: Path) -> Settings:
@@ -17,20 +26,34 @@ def settings(tmp_path: Path) -> Settings:
         controller_cidrs="127.0.0.1/32",
         telemetry_interval_seconds=3600,
         telemetry_retention_days=7,
+        account_id=ACCOUNT_ID,
+        account_secret=ACCOUNT_SECRET,
     )
+
+
+def root_request() -> Request:
+    payload = f"{ACCOUNT_ID}.{int(time.time()) + 3600}".encode()
+    encoded = base64.urlsafe_b64encode(payload).rstrip(b"=").decode()
+    signature = hmac.new(
+        ACCOUNT_SECRET.encode(), encoded.encode(), hashlib.sha256
+    ).hexdigest()
+    cookie = f"o3_session={encoded}.{signature}".encode()
+    return Request({
+        "type": "http", "method": "GET", "path": "/", "headers": [(b"cookie", cookie)],
+    })
 
 
 def test_telemetry_api_validates_range_and_returns_metadata(tmp_path: Path) -> None:
     app = create_app(settings(tmp_path))
-    path = "/00000000-0000-4000-8000-000000000003/api/v1/telemetry"
+    path = "/00000000-0000-4000-8000-000000000003/api/v1/admin/telemetry"
     endpoint = next(route.endpoint for route in app.routes if getattr(route, "path", None) == path)
 
-    response = endpoint(range="1h")
+    response = endpoint(root_request(), range="1h")
     assert response["bucket_seconds"] == 30
     assert response["retention_days"] == 7
 
     with pytest.raises(HTTPException) as error:
-        endpoint(range="2h")
+        endpoint(root_request(), range="2h")
     assert error.value.status_code == 400
     assert "1h, 6h, 24h, 7d" in error.value.detail
 

@@ -218,6 +218,7 @@ def test_panel_scroll_controls_follow_directional_overflow(browser, tmp_path) ->
         nextHeight:next.height,addHeight:add.height,tabHeight:active.height};
     """)
     assert start["width"] > 0
+    assert abs(start["activeLeft"] - start["viewportLeft"]) <= 3
     assert start["activeLeft"] >= start["viewportLeft"] - 1
     assert start["activeRight"] <= start["viewportRight"] + 1
     assert start["editRight"] <= start["viewportRight"] + 1
@@ -244,6 +245,7 @@ def test_panel_scroll_controls_follow_directional_overflow(browser, tmp_path) ->
     assert end["lastLeft"] >= end["viewportLeft"] - 1
     assert end["lastRight"] <= end["viewportRight"] + 1
     assert end["editRight"] <= end["viewportRight"] + 1
+    assert abs(end["lastRight"] - end["viewportRight"]) <= 3
     assert abs(end["width"] - start["width"]) <= 1
 
 

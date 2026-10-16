@@ -91,7 +91,7 @@ def test_primary_navigation_has_unboxed_desktop_and_dedicated_mobile_rail():
     assert "document.querySelectorAll('[data-primary-nav] [data-page]')" in javascript
     assert ".nav-center{padding:0;border-radius:0;background:transparent}" in css
     assert ".nav-center a.active{box-shadow:none}" in css
-    assert ".bottom-nav{display:grid;grid-template-columns:repeat(5,minmax(0,1fr))" in css
+    assert ".bottom-nav{display:grid;grid-template-columns:repeat(var(--nav-count,5),minmax(0,1fr))" in css
     assert ".bottom-nav .nav-label{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" in css
     assert ".page{padding-bottom:0}" in css
 
@@ -118,6 +118,10 @@ def test_panel_resource_tabs_are_compact_grouped_and_mobile_safe():
     assert ".panel-resource-tab.limited" in css
     assert ".panel-resource-warning" in css
     assert ".panel-tabs-scroll.hidden,.panel-tabs-scroll:disabled{display:grid!important;visibility:hidden;opacity:0;pointer-events:none}" in css
+    assert ".panel-tabs-frame{position:relative;display:block" in css
+    assert ".panel-tabs-scroll{position:absolute" in css
+    assert ".panel-tabs-scroll.previous{left:0;grid-column:auto}" in css
+    assert ".panel-tabs-scroll.next{right:0;grid-column:auto}" in css
     assert ".panel-provider-bar>.primary{height:var(--panel-tab-height);min-height:var(--panel-tab-height)}" in css
     assert ".panel-provider-bar>.primary span{display:none}" in css
     assert "contain:inline-size" in css

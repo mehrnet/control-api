@@ -104,7 +104,8 @@ def probe_url(tmp_path_factory: pytest.TempPathFactory) -> str:
     const __probeFixture={payload};
     window.fetch=async function(input){{
       const url=String(input); let value;
-      if(url.includes('/panels/sanly/contract')) value={{version:1,panel_id:'sanly',adapter:'pasarguard',permissions:{{mode:'scoped',authoritative:true,granted:[],scopes:{{}},role_name:'monitor',source:'upstream_admin'}},resources:[{{id:'overview',label:'Overview',icon:'panel',access:'read',operations:['read'],reason:null}},{{id:'monitoring',label:'Monitoring / Health',icon:'meter',access:'read',operations:['read'],reason:null}}],actions:[]}};
+      if(url.includes('/auth/session')) value={{authenticated:true,account_id:'root',role:'root',capabilities:['admin']}};
+      else if(url.includes('/panels/sanly/contract')) value={{version:1,panel_id:'sanly',adapter:'pasarguard',permissions:{{mode:'scoped',authoritative:true,granted:[],scopes:{{}},role_name:'monitor',source:'upstream_admin'}},resources:[{{id:'overview',label:'Overview',icon:'panel',access:'read',operations:['read'],reason:null}},{{id:'monitoring',label:'Monitoring / Health',icon:'meter',access:'read',operations:['read'],reason:null}}],actions:[]}};
       else if(url.includes('/probe-observability')) value=__probeFixture.detail;
       else if(url.includes('/traffic/live')) value=__probeFixture.live;
       else if(url.includes('/traffic')) value=__probeFixture.traffic;
@@ -334,7 +335,7 @@ def test_configuration_health_is_owned_by_panels_registry(browser, probe_url: st
     )
     assert not browser.find_element(By.ID, "probeObservability").is_displayed()
 
-    browser.execute_script("setWorkspace('overview','graphs')")
+    browser.execute_script("setWorkspace('admin','telemetry')")
     WebDriverWait(browser, 10).until(
         lambda page: page.find_element(By.ID, "graphsWorkspace").is_displayed()
     )
