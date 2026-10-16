@@ -1080,7 +1080,29 @@ class XUIClient:
         self.authenticate()
         inbounds, groups = self._inventory()
         compact = compact_core({"id": "xui", "config": {"inbounds": inbounds}})
-        return _inventory_fingerprint({"core": compact, "hosts": groups})
+        # 3x-ui normally fans client mutations out to native workers itself.
+        # Keep the lightweight poll useful as a repair trigger when that push
+        # is missed: hash only the normalized client contract on authoritative
+        # (panel-local) inbounds.  The fingerprint persists no client payload,
+        # credentials, or worker-copy churn in controller inventory.
+        clients = []
+        for row in inbounds:
+            if int(row.get("nodeId") or 0) > 0:
+                continue
+            protocol = str(row.get("protocol") or "")
+            state = self._xui_client_state(self._xui_clients(row), protocol)
+            clients.append({
+                "id": row.get("id"),
+                "tag": str(row.get("tag") or ""),
+                "protocol": protocol,
+                "digest": _inventory_fingerprint(state),
+            })
+        clients.sort(key=lambda item: (
+            str(item.get("id") or ""), str(item.get("tag") or ""),
+        ))
+        return _inventory_fingerprint({
+            "core": compact, "hosts": groups, "source_clients": clients,
+        })
 
     def host(self, host_id: str) -> dict[str, Any]:
         inbounds, groups = self._inventory()

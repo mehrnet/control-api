@@ -10,6 +10,93 @@ from pathlib import Path
 from typing import IO, Any, Callable
 
 
+class CrossProcessLock:
+    """Crash-safe short-lived exclusion across controller replicas.
+
+    PostgreSQL advisory locks are session scoped, so PostgreSQL releases the
+    lock if a replica exits mid-operation.  The flock fallback provides the
+    same behavior when replicas share one data directory without PostgreSQL.
+    """
+
+    def __init__(self, data_dir: Path, *, name: str, postgres_dsn: str = "",
+                 postgres_connect: Callable[..., Any] | None = None):
+        safe_name = "".join(
+            character if character.isalnum() or character in "-." else "-"
+            for character in str(name)
+        ).strip("-") or "operation"
+        self.lock_path = data_dir / f"o3-{safe_name}.lock"
+        self.lock_name = f"o3-controller-{safe_name}"
+        self.postgres_dsn = postgres_dsn.strip()
+        self.postgres_connect = postgres_connect
+        self.handle: IO[str] | None = None
+        self.postgres = None
+
+    @property
+    def owned(self) -> bool:
+        return self.handle is not None or self.postgres is not None
+
+    def acquire(self, *, timeout: float = 0, poll_interval: float = 0.1) -> bool:
+        if self.owned:
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if self._try_acquire():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(max(0.01, float(poll_interval)), remaining))
+
+    def _try_acquire(self) -> bool:
+        if self.postgres_dsn:
+            connect = self.postgres_connect
+            if connect is None:
+                try:
+                    import psycopg
+                except ImportError as exc:  # pragma: no cover - deployment dependency gate
+                    raise RuntimeError("psycopg is required for PostgreSQL locking") from exc
+                connect = psycopg.connect
+            connection = connect(self.postgres_dsn, autocommit=True, connect_timeout=5)
+            try:
+                row = connection.execute(
+                    "SELECT pg_try_advisory_lock(hashtextextended(%s,0))",
+                    (self.lock_name,),
+                ).fetchone()
+                if not row or not bool(row[0]):
+                    connection.close()
+                    return False
+            except Exception:
+                connection.close()
+                raise
+            self.postgres = connection
+            return True
+
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = self.lock_path.open("a+")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            return False
+        self.handle = handle
+        return True
+
+    def release(self) -> None:
+        if self.postgres is not None:
+            connection, self.postgres = self.postgres, None
+            try:
+                connection.execute(
+                    "SELECT pg_advisory_unlock(hashtextextended(%s,0))",
+                    (self.lock_name,),
+                )
+            finally:
+                connection.close()
+        if self.handle is not None:
+            fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+            self.handle.close()
+            self.handle = None
+
+
 class WorkerLeadership:
     """Process-scoped singleton guard for controller background workers.
 

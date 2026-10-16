@@ -142,7 +142,17 @@ def test_candidate_plan_is_invisible_until_promoted_and_history_is_retained(tmp_
     assert store.routing_overview()["plan"]["id"] == first_id
     assert store.routing_overview(candidate_id)["plan"]["id"] == candidate_id
     assert store.promote_route_plan(candidate_id) == first_id
-    assert store.routing_overview()["plan"]["id"] == candidate_id
+    overview = store.routing_overview()
+    assert overview["plan"]["id"] == candidate_id
+    for assignment in overview["assignments"]:
+        assert assignment["edge_zone"] == assignment["relay_zone"]
+        assert assignment["backend_zone"] == assignment["physical_zone"]
+        expected_mode = (
+            "external" if assignment["destination_type"] == "external"
+            else "local" if assignment["path_mode"] == "direct"
+            else "peer"
+        )
+        assert assignment["edge_mode"] == expected_mode
     with store.connect() as db:
         assert db.execute("SELECT count(*) FROM route_plans").fetchone()[0] == 2
         assert db.execute(

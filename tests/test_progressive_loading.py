@@ -34,7 +34,7 @@ def test_atomic_loading_uses_an_icon_only_accessible_spinner():
     visualizer = html[html.index('id="topologyInitialLoading"'):html.index('id="topologyShell"')]
     assert 'class="ui-spinner large"' in visualizer
     assert '<strong>Loading' not in visualizer
-    assert 'class="sr-only">Loading infrastructure</span>' in visualizer
+    assert 'class="sr-only">Loading O3 edge topology</span>' in visualizer
     assert "function spinnerMarkup(" in javascript
     assert 'aria-hidden="true"' in javascript[javascript.index("function spinnerMarkup("):javascript.index("function skeletonRows(")]
 

@@ -170,7 +170,10 @@ def test_domain_management_is_first_class_and_reversible() -> None:
 def test_complete_zone_lifecycle_actions_remain_wired() -> None:
     html = dashboard_html()
 
-    for action in ("Apply desired state", "Copy bootstrap command", "Edit O3 zone", "Delete O3 zone"):
+    for action in (
+        "Apply desired state", "Copy bootstrap command", "Edit O3 edge",
+        "Delete O³ edge permanently",
+    ):
         assert action in html
     assert "/agent/reconcile/" in html
     assert "/api/v1/zones/" in html
@@ -443,7 +446,7 @@ def test_zone_lifecycle_actions_live_in_flow_inspector() -> None:
     assert "function zoneLifecycle(" in html
     for action in (
         "Apply desired state", "Copy bootstrap command", "Safe upgrade",
-        "Reinstall", "Edit O3 zone", "Delete O3 zone",
+        "Reinstall", "Edit O3 edge", "Delete O³ edge permanently",
     ):
         assert action in html
     assert "wireInspectorActions" in html

@@ -1,7 +1,7 @@
 import threading
 import time
 
-from o3_controller.runtime import WorkerLeadership
+from o3_controller.runtime import CrossProcessLock, WorkerLeadership
 
 
 def test_standby_retries_and_promotes_after_kernel_lock_release(tmp_path):
@@ -115,4 +115,33 @@ def test_postgres_contender_stays_standby_when_lock_is_owned(tmp_path):
 
     assert contender.acquire() is False
     assert contender.owned is False
+    assert connection.closed is True
+
+
+def test_cross_process_lock_excludes_and_recovers_with_flock(tmp_path):
+    first = CrossProcessLock(tmp_path, name="inventory-scan")
+    second = CrossProcessLock(tmp_path, name="inventory-scan")
+
+    assert first.acquire() is True
+    assert second.acquire(timeout=0.02, poll_interval=0.005) is False
+    first.release()
+    assert second.acquire() is True
+    second.release()
+
+
+def test_cross_process_lock_uses_named_postgres_advisory_lock(tmp_path):
+    connection = FakePostgres()
+    lock = CrossProcessLock(
+        tmp_path, name="inventory-scan", postgres_dsn="postgresql://db/o3",
+        postgres_connect=lambda *args, **kwargs: connection,
+    )
+
+    assert lock.acquire() is True
+    lock.release()
+
+    parameters = [
+        parameters for sql, parameters in connection.statements
+        if "pg_try_advisory_lock" in sql
+    ]
+    assert parameters == [("o3-controller-inventory-scan",)]
     assert connection.closed is True

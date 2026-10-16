@@ -57,7 +57,7 @@ from .server_providers import (
     ServerProviderValidationError,
 )
 from .reality import RealityMutationError, RealityMutationService
-from .runtime import WorkerLeadership
+from .runtime import CrossProcessLock, WorkerLeadership
 from .ports import AGENT_API_PORT, LEGACY_AGENT_API_PORT, agent_api_url
 from .probes import (
     PRIMARY_VANTAGE_ID, MASS_CONFIRMATION_WINDOW_MS, active_ingress_zone_ids,
@@ -225,6 +225,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         settings.database_path.parent,
         slot=settings.process_slot,
         build_id=settings.build_id,
+        postgres_dsn=settings.coordination_database_url,
+    )
+    inventory_scan_guard = CrossProcessLock(
+        settings.database_path.parent,
+        name="inventory-scan",
         postgres_dsn=settings.coordination_database_url,
     )
     app.state.o3_ready = False
@@ -1451,6 +1456,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             operation_id, "scan.wait", "Waiting for the inventory scanner",
             details={"scope": panel_id or "all", "wait_seconds": wait_seconds},
         )
+        wait_started = time.monotonic()
         acquired = (
             lock.acquire(timeout=wait_seconds)
             if wait_seconds
@@ -1462,9 +1468,19 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 level="error",
             )
             raise HTTPException(status_code=409, detail="scan already running")
+        remaining_wait = max(0.0, wait_seconds - (time.monotonic() - wait_started))
+        distributed_acquired = False
         scan_id: int | None = None
         started = time.monotonic()
         try:
+            distributed_acquired = inventory_scan_guard.acquire(timeout=remaining_wait)
+            if not distributed_acquired:
+                operation_event(
+                    operation_id, "scan.busy",
+                    "Inventory scanner is active on another controller replica",
+                    level="error",
+                )
+                raise HTTPException(status_code=409, detail="scan already running")
             # Scan initialization writes to SQLite and can fail while another
             # bounded writer is briefly busy.  Keep it inside the protected
             # region so the process-local lock is always released.  Previously
@@ -1561,6 +1577,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             )
             raise
         finally:
+            if distributed_acquired:
+                inventory_scan_guard.release()
             lock.release()
 
     def scan_loop() -> None:
@@ -4693,7 +4711,10 @@ exec sudo "$tmp"
             raise HTTPException(status_code=404, detail="panel not found")
         job = enqueue_panel_scan(
             panel_id, trigger="operator", reason="operator requested panel scan",
-            priority=85,
+            # An explicit operator repair must run ahead of telemetry-driven
+            # edge maintenance. Automated fingerprint scans retain their
+            # lower priority and receive the queue's age-based fairness.
+            priority=110,
         )
         return {
             "status": "accepted", "work_key": job["work_key"],

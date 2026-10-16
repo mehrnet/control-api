@@ -1,7 +1,23 @@
 # O3 controller
 
-O3 inventories and operates Marzban, PasarGuard, Marzyar, and external 3x-ui
-panels. It records a normalized snapshot of:
+O3 is an accessibility layer in front of services. It owns stable public
+endpoints, observes reachability, and changes the path beneath those endpoints
+without making panels part of O3 itself. Marzban, PasarGuard, Marzyar, and
+3x-ui are integrated origins whose inventory and workloads O3 can operate.
+
+Every server accepting customer traffic is an **edge**. An individual route
+through an edge has one of three modes:
+
+- `local`: the edge sends traffic to a container on the same server;
+- `peer`: the edge forwards traffic to another O3 server;
+- `external`: the edge forwards traffic to a target outside the O3 fleet.
+
+`physical` and `relay` remain internal agent capability names during the
+compatibility migration. In the product language they mean
+**container-capable edge** and **forwarding-only edge**; they do not define the
+mode of every route on that server.
+
+The controller records a normalized snapshot of connected services:
 
 - panel/API health;
 - nodes, addresses, ports, versions, and status;
@@ -16,8 +32,9 @@ data is kept outside Git, every candidate runs its committed tests before it
 can touch the inactive slot, and failed revisions are quarantined. See
 [`docs/git-production-deployment.md`](docs/git-production-deployment.md).
 
-For managed panels, O3 reconciles node containers on physical server zones and
-compiles relay-to-server routes. A 3x-ui panel supports three explicit modes:
+For managed panels, O3 reconciles node containers on container-capable edges
+and compiles edge-to-backend routes. A 3x-ui panel supports three explicit
+modes:
 
 - `external` keeps direct forwarding to its existing target;
 - `native-canary` preserves that data path while O3 provisions version-matched
@@ -25,7 +42,7 @@ compiles relay-to-server routes. A 3x-ui panel supports three explicit modes:
 - `native` is reserved for the later, explicit inbound/data-path migration.
 
 Native workers use pinned HTTPS, scoped `node-sync` tokens, and one shared
-PostgreSQL service per physical zone with a separate database/user per panel.
+PostgreSQL service per container-capable edge with a separate database/user per panel.
 O3 copies only node-relevant runtime/Xray settings; panel identity, admin
 credentials, certificates, bots, and subscription settings stay unique.
 
@@ -34,14 +51,14 @@ credentials, certificates, bots, and subscription settings stay unique.
 The current cluster uses `3YPII`:
 
 - `3` is the cluster/range;
-- `Y` is a physical server digit for managed panels or a destination slot for
+- `Y` is a backend server digit for managed services or a destination slot for
   external panels;
 - `P` is the panel's active O3 routing slot;
 - `II` is the stable two-digit inbound ID.
 
-Physical zones install all `Y` aliases only for managed-container workloads.
-Relay zones preserve `Y` and can route either to a physical O3 server or
-directly to an external destination. Ranges `4xxxx` and `5xxxx` remain
+Container-capable edges install all `Y` aliases only for managed-container
+workloads. Forwarding-only edges preserve `Y` and can route either to an O3
+peer or directly to an external destination. Ranges `4xxxx` and `5xxxx` remain
 available for future O3 clusters.
 
 External panel DNS and host ports are changed only when an operator explicitly

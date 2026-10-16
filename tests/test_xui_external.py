@@ -156,6 +156,36 @@ def test_xui_native_scan_replaces_changed_worker_client_in_bulk():
     ]
 
 
+def test_xui_fingerprint_detects_source_client_changes_but_not_worker_drift():
+    class Client(XUIClient):
+        def __init__(self, config):
+            super().__init__(config)
+            self.source_clients = [{"email": "first", "id": "one", "enable": True}]
+            self.worker_clients = []
+
+        def authenticate(self):
+            return None
+
+        def _inventory(self):
+            return ([
+                {"id": 1, "nodeId": None, "tag": "in-443", "port": 443,
+                 "protocol": "vless", "settings": {"clients": self.source_clients}},
+                {"id": 31, "nodeId": 7, "tag": "n7-in-443", "port": 443,
+                 "protocol": "vless", "excludeFromSub": True,
+                 "settings": {"clients": self.worker_clients}},
+            ], [])
+
+    client = Client(PanelConfig(
+        id="native", name="Native", base_url="https://panel.example",
+        panel_type="xui", xui_node_mode="native",
+    ))
+    initial = client.fingerprint()
+    client.worker_clients = [{"email": "worker-only", "id": "stale"}]
+    assert client.fingerprint() == initial
+    client.source_clients.append({"email": "new", "id": "two", "enable": True})
+    assert client.fingerprint() != initial
+
+
 def test_xui_native_scan_ignores_storage_timestamps_and_default_encoding():
     class Client(XUIClient):
         def _post(self, path, value):

@@ -4621,6 +4621,19 @@ class Store:
             ):
                 item = dict(row)
                 item["addresses"] = json.loads(item["addresses"])
+                # Public topology vocabulary.  Keep the legacy column names
+                # for stored-plan and agent compatibility, while API clients
+                # can describe O3 independently from panel/node terminology.
+                # The edge is always the first O3 server customers reach.
+                destination_type = str(item.get("destination_type") or "physical")
+                path_mode = str(item.get("path_mode") or "relay")
+                item["edge_zone"] = item.get("relay_zone")
+                item["backend_zone"] = item.get("physical_zone")
+                item["edge_mode"] = (
+                    "external" if destination_type == "external"
+                    else "local" if path_mode == "direct"
+                    else "peer"
+                )
                 assignments.append(item)
             probes = [dict(row) for row in db.execute(
                 "SELECT * FROM probe_results WHERE run_id=? ORDER BY source_zone,target_zone",

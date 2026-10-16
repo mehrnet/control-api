@@ -403,7 +403,7 @@
                 <div>
                   <h2 id="infraFilterTitle">Filter infrastructure</h2>
                   <p>
-                    Focus the live flow without changing routing or inventory.
+                    Focus the live edge flow without changing routing or inventory.
                   </p>
                 </div>
                 <button
@@ -420,8 +420,8 @@
                     <option value="">All panels</option>
                   </select></label
                 ><label
-                  >Zone<select id="zoneFilter" class="field">
-                    <option value="">All zones</option>
+                  >Edge<select id="zoneFilter" class="field">
+                    <option value="">All edges</option>
                   </select></label
                 ><label
                   >Status / health<select id="healthFilter" class="field">
@@ -451,7 +451,7 @@
               aria-live="polite"
             >
               <span class="ui-spinner large" aria-hidden="true"></span>
-              <span class="sr-only">Loading infrastructure</span>
+              <span class="sr-only">Loading O3 edge topology</span>
             </div>
             <div id="topologyShell" class="topology-shell">
               <div
@@ -561,7 +561,7 @@
             </footer>
           </section>
           <div class="section-label">
-            <h2>Relay → physical measurements</h2>
+            <h2>Edge → backend measurements</h2>
             <span id="probeRunLabel">No probe run</span>
           </div>
           <div class="table-card probe-table">
@@ -569,7 +569,7 @@
               <table class="data">
                 <thead>
                   <tr>
-                    <th>Relay</th>
+                    <th>Edge</th>
                     <th>Physical</th>
                     <th>Median</th>
                     <th>P95</th>
@@ -713,7 +713,7 @@
           <section id="externalRouting" class="external-routing hidden">
             <div class="route-notation">
               <span>3x-ui data plane and native worker migration</span
-              ><code id="xuiModePath">relay → external target</code>
+              ><code id="xuiModePath">edge → external target</code>
             </div>
             <div class="group wide">
               <label for="formXuiNodeMode">Node mode</label
@@ -730,7 +730,7 @@
                 class="field mono"
                 placeholder="traffic.example.com or 203.0.113.10"
               /><small
-                >Hostname or IPv4 reached by relays. This is the traffic server,
+                >Hostname or IPv4 reached by edges. This is the traffic server,
                 not necessarily the panel URL.</small
               >
             </div>
@@ -750,7 +750,7 @@
               >
             </div>
             <div id="xuiWorkerPlacement" class="group wide hidden">
-              <label for="formXuiNodeZones">Physical worker placement</label>
+              <label for="formXuiNodeZones">Container-capable edge placement</label>
               <select id="formXuiNodeZones" class="field" multiple size="5"></select>
               <small>Select one server for the first canary. Native promotion is blocked until every selected worker is registered and healthy.</small>
             </div>
@@ -867,21 +867,21 @@
       <section class="modal">
         <header class="modal-head">
           <div>
-            <h2 id="zoneModalTitle">Add O3 zone</h2>
-            <p>Define where O³ should orchestrate workloads.</p>
+            <h2 id="zoneModalTitle">Add O³ edge</h2>
+            <p>Register an edge and choose the capabilities its routes may use.</p>
           </div>
           <button
             id="closeZone"
             class="icon-btn"
-            title="Close zone editor"
-            aria-label="Close zone editor"
+            title="Close edge editor"
+            aria-label="Close edge editor"
           >
             <svg class="icon"><use href="#x" /></svg>
           </button>
         </header>
         <div class="form">
           <div class="group">
-            <label for="zoneId">Zone ID</label
+            <label for="zoneId">Edge ID</label
             ><input
               id="zoneId"
               class="field mono"
@@ -891,7 +891,7 @@
           </div>
           <div class="group">
             <label for="zoneNumber"
-              >Server routing digit <small>0–9</small></label
+              >Peer routing digit <small>0–9</small></label
             ><input
               id="zoneNumber"
               type="number"
@@ -899,17 +899,17 @@
               max="9"
               class="field"
               placeholder="1"
-            /><small id="zoneNumberHint">Required for server zones.</small>
+            /><small id="zoneNumberHint">Required for container-capable edges.</small>
           </div>
           <div class="group wide">
             <label for="zoneName">Display name</label
             ><input id="zoneName" class="field" placeholder="UK edge" />
           </div>
           <div class="group">
-            <label for="zoneRole">Role</label
+            <label for="zoneRole">Capabilities</label
             ><select id="zoneRole" class="field">
-              <option value="physical">Server</option>
-              <option value="relay">Relay</option>
+              <option value="physical">Container-capable edge</option>
+              <option value="relay">Forwarding-only edge</option>
             </select>
           </div>
           <div class="group">
@@ -932,8 +932,9 @@
             </div>
           </details>
           <p class="form-note">
-            Relays interpret the Y digit in 3Yppii. Servers own one digit for
-            relay routing, but accept every Y value on direct connections.
+            Forwarding-only edges preserve the Y digit in 3Yppii. A
+            container-capable edge can route locally or receive traffic from
+            peers; external routes terminate outside the O³ fleet.
           </p>
         </div>
         <div class="modal-actions">
@@ -941,7 +942,7 @@
             <svg class="icon"><use href="#refresh" /></svg>Safe upgrade</button
           ><button id="reinstallZone" class="ghost hidden">Reinstall</button
           ><button id="cancelZone" class="ghost">Cancel</button
-          ><button id="saveZone" class="primary">Save zone</button>
+          ><button id="saveZone" class="primary">Save edge</button>
         </div>
       </section>
     </div>
@@ -950,7 +951,7 @@
         <header class="modal-head">
           <div>
             <h2>Deploy O3 agent</h2>
-            <p id="bootstrapSummary">The zone is registered and ready.</p>
+            <p id="bootstrapSummary">The edge is registered and ready.</p>
           </div>
           <button
             id="closeBootstrap"
@@ -989,8 +990,8 @@
       >
         <header class="modal-head">
           <div>
-            <span id="zoneLifecycleKicker" class="section-kicker">Zone lifecycle</span>
-            <h2 id="zoneLifecycleTitle">Drain zone</h2>
+            <span id="zoneLifecycleKicker" class="section-kicker">Edge lifecycle</span>
+            <h2 id="zoneLifecycleTitle">Drain edge</h2>
             <p id="zoneLifecycleDescription"></p>
           </div>
           <button id="closeZoneLifecycle" class="icon-btn" type="button" aria-label="Close lifecycle action">
@@ -1000,9 +1001,9 @@
         <div class="lifecycle-confirm-body">
           <div id="zoneLifecycleSummary" class="lifecycle-confirm-summary"></div>
           <div id="zoneLifecycleTypeGroup" class="group hidden">
-            <label for="zoneLifecycleConfirmation">Type the zone ID to confirm permanent deletion</label>
+            <label for="zoneLifecycleConfirmation">Type the edge ID to confirm permanent deletion</label>
             <input id="zoneLifecycleConfirmation" class="field mono" autocomplete="off" spellcheck="false" />
-            <small>This cannot be undone. O³ records for this retired zone will be removed.</small>
+            <small>This cannot be undone. O³ records for this retired edge will be removed.</small>
           </div>
           <div id="zoneLifecycleProgress" class="lifecycle-progress hidden" role="status" aria-live="polite"></div>
           <div id="zoneLifecycleError" class="lifecycle-error hidden" role="alert"></div>
@@ -1155,7 +1156,7 @@
     <div id="o3NodeOverlay" class="overlay" aria-hidden="true">
       <section class="modal o3-node-modal" role="dialog" aria-modal="true" aria-labelledby="o3NodeModalTitle">
         <header class="modal-head">
-          <div><span id="o3NodeModalKicker" class="section-kicker">O³ infrastructure node</span><h2 id="o3NodeModalTitle">Managed node</h2><p id="o3NodeModalSubtitle">Local agent telemetry and controller identity.</p></div>
+          <div><span id="o3NodeModalKicker" class="section-kicker">O³ accessibility edge</span><h2 id="o3NodeModalTitle">Managed edge</h2><p id="o3NodeModalSubtitle">Agent identity, route capabilities, and host telemetry.</p></div>
           <button id="closeO3Node" class="icon-btn" type="button" aria-label="Close O³ node details"><svg class="icon"><use href="#x" /></svg></button>
         </header>
         <div id="o3NodeModalBody" class="o3-node-modal-body"></div>
