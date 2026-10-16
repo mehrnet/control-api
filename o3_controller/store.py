@@ -8455,8 +8455,9 @@ class Store:
             candidates = db.execute(
                 """SELECT work_key,depends_on_json FROM reconciliation_jobs
                    WHERE status='pending' AND available_at_ms<=?
-                   ORDER BY priority DESC,available_at_ms,updated_at LIMIT 20""",
-                (now_ms,),
+                   ORDER BY CASE WHEN available_at_ms<=? THEN 1 ELSE 0 END DESC,
+                            priority DESC,available_at_ms,updated_at LIMIT 20""",
+                (now_ms, now_ms - 300_000),
             ).fetchall()
             candidate = None
             for value in candidates:

@@ -68,6 +68,28 @@ def test_duplicate_event_during_claim_does_not_livelock_job(tmp_path):
     ) == "succeeded"
 
 
+def test_aged_work_outranks_fresh_high_priority_maintenance(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.enqueue_reconciliation(
+        "panel-scan:kovira", "panel.scan", scope_type="panel",
+        scope_id="kovira", trigger="inventory", priority=50,
+    )
+    with store.connect() as db:
+        db.execute(
+            "UPDATE reconciliation_jobs SET available_at_ms=? WHERE work_key=?",
+            (int(time.time() * 1000) - 301_000, "panel-scan:kovira"),
+        )
+    store.enqueue_reconciliation(
+        "zone:sv1", "zone.reconcile", scope_type="zone", scope_id="sv1",
+        trigger="agent.telemetry", priority=100,
+    )
+
+    claimed = store.claim_reconciliation_job()
+
+    assert claimed is not None
+    assert claimed["work_key"] == "panel-scan:kovira"
+
+
 def test_failed_jobs_back_off_and_eventually_dead_letter(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     store.enqueue_reconciliation(
