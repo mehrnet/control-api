@@ -9713,16 +9713,25 @@ class Store:
             item["associated_inbound_ids"] = inventory_payload.get("_xui_inbound_ids") or []
             item["associated_inbound_tags"] = inventory_payload.get("_xui_inbound_tags") or []
             item["host_kind"] = (
-                "3x-ui custom host"
+                "3x-ui informational host"
+                if item["host_backend"] == "xui" and inventory_payload.get("_xui_routable") is False
+                else "3x-ui custom host"
                 if item["host_backend"] == "xui"
                 else "Panel host"
+            )
+            item["o3_disposition"] = (
+                "skipped"
+                if item["host_backend"] == "xui" and inventory_payload.get("_xui_routable") is False
+                else "eligible"
             )
             current = managed.get((item["panel_id"], str(item["host_id"])))
             item["o3_managed"] = bool(current and current["status"] == "managed")
             item["o3_status"] = current["status"] if current else "unmanaged"
             item["o3_routable"] = (item["panel_id"], str(item["host_id"])) in assigned
             item["o3_manageable"] = item["o3_routable"] and dns_ready.get(item["panel_id"], False)
-            if not item["o3_routable"]:
+            if item["o3_disposition"] == "skipped":
+                item["o3_unavailable_reason"] = "Skipped: informational or loopback subscription entry"
+            elif not item["o3_routable"]:
                 item["o3_unavailable_reason"] = "Not routable in the latest O3 plan"
             elif not dns_ready.get(item["panel_id"], False):
                 item["o3_unavailable_reason"] = "Panel has no DNS credentials"

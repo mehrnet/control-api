@@ -62,6 +62,7 @@ _SAFE_FIELDS = {
         "id", "remark", "address", "inbound_tag", "port", "sni", "host",
         "path", "security", "alpn", "fingerprint", "allowinsecure",
         "is_disabled", "priority", "status", "transport_settings",
+        "_xui_routable", "_xui_inbound_ids", "_xui_inbound_tags",
     },
     "nodes": {
         "id", "name", "address", "port", "api_port", "status", "is_disabled",
@@ -75,7 +76,8 @@ _SAFE_FIELDS = {
     },
     "inbounds": {
         "id", "tag", "remark", "protocol", "listen", "port", "enable",
-        "expiryTime", "total", "up", "down", "streamSettings",
+        "expiryTime", "total", "up", "down", "streamSettings", "nodeId",
+        "excludeFromSub",
     },
 }
 

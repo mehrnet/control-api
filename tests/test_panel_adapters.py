@@ -115,6 +115,27 @@ def test_xui_users_are_aggregated_from_one_inventory_and_updates_are_serialized(
     assert result["result"]["writes"] == 2
 
 
+def test_xui_inbound_listing_preserves_native_worker_identity():
+    class Client(XUIClient):
+        def _inventory(self):
+            return ([
+                {"id": 1, "nodeId": None, "remark": "DE", "port": 443,
+                 "protocol": "vless", "excludeFromSub": False},
+                {"id": 2, "nodeId": 7, "remark": "DE", "port": 443,
+                 "protocol": "vless", "excludeFromSub": True},
+            ], [])
+
+    result = PanelResourceAdapter(Client(panel("xui")), "xui").list_resource(
+        "inbounds", {"offset": 0, "limit": 100},
+    )
+    assert result["items"] == [
+        {"id": 1, "remark": "DE", "port": 443, "protocol": "vless",
+         "nodeId": None, "excludeFromSub": False},
+        {"id": 2, "remark": "DE", "port": 443, "protocol": "vless",
+         "nodeId": 7, "excludeFromSub": True},
+    ]
+
+
 def test_pasarguard_host_reconcile_is_one_collection_read_and_one_write():
     class Client(PanelClient):
         def __init__(self):

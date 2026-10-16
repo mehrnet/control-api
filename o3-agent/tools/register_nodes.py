@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import http.cookiejar
+import ipaddress
 import json
 import re
 import ssl
@@ -107,10 +108,38 @@ def ensure_xui_node_inbounds(master: XUISession, remote_id: str) -> dict[str, An
     """
     node_id = int(remote_id)
     inbounds = master.call("/panel/api/inbounds/list") or []
+    groups = master.call("/panel/api/hosts/list") or []
+
+    def routable_host(value: Any) -> bool:
+        raw = str(value or "").strip()
+        if not raw:
+            return False
+        parsed = urllib.parse.urlsplit("//" + raw)
+        hostname = str(parsed.hostname or "").rstrip(".").lower()
+        if not hostname or hostname in {"localhost", "always.update.please"}:
+            return False
+        try:
+            address = ipaddress.ip_address(hostname)
+        except ValueError:
+            return True
+        return not (address.is_loopback or address.is_unspecified or address.is_link_local)
+
+    # Native workers only need customer-routable listeners. Informational
+    # subscription rows (for example 127.0.0.1/version notices) are deliberate
+    # master-only entries and must never become O3 edge listeners.
+    routable_inbound_ids = {
+        int(value)
+        for group in groups if isinstance(group, dict)
+        and not bool(group.get("isDisabled", False))
+        and any(routable_host(host) for host in group.get("hosts") or [])
+        for value in group.get("inboundIds") or []
+        if str(value).isdigit()
+    }
     local = [
         item for item in inbounds
         if item.get("nodeId") in (None, 0)
         and bool(item.get("enable"))
+        and int(item.get("id") or 0) in routable_inbound_ids
         and int(item.get("port") or 0) not in XUI_WORKER_RESERVED_PORTS
     ]
     existing = {
@@ -139,11 +168,30 @@ def ensure_xui_node_inbounds(master: XUISession, remote_id: str) -> dict[str, An
             "protocol": identity[1], "tag": result.get("tag"),
         })
         existing.add(identity)
+    eligible_identities = {
+        (int(item.get("port") or 0), str(item.get("protocol") or ""))
+        for item in local
+    }
+    retired: list[dict[str, Any]] = []
+    for item in inbounds:
+        if int(item.get("nodeId") or 0) != node_id:
+            continue
+        identity = (int(item.get("port") or 0), str(item.get("protocol") or ""))
+        if identity in eligible_identities:
+            continue
+        inbound_id = item.get("id")
+        if inbound_id is None:
+            continue
+        master.call(f"/panel/api/inbounds/del/{int(inbound_id)}", "POST", {})
+        retired.append({
+            "id": int(inbound_id), "port": identity[0], "protocol": identity[1],
+        })
     return {
         "expected": len(local), "present": len(existing & {
             (int(item.get("port") or 0), str(item.get("protocol") or "")) for item in local
         }),
         "created": created,
+        "retired": retired,
         "reserved_skipped": sorted({
             int(item.get("port") or 0) for item in inbounds
             if item.get("nodeId") in (None, 0) and bool(item.get("enable"))
