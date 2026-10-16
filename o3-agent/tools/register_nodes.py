@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import http.cookiejar
 import json
+import re
 import ssl
 import socket
 import sys
@@ -20,6 +22,160 @@ from o3_controller.tool_store import open_controller_store
 
 
 PANEL_USER_AGENT = "O3-Controller/1.0"
+
+
+class XUISession:
+    """Small session/CSRF client used only for native 3x-ui enrollment."""
+
+    def __init__(self, base: str, username: str = "", password: str = "",
+                 api_token: str = ""):
+        self.base = base.rstrip("/")
+        self.username = username
+        self.password = password
+        self.api_token = api_token
+        self.csrf = ""
+        context = ssl._create_unverified_context()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+            urllib.request.HTTPSHandler(context=context),
+        )
+
+    def raw(self, path: str, method: str = "GET", value: Any = None,
+            form: bool = False) -> Any:
+        if form:
+            data = urllib.parse.urlencode(value or {}).encode()
+            content_type = "application/x-www-form-urlencoded"
+        else:
+            data = None if value is None else json.dumps(value, separators=(",", ":")).encode()
+            content_type = "application/json"
+        headers = {"Accept": "application/json", "User-Agent": PANEL_USER_AGENT}
+        if self.api_token:
+            headers["Authorization"] = "Bearer " + self.api_token
+        if data is not None:
+            headers["Content-Type"] = content_type
+        if self.csrf and method not in {"GET", "HEAD"}:
+            headers["X-CSRF-Token"] = self.csrf
+        req = urllib.request.Request(self.base + "/" + path.lstrip("/"), data=data,
+                                     headers=headers, method=method)
+        with self.opener.open(req, timeout=90) as response:
+            body = response.read()
+            return json.loads(body) if body else {}
+
+    def login(self) -> None:
+        if self.api_token:
+            return
+        req = urllib.request.Request(self.base + "/", headers={"Accept": "text/html"})
+        with self.opener.open(req, timeout=30) as response:
+            html = response.read().decode("utf-8", "replace")
+        match = re.search(r'name=["\']csrf-token["\']\s+content=["\']([^"\']+)', html)
+        if not match:
+            raise RuntimeError("3x-ui login page has no CSRF token")
+        self.csrf = match.group(1)
+        self.call("/login", "POST", {"username": self.username, "password": self.password})
+
+    def call(self, path: str, method: str = "GET", value: Any = None,
+             form: bool = False) -> Any:
+        result = self.raw(path, method, value, form=form)
+        if not isinstance(result, dict) or not result.get("success"):
+            detail = result.get("msg") if isinstance(result, dict) else "invalid response"
+            raise RuntimeError(f"3x-ui {method} {path} failed: {detail}")
+        return result.get("obj")
+
+
+def reconcile_xui_native(db: Any, zone_id: str, panel: Any,
+                         registration: dict[str, Any]) -> dict[str, Any]:
+    """Bootstrap, test and register one native 3x-ui worker atomically."""
+    worker = registration["worker"]
+    worker_base = (
+        f"{worker['scheme']}://{worker['address']}:{int(worker['port'])}"
+        + str(worker["base_path"])
+    )
+    master = XUISession(
+        str(panel["base_url"]), str(panel["username"] or ""), str(panel["password"] or ""),
+        str(panel["api_token"] or ""),
+    )
+    node = XUISession(worker_base, str(worker["username"]), str(worker["password"]))
+    master.login()
+    node.login()
+
+    # Parse the complete settings documents, but copy only values that affect
+    # worker runtime behavior. Starting from the worker document preserves its
+    # unique web identity, certificates, credentials, subscriptions and bots.
+    master_settings = master.call("/panel/api/setting/all", "POST", {}) or {}
+    worker_settings = node.call("/panel/api/setting/all", "POST", {}) or {}
+    runtime_keys = (
+        "timeLocation", "restartXrayOnClientDisable", "trafficDiff",
+        "outboundDownThreshold", "warpUpdateInterval",
+    )
+    changed_settings = False
+    for key in runtime_keys:
+        if key in master_settings and worker_settings.get(key) != master_settings[key]:
+            worker_settings[key] = master_settings[key]
+            changed_settings = True
+    if changed_settings:
+        node.call("/panel/api/setting/update", "POST", worker_settings)
+
+    # Mirror the node-relevant Xray template without copying panel identity,
+    # users, TLS keys, subscriptions, bots or administrator credentials.
+    template = master.call("/panel/api/xray/", "POST", {}) or {}
+    if isinstance(template, str):
+        template = json.loads(template)
+    xray_setting = template.get("xraySetting") if isinstance(template, dict) else None
+    if isinstance(xray_setting, (dict, list)):
+        xray_setting = json.dumps(xray_setting, separators=(",", ":"))
+    if isinstance(xray_setting, str) and xray_setting.strip():
+        node.call(
+            "/panel/api/xray/update", "POST",
+            {"xraySetting": xray_setting,
+             "outboundTestUrl": template.get("outboundTestUrl") or "https://www.google.com/generate_204"},
+            form=True,
+        )
+
+    listed = master.call("/panel/api/nodes/list") or []
+    body = dict(registration["body"])
+    existing = next((item for item in listed if item.get("name") == body["name"]), None)
+    if existing and endpoint_matches(existing, body):
+        remote_id = str(existing["id"])
+        status = "existing"
+    else:
+        token_name = f"o3-{panel['panel_id']}-{zone_id}-{int(datetime.now(timezone.utc).timestamp())}"
+        token_view = node.call(
+            "/panel/api/setting/apiTokens/create", "POST",
+            {"name": token_name[:64], "scope": "node-sync", "expiresAt": 0},
+        ) or {}
+        api_token = str(token_view.get("token") or "")
+        if not api_token:
+            raise RuntimeError("3x-ui worker did not return its node-sync token")
+        body["apiToken"] = api_token
+        master.call("/panel/api/nodes/test", "POST", body)
+        if existing:
+            created = master.call(f"/panel/api/nodes/update/{existing['id']}", "POST", body) or {}
+            remote_id = str(created.get("id") or existing["id"])
+            status = "updated"
+        else:
+            created = master.call("/panel/api/nodes/add", "POST", body) or {}
+            remote_id = str(created.get("id") or "")
+            status = "created"
+        if not remote_id:
+            raise RuntimeError("3x-ui master did not return a node ID")
+
+    # The master-side probe is authoritative: do not publish the ledger or
+    # retire the dual management mapping until the native link is healthy.
+    probe = master.call(f"/panel/api/nodes/probe/{remote_id}", "POST", {}) or {}
+    if str(probe.get("status") or "").lower() not in {"online", "healthy", "running"}:
+        raise RuntimeError(
+            "3x-ui node probe failed: " + str(probe.get("error") or probe.get("status") or "unknown")
+        )
+    db.execute(
+        """INSERT OR REPLACE INTO o3_panel_node_registrations
+           (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
+           VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+        (zone_id, panel["panel_id"], registration["container"], remote_id,
+         body["name"], int(body["port"])),
+    )
+    mark_management_switched(db, zone_id, registration)
+    return {"panel_id": panel["panel_id"], "container": registration["container"],
+            "status": status, "node_id": remote_id, "probe": probe}
 
 
 def request(base: str, token: str, path: str, method: str = "GET", value=None):
@@ -212,6 +368,24 @@ def main() -> None:
         return session
 
     for registration in registrations:
+        if str(registration.get("kind") or "") == "xui-native":
+            panel = db.execute(
+                "SELECT * FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0",
+                (str(registration["panel_id"]),),
+            ).fetchone()
+            if panel is None:
+                results.append({"panel_id": registration["panel_id"],
+                                "container": registration["container"], "status": "error",
+                                "detail": "panel unavailable"})
+                continue
+            try:
+                probe_management_ports(str(registration["body"]["address"]), registration)
+                results.append(reconcile_xui_native(db, args.zone_id, panel, registration))
+            except Exception as exc:
+                results.append({"panel_id": panel["panel_id"],
+                                "container": registration["container"], "status": "error",
+                                "detail": str(exc)[:1000]})
+            continue
         try:
             session = panel_session(str(registration["panel_id"]))
         except RuntimeError as exc:
@@ -386,6 +560,30 @@ def main() -> None:
     for tracked in stale:
         key = (str(tracked["panel_id"]), str(tracked["container_name"]))
         if key in desired_keys:
+            continue
+        tracked_panel = db.execute(
+            "SELECT * FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0",
+            (str(tracked["panel_id"]),),
+        ).fetchone()
+        if tracked_panel is not None and str(tracked_panel["panel_type"]) == "xui":
+            try:
+                native = XUISession(str(tracked_panel["base_url"]),
+                                    str(tracked_panel["username"] or ""),
+                                    str(tracked_panel["password"] or ""),
+                                    str(tracked_panel["api_token"] or ""))
+                native.login()
+                native.call(f"/panel/api/nodes/del/{tracked['remote_node_id']}", "POST", {})
+                db.execute(
+                    "DELETE FROM o3_panel_node_registrations WHERE zone_id=? AND panel_id=? AND container_name=?",
+                    (args.zone_id, tracked["panel_id"], tracked["container_name"]),
+                )
+                results.append({"panel_id": tracked["panel_id"],
+                                "container": tracked["container_name"], "status": "retired",
+                                "node_id": tracked["remote_node_id"]})
+            except Exception as exc:
+                results.append({"panel_id": tracked["panel_id"],
+                                "container": tracked["container_name"], "status": "error",
+                                "detail": "3x-ui node retirement failed: " + str(exc)[:900]})
             continue
         try:
             session = panel_session(str(tracked["panel_id"]))

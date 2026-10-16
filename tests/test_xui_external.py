@@ -36,6 +36,68 @@ def test_xui_inventory_uses_enabled_listener_matching_host_port():
     assert result["hosts"][0]["inbound_tag"] == "reality"
 
 
+def test_xui_native_template_excludes_panel_identity_and_secrets():
+    class Client(XUIClient):
+        def authenticate(self):
+            self.authenticated = True
+
+        def _post(self, path, value):
+            if path == "/panel/api/setting/all":
+                return {
+                    "timeLocation": "UTC",
+                    "restartXrayOnClientDisable": True, "webListen": "0.0.0.0",
+                    "tgBotToken": "secret", "webCertFile": "/master/fullchain.pem",
+                    "subPath": "/master-sub/", "panelGuid": "master-guid",
+                }
+            if path == "/panel/api/xray/":
+                return {"xraySetting": {"outbounds": [{"tag": "direct", "protocol": "freedom"}]}}
+            raise AssertionError(path)
+
+        def _request(self, path, method="GET", value=None, accept="application/json"):
+            assert path == "/"
+            return '<script>window.X_UI_CUR_VER="v3.9.0"</script>'
+
+    client = Client(PanelConfig(
+        id="native", name="Native", base_url="https://panel.example",
+        panel_type="xui", xui_node_mode="native",
+    ))
+    template = client.native_node_template()
+    assert template["runtime_settings"] == {
+        "timeLocation": "UTC",
+        "restartXrayOnClientDisable": True,
+    }
+    assert "tgBotToken" not in template["runtime_settings"]
+    assert "panelGuid" not in template["runtime_settings"]
+    assert template["xray_template"]["outbounds"][0]["protocol"] == "freedom"
+    assert template["panel_version"] == "v3.9.0"
+
+
+def test_panel_registry_accepts_native_xui_without_external_target(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    panel = store.upsert_panel({
+        "id": "native-xui", "name": "Native", "base_url": "https://panel.example",
+        "panel_type": "xui", "xui_node_mode": "native",
+        "username": "admin", "password": "secret",
+    })
+    assert panel["xui_node_mode"] == "native"
+    assert panel["external_target"] is None
+    config = store.panel_config("native-xui")
+    assert config is not None and config.xui_node_mode == "native"
+
+
+def test_panel_registry_native_canary_preserves_external_route(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    panel = store.upsert_panel({
+        "id": "canary-xui", "name": "Canary", "base_url": "https://panel.example",
+        "panel_type": "xui", "xui_node_mode": "native-canary",
+        "external_target": "198.51.100.9", "external_slot": 4,
+        "username": "admin", "password": "secret",
+    })
+    assert panel["xui_node_mode"] == "native-canary"
+    assert panel["external_target"] == "198.51.100.9"
+    assert panel["external_slot"] == 4
+
+
 def test_xui_inventory_keeps_custom_hosts_without_unique_inbound():
     class Client(XUIClient):
         def authenticate(self):

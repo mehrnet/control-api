@@ -53,6 +53,7 @@ type ContainerSpec struct {
 	IPv4          string            `json:"ipv4"`
 	Environment   map[string]string `json:"environment,omitempty"`
 	Mounts        []MountSpec       `json:"mounts,omitempty"`
+	Entrypoint    string            `json:"entrypoint,omitempty"`
 	Command       []string          `json:"command,omitempty"`
 	HealthTCPPort uint16            `json:"health_tcp_port,omitempty"`
 	HealthTimeout int               `json:"health_timeout_seconds,omitempty"`

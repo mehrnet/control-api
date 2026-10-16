@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import secrets
 import socket
 import ssl
 import subprocess
@@ -130,6 +131,34 @@ def ensure_pasarguard_material(directory: Path, domain: str, address: str) -> tu
     if not valid_api_key:
         write_private(api_key, str(uuid.uuid4()))
     return cert.read_text(), api_key.read_text().strip()
+
+
+def ensure_xui_web_certificate(directory: Path, domain: str, address: str) -> str:
+    """Create a stable worker certificate and return its DER SHA-256 pin."""
+    cert = directory / "certs" / "web_cert.pem"
+    key = directory / "certs" / "web_key.pem"
+    cert.parent.mkdir(parents=True, exist_ok=True)
+    valid = cert.exists() and key.exists()
+    if valid:
+        valid = subprocess.run(
+            ["openssl", "verify", "-CAfile", str(cert), "-verify_ip", address, str(cert)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode == 0
+    if not valid:
+        subprocess.run(
+            ["openssl", "req", "-x509", "-sha256", "-days", "3650", "-nodes",
+             "-newkey", "rsa:2048", "-subj", f"/CN={domain}",
+             "-addext", f"subjectAltName=DNS:{domain},IP:{address}",
+             "-keyout", str(key), "-out", str(cert)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        key.chmod(0o600)
+        cert.chmod(0o644)
+    der = subprocess.run(
+        ["openssl", "x509", "-in", str(cert), "-outform", "DER"],
+        check=True, stdout=subprocess.PIPE,
+    ).stdout
+    return hashlib.sha256(der).hexdigest()
 
 
 def ensure_management_port_schema(db: Any) -> None:
@@ -360,6 +389,108 @@ def main() -> None:
     registrations: list[dict] = []
     next_ip = 10
 
+    def xui_container_name(panel: Any) -> str:
+        panel_number = int(panel["active_o3_slot"])
+        cluster_name = str(panel["o3_cluster_id"] or "C").lower()
+        return (f"o3-p{panel_number}-{slug(panel['panel_id'])}-xui" if cluster_name == "c"
+                else f"o3-{cluster_name}-p{panel_number}-{slug(panel['panel_id'])}-xui")
+
+    def ensure_xui_credentials(panel: Any) -> dict[str, str]:
+        name = xui_container_name(panel)
+        credential_dir = credentials / name
+        credential_dir.mkdir(parents=True, exist_ok=True)
+        credential_dir.chmod(0o700)
+        credential_path = credential_dir / "bootstrap.json"
+        value = json.loads(credential_path.read_text()) if credential_path.exists() else {}
+        suffix = hashlib.sha256(f"{args.node_id}:{panel['panel_id']}".encode()).hexdigest()[:12]
+        defaults = {
+            "username": "o3admin", "password": secrets.token_urlsafe(36),
+            "base_path": "/o3-node/", "db_user": "xui_" + suffix,
+            "db_name": "xui_" + suffix, "db_password": secrets.token_urlsafe(36),
+        }
+        changed = False
+        for key, default in defaults.items():
+            if not value.get(key):
+                value[key] = default
+                changed = True
+        if changed:
+            write_private(credential_path, json.dumps(value, separators=(",", ":")) + "\n")
+        return value
+
+    native_panels = [
+        panel for panel in panels
+        if panel["panel_type"] == "xui"
+        and str(panel["xui_node_mode"] or "external") in {"native-canary", "native"}
+    ]
+    native_credentials = {
+        str(panel["panel_id"]): ensure_xui_credentials(panel) for panel in native_panels
+    }
+    postgres_ip = ""
+    if native_panels:
+        postgres_name = "o3-xui-postgres"
+        postgres_ip = allocated_ip(postgres_name, "172.31.0.8")
+        postgres_credentials = credentials / postgres_name / "bootstrap.json"
+        postgres_credentials.parent.mkdir(parents=True, exist_ok=True)
+        postgres_credentials.parent.chmod(0o700)
+        if postgres_credentials.exists():
+            pg_secret = json.loads(postgres_credentials.read_text())
+        else:
+            pg_secret = {"password": secrets.token_urlsafe(42)}
+            write_private(
+                postgres_credentials, json.dumps(pg_secret, separators=(",", ":")) + "\n",
+            )
+        postgres_materials = materials / postgres_name
+        postgres_materials.mkdir(parents=True, exist_ok=True)
+        postgres_materials.chmod(0o700)
+        sql_lines = ["\\set ON_ERROR_STOP on"]
+        for native_panel in native_panels:
+            cred = native_credentials[str(native_panel["panel_id"])]
+            role = str(cred["db_user"]).replace('"', '""')
+            database = str(cred["db_name"]).replace('"', '""')
+            password = str(cred["db_password"]).replace("'", "''")
+            sql_lines.extend([
+                f"SELECT 'CREATE ROLE \"{role}\" LOGIN PASSWORD ''{password}'''",
+                f" WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='{role}') \\gexec",
+                f"SELECT 'CREATE DATABASE \"{database}\" OWNER \"{role}\"'",
+                f" WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname='{database}') \\gexec",
+            ])
+        postgres_bootstrap = """#!/bin/sh
+set -eu
+/usr/local/bin/docker-entrypoint.sh postgres &
+pid=$!
+trap 'kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true' TERM INT
+until pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" >/dev/null 2>&1; do sleep 1; done
+while kill -0 "$pid" 2>/dev/null; do
+  if ! psql -h 127.0.0.1 -U "$POSTGRES_USER" -d postgres -f /var/lib/o3-postgres/databases.sql; then
+    sleep 2
+    continue
+  fi
+  sleep 30 &
+  wait $! || true
+done
+wait "$pid"
+"""
+        write_private(postgres_materials / "bootstrap.sh", postgres_bootstrap)
+        write_private(postgres_materials / "databases.sql", "\n".join(sql_lines) + "\n")
+        containers.append({
+            "name": postgres_name, "panel_id": "o3-system",
+            "image": "postgres:17-alpine", "ipv4": postgres_ip,
+            "environment": {
+                "POSTGRES_USER": "postgres", "POSTGRES_PASSWORD": pg_secret["password"],
+                "PGDATA": "/var/lib/postgresql/data/pgdata",
+                # Database additions are reconciled by the local loop from the
+                # mounted material; they must not restart PostgreSQL.
+                "O3_MATERIAL_REVISION": "xui-postgres-bootstrap-v1",
+            },
+            "mounts": [
+                {"source": f"/var/lib/o3/{postgres_name}", "target": "/var/lib/o3-postgres"},
+                {"source": f"/var/lib/o3/{postgres_name}/data", "target": "/var/lib/postgresql/data"},
+            ],
+            "entrypoint": "/bin/sh", "command": ["/var/lib/o3-postgres/bootstrap.sh"],
+            "health_tcp_port": 5432, "health_timeout_seconds": 120,
+            "pull": "if-not-present", "recreate": True,
+        })
+
     def target_ipv4(value: str) -> str:
         try:
             address = ipaddress.ip_address(value)
@@ -373,6 +504,142 @@ def main() -> None:
         panel_id = panel["panel_id"]
         panel_number = int(panel["active_o3_slot"])
         cluster_digit = int(panel["cluster_digit"])
+        # Native 3x-ui panels run one complete worker per physical zone. 3x-ui
+        # then synchronizes the panel's inbounds and clients over its scoped
+        # node-sync API. The existing external-forwarding mode remains the
+        # default and is handled by the branch below.
+        if (panel["panel_type"] == "xui"
+                and str(panel["xui_node_mode"] or "external") in {"native-canary", "native"}):
+            if not 0 <= panel_number <= 9:
+                raise SystemExit(f"panel {panel_id} has unsupported number {panel_number}")
+            name = xui_container_name(panel)
+            snapshot_row = db.execute(
+                """SELECT payload FROM panel_snapshots WHERE panel_id=?
+                   ORDER BY scan_id DESC LIMIT 1""", (panel_id,),
+            ).fetchone()
+            snapshot = json.loads(snapshot_row[0]) if snapshot_row else {}
+            native_meta = ((snapshot.get("panel") or {}).get("native_node") or {})
+            panel_version = str(native_meta.get("panel_version") or "").strip()
+            if not re.fullmatch(r"v?\d+\.\d+\.\d+", panel_version):
+                raise SystemExit(
+                    f"panel {panel_id} did not report a deployable 3x-ui version; refusing latest"
+                )
+            image_version = panel_version if panel_version.startswith("v") else "v" + panel_version
+            ipv4 = allocated_ip(name, f"172.31.0.{next_ip}")
+            next_ip += 1
+            credential_dir = credentials / name
+            worker_credentials = native_credentials[str(panel_id)]
+            certificate_pin = ensure_xui_web_certificate(
+                credential_dir, args.node_domain, args.node_address,
+            )
+            directory = materials / name
+            directory.mkdir(parents=True, exist_ok=True)
+            directory.chmod(0o700)
+            shutil.copytree(credential_dir / "certs", directory / "certs", dirs_exist_ok=True)
+            bootstrap = """#!/bin/bash
+set -eu
+if [ ! -f /etc/x-ui/.o3-bootstrapped ]; then
+  until /app/x-ui setting -port 2053 -username "$O3_XUI_USERNAME" -password "$O3_XUI_PASSWORD" -webBasePath "$O3_XUI_BASE_PATH" -listenIP 0.0.0.0 -webCert /var/lib/o3-node/certs/web_cert.pem -webCertKey /var/lib/o3-node/certs/web_key.pem; do sleep 2; done
+  touch /etc/x-ui/.o3-bootstrapped
+fi
+exec /app/DockerEntrypoint.sh
+"""
+            write_private(directory / "bootstrap.sh", bootstrap)
+            legacy_management_port = 20000 + args.node_digit * 1000 + panel_number * 100 + 99
+            management = allocate_management_ports(
+                db, args.node_id, panel_id, name, {"service": legacy_management_port},
+            )
+            management_port = int(management["service"]["port"])
+            containers.append({
+                "name": name,
+                "panel_id": panel_id,
+                "image": f"ghcr.io/mhsanaei/3x-ui:{image_version}",
+                "ipv4": ipv4,
+                "environment": {
+                    "XUI_ENABLE_FAIL2BAN": "false",
+                    "XUI_DB_TYPE": "postgres",
+                    "XUI_DB_DSN": (
+                        f"host={postgres_ip} port=5432 user={worker_credentials['db_user']} "
+                        f"password={worker_credentials['db_password']} "
+                        f"dbname={worker_credentials['db_name']} sslmode=disable"
+                    ),
+                    "O3_XUI_USERNAME": worker_credentials["username"],
+                    "O3_XUI_PASSWORD": worker_credentials["password"],
+                    "O3_XUI_BASE_PATH": worker_credentials["base_path"],
+                    "O3_MATERIAL_REVISION": hashlib.sha256(
+                        (bootstrap + certificate_pin).encode()
+                    ).hexdigest()[:16],
+                },
+                "mounts": [
+                    {"source": f"/var/lib/o3/{name}/data", "target": "/etc/x-ui"},
+                    {"source": f"/var/lib/o3/{name}", "target": "/var/lib/o3-node"},
+                ],
+                "entrypoint": "/bin/bash",
+                "command": ["/var/lib/o3-node/bootstrap.sh"],
+                "health_tcp_port": 2053,
+                "health_timeout_seconds": 120,
+                "pull": "if-not-present",
+                "recreate": True,
+            })
+            registrations.append({
+                "panel_id": panel_id,
+                "kind": "xui-native",
+                "container": name,
+                "worker": {
+                    "scheme": "https", "address": args.node_address,
+                    "port": management_port, "base_path": worker_credentials["base_path"],
+                    "username": worker_credentials["username"],
+                    "password": worker_credentials["password"],
+                },
+                "body": {
+                    "name": panel_node_name,
+                    "remark": "Managed by O3",
+                    "scheme": "https", "address": args.node_address,
+                    "port": management_port, "basePath": worker_credentials["base_path"],
+                    "enable": True, "allowPrivateAddress": False,
+                    "inboundSyncMode": "all", "inboundTags": [],
+                    "tlsVerifyMode": "pin", "pinnedCertSha256": certificate_pin,
+                },
+                "management_ports": [{"channel": "service", **management["service"]}],
+            })
+            management_route = {
+                "protocol": "tcp", "destination_ip": ipv4, "destination_port": 2053,
+                "mode": "local", "panel_id": panel_id, "inbound_id": "mgmt-xui",
+                "scope": "management", "edge_accounted": False,
+            }
+            routes.append({**management_route, "public_port": management_port})
+            if management["service"]["state"] != "new_only":
+                routes.append({**management_route, "public_port": legacy_management_port,
+                               "inbound_id": "mgmt-xui-legacy"})
+            inbound_rows = db.execute(
+                """SELECT i.*,r.inbound_number FROM inbounds i JOIN inbound_registry r
+                     ON r.panel_id=i.panel_id AND r.core_id=i.core_id AND r.tag=i.tag
+                   LEFT JOIN o3_inbound_settings ins
+                     ON ins.panel_id=i.panel_id AND ins.core_id=i.core_id AND ins.tag=i.tag
+                   WHERE i.scan_id=? AND i.panel_id=? AND coalesce(ins.enabled,1)=1
+                   ORDER BY r.inbound_number""",
+                (scan_id, panel_id),
+            ).fetchall()
+            for inbound in inbound_rows if str(panel["xui_node_mode"]) == "native" else []:
+                inbound_number = int(inbound["inbound_number"])
+                formula_ports = {
+                    cluster_digit * 10000 + route_digit * 1000 + panel_number * 100 + inbound_number
+                    for route_digit in range(10)
+                }
+                assigned_ports = assigned_by_tag.get((str(panel_id), str(inbound["tag"])), set())
+                for public_port in customer_route_ports(formula_ports, assigned_ports, authoritative_ports):
+                    routes.append({
+                        "public_port": public_port, "protocol": "both",
+                        "destination_ip": ipv4, "destination_port": int(inbound["port"]),
+                        "mode": "local", "panel_id": panel_id,
+                        "inbound_id": f"{inbound_number:02d}", "backend_id": args.node_id,
+                        "core_id": str(inbound["core_id"]), "inbound_tag": inbound["tag"],
+                        "scope": "edge" if is_edge(panel_id, inbound_number, public_port) else "hop",
+                        "edge_accounted": is_edge(panel_id, inbound_number, public_port),
+                    })
+            if str(panel["xui_node_mode"]) == "native":
+                continue
+
         # External panels do not create containers, but a route entry point may
         # resolve directly to this physical server. Install their direct DNAT
         # mappings here as well as on relays so a CNAME cutover is lossless.

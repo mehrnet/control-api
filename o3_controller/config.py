@@ -21,6 +21,7 @@ class PanelConfig:
     panel_type: str = "managed"
     external_target: str | None = None
     external_slot: int | None = None
+    xui_node_mode: str = "external"
     managed_core_ids: tuple[str, ...] | None = None
     proxy_url: str | None = None
 
@@ -106,6 +107,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
                 panel_type=str(item.get("panel_type", "managed")),
                 external_target=item.get("external_target"),
                 external_slot=(int(item["external_slot"]) if item.get("external_slot") is not None else None),
+                xui_node_mode=str(item.get("xui_node_mode", "external")),
                 managed_core_ids=(
                     tuple(str(value) for value in item["managed_core_ids"])
                     if item.get("managed_core_ids") is not None else None

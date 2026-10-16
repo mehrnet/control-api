@@ -17,8 +17,17 @@ can touch the inactive slot, and failed revisions are quarantined. See
 [`docs/git-production-deployment.md`](docs/git-production-deployment.md).
 
 For managed panels, O3 reconciles node containers on physical server zones and
-compiles relay-to-server routes. For an external 3x-ui panel, O3 does not create
-containers: relays DNAT directly to the panel's configured traffic target.
+compiles relay-to-server routes. A 3x-ui panel supports three explicit modes:
+
+- `external` keeps direct forwarding to its existing target;
+- `native-canary` preserves that data path while O3 provisions version-matched
+  workers and registers them through 3x-ui's native node API;
+- `native` is reserved for the later, explicit inbound/data-path migration.
+
+Native workers use pinned HTTPS, scoped `node-sync` tokens, and one shared
+PostgreSQL service per physical zone with a separate database/user per panel.
+O3 copies only node-relevant runtime/Xray settings; panel identity, admin
+credentials, certificates, bots, and subscription settings stay unique.
 
 ## Port layout
 

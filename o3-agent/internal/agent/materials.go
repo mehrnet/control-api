@@ -14,7 +14,8 @@ func materialRoots(state model.DesiredState) (map[string]string, error) {
 	roots := make(map[string]string, len(state.Containers))
 	for _, container := range state.Containers {
 		for _, mount := range container.Mounts {
-			if mount.Target == "/var/lib/pg-node" || mount.Target == "/var/lib/marzban-node" {
+			if mount.Target == "/var/lib/pg-node" || mount.Target == "/var/lib/marzban-node" ||
+				mount.Target == "/var/lib/o3-node" || mount.Target == "/var/lib/o3-postgres" {
 				clean := filepath.Clean(mount.Source)
 				if clean != "/var/lib/o3/"+container.Name {
 					return nil, fmt.Errorf("container %s has unsupported material root %q", container.Name, mount.Source)

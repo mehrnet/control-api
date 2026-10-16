@@ -774,6 +774,9 @@ func (d Docker) create(ctx context.Context, network string, spec model.Container
 		}
 		args = append(args, "--volume", value)
 	}
+	if spec.Entrypoint != "" {
+		args = append(args, "--entrypoint", spec.Entrypoint)
+	}
 	args = append(args, spec.Image)
 	args = append(args, spec.Command...)
 	_, err := command(ctx, args...)

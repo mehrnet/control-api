@@ -146,3 +146,68 @@ def test_registration_reuses_one_panel_session_and_verifies_once(tmp_path, monke
     assert list_calls == ["/api/nodes", "/api/nodes"]
     assert bulk_calls == [{"ids": [1, 2]}]
     assert [item["status"] for item in json.loads(capsys.readouterr().out)] == ["created", "created"]
+
+
+def test_native_xui_registration_mirrors_template_tests_and_enrolls(monkeypatch):
+    module = load_module()
+    calls = []
+
+    class Session:
+        def __init__(self, base, *args):
+            self.base = base
+
+        def login(self):
+            calls.append((self.base, "login"))
+
+        def call(self, path, method="GET", value=None, form=False):
+            calls.append((self.base, path, method, value, form))
+            if path == "/panel/api/xray/":
+                return {"xraySetting": {"outbounds": [{"protocol": "freedom"}]},
+                        "outboundTestUrl": "https://probe.example/204"}
+            if path == "/panel/api/setting/all":
+                return ({"timeLocation": "UTC", "trafficDiff": 5}
+                        if "master" in self.base else {"timeLocation": "Asia/Tehran", "trafficDiff": 5})
+            if path == "/panel/api/setting/update":
+                assert value["timeLocation"] == "UTC"
+                return None
+            if path == "/panel/api/setting/apiTokens/create":
+                return {"token": "node-token"}
+            if path == "/panel/api/nodes/list":
+                return []
+            if path == "/panel/api/nodes/test":
+                assert value["apiToken"] == "node-token"
+                assert value["tlsVerifyMode"] == "pin"
+                return {"status": "online"}
+            if path == "/panel/api/nodes/add":
+                return {"id": 17}
+            if path == "/panel/api/nodes/probe/17":
+                return {"status": "online", "latencyMs": 12}
+            if path == "/panel/api/xray/update":
+                assert form is True
+                assert value["outboundTestUrl"] == "https://probe.example/204"
+                return None
+            raise AssertionError(path)
+
+    class DB:
+        def __init__(self):
+            self.statements = []
+
+        def execute(self, sql, args=()):
+            self.statements.append((sql, args))
+
+    monkeypatch.setattr(module, "XUISession", Session)
+    monkeypatch.setattr(module, "mark_management_switched", lambda *args: None)
+    db = DB()
+    result = module.reconcile_xui_native(
+        db, "zone-1",
+        {"panel_id": "kovira", "base_url": "https://master/panel", "username": "u",
+         "password": "p", "api_token": ""},
+        {"panel_id": "kovira", "container": "o3-kovira-xui",
+         "worker": {"scheme": "https", "address": "192.0.2.10", "port": 60123,
+                    "base_path": "/o3-node/", "username": "wu", "password": "wp"},
+         "body": {"name": "O3 test", "address": "192.0.2.10", "port": 60123,
+                  "tlsVerifyMode": "pin", "pinnedCertSha256": "abc"}},
+    )
+    assert result["status"] == "created"
+    assert result["node_id"] == "17"
+    assert any("o3_panel_node_registrations" in sql for sql, _ in db.statements)

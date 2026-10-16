@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sqlite3
+import sys
 from pathlib import Path
 from datetime import datetime, timezone
 
 from o3_controller import management_ports
+from o3_controller.store import Store, utc_now
 
 
 ROOT = Path(__file__).parents[1]
@@ -94,3 +97,81 @@ def test_preserved_customer_port_wins_after_inbound_id_migration():
     assert module.customer_route_ports(
         {30231, 31231, 32231}, {39203}, {30231, 39203},
     ) == [31231, 32231, 39203]
+
+
+def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
+    tmp_path: Path, monkeypatch,
+):
+    module = load(
+        "o3_build_physical_state_native_xui",
+        ROOT / "o3-agent" / "tools" / "build_physical_state.py",
+    )
+    database = tmp_path / "o3.sqlite3"
+    output = tmp_path / "desired"
+    store = Store(database)
+    now = utc_now()
+    with store.connect() as db:
+        db.execute(
+            """INSERT INTO scans(id,started_at,finished_at,status)
+               VALUES (1,?,?,?)""", (now, now, "ok"),
+        )
+        db.execute(
+            """INSERT INTO panel_registry
+               (panel_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
+                o3_enabled,o3_state,name,base_url,username,password,panel_type,
+                external_target,external_slot,xui_node_mode,verify_tls,timeout_seconds,
+                enabled,deleted,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("kovira", 4, 4, "cell-1", "C", 4, 1, "enabled", "Kovira",
+             "https://master.example/panel", "admin", "secret", "xui",
+             "198.51.100.9", 4, "native-canary", 1, 15, 1, 0, now, now),
+        )
+        db.execute(
+            "INSERT INTO panel_snapshots VALUES (?,?,?,?,?,?)",
+            (1, "kovira", "Kovira", "ok", json.dumps({
+                "panel": {"native_node": {"panel_version": "v3.9.0"}},
+            }), None),
+        )
+        db.execute(
+            "INSERT INTO inbound_registry VALUES (?,?,?,?,?,?)",
+            ("kovira", "xui", "reality", 7, now, now),
+        )
+        db.execute(
+            "INSERT INTO inbounds VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (1, "kovira", "xui", "3x-ui", "reality", "0.0.0.0", 8443,
+             "vless", "tcp", "reality", json.dumps({"tag": "reality"})),
+        )
+        db.execute(
+            """INSERT INTO o3_zones
+               (zone_id,node_number,name,role,address,api_url,api_token,cell_id,
+                enabled,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            ("sv1", 1, "Server 1", "physical", "192.0.2.10",
+             "http://192.0.2.10:63003", "token", "cell-1", 1, now, now),
+        )
+    monkeypatch.setattr(sys, "argv", [
+        str(ROOT / "o3-agent" / "tools" / "build_physical_state.py"),
+        "--db", str(database), "--output", str(output), "--node-id", "sv1",
+        "--node-name", "Server 1", "--node-domain", "n-test.o3.w4r.app",
+        "--node-address", "192.0.2.10", "--node-digit", "1",
+    ])
+    module.main()
+
+    desired = json.loads((output / "desired.json").read_text())
+    registrations = json.loads((output / "registrations.json").read_text())
+    by_name = {item["name"]: item for item in desired["containers"]}
+    assert "o3-xui-postgres" in by_name
+    worker = by_name["o3-p4-kovira-xui"]
+    assert worker["image"] == "ghcr.io/mhsanaei/3x-ui:v3.9.0"
+    assert worker["environment"]["XUI_DB_TYPE"] == "postgres"
+    assert worker["entrypoint"] == "/bin/bash"
+    assert registrations[0]["kind"] == "xui-native"
+    assert registrations[0]["body"]["tlsVerifyMode"] == "pin"
+    assert len(registrations[0]["body"]["pinnedCertSha256"]) == 64
+    customer = [route for route in desired["routes"] if route.get("scope") != "management"]
+    assert customer == [{
+        "public_port": 34407, "protocol": "both", "destination_ip": "198.51.100.9",
+        "destination_port": 8443, "mode": "relay", "panel_id": "kovira",
+        "inbound_id": "07", "backend_id": "external:kovira", "core_id": "xui",
+        "inbound_tag": "reality", "scope": "hop", "edge_accounted": False,
+    }]

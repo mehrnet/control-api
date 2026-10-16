@@ -788,6 +788,7 @@ class Store:
                     panel_type TEXT NOT NULL DEFAULT 'managed',
                     external_target TEXT,
                     external_slot INTEGER,
+                    xui_node_mode TEXT NOT NULL DEFAULT 'external',
                     managed_core_ids TEXT,
                     version_host_id TEXT,
                     monitored_subscription_url TEXT,
@@ -2037,6 +2038,7 @@ class Store:
                 "panel_type": "TEXT NOT NULL DEFAULT 'managed'",
                 "external_target": "TEXT",
                 "external_slot": "INTEGER",
+                "xui_node_mode": "TEXT NOT NULL DEFAULT 'external'",
                 "managed_core_ids": "TEXT",
                 "o3_slot": "INTEGER",
                 "o3_enabled": "INTEGER NOT NULL DEFAULT 1",
@@ -4209,7 +4211,7 @@ class Store:
                 """SELECT i.*,r.inbound_number,p.panel_number,
                           coalesce(p.o3_cluster_slot,p.o3_slot,p.panel_number) AS o3_slot,
                           p.o3_cell_id,p.o3_cluster_id,c.port_digit AS o3_cluster_digit,
-                          p.panel_type,p.external_target,p.external_slot
+                          p.panel_type,p.external_target,p.external_slot,p.xui_node_mode
                    FROM inbounds i
                    JOIN inbound_registry r ON r.panel_id=i.panel_id AND r.core_id=i.core_id AND r.tag=i.tag
                    JOIN panel_registry p ON p.panel_id=i.panel_id
@@ -6719,14 +6721,14 @@ class Store:
                     """INSERT INTO panel_registry
                        (panel_id,short_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
                         o3_enabled,o3_state,name,base_url,username,password,api_token,
-                        proxy_url,verify_tls,timeout_seconds,panel_type,external_target,external_slot,managed_core_ids,
+                        proxy_url,verify_tls,timeout_seconds,panel_type,external_target,external_slot,xui_node_mode,managed_core_ids,
                         enabled,deleted,created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (panel.id, allocate_public_id(db, "panel_registry"), number, slot if cluster_id == "C" else None,
                      cell_id, cluster_id, slot, 1, "enabled", panel.name, panel.base_url,
                      panel.username, panel.password,
                      panel.api_token, panel.proxy_url, int(panel.verify_tls), panel.timeout_seconds, panel.panel_type,
-                     panel.external_target, panel.external_slot,
+                     panel.external_target, panel.external_slot, panel.xui_node_mode,
                      json.dumps(panel.managed_core_ids) if panel.managed_core_ids is not None else None,
                      1, 0, now, now),
                 )
@@ -6740,6 +6742,7 @@ class Store:
                         proxy_url=row["proxy_url"],
                         timeout_seconds=float(row["timeout_seconds"]), panel_type=row["panel_type"],
                         external_target=row["external_target"], external_slot=row["external_slot"],
+                        xui_node_mode=row["xui_node_mode"] or "external",
                         managed_core_ids=(tuple(json.loads(row["managed_core_ids"]))
                                           if row["managed_core_ids"] is not None else None)) for row in rows
         )
@@ -6792,6 +6795,7 @@ class Store:
             verify_tls=bool(row["verify_tls"]), timeout_seconds=float(row["timeout_seconds"]),
             panel_type=row["panel_type"], external_target=row["external_target"],
             external_slot=row["external_slot"],
+            xui_node_mode=row["xui_node_mode"] or "external",
             managed_core_ids=(tuple(json.loads(row["managed_core_ids"]))
                               if row["managed_core_ids"] is not None else None),
         )
@@ -7649,6 +7653,11 @@ class Store:
             external_target = str(data.get("external_target", old["external_target"] if old else "") or "").strip() or None
             raw_slot = data.get("external_slot", old["external_slot"] if old else None)
             external_slot = int(raw_slot) if raw_slot not in (None, "") else None
+            xui_node_mode = str(data.get(
+                "xui_node_mode", old["xui_node_mode"] if old else "external"
+            ) or "external").strip().lower()
+            if xui_node_mode not in {"external", "native-canary", "native"}:
+                raise ValueError("3x-ui node mode must be external, native-canary, or native")
             old_core_ids = old["managed_core_ids"] if old else None
             if "managed_core_ids" in data:
                 raw_core_ids = data.get("managed_core_ids")
@@ -7684,13 +7693,19 @@ class Store:
             else:
                 monitored_subscription_url = old_monitored_subscription
             if panel_type == "xui":
-                if not external_target:
+                if xui_node_mode in {"external", "native-canary"} and not external_target:
                     raise ValueError("external panels require a destination hostname or IPv4 address")
-                if external_slot is None or not 0 <= external_slot <= 9:
+                if xui_node_mode in {"external", "native-canary"} and (
+                    external_slot is None or not 0 <= external_slot <= 9
+                ):
                     raise ValueError("external panel destination slot must be between 0 and 9")
+                if xui_node_mode == "native":
+                    external_target = None
+                    external_slot = None
             else:
                 external_target = None
                 external_slot = None
+                xui_node_mode = "external"
             if old:
                 values = {
                     "name": data.get("name", old["name"]), "base_url": data.get("base_url", old["base_url"]),
@@ -7702,13 +7717,13 @@ class Store:
                             name=?,base_url=?,username=?,password=?,api_token=?,
                             proxy_url=?,
                             dns_provider=?,dns_account_id=?,dns_api_token=?,
-                            verify_tls=?,timeout_seconds=?,panel_type=?,external_target=?,external_slot=?,managed_core_ids=?,version_host_id=?,monitored_subscription_url=?,
+                            verify_tls=?,timeout_seconds=?,panel_type=?,external_target=?,external_slot=?,xui_node_mode=?,managed_core_ids=?,version_host_id=?,monitored_subscription_url=?,
                             enabled=1,deleted=0,updated_at=?
                             WHERE panel_id=?""",
                            (values["name"], values["base_url"], values["username"], values["password"],
                             values["api_token"], panel_proxy_url, dns_provider, dns_account_id, dns_api_token,
                             values["verify_tls"], values["timeout_seconds"], panel_type,
-                            external_target, external_slot, managed_core_ids, version_host_id,
+                            external_target, external_slot, xui_node_mode, managed_core_ids, version_host_id,
                             monitored_subscription_url, utc_now(), pid))
             else:
                 number = int(db.execute(
@@ -7723,15 +7738,15 @@ class Store:
                            (panel_id,short_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
                             o3_enabled,o3_state,name,base_url,username,password,api_token,
                             proxy_url,dns_provider,dns_account_id,dns_api_token,verify_tls,timeout_seconds,
-                            panel_type,external_target,external_slot,managed_core_ids,version_host_id,
+                            panel_type,external_target,external_slot,xui_node_mode,managed_core_ids,version_host_id,
                             monitored_subscription_url,enabled,deleted,created_at,updated_at)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                            (pid, allocate_public_id(db, "panel_registry"), number, slot if cluster_id == "C" else None,
                             cell_id, cluster_id, slot, 1, "enabled", data["name"],
                             data["base_url"].rstrip("/"), data.get("username"), data.get("password"),
                             data.get("api_token"), panel_proxy_url, dns_provider, dns_account_id, dns_api_token,
                             int(data.get("verify_tls", True)), float(data.get("timeout_seconds", 15)),
-                            panel_type, external_target, external_slot, managed_core_ids, version_host_id,
+                            panel_type, external_target, external_slot, xui_node_mode, managed_core_ids, version_host_id,
                             monitored_subscription_url, 1, 0, now, now))
             if old_version_host_id != version_host_id:
                 db.execute(

@@ -319,7 +319,9 @@ class RoutingOrchestrator:
         external = []
         seen_external = set()
         for inbound in inventory["inbounds"]:
-            if inbound.get("panel_type") != "xui" or not inbound.get("external_target"):
+            if (inbound.get("panel_type") != "xui"
+                    or inbound.get("xui_node_mode", "external") == "native"
+                    or not inbound.get("external_target")):
                 continue
             target_id = f"external:{inbound['panel_id']}:{int(inbound['inbound_number']):02d}"
             if target_id in seen_external:
@@ -479,7 +481,11 @@ class RoutingOrchestrator:
                 "o3_slot": int(inbound["o3_slot"]),
                 "o3_cell_id": str(inbound["o3_cell_id"]),
                 "o3_cluster_id": str(inbound["o3_cluster_id"]),
-                "destination_type": "external" if inbound.get("panel_type") == "xui" else "physical",
+                "destination_type": (
+                    "external" if inbound.get("panel_type") == "xui"
+                    and inbound.get("xui_node_mode", "external") != "native"
+                    else "physical"
+                ),
                 "destination_address": inbound.get("external_target"),
                 "destination_port": int(inbound["port"]),
                 "destination_slot": inbound.get("external_slot"),

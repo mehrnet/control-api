@@ -656,6 +656,8 @@ class XUIClient:
                  accept: str = "application/json") -> Any:
         body = None if value is None else json.dumps(value, separators=(",", ":")).encode()
         headers = {"Accept": accept, "User-Agent": PANEL_USER_AGENT}
+        if self.config.api_token:
+            headers["Authorization"] = "Bearer " + self.config.api_token
         if body is not None:
             headers["Content-Type"] = "application/json"
         if self.csrf_token and method not in {"GET", "HEAD"}:
@@ -681,9 +683,8 @@ class XUIClient:
         if self.authenticated:
             return
         if self.config.api_token:
-            # Token authentication is handled per request by recent 3x-ui
-            # versions, but session auth remains the most compatible option.
-            raise PanelError("3x-ui API-token authentication is not implemented; configure username/password")
+            self.authenticated = True
+            return
         if not self.config.username or not self.config.password:
             raise PanelError(f"{self.config.id}: username/password is required")
         html = self._request("/", accept="text/html")
@@ -707,6 +708,33 @@ class XUIClient:
         if not self.authenticated:
             self.authenticate()
         return self._unwrap(self._request(path, "POST", value), f"POST {path}")
+
+    def native_node_template(self) -> dict[str, Any]:
+        """Return only settings that a native worker must mirror.
+
+        Panel identity, credentials, certificates, bot integrations and
+        subscription settings deliberately remain unique to each worker.
+        Inbounds and clients are synchronized by 3x-ui's native node API.
+        """
+        self.authenticate()
+        settings = self._post("/panel/api/setting/all", {}) or {}
+        xray = self._post("/panel/api/xray/", {}) or {}
+        html = self._request("/", accept="text/html")
+        version_match = re.search(r'X_UI_CUR_VER=["\']([^"\']+)', str(html))
+        if isinstance(xray, str):
+            xray = self._json_object(xray)
+        allowed = (
+            "timeLocation", "restartXrayOnClientDisable", "trafficDiff",
+            "outboundDownThreshold", "warpUpdateInterval",
+        )
+        runtime = {key: settings[key] for key in allowed if key in settings}
+        return {
+            "runtime_settings": runtime,
+            "xray_template": xray.get("xraySetting", {}) if isinstance(xray, dict) else {},
+            "xray_outbound_test_url": xray.get("outboundTestUrl") if isinstance(xray, dict) else None,
+            "source_setting_keys": sorted(str(key) for key in settings),
+            "panel_version": version_match.group(1).strip() if version_match else "",
+        }
 
     @staticmethod
     def _json_object(value: Any) -> dict[str, Any]:
@@ -790,8 +818,21 @@ class XUIClient:
             result["panel"] = {
                 "type": "xui", "external_target": self.config.external_target,
                 "external_slot": self.config.external_slot,
+                "xui_node_mode": self.config.xui_node_mode,
                 "inbounds": len(normalized), "host_groups": len(groups),
             }
+            if self.config.xui_node_mode in {"native-canary", "native"}:
+                node_template = self.native_node_template()
+                encoded = json.dumps(
+                    node_template.get("xray_template") or {}, sort_keys=True,
+                    separators=(",", ":"), ensure_ascii=False,
+                ).encode()
+                result["panel"]["native_node"] = {
+                    "runtime_settings": node_template["runtime_settings"],
+                    "source_setting_keys": node_template["source_setting_keys"],
+                    "xray_template_sha256": hashlib.sha256(encoded).hexdigest(),
+                    "panel_version": node_template["panel_version"],
+                }
             result["cores"] = [{"id": "xui", "name": "3x-ui", "config": {"inbounds": normalized}}]
             for group in groups:
                 destination = self._destination_for_group(group, normalized)
