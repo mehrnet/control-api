@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from http.cookies import SimpleCookie
 from pathlib import Path
 
@@ -116,6 +117,54 @@ def test_panel_connection_test_checks_credentials(tmp_path: Path, monkeypatch) -
     assert result["ok"] is True
     assert result["credentials_valid"] is True
     assert result["latency_ms"] >= 0
+
+
+def test_xui_mode_change_queues_backend_plan_after_zone_staging(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    zone = store.upsert_zone({
+        "id": "sv1", "name": "Server 1", "role": "physical",
+        "node_number": 1, "address": "192.0.2.10",
+        "api_url": "http://192.0.2.10:63003", "api_token": "token",
+    })
+    store.upsert_panel({
+        "id": "xui", "name": "3x-ui", "base_url": "https://panel.example",
+        "username": "admin", "password": "secret", "panel_type": "xui",
+        "external_target": "198.51.100.9", "external_slot": 0,
+        "xui_node_mode": "native-canary", "xui_node_zone_ids": [zone["zone_id"]],
+    })
+    with store.connect() as db:
+        db.execute(
+            """INSERT INTO o3_panel_node_registrations
+               (zone_id,panel_id,container_name,remote_node_id,remote_name,
+                management_port,updated_at) VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+            ("sv1", "xui", "worker", "1", "O3 worker", 60001),
+        )
+        db.execute(
+            """INSERT INTO controller_zone_current
+               (zone_id,status,collected_at_ms,observability_present,metering_present,
+                payload_json) VALUES (?,?,?,?,?,?)""",
+            ("sv1", "connected", int(time.time() * 1000), 1, 0,
+             json.dumps({"observability": {"panels": [{
+                 "panel_id": "xui", "running": 1, "healthy": 1, "missing": 0,
+             }]}})),
+        )
+
+    status, _, body = request(
+        app, "PUT", f"/{ROOT_UUID}/api/v1/panels/xui",
+        body={"xui_node_mode": "native", "xui_node_zone_ids": ["sv1"]},
+    )
+
+    assert status == 200
+    result = json.loads(body)
+    assert result["reconcile_jobs"] == ["zone:sv1"]
+    assert result["route_job"] == "panel-inventory:xui"
+    with store.connect() as db:
+        route_job = db.execute(
+            "SELECT depends_on_json FROM reconciliation_jobs WHERE work_key=?",
+            ("panel-inventory:xui",),
+        ).fetchone()
+    assert json.loads(route_job["depends_on_json"]) == ["zone:sv1"]
 
 
 def test_panel_connection_test_reports_auth_failure(tmp_path: Path, monkeypatch) -> None:

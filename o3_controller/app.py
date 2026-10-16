@@ -4909,6 +4909,7 @@ exec sudo "$tmp"
                 reason="panel connection updated", priority=80,
             )
             reconcile_jobs = []
+            route_job = None
             previous_zones = set(previous.xui_node_zone_ids or ()) if previous else set()
             selected_zones = set(panel.get("xui_node_zone_ids") or [])
             migration_changed = bool(previous) and (
@@ -4924,8 +4925,22 @@ exec sudo "$tmp"
                         reason=f"3x-ui worker placement changed for {panel_id}",
                         depends_on=[job["work_key"]],
                     )["work_key"])
+                # The panel inventory fingerprint intentionally tracks only
+                # subscription-facing values. A native/external mode change
+                # can leave every host and inbound byte-identical while still
+                # changing the backend destination. Queue the scoped routing
+                # workflow explicitly after worker placement has converged so
+                # it stages, verifies and promotes the new backend plan.
+                route_job = store.enqueue_reconciliation(
+                    f"panel-inventory:{panel_id}", "panel.inventory",
+                    scope_type="panel", scope_id=panel_id,
+                    trigger="panel.xui-migration", priority=70,
+                    payload={"panel_id": panel_id},
+                    reason=f"3x-ui backend mode changed for {panel_id}",
+                    depends_on=reconcile_jobs or [job["work_key"]],
+                )["work_key"]
             return {"panel": panel, "scan_job": job["work_key"],
-                    "reconcile_jobs": reconcile_jobs}
+                    "reconcile_jobs": reconcile_jobs, "route_job": route_job}
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
