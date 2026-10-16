@@ -200,3 +200,85 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
     assert not any(item["name"] == "o3-xui-postgres" for item in second["containers"])
     assert not any(item["name"].endswith("-xui") for item in second["containers"])
     assert [route for route in second["routes"] if route.get("panel_id") == "kovira"] == customer
+
+    # Promote the worker while retaining a master-local 2053 inbound. The
+    # selected worker must not capture that public port, and the exact server
+    # selected as its external ingress must keep forwarding it to the master.
+    with store.connect() as db:
+        db.execute(
+            "UPDATE panel_registry SET xui_node_mode='native' WHERE panel_id='kovira'"
+        )
+        db.execute(
+            "INSERT INTO inbound_registry VALUES (?,?,?,?,?,?)",
+            ("kovira", "xui", "reserved", 8, now, now),
+        )
+        db.execute(
+            "INSERT INTO inbounds VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (1, "kovira", "xui", "3x-ui", "reserved", "0.0.0.0", 2053,
+             "vless", "tcp", "tls", json.dumps({"tag": "reserved"})),
+        )
+        db.execute(
+            "INSERT INTO probe_runs(id,started_at,status,samples,timeout_ms) "
+            "VALUES (1,?,'ok',1,1000)", (now,),
+        )
+        db.execute(
+            "INSERT INTO route_plans(id,probe_run_id,scan_id,created_at,status,summary) "
+            "VALUES (1,1,1,?,'active','{}')", (now,),
+        )
+        db.execute(
+            """INSERT INTO route_assignments
+               (plan_id,panel_id,host_id,remark,addresses,inbound_tag,core_id,
+                inbound_number,relay_zone,route_host,physical_zone,public_port,
+                destination_type,destination_address,destination_port,path_mode,score)
+               VALUES (1,'kovira','native','Native','[]','reality','xui',7,
+                       'sv1','n-one.example','sv1',34407,'physical',NULL,8443,
+                       'direct',1)"""
+        )
+        db.execute(
+            """INSERT INTO route_assignments
+               (plan_id,panel_id,host_id,remark,addresses,inbound_tag,core_id,
+                inbound_number,relay_zone,route_host,physical_zone,public_port,
+                destination_type,destination_address,destination_port,path_mode,score)
+               VALUES (1,'kovira','reserved','Reserved','[]','reserved','xui',8,
+                       'sv2','n-two.example','external:kovira',34408,'external',
+                       '198.51.100.9',2053,'relay',1)"""
+        )
+
+    native_sv1 = tmp_path / "native-sv1"
+    monkeypatch.setattr(sys, "argv", [
+        str(ROOT / "o3-agent" / "tools" / "build_physical_state.py"),
+        "--db", str(database), "--output", str(native_sv1), "--node-id", "sv1",
+        "--node-name", "Server 1", "--node-domain", "n-test.o3.w4r.app",
+        "--node-address", "192.0.2.10", "--node-digit", "1",
+    ])
+    module.main()
+    selected = json.loads((native_sv1 / "desired.json").read_text())
+    selected_customer = [
+        route for route in selected["routes"]
+        if route.get("panel_id") == "kovira" and route.get("scope") != "management"
+    ]
+    assert any(
+        route["public_port"] == 34407 and route["destination_port"] == 8443
+        and route["mode"] == "local" for route in selected_customer
+    )
+    assert not any(route["destination_port"] == 2053 for route in selected_customer)
+
+    native_sv2 = tmp_path / "native-sv2"
+    monkeypatch.setattr(sys, "argv", [
+        str(ROOT / "o3-agent" / "tools" / "build_physical_state.py"),
+        "--db", str(database), "--output", str(native_sv2), "--node-id", "sv2",
+        "--node-name", "Server 2", "--node-domain", "n-second.o3.w4r.app",
+        "--node-address", "192.0.2.20", "--node-digit", "2",
+    ])
+    module.main()
+    external_ingress = json.loads((native_sv2 / "desired.json").read_text())
+    assert [
+        route for route in external_ingress["routes"]
+        if route.get("panel_id") == "kovira"
+    ] == [{
+        "public_port": 34408, "protocol": "both",
+        "destination_ip": "198.51.100.9", "destination_port": 2053,
+        "mode": "relay", "panel_id": "kovira", "inbound_id": "08",
+        "backend_id": "external:kovira", "core_id": "xui",
+        "inbound_tag": "reserved", "scope": "hop", "edge_accounted": False,
+    }]

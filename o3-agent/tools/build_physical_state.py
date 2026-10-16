@@ -297,6 +297,8 @@ def main() -> None:
     ).fetchone()
     assigned_by_inbound: dict[tuple[str, str, str], set[int]] = {}
     assigned_by_tag: dict[tuple[str, str], set[int]] = {}
+    external_assignments_by_panel: dict[str, list[Any]] = {}
+    external_inbound_keys: set[tuple[str, str, str]] = set()
     authoritative_ports: set[int] = set()
     if desired_plan:
         for row in db.execute(
@@ -315,6 +317,21 @@ def main() -> None:
             assigned_by_tag.setdefault(
                 (str(row["panel_id"]), str(row["inbound_tag"])), set(),
             ).add(port)
+        for row in db.execute(
+            """SELECT panel_id,core_id,inbound_tag,inbound_number,relay_zone,
+                      public_port,destination_address,destination_port
+               FROM route_assignments
+               WHERE plan_id=? AND coalesce(destination_type,'physical')='external'""",
+            (int(desired_plan["id"]),),
+        ):
+            key = (
+                str(row["panel_id"]), str(row["core_id"]), str(row["inbound_tag"]),
+            )
+            external_inbound_keys.add(key)
+            if str(row["relay_zone"]) == args.node_id:
+                external_assignments_by_panel.setdefault(
+                    str(row["panel_id"]), [],
+                ).append(row)
 
     def is_edge(panel_id: str, inbound_number: int, public_port: int) -> bool:
         return (panel_id, f"{inbound_number:02d}", public_port) in edge_assignments
@@ -630,6 +647,14 @@ exec /app/DockerEntrypoint.sh
                 (scan_id, panel_id),
             ).fetchall()
             for inbound in inbound_rows if str(panel["xui_node_mode"]) == "native" else []:
+                # Some master-local listeners (notably the 3x-ui web/subscription
+                # ports) cannot be cloned onto a worker. The route planner keeps
+                # those assignments external. Never let the worker's own control
+                # listener capture their published customer port.
+                if (
+                    str(panel_id), str(inbound["core_id"]), str(inbound["tag"]),
+                ) in external_inbound_keys:
+                    continue
                 inbound_number = int(inbound["inbound_number"])
                 formula_ports = {
                     cluster_digit * 10000 + route_digit * 1000 + panel_number * 100 + inbound_number
@@ -654,6 +679,28 @@ exec /app/DockerEntrypoint.sh
         # the panel is promoted; canary mode intentionally keeps that route.
         if (panel["panel_type"] == "xui"
                 and str(panel["xui_node_mode"] or "external") == "native"):
+            # Native mode may deliberately retain a small number of master-local
+            # inbounds. Install only the exact external assignments whose public
+            # hostname resolves to this server. This preserves mixed native /
+            # external plans without restoring every external panel mapping.
+            for assignment in external_assignments_by_panel.get(str(panel_id), []):
+                destination = str(assignment["destination_address"] or "")
+                if not destination:
+                    raise SystemExit(
+                        f"external assignment for {panel_id} has no destination address"
+                    )
+                routes.append({
+                    "public_port": int(assignment["public_port"]),
+                    "protocol": "both",
+                    "destination_ip": target_ipv4(destination),
+                    "destination_port": int(assignment["destination_port"]),
+                    "mode": "relay", "panel_id": panel_id,
+                    "inbound_id": f"{int(assignment['inbound_number']):02d}",
+                    "backend_id": f"external:{panel_id}",
+                    "core_id": str(assignment["core_id"]),
+                    "inbound_tag": assignment["inbound_tag"],
+                    "scope": "hop", "edge_accounted": False,
+                })
             continue
 
         # External panels do not create containers, but a route entry point may
