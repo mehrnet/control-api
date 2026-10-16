@@ -45,6 +45,29 @@ def test_event_arriving_during_claim_is_requeued_after_completion(tmp_path):
     assert next_claim["payload"]["address"] == "192.0.2.3"
 
 
+def test_duplicate_event_during_claim_does_not_livelock_job(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    first = store.enqueue_reconciliation(
+        "zone:sv1", "zone.reconcile", scope_type="zone", scope_id="sv1",
+        trigger="agent.telemetry", payload={"zone_id": "sv1"},
+        reason="agent plan is stale", priority=100,
+    )
+    claimed = store.claim_reconciliation_job()
+    duplicate = store.enqueue_reconciliation(
+        "zone:sv1", "zone.reconcile", scope_type="zone", scope_id="sv1",
+        trigger="agent.telemetry", payload={"zone_id": "sv1"},
+        reason="agent plan is stale", priority=100,
+    )
+
+    assert first["generation"] == 1
+    assert claimed["claimed_generation"] == 1
+    assert duplicate["status"] == "running"
+    assert duplicate["generation"] == 1
+    assert store.finish_reconciliation_job(
+        claimed["work_key"], claimed["claimed_generation"]
+    ) == "succeeded"
+
+
 def test_failed_jobs_back_off_and_eventually_dead_letter(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     store.enqueue_reconciliation(

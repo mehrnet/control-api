@@ -8356,10 +8356,34 @@ class Store:
             dependencies = sorted({str(value) for value in depends_on or [] if str(value)})
             if existing:
                 running = str(existing["status"]) == "running"
+                # A heartbeat can observe the same stale agent state many
+                # times while its reconciliation is still in flight.  Such
+                # duplicate evidence may enrich reasons or raise priority,
+                # but it is not a newer desired state.  Incrementing the
+                # generation for every duplicate prevents the current claim
+                # from ever completing and can starve unrelated panel jobs.
+                try:
+                    existing_payload = json.loads(existing["payload_json"] or "{}")
+                except json.JSONDecodeError:
+                    existing_payload = {}
+                try:
+                    existing_dependencies = sorted(
+                        str(value) for value in
+                        json.loads(existing["depends_on_json"] or "[]")
+                    )
+                except (json.JSONDecodeError, TypeError):
+                    existing_dependencies = []
+                desired_changed = not active_existing or any((
+                    str(existing["kind"]) != str(kind),
+                    str(existing["scope_type"]) != str(scope_type),
+                    str(existing["scope_id"]) != str(scope_id),
+                    existing_payload != redact(merged_payload),
+                    existing_dependencies != dependencies,
+                ))
                 db.execute(
                     """UPDATE reconciliation_jobs SET kind=?,scope_type=?,scope_id=?,
                        trigger=?,payload_json=?,reasons_json=?,depends_on_json=?,
-                       status=?,generation=generation+1,priority=max(priority,?),
+                       status=?,generation=generation+?,priority=max(priority,?),
                        attempts=CASE WHEN status='running' THEN attempts ELSE 0 END,
                        max_attempts=?,available_at_ms=?,updated_at=?,finished_at=NULL,
                        error=NULL,cancelled_at=NULL,
@@ -8371,7 +8395,8 @@ class Store:
                      json.dumps(redact(merged_payload), ensure_ascii=False),
                      json.dumps(reasons, ensure_ascii=False),
                      json.dumps(dependencies, ensure_ascii=False),
-                     "running" if running else "pending", int(priority),
+                     "running" if running else "pending", int(desired_changed),
+                     int(priority),
                      max(1, int(max_attempts)), now_ms, now, key),
                 )
             else:
