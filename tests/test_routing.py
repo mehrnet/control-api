@@ -398,6 +398,46 @@ def test_plan_can_remove_every_o3_scope(tmp_path):
     assert result["plan"]["summary"]["managed_hosts"] == 0
 
 
+def test_native_subset_capacity_includes_existing_pinned_workload(tmp_path):
+    store, run_id = seed(tmp_path)
+    first = RoutingOrchestrator(store).build_plan(run_id)
+    assert len(first["assignments"]) == 12
+    now = utc_now()
+    with store.connect() as db:
+        db.execute(
+            """INSERT INTO panel_registry
+               (panel_id,panel_number,name,base_url,panel_type,xui_node_mode,
+                xui_node_zone_ids,verify_tls,timeout_seconds,enabled,deleted,
+                created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("native", 8, "Native", "https://native.test", "xui", "native",
+             json.dumps(["sv1"]), 1, 15, 1, 0, now, now),
+        )
+        for number in range(2):
+            tag = f"native-{number}"
+            db.execute(
+                "INSERT INTO inbound_registry VALUES (?,?,?,?,?,?)",
+                ("native", "xui", tag, number + 1, now, now),
+            )
+            db.execute(
+                "INSERT INTO inbounds VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (1, "native", "xui", "3x-ui", tag, "0.0.0.0", 9000 + number,
+                 "vless", "tcp", "reality", json.dumps({"tag": tag})),
+            )
+            db.execute(
+                "INSERT INTO hosts VALUES (?,?,?,?,?,?,?,?)",
+                (1, "native", str(number + 1), f"Native {number + 1}",
+                 f"native{number}.example.com", 9000 + number, tag,
+                 json.dumps({"is_disabled": False})),
+            )
+
+    candidate = RoutingOrchestrator(store).build_plan(run_id)
+    native = [row for row in candidate["assignments"] if row["panel_id"] == "native"]
+    assert len(native) == 2
+    assert {row["physical_zone"] for row in native} == {"sv1"}
+    assert candidate["plan"]["summary"]["physical_limit"] == 8
+
+
 def test_degraded_panel_scan_cannot_withdraw_active_routes(tmp_path):
     store, run_id = seed(tmp_path)
     active = RoutingOrchestrator(store).build_plan(run_id)

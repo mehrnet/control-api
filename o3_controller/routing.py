@@ -923,6 +923,27 @@ class RoutingOrchestrator:
                 for physical in physical_ids
             ), default=0),
         )
+        # A migration can constrain a new workload to a subset of workers
+        # which already carry sticky assignments. Reserve capacity for both
+        # the pinned occupants and the unpinned constrained workload. Without
+        # this Hall-style subset bound, an otherwise valid native-node cutover
+        # is rejected merely because the fleet-wide average is lower.
+        constrained_sets = {
+            frozenset(str(value) for value in item.get("allowed_physical_zones") or [])
+            for item in physical_items if item.get("allowed_physical_zones")
+        }
+        for allowed in constrained_sets:
+            eligible = allowed.intersection(physical_ids)
+            if not eligible:
+                continue
+            occupied = sum(pinned_physical_load[physical] for physical in eligible)
+            waiting = sum(
+                managed_physical(item) is None
+                and bool(item.get("allowed_physical_zones"))
+                and set(item.get("allowed_physical_zones") or []).issubset(eligible)
+                for item in physical_items
+            )
+            host_limit = max(host_limit, math.ceil((occupied + waiting) / len(eligible)))
         pinned_pair_load = Counter(
             (group_relay[item["address_key"]], physical)
             for item in physical_items if (physical := managed_physical(item))
@@ -935,6 +956,25 @@ class RoutingOrchestrator:
             )
             for relay in relay_ids
         } if physical_ids else {}
+        for relay in relay_ids:
+            for allowed in constrained_sets:
+                eligible = allowed.intersection(physical_ids)
+                if not eligible:
+                    continue
+                occupied = sum(
+                    pinned_pair_load[(relay, physical)] for physical in eligible
+                )
+                waiting = sum(
+                    group_relay[item["address_key"]] == relay
+                    and managed_physical(item) is None
+                    and bool(item.get("allowed_physical_zones"))
+                    and set(item.get("allowed_physical_zones") or []).issubset(eligible)
+                    for item in physical_items
+                )
+                pair_limits[relay] = max(
+                    pair_limits[relay],
+                    math.ceil((occupied + waiting) / len(eligible)),
+                )
         ordered = sorted(physical_items, key=lambda row: (row["address_key"], row["panel_id"], int(row["host_id"]) if row["host_id"].isdigit() else 10**9, row["host_id"]))
         solver_items = [{**item, "relay_zone": group_relay[item["address_key"]]} for item in ordered]
 
