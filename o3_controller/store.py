@@ -9724,6 +9724,8 @@ class Store:
                 if item["host_backend"] == "xui" and inventory_payload.get("_xui_routable") is False
                 else "eligible"
             )
+            if item["o3_disposition"] == "skipped":
+                item["status"] = "skipped"
             current = managed.get((item["panel_id"], str(item["host_id"])))
             item["o3_managed"] = bool(current and current["status"] == "managed")
             item["o3_status"] = current["status"] if current else "unmanaged"
