@@ -406,12 +406,13 @@ def test_native_subset_capacity_includes_existing_pinned_workload(tmp_path):
     with store.connect() as db:
         db.execute(
             """INSERT INTO panel_registry
-               (panel_id,panel_number,name,base_url,panel_type,xui_node_mode,
+               (panel_id,panel_number,name,base_url,panel_type,external_target,external_slot,xui_node_mode,
                 xui_node_zone_ids,verify_tls,timeout_seconds,enabled,deleted,
                 created_at,updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            ("native", 8, "Native", "https://native.test", "xui", "native",
-             json.dumps(["sv1"]), 1, 15, 1, 0, now, now),
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("native", 8, "Native", "https://native.test", "xui",
+             "198.51.100.9", 4, "native", json.dumps(["sv1"]),
+             1, 15, 1, 0, now, now),
         )
         for number in range(2):
             tag = f"native-{number}"
@@ -430,11 +431,35 @@ def test_native_subset_capacity_includes_existing_pinned_workload(tmp_path):
                  f"native{number}.example.com", 9000 + number, tag,
                  json.dumps({"is_disabled": False})),
             )
+        db.execute(
+            "INSERT INTO inbound_registry VALUES (?,?,?,?,?,?)",
+            ("native", "xui", "reserved", 3, now, now),
+        )
+        db.execute(
+            "INSERT INTO inbounds VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (1, "native", "xui", "3x-ui", "reserved", "0.0.0.0", 2053,
+             "vless", "tcp", "tls", json.dumps({"tag": "reserved"})),
+        )
+        db.execute(
+            "INSERT INTO hosts VALUES (?,?,?,?,?,?,?,?)",
+            (1, "native", "3", "Reserved", "reserved.example.com", 2053,
+             "reserved", json.dumps({"is_disabled": False})),
+        )
+    for relay in range(1, 4):
+        store.save_probe_result(run_id, f"relay{relay}", "external:native:03", {
+            "sent": 7, "received": 7, "loss_pct": 0,
+            "min_ms": 20, "average_ms": 21, "median_ms": 21,
+            "p95_ms": 22, "max_ms": 22,
+        })
 
     candidate = RoutingOrchestrator(store).build_plan(run_id)
     native = [row for row in candidate["assignments"] if row["panel_id"] == "native"]
-    assert len(native) == 2
-    assert {row["physical_zone"] for row in native} == {"sv1"}
+    assert len(native) == 3
+    assert {row["physical_zone"] for row in native if row["host_id"] != "3"} == {"sv1"}
+    reserved = next(row for row in native if row["host_id"] == "3")
+    assert reserved["destination_type"] == "external"
+    assert reserved["physical_zone"] == "external:native"
+    assert reserved["destination_port"] == 2053
     assert candidate["plan"]["summary"]["physical_limit"] == 8
 
 

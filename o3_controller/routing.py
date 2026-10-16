@@ -25,6 +25,10 @@ from .topology import customer_port
 ZONE_HEARTBEAT_MAX_AGE_SECONDS = 180
 ROUTE_MOVEMENT_COOLDOWN_SECONDS = 15 * 60
 ROUTE_MOVEMENT_BUDGET_RATIO = 0.10
+# Native 3x-ui workers use these ports for their own web/subscription plane.
+# Inbounds on them remain routed to the retained external master until worker
+# control ports are moved and the listener can be cloned safely.
+XUI_WORKER_RESERVED_PORTS = frozenset({2053, 2096})
 
 
 def _zone_is_routable(zone: dict[str, Any], now: datetime | None = None) -> bool:
@@ -320,7 +324,10 @@ class RoutingOrchestrator:
         seen_external = set()
         for inbound in inventory["inbounds"]:
             if (inbound.get("panel_type") != "xui"
-                    or inbound.get("xui_node_mode", "external") == "native"
+                    or (
+                        inbound.get("xui_node_mode", "external") == "native"
+                        and int(inbound.get("port") or 0) not in XUI_WORKER_RESERVED_PORTS
+                    )
                     or not inbound.get("external_target")):
                 continue
             target_id = f"external:{inbound['panel_id']}:{int(inbound['inbound_number']):02d}"
@@ -483,7 +490,10 @@ class RoutingOrchestrator:
                 "o3_cluster_id": str(inbound["o3_cluster_id"]),
                 "destination_type": (
                     "external" if inbound.get("panel_type") == "xui"
-                    and inbound.get("xui_node_mode", "external") != "native"
+                    and (
+                        inbound.get("xui_node_mode", "external") != "native"
+                        or int(inbound.get("port") or 0) in XUI_WORKER_RESERVED_PORTS
+                    )
                     else "physical"
                 ),
                 "destination_address": inbound.get("external_target"),
@@ -493,6 +503,7 @@ class RoutingOrchestrator:
                     [str(value) for value in json.loads(inbound.get("xui_node_zone_ids") or "[]")]
                     if inbound.get("panel_type") == "xui"
                     and inbound.get("xui_node_mode", "external") == "native"
+                    and int(inbound.get("port") or 0) not in XUI_WORKER_RESERVED_PORTS
                     else []
                 ),
             })
