@@ -56,9 +56,24 @@ jobs:
       - run: go test ./...
       - run: go build -trimpath -ldflags='-s -w' -o /tmp/o3-cellular-probe .
 
+  xui-client-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: tools/xui-client-sync
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/xui-client-sync/go.mod
+          cache-dependency-path: tools/xui-client-sync/go.sum
+      - run: go test ./...
+      - run: go build -trimpath -ldflags='-s -w' -o /tmp/o3-xui-client-sync .
+
   build-image:
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    needs: [controller, agent, cellular-probe]
+    needs: [controller, agent, cellular-probe, xui-client-sync]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

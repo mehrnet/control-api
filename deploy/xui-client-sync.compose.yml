@@ -1,0 +1,26 @@
+services:
+  client-sync:
+    image: alpine:3.22
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      panel:
+        condition: service_started
+    env_file:
+      - .o3-client-sync.env
+    environment:
+      O3_XUI_DATABASE_URL: postgres://${XUI_POSTGRES_USER:-xui}:${XUI_POSTGRES_PASSWORD}@postgres:5432/${XUI_POSTGRES_DB:-xui}?sslmode=disable
+    command: ["/usr/local/bin/o3-xui-client-sync"]
+    volumes:
+      - ./o3-xui-client-sync:/usr/local/bin/o3-xui-client-sync:ro
+    networks:
+      - default
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9810/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    mem_limit: 64m
+    cpus: 0.25
