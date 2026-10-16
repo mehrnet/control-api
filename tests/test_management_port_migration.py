@@ -218,6 +218,17 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
              "vless", "tcp", "tls", json.dumps({"tag": "reserved"})),
         )
         db.execute(
+            "INSERT INTO inbound_registry VALUES (?,?,?,?,?,?)",
+            ("kovira", "xui", "info", 9, now, now),
+        )
+        db.execute(
+            "INSERT INTO inbounds VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (1, "kovira", "xui", "3x-ui", "info", "0.0.0.0", 1234,
+             "vless", "tcp", "none", json.dumps({
+                 "tag": "info", "source_inbound_id": 99,
+             })),
+        )
+        db.execute(
             "INSERT INTO probe_runs(id,started_at,status,samples,timeout_ms) "
             "VALUES (1,?,'ok',1,1000)", (now,),
         )
@@ -262,6 +273,7 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
         and route["mode"] == "local" for route in selected_customer
     )
     assert not any(route["destination_port"] == 2053 for route in selected_customer)
+    assert not any(route["destination_port"] == 1234 for route in selected_customer)
 
     native_sv2 = tmp_path / "native-sv2"
     monkeypatch.setattr(sys, "argv", [

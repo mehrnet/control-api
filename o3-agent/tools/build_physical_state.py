@@ -646,7 +646,39 @@ exec /app/DockerEntrypoint.sh
                    ORDER BY r.inbound_number""",
                 (scan_id, panel_id),
             ).fetchall()
+            routable_xui_source_ids: set[int] = set()
+            for host_row in db.execute(
+                "SELECT payload FROM hosts WHERE scan_id=? AND panel_id=?",
+                (scan_id, panel_id),
+            ).fetchall():
+                try:
+                    host_payload = json.loads(host_row[0] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if host_payload.get("_xui_routable") is not True:
+                    continue
+                routable_xui_source_ids.update(
+                    int(value) for value in host_payload.get("_xui_inbound_ids") or []
+                    if str(value).isdigit()
+                )
             for inbound in inbound_rows if str(panel["xui_node_mode"]) == "native" else []:
+                try:
+                    inbound_payload = json.loads(inbound["payload"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    inbound_payload = {}
+                source_inbound_id = inbound_payload.get("source_inbound_id")
+                if (
+                    source_inbound_id is not None
+                    and (
+                        not str(source_inbound_id).isdigit()
+                        or int(source_inbound_id) not in routable_xui_source_ids
+                    )
+                ):
+                    # Informational/loopback subscription rows belong only to
+                    # the master. They have no customer-routable custom host,
+                    # so neither a worker listener nor its data-plane health
+                    # check should be generated.
+                    continue
                 # Some master-local listeners (notably the 3x-ui web/subscription
                 # ports) cannot be cloned onto a worker. The route planner keeps
                 # those assignments external. Never let the worker's own control
