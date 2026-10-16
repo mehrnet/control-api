@@ -182,6 +182,22 @@ def test_native_xui_registration_mirrors_template_tests_and_enrolls(monkeypatch)
                 return {"id": 17}
             if path == "/panel/api/nodes/probe/17":
                 return {"status": "online", "latencyMs": 12}
+            if path == "/panel/api/inbounds/list":
+                return [
+                    {"id": 1, "nodeId": None, "enable": True, "port": 443,
+                     "protocol": "vless", "remark": "local", "settings": "{}",
+                     "streamSettings": "{}", "sniffing": "{}", "tag": "in-443-tcp",
+                     "clientStats": [{"email": "user", "up": 10, "down": 20}]},
+                    {"id": 2, "nodeId": None, "enable": True, "port": 2053,
+                     "protocol": "vless", "tag": "in-2053-tcp"},
+                ]
+            if path == "/panel/api/inbounds/add":
+                assert value["nodeId"] == 17
+                assert value["excludeFromSub"] is True
+                assert value["tag"] == ""
+                assert value["clientStats"] == []
+                return {"id": 31, "tag": "n17-in-443-tcp", "port": 443,
+                        "protocol": "vless"}
             if path == "/panel/api/xray/update":
                 assert form is True
                 assert value["outboundTestUrl"] == "https://probe.example/204"
@@ -210,4 +226,60 @@ def test_native_xui_registration_mirrors_template_tests_and_enrolls(monkeypatch)
     )
     assert result["status"] == "created"
     assert result["node_id"] == "17"
+    assert result["inbound_sync"]["expected"] == 1
+    assert result["inbound_sync"]["present"] == 1
+    assert result["inbound_sync"]["reserved_skipped"] == [2053]
     assert any("o3_panel_node_registrations" in sql for sql, _ in db.statements)
+
+
+def test_native_xui_registration_reuses_existing_node_inbounds(monkeypatch):
+    module = load_module()
+    add_calls = []
+
+    class Session:
+        def __init__(self, base, *args):
+            self.base = base
+
+        def login(self):
+            pass
+
+        def call(self, path, method="GET", value=None, form=False):
+            if path == "/panel/api/setting/all":
+                return {}
+            if path == "/panel/api/xray/":
+                return {}
+            if path == "/panel/api/nodes/list":
+                return [{"id": 4, "name": "O3 test", "address": "192.0.2.10",
+                         "port": 60123}]
+            if path == "/panel/api/nodes/probe/4":
+                return {"status": "online"}
+            if path == "/panel/api/inbounds/list":
+                return [
+                    {"id": 1, "nodeId": None, "enable": True, "port": 443,
+                     "protocol": "vless", "settings": "{}", "streamSettings": "{}"},
+                    {"id": 2, "nodeId": 4, "enable": True, "port": 443,
+                     "protocol": "vless"},
+                ]
+            if path == "/panel/api/inbounds/add":
+                add_calls.append(value)
+                return {}
+            raise AssertionError(path)
+
+    class DB:
+        def execute(self, *_args, **_kwargs):
+            return None
+
+    monkeypatch.setattr(module, "XUISession", Session)
+    monkeypatch.setattr(module, "mark_management_switched", lambda *args: None)
+    result = module.reconcile_xui_native(
+        DB(), "zone-1",
+        {"panel_id": "kovira", "base_url": "https://master/panel", "username": "u",
+         "password": "p", "api_token": ""},
+        {"panel_id": "kovira", "container": "o3-kovira-xui",
+         "worker": {"scheme": "https", "address": "192.0.2.10", "port": 60123,
+                    "base_path": "/o3-node/", "username": "wu", "password": "wp"},
+         "body": {"name": "O3 test", "address": "192.0.2.10", "port": 60123}},
+    )
+    assert add_calls == []
+    assert result["inbound_sync"]["expected"] == 1
+    assert result["inbound_sync"]["present"] == 1

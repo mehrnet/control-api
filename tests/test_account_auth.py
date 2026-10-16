@@ -164,7 +164,12 @@ def test_xui_mode_change_queues_backend_plan_after_zone_staging(tmp_path: Path) 
             "SELECT depends_on_json FROM reconciliation_jobs WHERE work_key=?",
             ("panel-inventory:xui",),
         ).fetchone()
+        zone_job = db.execute(
+            "SELECT payload_json FROM reconciliation_jobs WHERE work_key=?",
+            ("zone:sv1",),
+        ).fetchone()
     assert json.loads(route_job["depends_on_json"]) == ["zone:sv1"]
+    assert json.loads(zone_job["payload_json"])["force_node_refresh"] is False
 
 
 def test_panel_connection_test_reports_auth_failure(tmp_path: Path, monkeypatch) -> None:

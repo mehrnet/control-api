@@ -4921,7 +4921,11 @@ exec sudo "$tmp"
                     reconcile_jobs.append(store.enqueue_reconciliation(
                         f"zone:{zone_id}", "zone.reconcile", scope_type="zone",
                         scope_id=zone_id, trigger="panel.xui-migration", priority=75,
-                        payload={"zone_id": zone_id, "force_node_refresh": True},
+                        # Registration hashes already detect newly added or
+                        # removed native workers. Refreshing every unrelated
+                        # panel node here makes a scoped migration slower than
+                        # the dirty-signal interval and can starve promotion.
+                        payload={"zone_id": zone_id, "force_node_refresh": False},
                         reason=f"3x-ui worker placement changed for {panel_id}",
                         depends_on=[job["work_key"]],
                     )["work_key"])

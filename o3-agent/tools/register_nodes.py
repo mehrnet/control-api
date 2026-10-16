@@ -23,6 +23,19 @@ from o3_controller.tool_store import open_controller_store
 
 PANEL_USER_AGENT = "O3-Controller/1.0"
 
+# A worker panel uses these ports for its own control and subscription servers.
+# They cannot simultaneously be used by an Xray inbound inside that worker.
+XUI_WORKER_RESERVED_PORTS = frozenset({2053, 2096})
+
+# Keep this explicit. 3x-ui's inbound response contains derived and accounting
+# fields which must not be replayed as part of a create request.
+XUI_INBOUND_CREATE_FIELDS = (
+    "total", "remark", "subSortIndex", "excludeFromSub", "enable",
+    "expiryTime", "trafficReset", "trafficResetDay", "listen", "port",
+    "protocol", "settings", "streamSettings", "tag", "sniffing",
+    "shareAddrStrategy", "shareAddr", "disableFlow", "clientStats",
+)
+
 
 class XUISession:
     """Small session/CSRF client used only for native 3x-ui enrollment."""
@@ -80,6 +93,63 @@ class XUISession:
             detail = result.get("msg") if isinstance(result, dict) else "invalid response"
             raise RuntimeError(f"3x-ui {method} {path} failed: {detail}")
         return result.get("obj")
+
+
+def ensure_xui_node_inbounds(master: XUISession, remote_id: str) -> dict[str, Any]:
+    """Create excluded node-owned copies of every active local inbound.
+
+    Registering a native 3x-ui node only establishes the control channel; it
+    does not clone panel-local inbounds. Creating the copies through the master
+    is important because it gives 3x-ui ownership of client/traffic syncing and
+    makes its normal dirty/reconcile path push the configuration to the worker.
+    The copies are excluded from subscriptions, so existing customer links stay
+    stable while O3 moves their backend route underneath the permanent lease.
+    """
+    node_id = int(remote_id)
+    inbounds = master.call("/panel/api/inbounds/list") or []
+    local = [
+        item for item in inbounds
+        if item.get("nodeId") in (None, 0)
+        and bool(item.get("enable"))
+        and int(item.get("port") or 0) not in XUI_WORKER_RESERVED_PORTS
+    ]
+    existing = {
+        (int(item.get("port") or 0), str(item.get("protocol") or ""))
+        for item in inbounds if int(item.get("nodeId") or 0) == node_id
+    }
+    created: list[dict[str, Any]] = []
+    for source in local:
+        identity = (int(source.get("port") or 0), str(source.get("protocol") or ""))
+        if identity in existing:
+            continue
+        payload = {key: source[key] for key in XUI_INBOUND_CREATE_FIELDS if key in source}
+        payload.update({
+            "nodeId": node_id,
+            "excludeFromSub": True,
+            # Let 3x-ui generate its n<node>-scoped tag. Reusing the local tag
+            # would either collide or depend on an implementation-side fallback.
+            "tag": "",
+            # Node counters start from their own zero baseline. The shared
+            # client records still carry limits and lifecycle state in settings.
+            "clientStats": [],
+        })
+        result = master.call("/panel/api/inbounds/add", "POST", payload) or {}
+        created.append({
+            "id": result.get("id"), "port": identity[0],
+            "protocol": identity[1], "tag": result.get("tag"),
+        })
+        existing.add(identity)
+    return {
+        "expected": len(local), "present": len(existing & {
+            (int(item.get("port") or 0), str(item.get("protocol") or "")) for item in local
+        }),
+        "created": created,
+        "reserved_skipped": sorted({
+            int(item.get("port") or 0) for item in inbounds
+            if item.get("nodeId") in (None, 0) and bool(item.get("enable"))
+            and int(item.get("port") or 0) in XUI_WORKER_RESERVED_PORTS
+        }),
+    }
 
 
 def reconcile_xui_native(db: Any, zone_id: str, panel: Any,
@@ -166,6 +236,12 @@ def reconcile_xui_native(db: Any, zone_id: str, panel: Any,
         raise RuntimeError(
             "3x-ui node probe failed: " + str(probe.get("error") or probe.get("status") or "unknown")
         )
+    inbound_sync = ensure_xui_node_inbounds(master, remote_id)
+    if inbound_sync["present"] != inbound_sync["expected"]:
+        raise RuntimeError(
+            "3x-ui node inbound staging incomplete: "
+            f"{inbound_sync['present']}/{inbound_sync['expected']} present"
+        )
     db.execute(
         """INSERT OR REPLACE INTO o3_panel_node_registrations
            (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
@@ -175,7 +251,8 @@ def reconcile_xui_native(db: Any, zone_id: str, panel: Any,
     )
     mark_management_switched(db, zone_id, registration)
     return {"panel_id": panel["panel_id"], "container": registration["container"],
-            "status": status, "node_id": remote_id, "probe": probe}
+            "status": status, "node_id": remote_id, "probe": probe,
+            "inbound_sync": inbound_sync}
 
 
 def request(base: str, token: str, path: str, method: str = "GET", value=None):
