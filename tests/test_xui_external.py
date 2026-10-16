@@ -109,9 +109,77 @@ def test_xui_native_scan_reconciles_added_and_deleted_worker_clients():
     ])
 
     assert result == {"checked": 1, "updated": 1, "errors": []}
-    assert client.updates[0][0] == "/panel/api/inbounds/update/31"
-    updated = json.loads(client.updates[0][1]["settings"])
-    assert updated["clients"] == desired
+    assert client.updates == [
+        ("/panel/api/clients/bulkDetach", {
+            "emails": ["deleted"], "inboundIds": [31],
+        }),
+        ("/panel/api/clients/bulkAttach", {
+            "emails": ["added"], "inboundIds": [31],
+        }),
+    ]
+
+
+def test_xui_native_scan_replaces_changed_worker_client_in_bulk():
+    class Client(XUIClient):
+        def __init__(self, config):
+            super().__init__(config)
+            self.updates = []
+
+        def _post(self, path, value):
+            self.updates.append((path, value))
+            return {}
+
+    client = Client(PanelConfig(
+        id="native", name="Native", base_url="https://panel.example",
+        panel_type="xui", xui_node_mode="native",
+    ))
+    result = client.repair_native_inbound_clients([
+        {"id": 1, "nodeId": None, "tag": "in-443-tcp", "port": 443,
+         "protocol": "vless", "settings": {"clients": [
+             {"email": "changed", "id": "one", "enable": False},
+         ]}},
+        {"id": 31, "nodeId": 7, "tag": "n7-in-443-tcp", "port": 443,
+         "protocol": "vless", "excludeFromSub": True,
+         "settings": {"clients": [
+             {"email": "changed", "id": "one", "enable": True},
+         ]}},
+    ])
+
+    assert result == {"checked": 1, "updated": 1, "errors": []}
+    assert client.updates == [
+        ("/panel/api/clients/bulkDetach", {
+            "emails": ["changed"], "inboundIds": [31],
+        }),
+        ("/panel/api/clients/bulkAttach", {
+            "emails": ["changed"], "inboundIds": [31],
+        }),
+    ]
+
+
+def test_xui_native_scan_ignores_storage_timestamps_and_default_encoding():
+    class Client(XUIClient):
+        def _post(self, path, value):
+            raise AssertionError((path, value))
+
+    client = Client(PanelConfig(
+        id="native", name="Native", base_url="https://panel.example",
+        panel_type="xui", xui_node_mode="native",
+    ))
+    result = client.repair_native_inbound_clients([
+        {"id": 1, "nodeId": None, "tag": "in-443-tcp", "port": 443,
+         "protocol": "vless", "settings": {"clients": [
+             {"email": "same", "id": "one", "enable": True,
+              "flow": "", "updated_at": 1},
+         ]}},
+        {"id": 31, "nodeId": 7, "tag": "n7-in-443-tcp", "port": 443,
+         "protocol": "vless", "excludeFromSub": True,
+         "settings": {"clients": [
+             {"email": "same", "id": "one", "enable": True,
+              "flow": None, "resetDay": 0, "updated_at": 2},
+         ]}},
+    ])
+
+    assert result == {"checked": 1, "updated": 0, "errors": []}
 
 
 def test_xui_external_scan_never_mutates_node_inbounds():

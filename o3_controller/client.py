@@ -807,12 +807,46 @@ class XUIClient:
     @staticmethod
     def _xui_client_state(clients: list[dict[str, Any]]) -> tuple[str, ...]:
         # Membership order is not semantically relevant and some 3x-ui builds
-        # normalize it after a write. Comparing canonical rows prevents an
-        # otherwise clean scan from rewriting every worker indefinitely.
+        # normalize omitted values and timestamps after a write. Compare only
+        # the client contract that affects authentication, limits and runtime;
+        # database bookkeeping must not make every scan rewrite every worker.
+        string_fields = (
+            "id", "security", "password", "flow", "auth", "privateKey",
+            "publicKey", "preSharedKey", "forwardedPorts", "secret", "adTag",
+            "email", "subId", "group", "comment", "trafficReset",
+        )
+        integer_fields = (
+            "keepAlive", "limitIp", "totalGB", "expiryTime", "tgId", "reset",
+            "resetDay", "resetWeekday", "resetMax", "trafficResetDay",
+        )
+
+        def runtime_projection(client: dict[str, Any]) -> dict[str, Any]:
+            projected: dict[str, Any] = {
+                field: str(client.get(field) or "") for field in string_fields
+            }
+            projected.update({
+                field: int(client.get(field) or 0) for field in integer_fields
+            })
+            projected["enable"] = bool(client.get("enable", True))
+            projected["allowedIPs"] = tuple(client.get("allowedIPs") or ())
+            projected["allowedIPsByInbound"] = client.get("allowedIPsByInbound") or {}
+            projected["reverse"] = client.get("reverse") or {}
+            return projected
+
         return tuple(sorted(
-            json.dumps(client, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            json.dumps(runtime_projection(client), sort_keys=True,
+                       separators=(",", ":"), ensure_ascii=False)
             for client in clients
         ))
+
+    @staticmethod
+    def _xui_client_key(client: dict[str, Any]) -> str:
+        """Return the stable identity used by 3x-ui's client APIs."""
+        for field in ("email", "id", "password", "auth"):
+            value = str(client.get(field) or "").strip()
+            if value:
+                return f"{field}:{value}"
+        return ""
 
     def repair_native_inbound_clients(
         self, inbounds: list[dict[str, Any]],
@@ -862,17 +896,48 @@ class XUIClient:
             if inbound_id is None:
                 errors.append("node-owned inbound without an id")
                 continue
-            payload = dict(worker)
-            settings = self._json_object(worker.get("settings"))
-            settings["clients"] = source_clients
-            # Preserve the representation accepted by the panel build. Older
-            # releases return JSON strings while newer releases return objects.
-            payload["settings"] = (
-                json.dumps(settings, separators=(",", ":"), ensure_ascii=False)
-                if isinstance(worker.get("settings"), str) else settings
+            desired = {
+                key: client for client in source_clients
+                if (key := self._xui_client_key(client))
+            }
+            actual = {
+                key: client for client in worker_clients
+                if (key := self._xui_client_key(client))
+            }
+            changed = {
+                key for key in desired.keys() & actual.keys()
+                if self._xui_client_state([desired[key]])
+                != self._xui_client_state([actual[key]])
+            }
+            detach = sorted(
+                str(actual[key].get("email") or "").strip()
+                for key in ((actual.keys() - desired.keys()) | changed)
+                if str(actual[key].get("email") or "").strip()
             )
+            attach = sorted(
+                str(desired[key].get("email") or "").strip()
+                for key in ((desired.keys() - actual.keys()) | changed)
+                if str(desired[key].get("email") or "").strip()
+            )
+            if not detach and not attach:
+                errors.append(
+                    f"inbound {inbound_id}: client drift has no actionable email identity"
+                )
+                continue
             try:
-                self._post(f"/panel/api/inbounds/update/{int(inbound_id)}", payload)
+                # 3x-ui treats node-owned inbound settings as a runtime
+                # projection: the generic inbound update endpoint acknowledges
+                # client changes but deliberately does not persist them.  Its
+                # client API is the authoritative mutation path and fans each
+                # bulk operation out to the native worker.
+                if detach:
+                    self._post("/panel/api/clients/bulkDetach", {
+                        "emails": detach, "inboundIds": [int(inbound_id)],
+                    })
+                if attach:
+                    self._post("/panel/api/clients/bulkAttach", {
+                        "emails": attach, "inboundIds": [int(inbound_id)],
+                    })
                 updated += 1
             except Exception as exc:
                 errors.append(f"inbound {inbound_id}: {exc}")
