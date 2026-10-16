@@ -712,8 +712,16 @@
           </div>
           <section id="externalRouting" class="external-routing hidden">
             <div class="route-notation">
-              <span>Direct data plane — no O³ containers are created</span
-              ><code>relay → target</code>
+              <span>3x-ui data plane and native worker migration</span
+              ><code id="xuiModePath">relay → external target</code>
+            </div>
+            <div class="group wide">
+              <label for="formXuiNodeMode">Node mode</label
+              ><select id="formXuiNodeMode" class="field">
+                <option value="external">External · current target</option>
+                <option value="native-canary">Native canary · stage workers only</option>
+                <option value="native">Native · use verified workers</option>
+              </select><small>Canary mode creates and registers workers while customer traffic stays on the external target.</small>
             </div>
             <div class="group">
               <label for="formExternalTarget">External target</label
@@ -740,6 +748,11 @@
                 >Occupies Y in <span class="mono">3YPII</span> for this external
                 panel.</small
               >
+            </div>
+            <div id="xuiWorkerPlacement" class="group wide hidden">
+              <label for="formXuiNodeZones">Physical worker placement</label>
+              <select id="formXuiNodeZones" class="field" multiple size="5"></select>
+              <small>Select one server for the first canary. Native promotion is blocked until every selected worker is registered and healthy.</small>
             </div>
           </section>
           <div class="group">

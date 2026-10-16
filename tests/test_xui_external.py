@@ -1,4 +1,7 @@
 import json
+import time
+
+import pytest
 
 from o3_controller.client import XUIClient
 from o3_controller.config import PanelConfig
@@ -74,9 +77,35 @@ def test_xui_native_template_excludes_panel_identity_and_secrets():
 
 def test_panel_registry_accepts_native_xui_without_external_target(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
+    now = utc_now()
+    with store.connect() as db:
+        db.execute(
+            """INSERT INTO o3_zones
+               (zone_id,node_number,name,role,address,api_url,api_token,cell_id,
+                enabled,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            ("sv1", 1, "Server 1", "physical", "192.0.2.10",
+             "http://192.0.2.10:63003", "token", "cell-1", 1, now, now),
+        )
+        db.execute(
+            """INSERT INTO o3_panel_node_registrations
+               (zone_id,panel_id,container_name,remote_node_id,remote_name,
+                management_port,updated_at) VALUES (?,?,?,?,?,?,?)""",
+            ("sv1", "native-xui", "worker", "1", "O3 worker", 60001, now),
+        )
+        db.execute(
+            """INSERT INTO controller_zone_current
+               (zone_id,status,collected_at_ms,observability_present,metering_present,
+                payload_json) VALUES (?,?,?,?,?,?)""",
+            ("sv1", "connected", int(time.time() * 1000), 1, 0,
+             json.dumps({"observability": {"panels": [{
+                 "panel_id": "native-xui", "running": 1, "healthy": 1, "missing": 0,
+             }]}})),
+        )
     panel = store.upsert_panel({
         "id": "native-xui", "name": "Native", "base_url": "https://panel.example",
         "panel_type": "xui", "xui_node_mode": "native",
+        "xui_node_zone_ids": ["sv1"],
         "username": "admin", "password": "secret",
     })
     assert panel["xui_node_mode"] == "native"
@@ -87,15 +116,30 @@ def test_panel_registry_accepts_native_xui_without_external_target(tmp_path):
 
 def test_panel_registry_native_canary_preserves_external_route(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
+    now = utc_now()
+    with store.connect() as db:
+        db.execute(
+            """INSERT INTO o3_zones
+               (zone_id,node_number,name,role,address,api_url,api_token,cell_id,
+                enabled,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            ("sv1", 1, "Server 1", "physical", "192.0.2.10",
+             "http://192.0.2.10:63003", "token", "cell-1", 1, now, now),
+        )
     panel = store.upsert_panel({
         "id": "canary-xui", "name": "Canary", "base_url": "https://panel.example",
         "panel_type": "xui", "xui_node_mode": "native-canary",
         "external_target": "198.51.100.9", "external_slot": 4,
+        "xui_node_zone_ids": ["sv1"],
         "username": "admin", "password": "secret",
     })
     assert panel["xui_node_mode"] == "native-canary"
     assert panel["external_target"] == "198.51.100.9"
     assert panel["external_slot"] == 4
+    assert panel["xui_node_zone_ids"] == ["sv1"]
+
+    with pytest.raises(ValueError, match="registered before promotion"):
+        store.upsert_panel({"xui_node_mode": "native"}, "canary-xui")
 
 
 def test_xui_inventory_keeps_custom_hosts_without_unique_inbound():

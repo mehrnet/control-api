@@ -489,6 +489,12 @@ class RoutingOrchestrator:
                 "destination_address": inbound.get("external_target"),
                 "destination_port": int(inbound["port"]),
                 "destination_slot": inbound.get("external_slot"),
+                "allowed_physical_zones": (
+                    [str(value) for value in json.loads(inbound.get("xui_node_zone_ids") or "[]")]
+                    if inbound.get("panel_type") == "xui"
+                    and inbound.get("xui_node_mode", "external") == "native"
+                    else []
+                ),
             })
         if not managed:
             summary = {
@@ -614,6 +620,20 @@ class RoutingOrchestrator:
                     ),
                 )
                 member_panels = sorted({str(item["panel_id"]) for item in members})
+                constrained = [
+                    set(item.get("allowed_physical_zones") or [])
+                    for item in members if item["destination_type"] == "physical"
+                    and item.get("allowed_physical_zones")
+                ]
+                allowed_targets = set.intersection(*constrained) if constrained else set()
+                member_bindings = [
+                    binding for binding in ordered_bindings
+                    if not allowed_targets or str(binding["target_zone"]) in allowed_targets
+                ]
+                if not member_bindings:
+                    raise ValueError(
+                        f"no direct route targets a selected native worker for {group}"
+                    )
                 # Keep an existing healthy direct ingress pinned. During an
                 # outage only groups owned by the failed server should move;
                 # globally reshuffling every healthy hostname creates needless
@@ -627,17 +647,17 @@ class RoutingOrchestrator:
                 if len(previous_ingress) == 1:
                     previous_zone = next(iter(previous_ingress))
                     preserved_binding = next(
-                        (binding for binding in ordered_bindings
+                        (binding for binding in member_bindings
                          if str(binding["target_zone"]) == previous_zone),
                         None,
                     )
                 route_floor = min(
                     sum(panel_route_load[(panel, int(binding["route_number"]))]
                         for panel in member_panels)
-                    for binding in ordered_bindings
+                    for binding in member_bindings
                 )
                 candidates = [
-                    binding for binding in ordered_bindings
+                    binding for binding in member_bindings
                     if sum(panel_route_load[(panel, int(binding["route_number"]))]
                            for panel in member_panels) == route_floor
                 ]
@@ -645,8 +665,8 @@ class RoutingOrchestrator:
                     hashlib.sha256("|".join(member_panels).encode()).digest()[:4], "big"
                 )
                 rank = {
-                    int(binding["route_number"]): (index - seed) % len(ordered_bindings)
-                    for index, binding in enumerate(ordered_bindings)
+                    int(binding["route_number"]): (index - seed) % len(member_bindings)
+                    for index, binding in enumerate(member_bindings)
                 }
                 selected_binding = preserved_binding or min(
                     candidates,
@@ -788,7 +808,10 @@ class RoutingOrchestrator:
             previous = previous_by_host.get(
                 (item["panel_id"], str(item["host_id"])), {}
             ).get("physical_zone")
-            return str(previous) if previous in physical_zones else None
+            allowed = set(item.get("allowed_physical_zones") or [])
+            return str(previous) if previous in physical_zones and (
+                not allowed or previous in allowed
+            ) else None
 
         def path_cost(relay_id: str, physical_id: str) -> float:
             row = matrix.get((relay_id, physical_id))
@@ -806,7 +829,11 @@ class RoutingOrchestrator:
         def relay_item_cost(relay_id: str, item: dict[str, Any]) -> float:
             if item["destination_type"] == "external":
                 return path_cost(relay_id, item_target(item))
-            reachable = [path_cost(relay_id, physical) for physical in physical_ids]
+            allowed = set(item.get("allowed_physical_zones") or [])
+            reachable = [
+                path_cost(relay_id, physical) for physical in physical_ids
+                if not allowed or physical in allowed
+            ]
             return sum(reachable) / len(reachable) if reachable else 1_000_000
 
         # Existing healthy ingress placement is sticky. Capacity balancing is
@@ -888,6 +915,13 @@ class RoutingOrchestrator:
         host_limit = max(
             math.ceil(len(physical_items) / len(physical_ids)) if physical_ids else 0,
             max(pinned_physical_load.values(), default=0),
+            max((
+                sum(
+                    set(item.get("allowed_physical_zones") or []) == {physical}
+                    for item in physical_items
+                )
+                for physical in physical_ids
+            ), default=0),
         )
         pinned_pair_load = Counter(
             (group_relay[item["address_key"]], physical)
@@ -905,6 +939,9 @@ class RoutingOrchestrator:
         solver_items = [{**item, "relay_zone": group_relay[item["address_key"]]} for item in ordered]
 
         def solver_cost(index: int, relay: str, physical: str) -> float | None:
+            allowed = set(solver_items[index].get("allowed_physical_zones") or [])
+            if allowed and physical not in allowed:
+                return None
             value = path_cost(relay, physical)
             if value >= 1_000_000:
                 return None

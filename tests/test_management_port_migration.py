@@ -119,12 +119,13 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
             """INSERT INTO panel_registry
                (panel_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
                 o3_enabled,o3_state,name,base_url,username,password,panel_type,
-                external_target,external_slot,xui_node_mode,verify_tls,timeout_seconds,
+                external_target,external_slot,xui_node_mode,xui_node_zone_ids,verify_tls,timeout_seconds,
                 enabled,deleted,created_at,updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             ("kovira", 4, 4, "cell-1", "C", 4, 1, "enabled", "Kovira",
              "https://master.example/panel", "admin", "secret", "xui",
-             "198.51.100.9", 4, "native-canary", 1, 15, 1, 0, now, now),
+             "198.51.100.9", 4, "native-canary", json.dumps(["sv1"]),
+             1, 15, 1, 0, now, now),
         )
         db.execute(
             "INSERT INTO panel_snapshots VALUES (?,?,?,?,?,?)",
@@ -175,3 +176,27 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
         "inbound_id": "07", "backend_id": "external:kovira", "core_id": "xui",
         "inbound_tag": "reality", "scope": "hop", "edge_accounted": False,
     }]
+
+    # Canary placement is explicit. Other physical zones retain only the
+    # external route and must not allocate worker/PostgreSQL resources.
+    with store.connect() as db:
+        db.execute(
+            """INSERT INTO o3_zones
+               (zone_id,node_number,name,role,address,api_url,api_token,cell_id,
+                enabled,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            ("sv2", 2, "Server 2", "physical", "192.0.2.20",
+             "http://192.0.2.20:63003", "token", "cell-1", 1, now, now),
+        )
+    second_output = tmp_path / "desired-sv2"
+    monkeypatch.setattr(sys, "argv", [
+        str(ROOT / "o3-agent" / "tools" / "build_physical_state.py"),
+        "--db", str(database), "--output", str(second_output), "--node-id", "sv2",
+        "--node-name", "Server 2", "--node-domain", "n-second.o3.w4r.app",
+        "--node-address", "192.0.2.20", "--node-digit", "2",
+    ])
+    module.main()
+    second = json.loads((second_output / "desired.json").read_text())
+    assert not any(item["name"] == "o3-xui-postgres" for item in second["containers"])
+    assert not any(item["name"].endswith("-xui") for item in second["containers"])
+    assert [route for route in second["routes"] if route.get("panel_id") == "kovira"] == customer

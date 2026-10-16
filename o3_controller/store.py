@@ -23,6 +23,7 @@ PANEL_REGISTRY_MIGRATIONS = {
     "external_target": "TEXT",
     "external_slot": "INTEGER",
     "xui_node_mode": "TEXT NOT NULL DEFAULT 'external'",
+    "xui_node_zone_ids": "TEXT",
     "managed_core_ids": "TEXT",
     "o3_slot": "INTEGER",
     "o3_enabled": "INTEGER NOT NULL DEFAULT 1",
@@ -810,6 +811,7 @@ class Store:
                     external_target TEXT,
                     external_slot INTEGER,
                     xui_node_mode TEXT NOT NULL DEFAULT 'external',
+                    xui_node_zone_ids TEXT,
                     managed_core_ids TEXT,
                     version_host_id TEXT,
                     monitored_subscription_url TEXT,
@@ -4216,7 +4218,8 @@ class Store:
                 """SELECT i.*,r.inbound_number,p.panel_number,
                           coalesce(p.o3_cluster_slot,p.o3_slot,p.panel_number) AS o3_slot,
                           p.o3_cell_id,p.o3_cluster_id,c.port_digit AS o3_cluster_digit,
-                          p.panel_type,p.external_target,p.external_slot,p.xui_node_mode
+                          p.panel_type,p.external_target,p.external_slot,p.xui_node_mode,
+                          p.xui_node_zone_ids
                    FROM inbounds i
                    JOIN inbound_registry r ON r.panel_id=i.panel_id AND r.core_id=i.core_id AND r.tag=i.tag
                    JOIN panel_registry p ON p.panel_id=i.panel_id
@@ -6726,14 +6729,15 @@ class Store:
                     """INSERT INTO panel_registry
                        (panel_id,short_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
                         o3_enabled,o3_state,name,base_url,username,password,api_token,
-                        proxy_url,verify_tls,timeout_seconds,panel_type,external_target,external_slot,xui_node_mode,managed_core_ids,
+                        proxy_url,verify_tls,timeout_seconds,panel_type,external_target,external_slot,xui_node_mode,xui_node_zone_ids,managed_core_ids,
                         enabled,deleted,created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (panel.id, allocate_public_id(db, "panel_registry"), number, slot if cluster_id == "C" else None,
                      cell_id, cluster_id, slot, 1, "enabled", panel.name, panel.base_url,
                      panel.username, panel.password,
                      panel.api_token, panel.proxy_url, int(panel.verify_tls), panel.timeout_seconds, panel.panel_type,
                      panel.external_target, panel.external_slot, panel.xui_node_mode,
+                     json.dumps(panel.xui_node_zone_ids) if panel.xui_node_zone_ids is not None else None,
                      json.dumps(panel.managed_core_ids) if panel.managed_core_ids is not None else None,
                      1, 0, now, now),
                 )
@@ -6748,6 +6752,8 @@ class Store:
                         timeout_seconds=float(row["timeout_seconds"]), panel_type=row["panel_type"],
                         external_target=row["external_target"], external_slot=row["external_slot"],
                         xui_node_mode=row["xui_node_mode"] or "external",
+                        xui_node_zone_ids=(tuple(json.loads(row["xui_node_zone_ids"]))
+                                           if row["xui_node_zone_ids"] is not None else None),
                         managed_core_ids=(tuple(json.loads(row["managed_core_ids"]))
                                           if row["managed_core_ids"] is not None else None)) for row in rows
         )
@@ -6801,6 +6807,8 @@ class Store:
             panel_type=row["panel_type"], external_target=row["external_target"],
             external_slot=row["external_slot"],
             xui_node_mode=row["xui_node_mode"] or "external",
+            xui_node_zone_ids=(tuple(json.loads(row["xui_node_zone_ids"]))
+                               if row["xui_node_zone_ids"] is not None else None),
             managed_core_ids=(tuple(json.loads(row["managed_core_ids"]))
                               if row["managed_core_ids"] is not None else None),
         )
@@ -7201,8 +7209,12 @@ class Store:
         latest_plan_id = int(latest_plan["id"]) if latest_plan else 0
         now_ms = int(time.time() * 1000)
         health_by_panel: dict[str, dict[str, Any]] = {}
+        native_registered_by_panel: dict[str, set[str]] = {}
         registration_counts: dict[tuple[str, str], int] = {}
         for registration in registrations:
+            native_registered_by_panel.setdefault(
+                str(registration["panel_id"]), set()
+            ).add(str(registration["zone_id"]))
             current = zone_current.get(str(registration["zone_id"])) or {}
             zone_alive = bool(
                 current.get("_controller_status") == "connected" and
@@ -7275,6 +7287,23 @@ class Store:
                 node_health["connected"] == node_health["expected"]
             )
             item["o3_node_health"] = node_health
+            if item.get("panel_type") == "xui":
+                selected = set(item.get("xui_node_zone_ids") or [])
+                registered = native_registered_by_panel.get(item["panel_id"], set()) & selected
+                alive = {
+                    zone_id for zone_id in selected
+                    if (current := zone_current.get(zone_id))
+                    and current.get("_controller_status") == "connected"
+                    and now_ms - int(current.get("_collected_at_ms") or 0) <= 120_000
+                }
+                item["xui_native_state"] = {
+                    "mode": item.get("xui_node_mode") or "external",
+                    "selected": len(selected), "registered": len(registered),
+                    "alive": len(alive),
+                    "ready": bool(selected and selected <= registered and selected <= alive),
+                    "pending_zone_ids": sorted(selected - registered),
+                    "offline_zone_ids": sorted(selected - alive),
+                }
             result.append(item)
         return result
 
@@ -7385,6 +7414,10 @@ class Store:
         result["managed_core_ids"] = (
             json.loads(result["managed_core_ids"])
             if result.get("managed_core_ids") is not None else None
+        )
+        result["xui_node_zone_ids"] = (
+            json.loads(result["xui_node_zone_ids"])
+            if result.get("xui_node_zone_ids") is not None else []
         )
         result["password"] = bool(result.get("password"))
         result["api_token"] = bool(result.get("api_token"))
@@ -7663,6 +7696,27 @@ class Store:
             ) or "external").strip().lower()
             if xui_node_mode not in {"external", "native-canary", "native"}:
                 raise ValueError("3x-ui node mode must be external, native-canary, or native")
+            old_xui_zone_ids = old["xui_node_zone_ids"] if old else None
+            if "xui_node_zone_ids" in data:
+                raw_xui_zone_ids = data.get("xui_node_zone_ids")
+                if raw_xui_zone_ids in (None, ""):
+                    normalized_xui_zone_ids: list[str] = []
+                else:
+                    if isinstance(raw_xui_zone_ids, str):
+                        raw_xui_zone_ids = raw_xui_zone_ids.split(",")
+                    if not isinstance(raw_xui_zone_ids, (list, tuple)):
+                        raise ValueError("3x-ui node zone IDs must be a list")
+                    normalized_xui_zone_ids = list(dict.fromkeys(
+                        str(value).strip() for value in raw_xui_zone_ids
+                        if str(value).strip()
+                    ))
+                xui_node_zone_ids = json.dumps(normalized_xui_zone_ids)
+            else:
+                xui_node_zone_ids = old_xui_zone_ids or json.dumps([])
+                try:
+                    normalized_xui_zone_ids = list(json.loads(xui_node_zone_ids))
+                except (TypeError, json.JSONDecodeError):
+                    normalized_xui_zone_ids = []
             old_core_ids = old["managed_core_ids"] if old else None
             if "managed_core_ids" in data:
                 raw_core_ids = data.get("managed_core_ids")
@@ -7704,13 +7758,93 @@ class Store:
                     external_slot is None or not 0 <= external_slot <= 9
                 ):
                     raise ValueError("external panel destination slot must be between 0 and 9")
-                if xui_node_mode == "native":
-                    external_target = None
-                    external_slot = None
+                if xui_node_mode in {"native-canary", "native"}:
+                    if not normalized_xui_zone_ids:
+                        raise ValueError("native 3x-ui mode requires at least one physical zone")
+                    placeholders = ",".join("?" for _ in normalized_xui_zone_ids)
+                    selected_zones = db.execute(
+                        f"""SELECT zone_id,role,enabled,cell_id,lifecycle_state
+                            FROM o3_zones WHERE zone_id IN ({placeholders})""",
+                        tuple(normalized_xui_zone_ids),
+                    ).fetchall()
+                    selected_by_id = {str(row["zone_id"]): row for row in selected_zones}
+                    unavailable = [
+                        zone_id for zone_id in normalized_xui_zone_ids
+                        if zone_id not in selected_by_id
+                        or selected_by_id[zone_id]["role"] != "physical"
+                        or not bool(selected_by_id[zone_id]["enabled"])
+                        or str(selected_by_id[zone_id]["lifecycle_state"] or "active") != "active"
+                    ]
+                    if unavailable:
+                        raise ValueError(
+                            "3x-ui workers require active physical zones: " + ", ".join(unavailable)
+                        )
+                    if old:
+                        wrong_cell = [
+                            zone_id for zone_id in normalized_xui_zone_ids
+                            if str(selected_by_id[zone_id]["cell_id"] or "cell-1")
+                            != str(old["o3_cell_id"] or "cell-1")
+                        ]
+                        if wrong_cell:
+                            raise ValueError(
+                                "3x-ui worker zones must belong to the panel cell: "
+                                + ", ".join(wrong_cell)
+                            )
+                    if xui_node_mode == "native":
+                        registered = {
+                            str(row[0]) for row in db.execute(
+                                f"""SELECT DISTINCT zone_id FROM o3_panel_node_registrations
+                                    WHERE panel_id=? AND zone_id IN ({placeholders})""",
+                                (pid, *normalized_xui_zone_ids),
+                            ).fetchall()
+                        }
+                        missing = [
+                            zone_id for zone_id in normalized_xui_zone_ids
+                            if zone_id not in registered
+                        ]
+                        if missing:
+                            raise ValueError(
+                                "3x-ui workers must be registered before promotion: "
+                                + ", ".join(missing)
+                            )
+                        current_rows = db.execute(
+                            f"""SELECT zone_id,status,collected_at_ms,payload_json
+                                FROM controller_zone_current
+                                WHERE zone_id IN ({placeholders})""",
+                            tuple(normalized_xui_zone_ids),
+                        ).fetchall()
+                        current_by_zone = {str(row["zone_id"]): row for row in current_rows}
+                        unhealthy = []
+                        now_ms = int(time.time() * 1000)
+                        for zone_id in normalized_xui_zone_ids:
+                            current = current_by_zone.get(zone_id)
+                            if (current is None or current["status"] != "connected"
+                                    or now_ms - int(current["collected_at_ms"] or 0) > 120_000):
+                                unhealthy.append(zone_id)
+                                continue
+                            try:
+                                payload = json.loads(current["payload_json"] or "{}")
+                            except (TypeError, json.JSONDecodeError):
+                                payload = {}
+                            panel_status = next((
+                                value for value in
+                                ((payload.get("observability") or {}).get("panels") or [])
+                                if str(value.get("panel_id") or "") == pid
+                            ), {})
+                            if (int(panel_status.get("running") or 0) < 1
+                                    or int(panel_status.get("healthy") or 0) < 1
+                                    or int(panel_status.get("missing") or 0) > 0):
+                                unhealthy.append(zone_id)
+                        if unhealthy:
+                            raise ValueError(
+                                "3x-ui workers must be online and healthy before promotion: "
+                                + ", ".join(unhealthy)
+                            )
             else:
                 external_target = None
                 external_slot = None
                 xui_node_mode = "external"
+                xui_node_zone_ids = json.dumps([])
             if old:
                 values = {
                     "name": data.get("name", old["name"]), "base_url": data.get("base_url", old["base_url"]),
@@ -7722,13 +7856,13 @@ class Store:
                             name=?,base_url=?,username=?,password=?,api_token=?,
                             proxy_url=?,
                             dns_provider=?,dns_account_id=?,dns_api_token=?,
-                            verify_tls=?,timeout_seconds=?,panel_type=?,external_target=?,external_slot=?,xui_node_mode=?,managed_core_ids=?,version_host_id=?,monitored_subscription_url=?,
+                            verify_tls=?,timeout_seconds=?,panel_type=?,external_target=?,external_slot=?,xui_node_mode=?,xui_node_zone_ids=?,managed_core_ids=?,version_host_id=?,monitored_subscription_url=?,
                             enabled=1,deleted=0,updated_at=?
                             WHERE panel_id=?""",
                            (values["name"], values["base_url"], values["username"], values["password"],
                             values["api_token"], panel_proxy_url, dns_provider, dns_account_id, dns_api_token,
                             values["verify_tls"], values["timeout_seconds"], panel_type,
-                            external_target, external_slot, xui_node_mode, managed_core_ids, version_host_id,
+                            external_target, external_slot, xui_node_mode, xui_node_zone_ids, managed_core_ids, version_host_id,
                             monitored_subscription_url, utc_now(), pid))
             else:
                 number = int(db.execute(
@@ -7743,15 +7877,15 @@ class Store:
                            (panel_id,short_id,panel_number,o3_slot,o3_cell_id,o3_cluster_id,o3_cluster_slot,
                             o3_enabled,o3_state,name,base_url,username,password,api_token,
                             proxy_url,dns_provider,dns_account_id,dns_api_token,verify_tls,timeout_seconds,
-                            panel_type,external_target,external_slot,xui_node_mode,managed_core_ids,version_host_id,
+                            panel_type,external_target,external_slot,xui_node_mode,xui_node_zone_ids,managed_core_ids,version_host_id,
                             monitored_subscription_url,enabled,deleted,created_at,updated_at)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                            (pid, allocate_public_id(db, "panel_registry"), number, slot if cluster_id == "C" else None,
                             cell_id, cluster_id, slot, 1, "enabled", data["name"],
                             data["base_url"].rstrip("/"), data.get("username"), data.get("password"),
                             data.get("api_token"), panel_proxy_url, dns_provider, dns_account_id, dns_api_token,
                             int(data.get("verify_tls", True)), float(data.get("timeout_seconds", 15)),
-                            panel_type, external_target, external_slot, xui_node_mode, managed_core_ids, version_host_id,
+                            panel_type, external_target, external_slot, xui_node_mode, xui_node_zone_ids, managed_core_ids, version_host_id,
                             monitored_subscription_url, 1, 0, now, now))
             if old_version_host_id != version_host_id:
                 db.execute(

@@ -417,10 +417,18 @@ def main() -> None:
             write_private(credential_path, json.dumps(value, separators=(",", ":")) + "\n")
         return value
 
+    def xui_selected_for_zone(panel: Any) -> bool:
+        try:
+            selected = json.loads(panel["xui_node_zone_ids"] or "[]")
+        except (TypeError, json.JSONDecodeError):
+            return False
+        return args.node_id in {str(value) for value in selected}
+
     native_panels = [
         panel for panel in panels
         if panel["panel_type"] == "xui"
         and str(panel["xui_node_mode"] or "external") in {"native-canary", "native"}
+        and xui_selected_for_zone(panel)
     ]
     native_credentials = {
         str(panel["panel_id"]): ensure_xui_credentials(panel) for panel in native_panels
@@ -509,7 +517,8 @@ wait "$pid"
         # node-sync API. The existing external-forwarding mode remains the
         # default and is handled by the branch below.
         if (panel["panel_type"] == "xui"
-                and str(panel["xui_node_mode"] or "external") in {"native-canary", "native"}):
+                and str(panel["xui_node_mode"] or "external") in {"native-canary", "native"}
+                and xui_selected_for_zone(panel)):
             if not 0 <= panel_number <= 9:
                 raise SystemExit(f"panel {panel_id} has unsupported number {panel_number}")
             name = xui_container_name(panel)
@@ -639,6 +648,13 @@ exec /app/DockerEntrypoint.sh
                     })
             if str(panel["xui_node_mode"]) == "native":
                 continue
+
+        # Native workers exist only on explicitly selected physical zones.
+        # Non-selected zones must not retain the old external destination once
+        # the panel is promoted; canary mode intentionally keeps that route.
+        if (panel["panel_type"] == "xui"
+                and str(panel["xui_node_mode"] or "external") == "native"):
+            continue
 
         # External panels do not create containers, but a route entry point may
         # resolve directly to this physical server. Install their direct DNAT

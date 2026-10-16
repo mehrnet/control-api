@@ -4902,12 +4902,30 @@ exec sudo "$tmp"
     async def edit_panel(panel_id: str, request: Request) -> dict[str, Any]:
         data = await request.json()
         try:
+            previous = store.panel_config(panel_id)
             panel = store.upsert_panel(data, panel_id)
             job = enqueue_panel_scan(
                 panel_id, trigger="panel.updated",
                 reason="panel connection updated", priority=80,
             )
-            return {"panel": panel, "scan_job": job["work_key"]}
+            reconcile_jobs = []
+            previous_zones = set(previous.xui_node_zone_ids or ()) if previous else set()
+            selected_zones = set(panel.get("xui_node_zone_ids") or [])
+            migration_changed = bool(previous) and (
+                previous.xui_node_mode != panel.get("xui_node_mode")
+                or previous_zones != selected_zones
+            )
+            if panel.get("panel_type") == "xui" and migration_changed:
+                for zone_id in sorted(previous_zones | selected_zones):
+                    reconcile_jobs.append(store.enqueue_reconciliation(
+                        f"zone:{zone_id}", "zone.reconcile", scope_type="zone",
+                        scope_id=zone_id, trigger="panel.xui-migration", priority=75,
+                        payload={"zone_id": zone_id, "force_node_refresh": True},
+                        reason=f"3x-ui worker placement changed for {panel_id}",
+                        depends_on=[job["work_key"]],
+                    )["work_key"])
+            return {"panel": panel, "scan_job": job["work_key"],
+                    "reconcile_jobs": reconcile_jobs}
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
