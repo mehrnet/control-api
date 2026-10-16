@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import base64
 import hashlib
+import http.client
 import http.cookiejar
 import re
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -653,7 +655,7 @@ class XUIClient:
         return self.config.base_url.rstrip("/") + "/" + path.lstrip("/")
 
     def _request(self, path: str, method: str = "GET", value: Any = None,
-                 accept: str = "application/json") -> Any:
+                 accept: str = "application/json", *, retryable: bool | None = None) -> Any:
         body = None if value is None else json.dumps(value, separators=(",", ":")).encode()
         headers = {"Accept": accept, "User-Agent": PANEL_USER_AGENT}
         if self.config.api_token:
@@ -662,15 +664,29 @@ class XUIClient:
             headers["Content-Type"] = "application/json"
         if self.csrf_token and method not in {"GET", "HEAD"}:
             headers["X-CSRF-Token"] = self.csrf_token
-        request = urllib.request.Request(self._url(path), data=body, headers=headers, method=method)
-        try:
-            with self.opener.open(request, timeout=self.config.timeout_seconds) as response:
-                raw = response.read()
-                if "application/json" in (response.headers.get("Content-Type") or ""):
-                    return json.loads(raw)
-                return raw.decode("utf-8", "replace")
-        except Exception as exc:
-            raise PanelError(f"{self.config.id}: {method} {path}: {exc}") from exc
+        may_retry = method in {"GET", "HEAD"} if retryable is None else retryable
+        attempts = 3 if may_retry else 1
+        for attempt in range(attempts):
+            request = urllib.request.Request(
+                self._url(path), data=body, headers=headers, method=method,
+            )
+            try:
+                with self.opener.open(request, timeout=self.config.timeout_seconds) as response:
+                    raw = response.read()
+                    if "application/json" in (response.headers.get("Content-Type") or ""):
+                        return json.loads(raw)
+                    return raw.decode("utf-8", "replace")
+            except urllib.error.HTTPError as exc:
+                raise PanelError(f"{self.config.id}: {method} {path}: {exc}") from exc
+            except (http.client.IncompleteRead, http.client.RemoteDisconnected,
+                    ConnectionResetError, TimeoutError, urllib.error.URLError) as exc:
+                if attempt + 1 < attempts:
+                    time.sleep(0.15 * (2 ** attempt))
+                    continue
+                raise PanelError(f"{self.config.id}: {method} {path}: {exc}") from exc
+            except Exception as exc:
+                raise PanelError(f"{self.config.id}: {method} {path}: {exc}") from exc
+        raise AssertionError("unreachable")
 
     @staticmethod
     def _unwrap(value: Any, operation: str) -> Any:
@@ -709,6 +725,14 @@ class XUIClient:
             self.authenticate()
         return self._unwrap(self._request(path, "POST", value), f"POST {path}")
 
+    def _post_read(self, path: str, value: dict[str, Any]) -> Any:
+        """Retry a POST endpoint only when its contract is strictly read-only."""
+        if not self.authenticated:
+            self.authenticate()
+        return self._unwrap(
+            self._request(path, "POST", value, retryable=True), f"POST {path}"
+        )
+
     def native_node_template(self) -> dict[str, Any]:
         """Return only settings that a native worker must mirror.
 
@@ -717,8 +741,8 @@ class XUIClient:
         Inbounds and clients are synchronized by 3x-ui's native node API.
         """
         self.authenticate()
-        settings = self._post("/panel/api/setting/all", {}) or {}
-        xray = self._post("/panel/api/xray/", {}) or {}
+        settings = self._post_read("/panel/api/setting/all", {}) or {}
+        xray = self._post_read("/panel/api/xray/", {}) or {}
         html = self._request("/", accept="text/html")
         version_match = re.search(r'X_UI_CUR_VER=["\']([^"\']+)', str(html))
         if isinstance(xray, str):

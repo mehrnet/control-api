@@ -44,7 +44,7 @@ def test_xui_native_template_excludes_panel_identity_and_secrets():
         def authenticate(self):
             self.authenticated = True
 
-        def _post(self, path, value):
+        def _post_read(self, path, value):
             if path == "/panel/api/setting/all":
                 return {
                     "timeLocation": "UTC",
