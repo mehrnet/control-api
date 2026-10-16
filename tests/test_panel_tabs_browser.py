@@ -286,6 +286,56 @@ def test_mobile_panel_workspace_contains_horizontal_rails(browser, tmp_path) -> 
     assert browser.find_element(By.CSS_SELECTOR, ".panel-tab-edit").rect["width"] >= 44
 
 
+def test_short_mobile_modal_keeps_header_and_actions_visible(browser, tmp_path) -> None:
+    browser.set_window_size(390, 560)
+    browser.get(_panel_dashboard(tmp_path) + "#panels/p000/settings/")
+    WebDriverWait(browser, 10).until(
+        lambda page: page.find_elements(By.CSS_SELECTOR, '[data-panel-edit-quick="panel-1"]')
+    )
+    browser.execute_script("document.querySelector('[data-panel-edit-quick=\"panel-1\"]').click()")
+    WebDriverWait(browser, 5).until(
+        lambda page: "open" in page.find_element(By.ID, "overlay").get_attribute("class")
+    )
+
+    geometry = browser.execute_script("""
+      const modal=document.querySelector('#overlay .modal').getBoundingClientRect();
+      const head=document.querySelector('#overlay .modal-head').getBoundingClientRect();
+      const body=document.querySelector('#overlay .form').getBoundingClientRect();
+      const actions=document.querySelector('#overlay .modal-actions').getBoundingClientRect();
+      const style=getComputedStyle(document.querySelector('#overlay .form'));
+      return {modalTop:modal.top,modalBottom:modal.bottom,headTop:head.top,
+        actionsBottom:actions.bottom,bodyClient:body.height,
+        bodyScroll:document.querySelector('#overlay .form').scrollHeight,
+        bodyOverflow:style.overflowY,viewport:innerHeight};
+    """)
+    assert geometry["modalTop"] >= 0
+    assert geometry["modalBottom"] <= geometry["viewport"] + 1
+    assert geometry["headTop"] >= geometry["modalTop"]
+    assert geometry["actionsBottom"] <= geometry["modalBottom"] + 1
+    assert geometry["bodyOverflow"] == "auto"
+    assert geometry["bodyScroll"] > geometry["bodyClient"]
+
+
+def test_mobile_toast_clears_bottom_navigation(browser, tmp_path) -> None:
+    browser.set_window_size(390, 700)
+    browser.get(_panel_dashboard(tmp_path) + "#panels/p000/")
+    WebDriverWait(browser, 10).until(
+        lambda page: page.find_element(By.CSS_SELECTOR, ".bottom-nav").is_displayed()
+    )
+    geometry = browser.execute_script("""
+      const toast=document.getElementById('toast');
+      toast.textContent='A long operational error that must wrap without covering navigation controls.';
+      toast.classList.remove('hidden');
+      const toastBox=toast.getBoundingClientRect();
+      const navBox=document.querySelector('.bottom-nav').getBoundingClientRect();
+      return {toastBottom:toastBox.bottom,toastLeft:toastBox.left,toastRight:toastBox.right,
+        navTop:navBox.top,viewport:innerWidth};
+    """)
+    assert geometry["toastBottom"] <= geometry["navTop"] + 1
+    assert geometry["toastLeft"] >= 0
+    assert geometry["toastRight"] <= geometry["viewport"] + 1
+
+
 @pytest.mark.parametrize("width", [1440, 768, 375])
 def test_every_panel_has_permanent_edit_action(browser, tmp_path, width) -> None:
     browser.set_window_size(width, 800)
@@ -321,6 +371,24 @@ def test_desktop_panel_capsules_are_short_and_tightly_joined(browser, tmp_path) 
     assert abs(geometry["tabRight"] - geometry["editLeft"]) <= 1
     assert 27 <= geometry["editWidth"] <= 31
     assert geometry["divider"] == "0px"
+
+
+def test_initial_mobile_route_reveal_never_exposes_an_edit_only_fragment(browser, tmp_path) -> None:
+    browser.set_window_size(390, 844)
+    browser.get(_panel_dashboard(tmp_path) + "#panels/p003/")
+    WebDriverWait(browser, 10).until(
+        lambda page: page.find_element(By.CSS_SELECTOR, "#panelTabs>.panel-tab-capsule.active").is_displayed()
+    )
+    fragments = browser.execute_script("""
+      const viewport=document.getElementById('panelTabsViewport').getBoundingClientRect();
+      return [...document.querySelectorAll('#panelTabs>.panel-tab-capsule')].map(capsule=>{
+        const box=capsule.getBoundingClientRect();
+        const edit=capsule.querySelector('.panel-tab-edit').getBoundingClientRect();
+        const visible=Math.max(0,Math.min(box.right,viewport.right)-Math.max(box.left,viewport.left));
+        return {visible,editWidth:edit.width,width:box.width,active:capsule.classList.contains('active')};
+      }).filter(item=>item.visible>0&&item.visible<item.width-1);
+    """)
+    assert all(item["visible"] > item["editWidth"] + 4 for item in fragments)
 
 
 def test_panel_scroll_controls_follow_directional_overflow(browser, tmp_path) -> None:

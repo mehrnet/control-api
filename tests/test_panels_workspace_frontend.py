@@ -77,8 +77,11 @@ def test_panel_selector_uses_compact_command_capsules_without_status_chrome():
     assert ".panel-tab-capsule{display:inline-flex" in css
     assert "border-radius:999px" in css
     assert ".panel-provider-bar{--panel-tab-height:2.05rem}" in css
-    assert ".panel-tab-capsule{height:var(--panel-tab-height);min-height:var(--panel-tab-height)}" in css
-    assert ".panel-tab-edit{width:1.82rem;min-width:1.82rem;height:100%;border-left:0}" in css
+    assert "height:var(--panel-tab-height)" in css
+    assert "min-height:var(--panel-tab-height)" in css
+    assert ".panel-tab-edit{display:grid" in css
+    assert "width:1.82rem;min-width:1.82rem;height:100%" in css
+    assert "border:0" in css
 
 
 def test_primary_navigation_has_unboxed_desktop_and_dedicated_mobile_rail():

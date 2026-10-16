@@ -913,6 +913,47 @@ def test_flow_cards_declutter_status_and_counts_into_icons(browser, dashboard_ur
     assert len(edge_label.find_elements(By.CSS_SELECTOR, ".traffic-direction-icon")) == 2
 
 
+def test_customer_summary_does_not_cover_topology_cards(browser, dashboard_url: str) -> None:
+    browser.set_window_size(1440, 900)
+    browser.get(dashboard_url)
+    wait_for_graph(browser)
+
+    geometry = browser.execute_script("""
+      const summary=document.querySelector('.customer-summary').getBoundingClientRect();
+      const overlaps=[...document.querySelectorAll('.topology-node')].filter(node=>{
+        const card=node.getBoundingClientRect();
+        return summary.left < card.right && summary.right > card.left &&
+          summary.top < card.bottom && summary.bottom > card.top;
+      }).map(node=>node.dataset.id);
+      const first=document.querySelector('.topology-node').getBoundingClientRect();
+      return {overlaps,summary:{top:summary.top,bottom:summary.bottom,left:summary.left,right:summary.right},
+        first:{top:first.top,bottom:first.bottom,left:first.left,right:first.right}};
+    """)
+    assert geometry["overlaps"] == [], geometry
+
+
+def test_mobile_topology_inspector_clears_bottom_navigation(browser, dashboard_url: str) -> None:
+    browser.set_window_size(390, 844)
+    browser.get(dashboard_url)
+    wait_for_graph(browser)
+    browser.execute_script("document.querySelector('.topology-node').click()")
+    WebDriverWait(browser, 10).until(
+        lambda page: "inspecting" in page.find_element(By.ID, "topologyShell").get_attribute("class")
+    )
+
+    geometry = browser.execute_script("""
+      const inspector=document.getElementById('topologyInspector').getBoundingClientRect();
+      const body=document.getElementById('inspectorBody');
+      const nav=document.querySelector('.bottom-nav').getBoundingClientRect();
+      return {inspectorBottom:inspector.bottom,navTop:nav.top,
+        bodyOverflow:getComputedStyle(body).overflowY,bodyClient:body.clientHeight,
+        bodyScroll:body.scrollHeight};
+    """)
+    assert geometry["inspectorBottom"] <= geometry["navTop"] + 1
+    assert geometry["bodyOverflow"] == "auto"
+    assert geometry["bodyClient"] > 0
+
+
 def test_workflow_layout_has_four_ordered_stages_and_orthogonal_rails(browser, dashboard_url: str) -> None:
     browser.set_window_size(1440, 1000)
     browser.get(dashboard_url)
