@@ -1,5 +1,5 @@
 from o3_controller.postgres_compat import CompatRow, translate_sql
-from o3_controller.store import Store
+from o3_controller.store import PANEL_REGISTRY_MIGRATIONS, Store
 
 
 def test_qmark_translation_preserves_quoted_question_marks():
@@ -149,3 +149,9 @@ def test_postgres_column_introspection_avoids_noop_exclusive_ddl():
     assert exists is True
     assert statements[0][1] == ("o3_zones", "lifecycle_state")
     assert "information_schema.columns" in statements[0][0]
+
+
+def test_panel_registry_migrations_include_native_xui_mode():
+    assert PANEL_REGISTRY_MIGRATIONS["xui_node_mode"] == (
+        "TEXT NOT NULL DEFAULT 'external'"
+    )

@@ -16,6 +16,24 @@ from .config import PanelConfig
 from .egress import normalize_egress, resolve_bindings
 from .topology import DEFAULT_CELL_ID, DEFAULT_CLUSTER_ID
 from .postgres_compat import PostgresConnection, create_pool
+
+
+PANEL_REGISTRY_MIGRATIONS = {
+    "panel_type": "TEXT NOT NULL DEFAULT 'managed'",
+    "external_target": "TEXT",
+    "external_slot": "INTEGER",
+    "xui_node_mode": "TEXT NOT NULL DEFAULT 'external'",
+    "managed_core_ids": "TEXT",
+    "o3_slot": "INTEGER",
+    "o3_enabled": "INTEGER NOT NULL DEFAULT 1",
+    "o3_state": "TEXT NOT NULL DEFAULT 'enabled'",
+    "version_host_id": "TEXT",
+    "o3_cell_id": "TEXT NOT NULL DEFAULT 'cell-1'",
+    "o3_cluster_id": "TEXT NOT NULL DEFAULT 'C'",
+    "o3_cluster_slot": "INTEGER",
+    "proxy_url": "TEXT",
+    "monitored_subscription_url": "TEXT",
+}
 from .proxy import proxy_hint, proxy_value
 from .public_ids import allocate_public_id, ensure_public_ids
 
@@ -450,8 +468,6 @@ class Store:
                     ("o3_zones", "lease_expires_at_ms", "BIGINT"),
                     ("o3_zones", "incarnation_state", "TEXT NOT NULL DEFAULT 'legacy'"),
                     ("o3_zones", "incarnation_detail", "TEXT"),
-                    ("panel_registry", "proxy_url", "TEXT"),
-                    ("panel_registry", "monitored_subscription_url", "TEXT"),
                     ("zone_reachability", "path_ok", "INTEGER"),
                     ("zone_reachability", "path_authoritative", "INTEGER NOT NULL DEFAULT 0"),
                     ("zone_reachability", "path_consecutive_successes", "INTEGER NOT NULL DEFAULT 0"),
@@ -460,6 +476,11 @@ class Store:
                     if not self._postgres_column_exists(db, table, column):
                         db.execute(
                             f"ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+                        )
+                for column, declaration in PANEL_REGISTRY_MIGRATIONS.items():
+                    if not self._postgres_column_exists(db, "panel_registry", column):
+                        db.execute(
+                            f"ALTER TABLE panel_registry ADD COLUMN {column} {declaration}"
                         )
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS o3_node_incarnations (
@@ -2034,23 +2055,7 @@ class Store:
             for column in ("dns_provider", "dns_account_id", "dns_api_token"):
                 if column not in panel_columns:
                     db.execute(f"ALTER TABLE panel_registry ADD COLUMN {column} TEXT")
-            panel_migrations = {
-                "panel_type": "TEXT NOT NULL DEFAULT 'managed'",
-                "external_target": "TEXT",
-                "external_slot": "INTEGER",
-                "xui_node_mode": "TEXT NOT NULL DEFAULT 'external'",
-                "managed_core_ids": "TEXT",
-                "o3_slot": "INTEGER",
-                "o3_enabled": "INTEGER NOT NULL DEFAULT 1",
-                "o3_state": "TEXT NOT NULL DEFAULT 'enabled'",
-                "version_host_id": "TEXT",
-                "o3_cell_id": "TEXT NOT NULL DEFAULT 'cell-1'",
-                "o3_cluster_id": "TEXT NOT NULL DEFAULT 'C'",
-                "o3_cluster_slot": "INTEGER",
-                "proxy_url": "TEXT",
-                "monitored_subscription_url": "TEXT",
-            }
-            for column, declaration in panel_migrations.items():
+            for column, declaration in PANEL_REGISTRY_MIGRATIONS.items():
                 if column not in panel_columns:
                     db.execute(f"ALTER TABLE panel_registry ADD COLUMN {column} {declaration}")
             ensure_public_ids(db, "panel_registry", "panel_id")
