@@ -1,0 +1,10 @@
+moon2.kovira3.ir {
+	tls /etc/caddy/kovira3.ir/fullchain.pem /etc/caddy/kovira3.ir/privkey.pem
+	encode zstd gzip
+
+	reverse_proxy https://127.0.0.1:18443 {
+		transport http {
+			tls_insecure_skip_verify
+		}
+	}
+}

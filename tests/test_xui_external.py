@@ -75,6 +75,60 @@ def test_xui_native_template_excludes_panel_identity_and_secrets():
     assert template["panel_version"] == "v3.9.0"
 
 
+def test_xui_native_scan_reconciles_added_and_deleted_worker_clients():
+    class Client(XUIClient):
+        def __init__(self, config):
+            super().__init__(config)
+            self.updates = []
+
+        def _post(self, path, value):
+            self.updates.append((path, value))
+            return {}
+
+    client = Client(PanelConfig(
+        id="native", name="Native", base_url="https://panel.example",
+        panel_type="xui", xui_node_mode="native",
+    ))
+    desired = [
+        {"email": "kept", "id": "one", "enable": True},
+        {"email": "added", "id": "two", "enable": True},
+    ]
+    result = client.repair_native_inbound_clients([
+        {"id": 1, "nodeId": None, "tag": "in-443-tcp", "port": 443,
+         "protocol": "vless", "settings": {"clients": desired}},
+        {"id": 31, "nodeId": 7, "tag": "n7-in-443-tcp", "port": 443,
+         "protocol": "vless", "excludeFromSub": True,
+         "settings": json.dumps({"clients": [
+             {"email": "kept", "id": "one", "enable": True},
+             {"email": "deleted", "id": "old", "enable": True},
+         ]})},
+        # A user-owned node inbound is intentionally outside O3 repair scope.
+        {"id": 32, "nodeId": 7, "tag": "custom", "port": 8443,
+         "protocol": "vless", "excludeFromSub": False,
+         "settings": {"clients": []}},
+    ])
+
+    assert result == {"checked": 1, "updated": 1, "errors": []}
+    assert client.updates[0][0] == "/panel/api/inbounds/update/31"
+    updated = json.loads(client.updates[0][1]["settings"])
+    assert updated["clients"] == desired
+
+
+def test_xui_external_scan_never_mutates_node_inbounds():
+    class Client(XUIClient):
+        def _post(self, path, value):
+            raise AssertionError((path, value))
+
+    client = Client(PanelConfig(
+        id="external", name="External", base_url="https://panel.example",
+        panel_type="xui", xui_node_mode="external",
+    ))
+    assert client.repair_native_inbound_clients([
+        {"id": 2, "nodeId": 9, "excludeFromSub": True,
+         "settings": {"clients": [{"email": "stale"}]}},
+    ]) == {"checked": 0, "updated": 0, "errors": []}
+
+
 def test_panel_registry_accepts_native_xui_without_external_target(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     now = utc_now()

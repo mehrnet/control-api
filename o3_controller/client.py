@@ -792,6 +792,92 @@ class XUIClient:
         groups = self.get("/panel/api/hosts/list") or []
         return [row for row in inbounds if isinstance(row, dict)], [row for row in groups if isinstance(row, dict)]
 
+    @staticmethod
+    def _xui_clients(row: dict[str, Any]) -> list[dict[str, Any]]:
+        settings = XUIClient._json_object(row.get("settings"))
+        clients = settings.get("clients") or []
+        return [dict(client) for client in clients if isinstance(client, dict)]
+
+    @staticmethod
+    def _xui_source_tag(row: dict[str, Any]) -> str:
+        """Return the panel-local tag represented by a node-owned copy."""
+        tag = str(row.get("tag") or "")
+        return re.sub(r"^n\d+-", "", tag, count=1)
+
+    @staticmethod
+    def _xui_client_state(clients: list[dict[str, Any]]) -> tuple[str, ...]:
+        # Membership order is not semantically relevant and some 3x-ui builds
+        # normalize it after a write. Comparing canonical rows prevents an
+        # otherwise clean scan from rewriting every worker indefinitely.
+        return tuple(sorted(
+            json.dumps(client, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            for client in clients
+        ))
+
+    def repair_native_inbound_clients(
+        self, inbounds: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Repair client membership drift in native 3x-ui worker inbounds.
+
+        3x-ui normally fans client mutations out immediately.  O3 also checks
+        the resulting state during every inventory scan so a missed callback,
+        an offline worker, or an operator-side edit cannot leave an O3 worker
+        with stale users.  Only node-owned copies that already exist are
+        touched; this path never adopts or deletes user-owned inbounds.
+        """
+        if self.config.xui_node_mode not in {"native-canary", "native"}:
+            return {"checked": 0, "updated": 0, "errors": []}
+
+        local = [row for row in inbounds if row.get("nodeId") in (None, 0)]
+        by_tag = {
+            str(row.get("tag") or ""): row for row in local
+            if str(row.get("tag") or "")
+        }
+        by_identity: dict[tuple[int, str], list[dict[str, Any]]] = {}
+        for row in local:
+            identity = (int(row.get("port") or 0), str(row.get("protocol") or ""))
+            by_identity.setdefault(identity, []).append(row)
+
+        checked = 0
+        updated = 0
+        errors: list[str] = []
+        for worker in inbounds:
+            if int(worker.get("nodeId") or 0) <= 0 or not worker.get("excludeFromSub", False):
+                continue
+            source = by_tag.get(self._xui_source_tag(worker))
+            if source is None:
+                identity = (
+                    int(worker.get("port") or 0), str(worker.get("protocol") or ""),
+                )
+                candidates = by_identity.get(identity) or []
+                source = candidates[0] if len(candidates) == 1 else None
+            if source is None:
+                continue
+            checked += 1
+            source_clients = self._xui_clients(source)
+            worker_clients = self._xui_clients(worker)
+            if self._xui_client_state(source_clients) == self._xui_client_state(worker_clients):
+                continue
+            inbound_id = worker.get("id")
+            if inbound_id is None:
+                errors.append("node-owned inbound without an id")
+                continue
+            payload = dict(worker)
+            settings = self._json_object(worker.get("settings"))
+            settings["clients"] = source_clients
+            # Preserve the representation accepted by the panel build. Older
+            # releases return JSON strings while newer releases return objects.
+            payload["settings"] = (
+                json.dumps(settings, separators=(",", ":"), ensure_ascii=False)
+                if isinstance(worker.get("settings"), str) else settings
+            )
+            try:
+                self._post(f"/panel/api/inbounds/update/{int(inbound_id)}", payload)
+                updated += 1
+            except Exception as exc:
+                errors.append(f"inbound {inbound_id}: {exc}")
+        return {"checked": checked, "updated": updated, "errors": errors}
+
     def _destination_for_group(self, group: dict[str, Any],
                                inbounds: list[dict[str, Any]]) -> dict[str, Any] | None:
         enabled = [row for row in inbounds if row.get("enable", True)]
@@ -824,6 +910,12 @@ class XUIClient:
         try:
             self.authenticate()
             inbounds, groups = self._inventory()
+            repair = self.repair_native_inbound_clients(inbounds)
+            if repair["updated"]:
+                # Return and persist the state acknowledged by 3x-ui, not the
+                # stale pre-repair list used to detect drift.
+                inbounds, groups = self._inventory()
+            result["errors"].extend(repair["errors"])
             enabled = [row for row in inbounds if row.get("enable", True)]
             normalized = []
             for row in enabled:
@@ -844,6 +936,9 @@ class XUIClient:
                 "external_slot": self.config.external_slot,
                 "xui_node_mode": self.config.xui_node_mode,
                 "inbounds": len(normalized), "host_groups": len(groups),
+                "native_client_sync": {
+                    "checked": repair["checked"], "updated": repair["updated"],
+                },
             }
             if self.config.xui_node_mode in {"native-canary", "native"}:
                 node_template = self.native_node_template()
