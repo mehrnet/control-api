@@ -186,8 +186,12 @@ def test_overview_visualizer_graphs_and_panel_health_have_stable_ownership() -> 
 
     assert 'id="topologyInitialLoading"' in html
     assert 'class="topology-initial-loading"' in html
-    assert "if(!visualizerInitialized)return" in html
-    assert "await loadFlowTraffic();if(generation!==visualizerLoadGeneration)return" in html
+    assert "if(!visualizerReady())return" in html
+    assert "await loadFlowTraffic();if(generation!==visualizerLoadGeneration||!workspaceRequestCurrent(request))return" in html
+    assert "function workspaceRequestCurrent(request)" in html
+    assert "request?.epoch===workspaceDataEpoch&&request.scope===workspaceRequestScope()" in html
+    assert "if(generation!==loadGeneration||!workspaceRequestCurrent(request))return null" in html
+    assert "if(detailRequested)visualizerDetailEpoch=request.epoch" in html
     assert 'id="routeHealth"' in html
     assert 'id="infraHistoryToggle"' not in html
     assert 'id="infraFilter"' in html
@@ -393,8 +397,8 @@ def test_flow_cards_surface_retained_traffic_and_resource_totals() -> None:
     assert 'role="group" tabindex="0" class="topology-node composite-zone' in html
     assert "if(view==='panels')render()" in html
     assert "else if(isGraphs())renderFleetRings()" in html
-    assert "if(!visualizerInitialized){visualizerInitialized=true;topologyReady=false;render()}" in html
-    assert "else if(isVisualizer())renderTopology()" in html
+    assert "visualizerInitialized=true;topologyReady=false;render()" in html
+    assert "else if(isVisualizer()&&visualizerReady())renderTopology()" in html
 
 
 def test_redundant_exact_counter_and_zone_registry_surfaces_are_removed() -> None:

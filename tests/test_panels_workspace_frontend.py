@@ -76,8 +76,9 @@ def test_panel_selector_uses_compact_command_capsules_without_status_chrome():
     assert "data-panel-info" not in markup
     assert ".panel-tab-capsule{display:inline-flex" in css
     assert "border-radius:999px" in css
-    assert ".panel-tab-capsule{min-height:2.05rem}" in css
-    assert ".panel-tab-edit{width:1.82rem;min-width:1.82rem;border-left:0}" in css
+    assert ".panel-provider-bar{--panel-tab-height:2.05rem}" in css
+    assert ".panel-tab-capsule{height:var(--panel-tab-height);min-height:var(--panel-tab-height)}" in css
+    assert ".panel-tab-edit{width:1.82rem;min-width:1.82rem;height:100%;border-left:0}" in css
 
 
 def test_primary_navigation_has_unboxed_desktop_and_dedicated_mobile_rail():
@@ -116,7 +117,8 @@ def test_panel_resource_tabs_are_compact_grouped_and_mobile_safe():
     assert ".panel-resource-tab.active{background:var(--accent)" in css
     assert ".panel-resource-tab.limited" in css
     assert ".panel-resource-warning" in css
-    assert ".panel-tab-edit,.panel-tabs-scroll{width:2.75rem;min-width:2.75rem;height:2.75rem}" in css
+    assert ".panel-tabs-scroll.hidden,.panel-tabs-scroll:disabled{display:grid!important;visibility:hidden;opacity:0;pointer-events:none}" in css
+    assert ".panel-provider-bar>.primary{height:var(--panel-tab-height);min-height:var(--panel-tab-height)}" in css
     assert ".panel-provider-bar>.primary span{display:none}" in css
     assert "contain:inline-size" in css
     assert "mask-image:linear-gradient" in css

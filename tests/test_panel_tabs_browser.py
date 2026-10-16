@@ -209,13 +209,22 @@ def test_panel_scroll_controls_follow_directional_overflow(browser, tmp_path) ->
       const viewport=document.getElementById('panelTabsViewport').getBoundingClientRect();
       const active=document.querySelector('#panelTabs>.active').getBoundingClientRect();
       const edit=document.querySelector('#panelTabs>.active .panel-tab-edit').getBoundingClientRect();
+      const previous=document.getElementById('panelTabsPrevious').getBoundingClientRect();
+      const next=document.getElementById('panelTabsNext').getBoundingClientRect();
+      const add=document.getElementById('addPanelWorkspace').getBoundingClientRect();
       return {width:viewport.width,activeLeft:active.left,activeRight:active.right,
-        editRight:edit.right,viewportLeft:viewport.left,viewportRight:viewport.right};
+        editRight:edit.right,viewportLeft:viewport.left,viewportRight:viewport.right,
+        previousWidth:previous.width,nextWidth:next.width,previousHeight:previous.height,
+        nextHeight:next.height,addHeight:add.height,tabHeight:active.height};
     """)
     assert start["width"] > 0
     assert start["activeLeft"] >= start["viewportLeft"] - 1
     assert start["activeRight"] <= start["viewportRight"] + 1
     assert start["editRight"] <= start["viewportRight"] + 1
+    assert start["previousWidth"] == start["nextWidth"] > 0
+    assert max(start["previousHeight"], start["nextHeight"], start["addHeight"], start["tabHeight"]) - min(
+        start["previousHeight"], start["nextHeight"], start["addHeight"], start["tabHeight"]
+    ) <= 1
 
     browser.execute_script("const v=document.getElementById('panelTabsViewport');v.scrollLeft=(v.scrollWidth-v.clientWidth)/2;v.dispatchEvent(new Event('scroll'))")
     WebDriverWait(browser, 5).until(lambda page: page.find_element(By.ID, "panelTabsPrevious").is_displayed())
@@ -235,6 +244,7 @@ def test_panel_scroll_controls_follow_directional_overflow(browser, tmp_path) ->
     assert end["lastLeft"] >= end["viewportLeft"] - 1
     assert end["lastRight"] <= end["viewportRight"] + 1
     assert end["editRight"] <= end["viewportRight"] + 1
+    assert abs(end["width"] - start["width"]) <= 1
 
 
 def test_panel_tabs_keep_nonzero_viewport_without_overflow(browser, tmp_path) -> None:
@@ -252,11 +262,148 @@ def test_panel_tabs_keep_nonzero_viewport_without_overflow(browser, tmp_path) ->
       const first=document.querySelector('#panelTabs>.panel-tab-capsule').getBoundingClientRect();
       return {width:viewport.width,firstLeft:first.left,firstRight:first.right,
         viewportLeft:viewport.left,viewportRight:viewport.right,
-        previous:getComputedStyle(document.getElementById('panelTabsPrevious')).display,
-        next:getComputedStyle(document.getElementById('panelTabsNext')).display};
+        previousDisplay:getComputedStyle(document.getElementById('panelTabsPrevious')).display,
+        nextDisplay:getComputedStyle(document.getElementById('panelTabsNext')).display,
+        previousVisibility:getComputedStyle(document.getElementById('panelTabsPrevious')).visibility,
+        nextVisibility:getComputedStyle(document.getElementById('panelTabsNext')).visibility,
+        previousWidth:document.getElementById('panelTabsPrevious').getBoundingClientRect().width,
+        nextWidth:document.getElementById('panelTabsNext').getBoundingClientRect().width};
     """)
     assert result["width"] > 0
     assert result["firstLeft"] >= result["viewportLeft"] - 1
     assert result["firstRight"] <= result["viewportRight"] + 1
-    assert result["previous"] == "none"
-    assert result["next"] == "none"
+    assert result["previousDisplay"] == "grid"
+    assert result["nextDisplay"] == "grid"
+    assert result["previousVisibility"] == "hidden"
+    assert result["nextVisibility"] == "hidden"
+    assert result["previousWidth"] == result["nextWidth"] > 0
+
+
+def _visualizer_race_dashboard(tmp_path) -> str:
+    panels = [{"panel_id": "panel-1", "short_id": "2ljigh", "name": "Panel one", "panel_type": "pasarguard"}]
+    complete = {
+        "last_scan": None,
+        "panels": [{**panels[0], "status": "ok", "panel_number": 1}],
+        "nodes": [],
+        "inbounds": [{"panel_id": "panel-1", "inbound_number": 1, "tag": "main", "protocol": "vless"}],
+        "hosts": [], "changes": [], "scan_history": [],
+        "zones": [{
+            "id": "sv1", "zone_id": "sv1", "name": "Server one", "role": "physical",
+            "node_number": 1, "status": "connected", "address": "203.0.113.10",
+            "observability": {"host": {"sampled_at": "2099-01-01T00:00:00Z"}, "summary": {"routes": 1, "running": 1},
+                "containers": [{"name": "o3-panel-1", "panel_id": "panel-1", "state": "running", "health": "healthy", "running": True, "ipv4": "172.20.0.2"}],
+                "routes": [{"public_port": 31101, "protocol": "tcp", "container_name": "o3-panel-1", "destination_ip": "172.20.0.2", "panel_id": "panel-1", "inbound_id": "01"}]},
+        }],
+    }
+    script = f"""<script>
+    const __panels={json.dumps({'panels': panels})};
+    const __complete={json.dumps(complete)};
+    const __compact={{last_scan:null,panels:[{{...__complete.panels[0],name:'Compact panel'}}],nodes:[],zones:[],inbounds:[],hosts:[],changes:[],scan_history:[]}};
+    const __waiters={{detail:[],compact:[]}},__holds={{detail:true,compact:false}};
+    window.__overviewRequests=[];
+    window.__setOverviewHold=(scope,value)=>{{__holds[scope]=Boolean(value)}};
+    window.__overviewWaiters=scope=>__waiters[scope].length;
+    window.__releaseOverview=(scope)=>{{let release=__waiters[scope].shift();if(release)release();return Boolean(release)}};
+    function __response(value){{return {{ok:true,status:200,json:async()=>structuredClone(value),text:async()=>JSON.stringify(value)}}}}
+    function __overview(scope,value){{
+      window.__overviewRequests.push(scope);
+      if(!__holds[scope]) return Promise.resolve(__response(value));
+      return new Promise(resolve=>__waiters[scope].push(()=>resolve(__response(value))));
+    }}
+    window.fetch=async function(input){{
+      const url=String(input);
+      if(url.includes('/overview?detail=true')) return __overview('detail',__complete);
+      if(url.endsWith('/overview')) return __overview('compact',__compact);
+      if(url.endsWith('/panels')) return __response(__panels);
+      if(url.includes('/panels/')&&url.endsWith('/contract')) return __response({{adapter:'pasarguard',permissions:{{authoritative:true,mode:'admin',granted:[]}},resources:[{{id:'overview',label:'Overview',icon:'overview',access:'read'}}],actions:[]}});
+      if(url.includes('/routing')) return __response({{assignments:[{{panel_id:'panel-1',public_port:31101,inbound_number:1,inbound_tag:'main',core_id:'main',route_host:'edge.example.test',physical_zone:'sv1'}}],probe_runs:[],probe_results:[]}});
+      if(url.includes('/traffic/live')) return __response({{samples:[],sample_seconds:30}});
+      if(url.includes('/traffic')) return __response({{panels:[],routes:[],zones:[]}});
+      if(url.includes('/egress')) return __response({{endpoints:[],route_destinations:[],coverage:{{}}}});
+      if(url.includes('/releases/current')) return __response({{zones:[]}});
+      return __response({{}});
+    }};
+    </script>"""
+    path = tmp_path / "panel-visualizer-generation.html"
+    path.write_text(dashboard_html().replace("<script>", script + "<script>", 1))
+    return path.as_uri() + "#panels/2ljigh/"
+
+
+def _open_panel_race_dashboard(browser, tmp_path) -> None:
+    browser.get(_visualizer_race_dashboard(tmp_path))
+    WebDriverWait(browser, 10).until(lambda page: page.find_elements(By.CSS_SELECTOR, '[data-panel-workspace-tab="2ljigh"]'))
+
+
+def _release_detail_and_wait(browser) -> None:
+    WebDriverWait(browser, 5).until(lambda page: page.execute_script("return window.__overviewWaiters('detail')") > 0)
+    browser.execute_script("window.__releaseOverview('detail')")
+    WebDriverWait(browser, 10).until(lambda page: page.execute_script("return visualizerReady()"))
+    WebDriverWait(browser, 10).until(lambda page: len(page.find_elements(By.CSS_SELECTOR, ".topology-node")) >= 3)
+
+
+def test_panel_to_visualizer_waits_for_canonical_detail_generation(browser, tmp_path) -> None:
+    _open_panel_race_dashboard(browser, tmp_path)
+
+    browser.execute_script("setWorkspace('overview','visualizer')")
+    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.ID, "topologyInitialLoading").is_displayed())
+    assert browser.find_elements(By.CSS_SELECTOR, ".topology-node") == []
+    assert browser.execute_script("return visualizerInitialized") is False
+
+    _release_detail_and_wait(browser)
+    assert not browser.find_element(By.ID, "topologyInitialLoading").is_displayed()
+
+
+def test_detail_response_cannot_commit_after_leaving_visualizer(browser, tmp_path) -> None:
+    _open_panel_race_dashboard(browser, tmp_path)
+    browser.execute_script("setWorkspace('overview','visualizer')")
+    WebDriverWait(browser, 5).until(lambda page: page.execute_script("return window.__overviewWaiters('detail')") == 1)
+    detail_epoch = browser.execute_script("return workspaceDataEpoch")
+
+    browser.execute_script("setWorkspace('panels','panels')")
+    WebDriverWait(browser, 5).until(lambda page: page.execute_script("return page") == "panels")
+    assert browser.execute_script("return workspaceDataEpoch") > detail_epoch
+    browser.execute_script("window.__releaseOverview('detail')")
+    WebDriverWait(browser, 5).until(lambda page: page.execute_script("return window.__overviewWaiters('detail')") == 0)
+    browser.execute_async_script("const done=arguments[0];setTimeout(done,50)")
+    assert browser.execute_script("return visualizerDetailEpoch===workspaceDataEpoch") is False
+    assert browser.execute_script("return state.zones.length") == 0
+
+    browser.execute_script("setWorkspace('overview','visualizer')")
+    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.ID, "topologyInitialLoading").is_displayed())
+    _release_detail_and_wait(browser)
+
+
+def test_late_compact_poll_cannot_overwrite_returned_visualizer(browser, tmp_path) -> None:
+    _open_panel_race_dashboard(browser, tmp_path)
+    browser.execute_script("setWorkspace('overview','visualizer')")
+    _release_detail_and_wait(browser)
+
+    browser.execute_script("setWorkspace('panels','panels');window.__setOverviewHold('compact',true);void load()")
+    WebDriverWait(browser, 5).until(lambda page: page.execute_script("return window.__overviewWaiters('compact')") == 1)
+    browser.execute_script("setWorkspace('overview','visualizer')")
+    _release_detail_and_wait(browser)
+    committed_epoch = browser.execute_script("return workspaceDataEpoch")
+
+    browser.execute_script("window.__releaseOverview('compact')")
+    WebDriverWait(browser, 5).until(lambda page: page.execute_script("return window.__overviewWaiters('compact')") == 0)
+    browser.execute_async_script("const done=arguments[0];setTimeout(done,50)")
+    assert browser.execute_script("return visualizerReady()") is True
+    assert browser.execute_script("return workspaceDataEpoch") == committed_epoch
+    assert browser.execute_script("return state.zones.map(zone=>zone.zone_id)") == ["sv1"]
+    assert len(browser.find_elements(By.CSS_SELECTOR, ".topology-node")) >= 3
+
+
+def test_history_back_forward_reloads_matching_visualizer_epoch(browser, tmp_path) -> None:
+    _open_panel_race_dashboard(browser, tmp_path)
+    browser.execute_script("setWorkspace('overview','visualizer')")
+    _release_detail_and_wait(browser)
+
+    browser.back()
+    WebDriverWait(browser, 5).until(lambda page: page.execute_script("return page") == "panels")
+    assert "#panels/2ljigh" in browser.current_url
+
+    browser.forward()
+    WebDriverWait(browser, 5).until(lambda page: page.execute_script("return page==='overview' && overviewSection==='visualizer'"))
+    WebDriverWait(browser, 5).until(lambda page: page.find_element(By.ID, "topologyInitialLoading").is_displayed())
+    _release_detail_and_wait(browser)
+    assert "#overview/visualizer" in browser.current_url

@@ -12,7 +12,7 @@ def test_panel_polling_keeps_registry_rows_and_commits_responses_atomically():
     assert "function panelRows()" in javascript
     assert "(state.registry||[]).filter(x=>!x.deleted)" in javascript
     assert "let generation=++loadGeneration" in javascript
-    assert "if(generation!==loadGeneration)return" in javascript
+    assert "if(generation!==loadGeneration||!workspaceRequestCurrent(request))return null" in javascript
     assert "state=nextState" in javascript
     assert javascript.index("state=nextState") > javascript.index("nextState.route_assignments=")
 

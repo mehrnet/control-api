@@ -487,7 +487,7 @@ body[data-page="panels"] .content,.panel-workspace,.panel-provider-bar,.panel-pr
 
 /* Mehrnet shell navigation and compact panel-account capsules */
 .nav-center{padding:0;border-radius:0;background:transparent}.nav-center a.active{box-shadow:none}.bottom-nav{display:none}
-.panel-provider-bar .provider-tabs{gap:.3rem}.panel-tab-capsule{min-height:2.05rem}.panel-provider-tab{gap:0;padding:.36rem .1rem .36rem .62rem}.panel-tab-edit{width:1.82rem;min-width:1.82rem;border-left:0}.panel-tab-edit .icon{width:.78rem;height:.78rem}
+.panel-provider-bar{--panel-tab-height:2.05rem}.panel-provider-bar .provider-tabs{gap:.3rem}.panel-tabs-frame{grid-template-columns:var(--panel-tab-height) minmax(0,1fr) var(--panel-tab-height)}.panel-tab-capsule{height:var(--panel-tab-height);min-height:var(--panel-tab-height)}.panel-provider-tab{height:100%;gap:0;padding:.36rem .1rem .36rem .62rem}.panel-tab-edit{width:1.82rem;min-width:1.82rem;height:100%;border-left:0}.panel-tab-edit .icon{width:.78rem;height:.78rem}.panel-tabs-scroll{width:var(--panel-tab-height);min-width:var(--panel-tab-height);height:var(--panel-tab-height);border-radius:var(--r2);transition:opacity .14s ease,background .14s ease,border-color .14s ease}.panel-tabs-scroll.hidden,.panel-tabs-scroll:disabled{display:grid!important;visibility:hidden;opacity:0;pointer-events:none}.panel-provider-bar>.primary{height:var(--panel-tab-height);min-height:var(--panel-tab-height)}
 @media(max-width:52rem){
   .nav-container{grid-template-columns:1fr auto}.nav-center{display:none}.nav-right{grid-column:2}
   .bottom-nav{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));flex:none;width:100%;padding:.25rem .25rem calc(.25rem + env(safe-area-inset-bottom));border-top:1px solid var(--border);background:var(--bg)}
@@ -497,4 +497,4 @@ body[data-page="panels"] .content,.panel-workspace,.panel-provider-bar,.panel-pr
   .page{padding-bottom:0}
 }
 @media(max-width:42rem){.nav-center{display:none;position:static}.page{padding-bottom:0}}
-@media(max-width:30rem){.panel-tab-capsule{min-height:2.75rem}.panel-provider-tab{min-height:2.75rem;padding-inline:.72rem .12rem}.panel-tab-edit{width:2.75rem;min-width:2.75rem;height:2.75rem}}
+@media(max-width:30rem){.panel-provider-bar{--panel-tab-height:2.75rem}.panel-tab-capsule{height:var(--panel-tab-height);min-height:var(--panel-tab-height)}.panel-provider-tab{height:100%;min-height:var(--panel-tab-height);padding-inline:.72rem .12rem}.panel-tab-edit{width:2.75rem;min-width:2.75rem;height:100%}}
