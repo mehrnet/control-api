@@ -14,9 +14,14 @@ def test_servers_workspace_is_wired_to_provider_api():
     assert 'id="serverProviderForm"' in html
     assert 'value="hetzner"' in html
     assert 'value="gcore"' in html
+    assert 'value="gcore_hosting"' in html
     assert 'value="hostkey"' in html
+    assert 'value="netlen"' in html
     assert 'value="openstack"' in html
     assert 'id="openstackAuthType"' in html
+    assert 'id="gcoreHostingManagerUrl"' in html
+    assert 'id="gcoreHostingUsername"' in html
+    assert 'id="gcoreHostingPassword"' in html
     assert 'value="application_credential"' in html
     assert 'value="password"' in html
     assert 'id="serverProviderTestResult"' in html

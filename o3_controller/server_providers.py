@@ -684,6 +684,234 @@ class GcoreCloudAdapter:
         ], "metrics": {"supported": False, "reason": "Select a Gcore project and region first"}}
 
 
+class NetlenAdapter:
+    """Netlen API v2 adapter with bounded server-detail hydration."""
+    base = "https://api.netlen.com.tr/v2"
+
+    def __init__(self, token: str, request: Callable[..., Any] = _json_request, *, proxy_url: str = ""):
+        self.token, self.proxy_url, self.request = token, proxy_url, request
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.token}"}
+
+    @staticmethod
+    def _data(payload: Any) -> Any:
+        return payload.get("data") if isinstance(payload, dict) and "data" in payload else payload
+
+    def _get(self, path: str) -> Any:
+        return self._data(self.request(self.base + path, headers=self.headers, proxy_url=self.proxy_url))
+
+    @staticmethod
+    def _server(item: dict[str, Any], locations: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+        specs, network = item.get("specs") or {}, item.get("network") or {}
+        billing, plan = item.get("billing") or {}, item.get("plan") or {}
+        location = (locations or {}).get(str(item.get("location_id") or ""), {})
+        addresses = _addresses([network.get("ipv4") or {}, network.get("ipv6") or {},
+                                network.get("extra_ips") or []])
+        status = item.get("power_state") or item.get("status") or "unknown"
+        return {
+            "id": str(item.get("id") or ""),
+            "name": item.get("name") or str(item.get("id") or "Server"),
+            "status": str(status).lower(), "project_id": "account",
+            "location": location.get("name") or location.get("city") or str(item.get("location_id") or ""),
+            "country": location.get("country") or location.get("country_code") or "",
+            "type": plan.get("name") or "", "cpu": specs.get("cpu_cores"),
+            "memory_gb": (float(specs["ram_mb"]) / 1024 if specs.get("ram_mb") is not None else None),
+            "disk_gb": specs.get("storage_gb"), "addresses": addresses,
+            "os": item.get("os"), "created_at": item.get("created_at"),
+            "price_monthly": billing.get("amount") if billing.get("cycle") == "monthly" else None,
+            "price_yearly": billing.get("amount") if billing.get("cycle") == "yearly" else None,
+            "currency": billing.get("currency"), "billing_cycle": billing.get("cycle"),
+            "deletable": billing.get("deletable"), "price_source": "account_billing",
+        }
+
+    def inventory(self) -> dict[str, Any]:
+        page, listed = 1, []
+        while page <= 100:
+            payload = self.request(f"{self.base}/servers?page={page}&per_page=100",
+                                   headers=self.headers, proxy_url=self.proxy_url)
+            listed.extend(item for item in payload.get("data") or [] if isinstance(item, dict))
+            pagination = (payload.get("meta") or {}).get("pagination") or {}
+            if page >= int(pagination.get("total_pages") or page):
+                break
+            page += 1
+
+        def hydrate(item: dict[str, Any]) -> dict[str, Any]:
+            server_id = urllib.parse.quote(str(item.get("id") or ""), safe="")
+            if not server_id:
+                return item
+            try:
+                detail = self._get(f"/servers/{server_id}")
+                return detail if isinstance(detail, dict) else item
+            except ServerProviderError:
+                return item
+
+        try:
+            location_rows = self._get("/locations")
+            locations = {str(item.get("id") or ""): item for item in location_rows
+                         if isinstance(item, dict) and item.get("id") not in (None, "")}
+        except ServerProviderError:
+            locations = {}
+        if listed:
+            with ThreadPoolExecutor(max_workers=min(8, len(listed))) as pool:
+                details = list(pool.map(hydrate, listed))
+        else:
+            details = []
+        return {"projects": [{"id": "account", "name": "Netlen account", "status": "active"}],
+                "servers": [self._server(item, locations) for item in details]}
+
+    @staticmethod
+    def catalog() -> dict[str, Any]:
+        return {"categories": [
+            {"id": "servers", "label": "Servers", "icon": "server", "source": "inventory",
+             "actions": [
+                 {"id": "server.create", "label": "Create server", "scope": "collection", "tone": "primary"},
+                 {"id": "server.rename", "label": "Rename", "scope": "resource"},
+                 {"id": "server.start", "label": "Start", "scope": "resource"},
+                 {"id": "server.stop", "label": "Stop", "scope": "resource", "tone": "warning"},
+                 {"id": "server.reboot", "label": "Reboot", "scope": "resource", "tone": "warning"},
+                 {"id": "server.delete", "label": "Delete", "scope": "resource", "tone": "danger"},
+             ]},
+            {"id": "locations", "label": "Locations", "icon": "globe"},
+            {"id": "plans", "label": "Server plans", "icon": "cpu"},
+            {"id": "operating_systems", "label": "Operating systems", "icon": "box"},
+            {"id": "ssh_keys", "label": "SSH keys", "icon": "key"},
+            {"id": "billing_cycles", "label": "Billing cycles", "icon": "box"},
+        ], "metrics": {"supported": False, "reason": "Netlen metrics are loaded on demand per server"}}
+
+    def resources(self, category: str) -> list[dict[str, Any]]:
+        if category == "billing_cycles":
+            return [{"id": "monthly", "name": "Monthly"}, {"id": "yearly", "name": "Yearly"}]
+        path = {"locations": "/locations", "plans": "/plans",
+                "operating_systems": "/operating-systems", "ssh_keys": "/ssh-keys"}.get(category)
+        if not path:
+            raise ServerProviderError(f"Unsupported Netlen resource category: {category}")
+        payload = self._get(path)
+        if not isinstance(payload, list):
+            raise ServerProviderError(f"Netlen did not return {category}")
+        return [dict(item) for item in payload if isinstance(item, dict)]
+
+    def action(self, action: str, data: dict[str, Any]) -> dict[str, Any]:
+        server_id = urllib.parse.quote(str(data.get("resource_id") or data.get("server_id") or ""), safe="")
+        if action == "server.create":
+            body = {key: value for key, value in data.items() if not key.startswith("_") and value not in (None, "")}
+            for key in ("location_id", "plan_id", "os_version_id", "ipv4_count", "ipv6_count"):
+                if key in body:
+                    body[key] = int(body[key])
+            headers = {**self.headers, "Idempotency-Key": str(data.get("_idempotency_key") or uuid.uuid4())}
+            return self._data(self.request(self.base + "/servers", headers=headers, json_body=body,
+                                           method="POST", proxy_url=self.proxy_url))
+        if not server_id:
+            raise ServerProviderError("Server ID is required")
+        base = f"{self.base}/servers/{server_id}"
+        if action == "server.rename":
+            return self._data(self.request(base, headers=self.headers, json_body={"name": data.get("name")},
+                                           method="PATCH", proxy_url=self.proxy_url))
+        if action == "server.delete":
+            return self._data(self.request(base, headers=self.headers, method="DELETE", proxy_url=self.proxy_url))
+        verb = {"server.start": "start", "server.stop": "stop", "server.reboot": "reboot"}.get(action)
+        if not verb:
+            raise ServerProviderError(f"Unsupported Netlen action: {action}")
+        return self._data(self.request(f"{base}/actions/{verb}", headers=self.headers,
+                                       json_body={}, method="POST", proxy_url=self.proxy_url))
+
+
+class GcoreHostingAdapter:
+    """Gcore Hosting's ISPsystem/BILLmanager interface (not Gcore Cloud)."""
+
+    def __init__(self, config: dict[str, Any], credentials: dict[str, Any],
+                 request: Callable[..., Any] = _json_request, *, proxy_url: str = ""):
+        self.endpoint = str(config.get("manager_url") or "https://hosting.gcore.com/billmgr").rstrip("/")
+        self.username = str(config.get("username") or "")
+        self.password = str(credentials.get("password") or "")
+        self.proxy_url, self.request = proxy_url, request
+
+    def _authenticate(self) -> str:
+        payload = self.request(self.endpoint, form={"out": "json", "func": "auth",
+                               "username": self.username, "password": self.password},
+                               proxy_url=self.proxy_url)
+        if isinstance(payload, dict) and payload.get("error"):
+            error = payload.get("error")
+            raise ServerProviderError(str(error.get("msg") if isinstance(error, dict) else error))
+
+        def session(value: Any) -> str:
+            if isinstance(value, dict):
+                for key in ("auth", "session", "session_id"):
+                    if value.get(key):
+                        return str(value[key])
+                for nested in value.values():
+                    found = session(nested)
+                    if found:
+                        return found
+            return ""
+
+        token = session(payload)
+        if not token:
+            raise ServerProviderError("Gcore Hosting did not return a BILLmanager session")
+        return token
+
+    def _call(self, session: str, func: str, **values: Any) -> Any:
+        payload = self.request(self.endpoint, form={"out": "json", "func": func,
+                               "auth": session, **values},
+                               proxy_url=self.proxy_url)
+        if isinstance(payload, dict) and payload.get("error"):
+            error = payload.get("error")
+            raise ServerProviderError(str(error.get("msg") if isinstance(error, dict) else error))
+        return payload
+
+    @staticmethod
+    def _rows(payload: Any) -> list[dict[str, Any]]:
+        if isinstance(payload, list):
+            return [dict(item) for item in payload if isinstance(item, dict)]
+        if not isinstance(payload, dict):
+            return []
+        for key in ("elem", "items", "data", "list", "vds", "dedic"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return [dict(item) for item in value if isinstance(item, dict)]
+            if isinstance(value, dict):
+                nested = GcoreHostingAdapter._rows(value)
+                if nested:
+                    return nested
+        for value in payload.values():
+            if isinstance(value, dict):
+                nested = GcoreHostingAdapter._rows(value)
+                if nested:
+                    return nested
+        return []
+
+    def inventory(self) -> dict[str, Any]:
+        session = self._authenticate()
+        servers, errors = [], []
+        for func, kind in (("vds", "VPS"), ("dedic", "Dedicated")):
+            try:
+                rows = self._rows(self._call(session, func))
+            except ServerProviderError as exc:
+                errors.append({"function": func, "error": str(exc)[:500]})
+                continue
+            for item in rows:
+                servers.append({
+                    "id": str(item.get("id") or item.get("elid") or ""),
+                    "name": item.get("name") or item.get("domain") or item.get("ip") or kind,
+                    "status": str(item.get("status") or item.get("state") or "unknown").lower(),
+                    "project_id": "hosting", "type": item.get("pricelist") or item.get("tarif") or kind,
+                    "location": item.get("datacenter") or item.get("location") or "",
+                    "country": item.get("country") or "",
+                    "addresses": _addresses(item.get("ip") or item.get("ips") or item.get("ip_addr") or []),
+                    "metadata": {"manager": "BILLmanager", "service": kind},
+                })
+        return {"projects": [{"id": "hosting", "name": "Gcore Hosting", "status": "active"}],
+                "servers": servers, "partial_errors": errors}
+
+    @staticmethod
+    def catalog() -> dict[str, Any]:
+        return {"categories": [{"id": "servers", "label": "Servers", "icon": "server",
+                                "source": "inventory", "actions": []}],
+                "metrics": {"supported": False,
+                            "reason": "Gcore Hosting metrics depend on enabled ISPsystem modules"}}
+
+
 class HostkeyAdapter:
     base = "https://invapi.hostkey.com"
 
@@ -1010,7 +1238,7 @@ class HostkeyAdapter:
 
 
 class ServerProviderRegistry:
-    kinds = {"hetzner", "gcore", "hostkey", "openstack"}
+    kinds = {"hetzner", "gcore", "gcore_hosting", "hostkey", "netlen", "openstack"}
     OPENSTACK_FLAVOR_TTL_SECONDS = 600
     OPENSTACK_FLAVOR_RETRY_SECONDS = 60
     PROVISIONING_CACHE_TTL_SECONDS = 60
@@ -1026,7 +1254,8 @@ class ServerProviderRegistry:
                  contracts: ServerContractRegistry | None = None):
         self.store = store
         self.adapters = adapters or {"hetzner": HetznerCloudAdapter, "gcore": GcoreCloudAdapter,
-                                     "hostkey": HostkeyAdapter, "openstack": OpenStackAdapter}
+                                     "gcore_hosting": GcoreHostingAdapter, "hostkey": HostkeyAdapter,
+                                     "netlen": NetlenAdapter, "openstack": OpenStackAdapter}
         self.contracts = contracts or ServerContractRegistry()
         with store.connect() as db:
             db.executescript("""
@@ -1079,9 +1308,11 @@ class ServerProviderRegistry:
                  credentials: dict[str, Any] | None = None) -> str:
         # Preserve the legacy digest byte-for-byte for existing provider kinds,
         # otherwise a deployment would briefly permit duplicate saved accounts.
-        identity = ([kind, token, project_id] if kind != "openstack" else
+        identity = ([kind, token, project_id] if kind not in {"openstack", "gcore_hosting"} else
                     [kind, token, project_id, config or {}, credentials or {}])
-        return hashlib.sha256(json.dumps(identity, sort_keys=kind == "openstack").encode()).hexdigest()
+        return hashlib.sha256(json.dumps(
+            identity, sort_keys=kind in {"openstack", "gcore_hosting"},
+        ).encode()).hexdigest()
 
     @staticmethod
     def _json_dict(value: Any) -> dict[str, Any]:
@@ -1143,6 +1374,22 @@ class ServerProviderRegistry:
             raise ValueError("OpenStack auth type must be application_credential or password")
         return config, credentials
 
+    @staticmethod
+    def _gcore_hosting_values(data: dict[str, Any], old_config: dict[str, Any] | None = None,
+                              old_credentials: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+        old_config, old_credentials = old_config or {}, old_credentials or {}
+        endpoint = str(data.get("manager_url", old_config.get("manager_url") or
+                               "https://hosting.gcore.com/billmgr")).strip().rstrip("/")
+        username = str(data.get("username", old_config.get("username") or "")).strip()
+        credentials = dict(old_credentials)
+        if data.get("password"):
+            credentials["password"] = str(data["password"])
+        if not endpoint.startswith(("https://", "http://")):
+            raise ValueError("Gcore Hosting manager URL must use HTTP or HTTPS")
+        if not username or not credentials.get("password"):
+            raise ValueError("Gcore Hosting username and password are required")
+        return {"manager_url": endpoint, "username": username}, credentials
+
     def _row(self, provider_id: str) -> Any:
         with self.store.connect() as db:
             row = db.execute("SELECT * FROM server_providers WHERE id=?", (provider_id,)).fetchone()
@@ -1164,9 +1411,10 @@ class ServerProviderRegistry:
             inventory = {}
         value["enabled"] = bool(value.get("enabled"))
         value["token_configured"] = True
-        if value.get("type") == "openstack":
+        if value.get("type") in {"openstack", "gcore_hosting"}:
             value.update(config)
-            value["credential_kind"] = config.get("auth_type")
+            value["credential_kind"] = (config.get("auth_type") if value.get("type") == "openstack"
+                                        else "password")
         value["proxy_configured"] = bool(raw_proxy)
         value["proxy_hint"] = proxy_hint(raw_proxy)
         value["inventory"] = inventory
@@ -1186,13 +1434,16 @@ class ServerProviderRegistry:
         project_id = str(data.get("project_id") or "").strip()
         configured_proxy = proxy_value(data)
         if kind not in self.kinds:
-            raise ValueError("Provider type must be hetzner, gcore, hostkey, or openstack")
-        if not name or (kind != "openstack" and not token):
+            raise ValueError("Unknown server provider type")
+        if not name or (kind not in {"openstack", "gcore_hosting"} and not token):
             raise ValueError("Connection name and API credential are required")
         config: dict[str, Any] = {}
         credentials: dict[str, Any] = {}
         if kind == "openstack":
             config, credentials = self._openstack_values(data)
+            project_id = ""
+        elif kind == "gcore_hosting":
+            config, credentials = self._gcore_hosting_values(data)
             project_id = ""
         elif kind != "gcore" and project_id:
             raise ValueError("Project ID is only supported for Gcore")
@@ -1228,7 +1479,10 @@ class ServerProviderRegistry:
         if old["type"] == "openstack":
             config, credentials = self._openstack_values(data, config, credentials)
             project_id = ""
-        if not name or (old["type"] not in {"gcore", "openstack"} and project_id):
+        elif old["type"] == "gcore_hosting":
+            config, credentials = self._gcore_hosting_values(data, config, credentials)
+            project_id = ""
+        if not name or (old["type"] not in {"gcore", "openstack", "gcore_hosting"} and project_id):
             raise ValueError("Invalid server provider fields")
         digest = self.identity(old["type"], token, project_id, config, credentials)
         with self.store.connect() as db:
@@ -1271,7 +1525,7 @@ class ServerProviderRegistry:
     def secrets(self, provider_id: str) -> dict[str, Any]:
         row = self._row(provider_id)
         result: dict[str, Any] = {"api_token": str(row["api_token"]), "proxy_url": str(row["proxy_url"] or "")}
-        if row["type"] == "openstack":
+        if row["type"] in {"openstack", "gcore_hosting"}:
             result.update(self._json_dict(row["config_json"]))
             result.update(self._json_dict(row["credentials_json"]))
         return result
@@ -1279,7 +1533,7 @@ class ServerProviderRegistry:
     def _adapter(self, *, kind: str, token: str = "", project_id: str = "", proxy_url: str = "",
                  config: dict[str, Any] | None = None, credentials: dict[str, Any] | None = None) -> Any:
         adapter_type = self.adapters[kind]
-        if kind == "openstack":
+        if kind in {"openstack", "gcore_hosting"}:
             return adapter_type(config or {}, credentials or {}, proxy_url=proxy_url)
         if kind == "gcore":
             return adapter_type(token, project_id, proxy_url=proxy_url) if proxy_url else adapter_type(token, project_id)
@@ -1647,6 +1901,8 @@ class ServerProviderRegistry:
         credentials = self._json_dict(old["credentials_json"]) if old else {}
         if kind == "openstack":
             config, credentials = self._openstack_values(data, config, credentials)
+        elif kind == "gcore_hosting":
+            config, credentials = self._gcore_hosting_values(data, config, credentials)
         elif not token:
             raise ValueError("Provider credential is required")
         adapter = self._adapter(kind=kind, token=token, project_id=project_id, proxy_url=proxy_url,
@@ -2270,7 +2526,10 @@ class ServerProviderRegistry:
                     provider_id, action, str(idempotency_key), payload_sha256, existing,
                 )
         try:
-            result = adapter.action(action, payload)
+            call_payload = dict(payload)
+            if protected:
+                call_payload["_idempotency_key"] = str(idempotency_key)
+            result = adapter.action(action, call_payload)
         except Exception as exc:
             if protected:
                 try:

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<contract version="1" provider="netlen">
+  <action id="server.create" label="Create Server" submit-label="Create Server" description="Provision a Netlen package server from current account availability.">
+    <form>
+      <section title="Server identity">
+        <grid columns="2">
+          <field key="name" label="Server name" type="text" required="true" placeholder="edge-tr-01" pattern="^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$" />
+          <field key="location_id" label="Location" type="select" required="true">
+            <options source="locations" value="id" label="{name}" />
+          </field>
+        </grid>
+      </section>
+      <card title="Compute profile" description="Plans and operating systems reflect current Netlen availability.">
+        <grid columns="2">
+          <field key="plan_id" label="Server plan" type="select" required="true">
+            <options source="plans" value="id" label="{name}" />
+          </field>
+          <field key="os_version_id" label="Operating system" type="select" required="true">
+            <options source="operating_systems" value="id" label="{name}" />
+          </field>
+        </grid>
+      </card>
+      <section title="Access and billing">
+        <grid columns="2">
+          <field key="password" label="Root password" type="password" required="true" autocomplete="new-password">
+            <hint>At least eight characters with upper and lower case letters, a digit and a symbol.</hint>
+          </field>
+          <field key="billing_cycle" label="Billing cycle" type="select" required="true" default="monthly">
+            <options source="billing_cycles" value="id" label="{name}" optional="true" />
+          </field>
+        </grid>
+      </section>
+    </form>
+  </action>
+  <action id="server.rename" label="Rename" submit-label="Rename server">
+    <form><field key="name" label="New server name" type="text" required="true" /></form>
+  </action>
+</contract>

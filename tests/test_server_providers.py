@@ -7,8 +7,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from o3_controller.server_providers import (
-    GcoreCloudAdapter, HetznerCloudAdapter, HostkeyAdapter, OpenStackAdapter,
-    ServerProviderError, ServerProviderRegistry,
+    GcoreCloudAdapter, GcoreHostingAdapter, HetznerCloudAdapter, HostkeyAdapter,
+    NetlenAdapter, OpenStackAdapter, ServerProviderError, ServerProviderRegistry,
 )
 from o3_controller.store import Store
 
@@ -129,6 +129,104 @@ def test_gcore_uses_apikey_scheme_and_optional_project_filter():
         return {"results": [{"id": 1, "name": "A", "state": "ACTIVE"}, {"id": 2, "name": "B"}]}
     inventory = GcoreCloudAdapter("token", "2", request).inventory()
     assert [project["id"] for project in inventory["projects"]] == ["2"]
+
+
+def test_netlen_inventory_paginates_hydrates_and_normalizes():
+    calls = []
+
+    def request(url, **kwargs):
+        calls.append((url, kwargs))
+        assert kwargs["headers"]["Authorization"] == "Bearer token"
+        if "/servers?" in url:
+            return {"data": [{"id": "NET1", "name": "edge", "status": "active",
+                              "specs": {"cpu_cores": 4, "ram_mb": 8192, "storage_gb": 80},
+                              "billing": {"amount": "25.00", "currency": "USD", "cycle": "monthly"}}],
+                    "meta": {"pagination": {"total_pages": 1}}}
+        if url.endswith("/servers/NET1"):
+            return {"data": {"id": "NET1", "name": "edge", "power_state": "running",
+                              "location_id": 3, "os": "ubuntu-24.04",
+                              "specs": {"cpu_cores": 4, "ram_mb": 8192, "storage_gb": 80},
+                              "network": {"ipv4": {"address": "192.0.2.40"}},
+                              "plan": {"name": "VPS-4"},
+                              "billing": {"amount": "25.00", "currency": "USD", "cycle": "monthly"}}}
+        if url.endswith("/locations"):
+            return {"data": [{"id": 3, "name": "Istanbul", "country_code": "TR"}]}
+        raise AssertionError(url)
+
+    server = NetlenAdapter("token", request).inventory()["servers"][0]
+    assert server["status"] == "running"
+    assert server["addresses"] == ["192.0.2.40"]
+    assert server["memory_gb"] == 8
+    assert server["location"] == "Istanbul"
+    assert server["country"] == "TR"
+    assert server["price_monthly"] == "25.00"
+    assert len(calls) == 3
+
+
+def test_netlen_actions_use_rest_contract_and_controller_idempotency_key():
+    calls = []
+
+    def request(url, **kwargs):
+        calls.append((url, kwargs))
+        return {"data": {"id": "NET2", "status": "pending"}}
+
+    adapter = NetlenAdapter("token", request)
+    adapter.action("server.create", {"name": "edge", "location_id": "3", "plan_id": "6",
+                                     "os_version_id": "4", "password": "Secret!1",
+                                     "_idempotency_key": "request-1"})
+    assert calls[0][1]["headers"]["Idempotency-Key"] == "request-1"
+    assert calls[0][1]["json_body"]["plan_id"] == 6
+    assert "_idempotency_key" not in calls[0][1]["json_body"]
+    adapter.action("server.rename", {"resource_id": "NET2", "name": "renamed"})
+    assert calls[1][1]["method"] == "PATCH"
+    adapter.action("server.reboot", {"resource_id": "NET2"})
+    assert calls[2][0].endswith("/servers/NET2/actions/reboot")
+
+
+def test_gcore_hosting_authenticates_with_isp_session_and_discovers_modules():
+    calls = []
+
+    def request(url, **kwargs):
+        form = kwargs["form"]
+        calls.append(form)
+        if form["func"] == "auth":
+            assert form["username"] == "operator"
+            assert form["password"] == "private"
+            return {"doc": {"auth": "session-token"}}
+        assert form["auth"] == "session-token"
+        if form["func"] == "vds":
+            return {"doc": {"elem": [{"id": "41", "name": "vm-41", "status": "on",
+                                        "ip": "192.0.2.41", "datacenter": "Luxembourg"}]}}
+        return {"doc": {"elem": []}}
+
+    inventory = GcoreHostingAdapter(
+        {"manager_url": "https://hosting.gcore.com/billmgr", "username": "operator"},
+        {"password": "private"}, request,
+    ).inventory()
+    assert [call["func"] for call in calls] == ["auth", "vds", "dedic"]
+    assert inventory["servers"][0]["addresses"] == ["192.0.2.41"]
+    assert inventory["servers"][0]["metadata"]["manager"] == "BILLmanager"
+
+
+def test_gcore_hosting_registry_uses_structured_credentials(tmp_path):
+    class Adapter:
+        def __init__(self, config, credentials, *, proxy_url=""):
+            assert config["manager_url"] == "https://hosting.example/billmgr"
+            assert config["username"] == "operator"
+            assert credentials["password"] == "private"
+
+        def inventory(self):
+            return {"projects": [], "servers": []}
+
+    registry = ServerProviderRegistry(Store(tmp_path / "gcore.sqlite3"), {"gcore_hosting": Adapter})
+    provider = registry.create({"name": "Hosting", "type": "gcore_hosting",
+                                "manager_url": "https://hosting.example/billmgr",
+                                "username": "operator", "password": "private"})
+    assert provider["username"] == "operator"
+    assert provider["credential_kind"] == "password"
+    assert "private" not in json.dumps(provider)
+    assert registry.test(provider["id"])["inventory"] == {"projects": [], "servers": []}
+    assert registry.secrets(provider["id"])["password"] == "private"
 
 
 def test_hostkey_exchanges_key_and_uses_session_token():
