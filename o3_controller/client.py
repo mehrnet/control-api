@@ -1004,6 +1004,12 @@ class XUIClient:
                 errors.append(f"inbounds {rendered}: {exc}")
         return {"checked": checked, "updated": updated, "errors": errors}
 
+    def audit_native_inbound_clients(self) -> dict[str, Any]:
+        """Run the mutating native-client drift repair outside inventory reads."""
+        self.authenticate()
+        inbounds, _groups = self._inventory()
+        return self.repair_native_inbound_clients(inbounds)
+
     def _destination_for_group(self, group: dict[str, Any],
                                inbounds: list[dict[str, Any]]) -> dict[str, Any] | None:
         enabled = [row for row in inbounds if row.get("enable", True)]
@@ -1036,12 +1042,9 @@ class XUIClient:
         try:
             self.authenticate()
             inbounds, groups = self._inventory()
-            repair = self.repair_native_inbound_clients(inbounds)
-            if repair["updated"]:
-                # Return and persist the state acknowledged by 3x-ui, not the
-                # stale pre-repair list used to detect drift.
-                inbounds, groups = self._inventory()
-            result["errors"].extend(repair["errors"])
+            # Inventory is a read model. Native-client repair can fan writes
+            # out to every worker and must run in its own maintenance job; a
+            # slow node must never make a panel scan destructive or unhealthy.
             # Native 3x-ui worker copies are runtime replicas of a panel-local
             # inbound, not additional customer-facing inbounds.  Keeping them
             # in the routing inventory allocates a stable O3 inbound number for
@@ -1077,9 +1080,7 @@ class XUIClient:
                 "external_slot": self.config.external_slot,
                 "xui_node_mode": self.config.xui_node_mode,
                 "inbounds": len(normalized), "host_groups": len(groups),
-                "native_client_sync": {
-                    "checked": repair["checked"], "updated": repair["updated"],
-                },
+                "native_client_sync": {"status": "deferred"},
             }
             if self.config.xui_node_mode in {"native-canary", "native"}:
                 node_template = self.native_node_template()

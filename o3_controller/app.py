@@ -948,7 +948,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             store.checkpoint_reconciliation_job(
                 job["work_key"], "inventory-read", {"panel_id": panel_id}
             )
-            scan_id = scan_all(
+            scan_id = scan_panel_inventory(
                 wait_seconds=120, panel_id=panel_id, operation_id=operation_id
             )
             return {"panel_id": panel_id, "scan_id": scan_id}
@@ -977,6 +977,22 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 "panel_id": panel_id, "changed": changed,
                 "scan_job": scan_job["work_key"] if scan_job else None,
             }
+        if kind == "panel.xui-client-audit":
+            panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
+            panel = store.panel_config(panel_id)
+            if panel is None:
+                raise RuntimeError(f"panel {panel_id} no longer exists")
+            if panel.panel_type != "xui":
+                return {"panel_id": panel_id, "status": "not-applicable"}
+            client = panel_client(panel)
+            store.checkpoint_reconciliation_job(
+                job["work_key"], "native-client-drift",
+                {"panel_id": panel_id},
+            )
+            result = client.audit_native_inbound_clients()
+            if result.get("errors"):
+                raise RuntimeError("; ".join(map(str, result["errors"])))
+            return {"panel_id": panel_id, **result}
         if kind == "panel.inventory":
             panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
             if not panel_id:
@@ -1518,6 +1534,98 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             reason=f"certificate issuance requested for {domain}", max_attempts=3,
         )
 
+    def scan_panel_inventory(*, panel_id: str, wait_seconds: float = 0,
+                             operation_id: str | None = None) -> int:
+        """Fetch one panel independently, then commit a fleet snapshot briefly.
+
+        Network I/O deliberately happens before the snapshot lock. An offline
+        panel therefore cannot block another panel's fetch, DNS work, or edge
+        remediation, and a failed fetch leaves the latest good snapshot intact.
+        """
+        panel = store.panel_config(panel_id)
+        if panel is None:
+            raise KeyError(panel_id)
+        started = time.monotonic()
+        operation_event(
+            operation_id, "scan.panel", f"Scanning {panel.name}",
+            details={"panel_id": panel.id, "phase": "fetch"},
+        )
+        try:
+            result = panel_client(panel).scan()
+        except Exception as exc:
+            store.record_worker_health(
+                f"inventory-{panel.id}", success=False,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error=str(exc), details={"panel_id": panel.id, "phase": "fetch"},
+            )
+            operation_event(
+                operation_id, "scan.panel.failed",
+                f"Inventory failed for {panel.name}", level="error",
+                details={"panel_id": panel.id, "error": str(exc),
+                         "preserved_last_good": True},
+            )
+            raise
+
+        wait_seconds = max(0.0, float(wait_seconds))
+        wait_started = time.monotonic()
+        acquired = (
+            lock.acquire(timeout=wait_seconds)
+            if wait_seconds else lock.acquire(blocking=False)
+        )
+        if not acquired:
+            raise HTTPException(status_code=409, detail="snapshot commit busy")
+        remaining_wait = max(0.0, wait_seconds - (time.monotonic() - wait_started))
+        distributed_acquired = False
+        scan_id: int | None = None
+        try:
+            distributed_acquired = inventory_scan_guard.acquire(timeout=remaining_wait)
+            if not distributed_acquired:
+                raise HTTPException(status_code=409, detail="snapshot commit busy")
+            scan_id = store.begin_scan()
+            store.seed_scan_from_latest(scan_id, exclude_panel_id=panel.id)
+            config = {
+                "id": panel.id, "name": panel.name, "base_url": panel.base_url,
+            }
+            store.save_panel(scan_id, config, result)
+            failures = [str(value) for value in result.get("errors") or []]
+            store.finish_scan(
+                scan_id, "degraded" if failures else "ok",
+                "\n".join(failures) or None,
+            )
+            if not failures and store.route_plan_needs_refresh(scan_id):
+                for changed_panel_id in store.route_plan_changed_panels(scan_id):
+                    store.enqueue_reconciliation(
+                        f"panel-inventory:{changed_panel_id}", "panel.inventory",
+                        scope_type="panel", scope_id=changed_panel_id,
+                        trigger="inventory.scan", priority=70,
+                        payload={"panel_id": changed_panel_id, "scan_id": scan_id},
+                        reason=f"forwarding inventory changed in scan {scan_id}",
+                    )
+            duration_ms = round((time.monotonic() - started) * 1000)
+            store.record_worker_health(
+                f"inventory-{panel.id}", success=not failures,
+                duration_ms=duration_ms, error="\n".join(failures) or None,
+                details={"panel_id": panel.id, "scan_id": scan_id,
+                         "phase": "complete",
+                         "status": "degraded" if failures else "ok"},
+            )
+            operation_event(
+                operation_id, "scan.panel.complete",
+                f"Inventory received from {panel.name}",
+                level="warning" if failures else "info",
+                details={"scan_id": scan_id, "panel_id": panel.id,
+                         "warnings": len(failures)},
+            )
+            return scan_id
+        except Exception:
+            if scan_id is not None:
+                store.finish_scan(scan_id, "failed", "snapshot commit failed")
+            raise
+        finally:
+            if distributed_acquired:
+                inventory_scan_guard.release()
+            lock.release()
+
     def scan_all(*, wait_seconds: float = 0,
                  panel_id: str | None = None,
                  operation_id: str | None = None) -> int:
@@ -2013,6 +2121,22 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             )
             stage_started = time.monotonic()
             if deep_audit:
+                xui_audits = []
+                for panel in store.panel_configs():
+                    if (
+                        panel.panel_type == "xui"
+                        and panel.xui_node_mode in {"native", "native-canary"}
+                    ):
+                        audit_job = store.enqueue_reconciliation(
+                            f"xui-client-audit:{panel.id}",
+                            "panel.xui-client-audit",
+                            scope_type="panel", scope_id=panel.id,
+                            trigger="maintenance.audit", priority=5,
+                            payload={"panel_id": panel.id},
+                            reason="scheduled native-client drift safety audit",
+                        )
+                        xui_audits.append(audit_job["work_key"])
+                report["xui_client_audits"] = xui_audits
                 cleanup_job = store.enqueue_reconciliation(
                     "cleanup:panel-nodes", "cleanup.orphans",
                     scope_type="fleet", scope_id="panels",
@@ -2456,11 +2580,15 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         app.state.o3_access_log_compiler = worker
         reconciliation_workers = {}
         for lane in RECONCILIATION_LANES:
-            worker = start_worker(
-                f"reconciliation-{lane}",
-                lambda selected=lane: reconciliation_loop(selected),
-            )
-            reconciliation_workers[lane] = worker
+            count = 3 if lane == "panel" else 1
+            workers = []
+            for index in range(count):
+                worker = start_worker(
+                    f"reconciliation-{lane}-{index + 1}",
+                    lambda selected=lane: reconciliation_loop(selected),
+                )
+                workers.append(worker)
+            reconciliation_workers[lane] = tuple(workers)
         app.state.o3_reconciliation = reconciliation_workers
         worker = start_worker("server-provider-cache", server_provider_cache_loop)
         app.state.o3_server_provider_cache = worker

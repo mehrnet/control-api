@@ -39,7 +39,7 @@ def test_xui_inventory_uses_enabled_listener_matching_host_port():
     assert result["hosts"][0]["inbound_tag"] == "reality"
 
 
-def test_xui_inventory_repairs_but_does_not_route_native_worker_copies():
+def test_xui_inventory_is_read_only_and_does_not_route_native_worker_copies():
     class Client(XUIClient):
         def __init__(self, config):
             super().__init__(config)
@@ -68,8 +68,7 @@ def test_xui_inventory_repairs_but_does_not_route_native_worker_copies():
             raise AssertionError(path)
 
         def repair_native_inbound_clients(self, inbounds):
-            self.repair_input = list(inbounds)
-            return {"checked": 1, "updated": 0, "errors": []}
+            raise AssertionError("inventory scans must not mutate native clients")
 
         def native_node_template(self):
             return {"runtime_settings": {}, "source_setting_keys": [],
@@ -81,11 +80,11 @@ def test_xui_inventory_repairs_but_does_not_route_native_worker_copies():
     ))
     result = client.scan()
 
-    assert len(client.repair_input) == 3
     assert [row["tag"] for row in result["cores"][0]["config"]["inbounds"]] == [
         "reality", "custom",
     ]
     assert result["panel"]["inbounds"] == 2
+    assert result["panel"]["native_client_sync"] == {"status": "deferred"}
 
 
 def test_xui_native_template_excludes_panel_identity_and_secrets():
@@ -364,6 +363,17 @@ def test_panel_registry_accepts_native_xui_without_external_target(tmp_path):
         "api_url": "http://192.0.2.20:63003", "api_token": "token-2",
         "cell_id": "cell-1",
     })
+    store.upsert_zone({
+        "id": "warm-drained", "node_number": 3, "name": "Warm backup",
+        "role": "physical", "address": "192.0.2.30",
+        "api_url": "http://192.0.2.30:63003", "api_token": "token-3",
+        "cell_id": "cell-1",
+    })
+    with store.connect() as db:
+        db.execute(
+            "UPDATE o3_zones SET lifecycle_state='drained' WHERE zone_id=?",
+            ("warm-drained",),
+        )
     assert store.ensure_native_xui_zone_membership("sv2") == ["native-xui"]
     assert store.ensure_native_xui_zone_membership("sv2") == []
     config = store.panel_config("native-xui")

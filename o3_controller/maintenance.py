@@ -77,8 +77,11 @@ def cleanup_orphan_panel_nodes(
                             f"{config.id}: refusing to remove O3 node {node_id}; "
                             "subscription-visible inbounds remain attached"
                         )
-                    for inbound in attached:
-                        client._post(f"/panel/api/inbounds/del/{int(inbound['id'])}", {})
+                    inbound_ids = [int(inbound["id"]) for inbound in attached]
+                    if inbound_ids:
+                        client._post(
+                            "/panel/api/inbounds/bulkDel", {"ids": inbound_ids}
+                        )
                     client._post(f"/panel/api/nodes/del/{int(node_id)}", {})
                 else:
                     client.delete(f"/api/node/{node_id}")

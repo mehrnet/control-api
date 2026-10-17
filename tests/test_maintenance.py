@@ -149,7 +149,7 @@ def test_cleanup_native_xui_removes_only_hidden_orphan_workers(monkeypatch):
 
     assert result["status"] == "ok"
     assert client.posted == [
-        ("/panel/api/inbounds/del/600", {}),
+        ("/panel/api/inbounds/bulkDel", {"ids": [600]}),
         ("/panel/api/nodes/del/6", {}),
     ]
     assert store.forgotten == [("kovira", "6")]

@@ -7,6 +7,7 @@ def test_reconciliation_kinds_have_isolated_lanes():
     assert reconciliation_lane("routing.replace") == "edge"
     assert reconciliation_lane("zone.reconcile") == "node"
     assert reconciliation_lane("panel.scan") == "panel"
+    assert reconciliation_lane("panel.xui-client-audit") == "maintenance"
     assert reconciliation_lane("cleanup.orphans") == "maintenance"
 
 

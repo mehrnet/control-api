@@ -21,6 +21,15 @@ from .postgres_compat import PostgresConnection, create_pool
 
 RECONCILIATION_LANES = ("edge", "node", "panel", "maintenance")
 
+RECONCILIATION_JOB_MIGRATIONS = {
+    "lane": "TEXT NOT NULL DEFAULT 'maintenance'",
+    "depends_on_json": "TEXT NOT NULL DEFAULT '[]'",
+    "checkpoint_json": "TEXT NOT NULL DEFAULT '{}'",
+    "phase": "TEXT",
+    "lease_expires_at_ms": "INTEGER",
+    "cancelled_at": "TEXT",
+}
+
 
 def reconciliation_lane(kind: str) -> str:
     """Return the isolated execution lane for durable reconciliation work."""
@@ -507,6 +516,35 @@ class Store:
                         db.execute(
                             f"ALTER TABLE panel_registry ADD COLUMN {column} {declaration}"
                         )
+                for column, declaration in RECONCILIATION_JOB_MIGRATIONS.items():
+                    if not self._postgres_column_exists(
+                        db, "reconciliation_jobs", column
+                    ):
+                        db.execute(
+                            "ALTER TABLE reconciliation_jobs "
+                            f"ADD COLUMN {column} {declaration}"
+                        )
+                db.execute(
+                    """UPDATE reconciliation_jobs SET lane=CASE
+                         WHEN kind IN ('routing.health','routing.rollback','routing.replan',
+                                       'routing.replace','provider.dns','zone.dns','route.dns')
+                           THEN 'edge'
+                         WHEN kind IN ('zone.ip-change','agent.release','zone.reconcile',
+                                       'zone.drain','zone.retire')
+                           THEN 'node'
+                         WHEN kind IN ('panel.scan','panel.fingerprint','panel.inventory',
+                                       'scope.change')
+                           THEN 'panel'
+                         ELSE 'maintenance' END
+                       WHERE lane IS NULL OR lane='' OR lane NOT IN
+                         ('edge','node','panel','maintenance')"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS reconciliation_jobs_lane_ready
+                       ON reconciliation_jobs(
+                         lane,status,available_at_ms,priority DESC,updated_at
+                       )"""
+                )
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS o3_node_incarnations (
                            zone_id TEXT NOT NULL,
@@ -2222,14 +2260,7 @@ class Store:
             reconciliation_columns = {
                 row[1] for row in db.execute("PRAGMA table_info(reconciliation_jobs)")
             }
-            for column, declaration in {
-                "lane": "TEXT NOT NULL DEFAULT 'maintenance'",
-                "depends_on_json": "TEXT NOT NULL DEFAULT '[]'",
-                "checkpoint_json": "TEXT NOT NULL DEFAULT '{}'",
-                "phase": "TEXT",
-                "lease_expires_at_ms": "INTEGER",
-                "cancelled_at": "TEXT",
-            }.items():
+            for column, declaration in RECONCILIATION_JOB_MIGRATIONS.items():
                 if column not in reconciliation_columns:
                     db.execute(
                         f"ALTER TABLE reconciliation_jobs ADD COLUMN {column} {declaration}"
@@ -7447,7 +7478,7 @@ class Store:
                 str(row["zone_id"]) for row in db.execute(
                     """SELECT zone_id FROM o3_zones
                        WHERE cell_id=? AND role='physical' AND enabled=1
-                         AND coalesce(lifecycle_state,'active') NOT IN ('retiring','retired')
+                         AND coalesce(lifecycle_state,'active')='active'
                        ORDER BY created_at,zone_id""",
                     (str(zone["cell_id"] or DEFAULT_CELL_ID),),
                 ).fetchall()

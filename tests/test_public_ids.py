@@ -5,7 +5,7 @@ from o3_controller.config import PanelConfig
 from o3_controller.providers import ProviderRegistry
 from o3_controller.public_ids import allocate_public_id, ensure_public_ids, new_public_id
 from o3_controller.server_providers import ServerProviderRegistry
-from o3_controller.store import Store
+from o3_controller.store import RECONCILIATION_JOB_MIGRATIONS, Store
 
 
 def test_public_id_format_and_collision_retry(monkeypatch, tmp_path):
@@ -55,3 +55,12 @@ def test_postgres_init_path_runs_panel_public_id_migration():
     source = inspect.getsource(Store.init)
     migration = source.index('ensure_public_ids(db, "panel_registry", "panel_id")')
     assert migration < source.index("\n            return")
+
+
+def test_postgres_init_path_runs_reconciliation_job_migrations():
+    source = inspect.getsource(Store.init)
+    migration = source.index("RECONCILIATION_JOB_MIGRATIONS.items()")
+    assert migration < source.index("\n            return")
+    assert RECONCILIATION_JOB_MIGRATIONS["lane"] == (
+        "TEXT NOT NULL DEFAULT 'maintenance'"
+    )
