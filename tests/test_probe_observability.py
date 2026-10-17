@@ -59,6 +59,43 @@ def test_failed_monitor_endpoint_replaces_stale_configs_and_is_not_route_failure
     assert value["summary"]["subscriptions"]["total"] == 0
 
 
+def test_probe_observability_keeps_vantages_and_histories_separate(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.create_probe_vantage(name="m15", vantage_id="m15", primary=True)
+    store.create_probe_vantage(
+        name="Hamrah Aval", vantage_id="hamrah-aval", primary=False,
+    )
+    now = int(time.time() * 1000)
+    store.save_probe_vantage_report(
+        vantage_id="m15", checked_at_ms=now - 1000, state="healthy",
+        authoritative=True, suppressed_reason=None, duration_ms=800,
+        controller_latency_ms=40,
+        payload=report_payload([{
+            "panel_id": "panel-a", "config_id": "config-1",
+            "protocol": "vless", "status": "ok", "warm_ttfb_ms": 120,
+        }]),
+    )
+    store.save_probe_vantage_report(
+        vantage_id="hamrah-aval", checked_at_ms=now, state="degraded",
+        authoritative=False, suppressed_reason="vantage_network_degraded",
+        duration_ms=1200, controller_latency_ms=90,
+        payload=report_payload([{
+            "panel_id": "panel-a", "config_id": "config-1",
+            "protocol": "vless", "status": "failed",
+        }]),
+    )
+
+    value = store.probe_observability()
+    assert value["summary"]["vantage_id"] == "m15"
+    comparisons = {row["vantage_id"]: row for row in value["vantage_comparison"]}
+    assert comparisons["m15"]["subscriptions"]["passing"] == 1
+    assert comparisons["hamrah-aval"]["subscriptions"]["passing"] == 0
+    assert comparisons["hamrah-aval"]["name"] == "Hamrah Aval"
+    assert {row["vantage_id"] for row in value["history"]} == {
+        "m15", "hamrah-aval",
+    }
+
+
 def test_reachable_empty_subscription_is_distinct_from_failed_configs(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     now = int(time.time() * 1000)

@@ -427,6 +427,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         expected = f"{settings.account_id}:{settings.account_secret}"
         return len(supplied) == len(expected) and secrets.compare_digest(supplied, expected)
 
+    def require_probe_vantage(request: Request) -> dict[str, Any] | None:
+        """Authenticate a reporter while allowing a one-time legacy migration.
+
+        Existing installations predate per-vantage credentials. They remain
+        accepted only until the first explicit vantage identity is created;
+        from that point every config fetch and report must carry its own token.
+        """
+        if store.probe_vantage_count() == 0:
+            return None
+        supplied = request.headers.get("authorization", "")
+        if not supplied.startswith("Bearer "):
+            raise HTTPException(
+                status_code=401, detail="probe credentials required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        token = supplied.removeprefix("Bearer ").strip()
+        if ":" not in token:
+            raise HTTPException(status_code=401, detail="invalid probe credentials")
+        vantage_id, secret = token.split(":", 1)
+        identity = store.authenticate_probe_vantage(vantage_id, secret)
+        if not identity:
+            raise HTTPException(status_code=401, detail="invalid probe credentials")
+        return identity
+
     def render_agent_installer(zone: dict[str, Any]) -> str:
         base = f"{settings.public_url}{prefix}/agent/assets"
         reconcile_url = f"{settings.public_url}{prefix}/agent/reconcile/{zone['zone_id']}"
@@ -2914,16 +2938,68 @@ exec sudo "$tmp"
     def zones(detail: bool = False) -> dict[str, Any]:
         return {"zones": telemetry.public_zones(detail=detail), "routes": store.route_bindings()}
 
+    @app.get(prefix + "/api/v1/probe-vantages")
+    def probe_vantages(request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        return {"vantages": store.probe_vantages()}
+
+    @app.post(prefix + "/api/v1/probe-vantages")
+    async def create_probe_vantage(request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        data = await request.json()
+        try:
+            return {"vantage": store.create_probe_vantage(
+                name=str(data.get("name") or ""),
+                vantage_id=str(data.get("vantage_id") or ""),
+                primary=bool(data.get("primary")),
+            )}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
+                raise HTTPException(status_code=409, detail="probe vantage already exists") from exc
+            raise
+
+    @app.put(prefix + "/api/v1/probe-vantages/{vantage_id}")
+    async def update_probe_vantage(vantage_id: str, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        data = await request.json()
+        try:
+            return {"vantage": store.update_probe_vantage(
+                vantage_id,
+                name=data.get("name"),
+                enabled=data.get("enabled") if "enabled" in data else None,
+                primary=data.get("primary") if "primary" in data else None,
+            )}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="probe vantage not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(prefix + "/api/v1/probe-vantages/{vantage_id}/rotate-secret")
+    def rotate_probe_vantage_secret(vantage_id: str, request: Request) -> dict[str, Any]:
+        require_account_session(request)
+        try:
+            return {"credentials": store.rotate_probe_vantage_secret(vantage_id)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="probe vantage not found") from exc
+
     @app.get(prefix + "/api/v1/probe/config")
-    def vantage_probe_config() -> dict[str, Any]:
+    def vantage_probe_config(request: Request) -> dict[str, Any]:
+        identity = require_probe_vantage(request)
         value = store.vantage_probe_config()
         value["zones"] = telemetry.public_zones(detail=False)
+        if identity:
+            value["vantage"] = identity
         return value
 
     @app.post(prefix + "/api/v1/reachability/report")
     async def reachability_report(request: Request) -> dict[str, Any]:
+        identity = require_probe_vantage(request)
         data = await request.json()
         vantage_id = str(data.get("vantage_id") or "cellular-primary").strip()
+        if identity and not secrets.compare_digest(vantage_id, str(identity["vantage_id"])):
+            raise HTTPException(status_code=403, detail="report vantage does not match credentials")
         results = data.get("results")
         if not vantage_id or not isinstance(results, list) or len(results) > 64:
             raise HTTPException(status_code=400, detail="invalid reachability report")
@@ -3118,7 +3194,11 @@ exec sudo "$tmp"
             )
 
         transitions = []
-        if vantage_id == PRIMARY_VANTAGE_ID:
+        is_primary_vantage = (
+            bool(identity.get("primary")) if identity is not None
+            else vantage_id == PRIMARY_VANTAGE_ID
+        )
+        if is_primary_vantage:
             transitions = store.save_reachability(vantage_id, checked_at_ms, clean)
         active_transitions, candidate_transitions = partition_reachability_transitions(
             transitions, active_zones,
@@ -3191,7 +3271,8 @@ exec sudo "$tmp"
 
     @app.get(prefix + "/api/v1/probe-observability/subscriptions/history")
     def probe_subscription_history(range: str = "7d", panel_id: str | None = None,
-                                   config_id: str | None = None) -> dict[str, Any]:
+                                   config_id: str | None = None,
+                                   vantage_id: str | None = None) -> dict[str, Any]:
         ranges = {
             "24h": 86_400_000, "7d": 7 * 86_400_000,
             "30d": 30 * 86_400_000, "90d": 90 * 86_400_000,
@@ -3203,6 +3284,7 @@ exec sudo "$tmp"
             )
         return store.probe_subscription_history(
             range_ms=ranges[range], panel_id=panel_id, config_id=config_id,
+            vantage_id=vantage_id,
         )
 
     @app.get(prefix + "/api/v1/routes")

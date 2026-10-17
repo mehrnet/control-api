@@ -24,6 +24,25 @@ go build -trimpath -ldflags='-s -w' -o o3-cellular-probe .
 ./o3-cellular-probe report
 ```
 
+Each deployed vantage uses a controller-issued identity. Keep the secret in a
+root-only environment file and pass neither credential on the process command
+line:
+
+```sh
+O3_VANTAGE_ID=m15
+O3_PROBE_SECRET=controller-issued-secret
+```
+
+The reporter sends `Authorization: Bearer <id>:<secret>` for both configuration
+fetches and reports. A credential can submit only its own `vantage_id`. The
+controller accepts the legacy unauthenticated reporter only while no explicit
+vantage identities exist, which provides a bounded first-enrollment migration.
+
+OpenWrt uses the same static binary with one worker. The procd unit and runner
+templates are `deploy/o3-cellular-probe.openwrt.init` and
+`deploy/o3-cellular-probe.openwrt.runner`; persistent cache/state live under
+`/var/lib/o3-probe`, while `/etc/o3-cellular-probe.env` is mode `0600`.
+
 Useful validation options are `--no-post`, `--output PATH`, `--workers 1-5`,
 `--root URL`, `--cache PATH`, and `--state PATH`. The default cache and state
 paths are contract-compatible with the Python reporter, allowing an atomic

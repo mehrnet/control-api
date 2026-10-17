@@ -4,6 +4,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+EnvironmentFile=-/etc/o3-cellular-probe.env
 ExecStart=/usr/local/bin/o3-cellular-probe report
 # A normal network-only cycle remains short. Native-compatible cycles start
 # isolated per-config Xray runtimes in a bounded batch and may take longer.

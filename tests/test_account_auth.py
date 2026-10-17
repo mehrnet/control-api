@@ -92,6 +92,56 @@ def test_root_renders_login_without_embedding_credentials(tmp_path: Path) -> Non
     assert header(headers, "cache-control") == "no-store"
 
 
+def test_probe_vantages_require_individual_credentials_after_enrollment(
+        tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    path = f"/{ROOT_UUID}/api/v1/probe/config"
+
+    # Preserve a bounded migration path for the already-running reporter.
+    status, _, _ = request(app, "GET", path)
+    assert status == 200
+
+    credentials = app.state.o3_store.create_probe_vantage(
+        name="m15", vantage_id="m15", primary=True,
+    )
+    status, _, _ = request(app, "GET", path)
+    assert status == 401
+    status, _, _ = request(
+        app, "GET", path, headers={"authorization": "Bearer m15:wrong"},
+    )
+    assert status == 401
+    authorization = f"Bearer m15:{credentials['secret']}"
+    status, _, body = request(
+        app, "GET", path, headers={"authorization": authorization},
+    )
+    assert status == 200
+    assert json.loads(body)["vantage"] == {
+        "vantage_id": "m15", "name": "m15", "primary": True, "enabled": True,
+    }
+
+    report = {
+        "vantage_id": "hamrah-aval", "checked_at_ms": int(time.time() * 1000),
+        "results": [], "xray_results": [], "network": {},
+    }
+    status, _, _ = request(
+        app, "POST", f"/{ROOT_UUID}/api/v1/reachability/report",
+        body=report, headers={"authorization": authorization},
+    )
+    assert status == 403
+
+
+def test_probe_vantage_secret_rotation_invalidates_the_previous_secret(
+        tmp_path: Path) -> None:
+    store = create_app(settings(tmp_path)).state.o3_store
+    created = store.create_probe_vantage(
+        name="Hamrah Aval", vantage_id="hamrah-aval", primary=False,
+    )
+    assert store.authenticate_probe_vantage("hamrah-aval", created["secret"])
+    rotated = store.rotate_probe_vantage_secret("hamrah-aval")
+    assert store.authenticate_probe_vantage("hamrah-aval", created["secret"]) is None
+    assert store.authenticate_probe_vantage("hamrah-aval", rotated["secret"])
+
+
 def test_panel_connection_test_checks_credentials(tmp_path: Path, monkeypatch) -> None:
     app = create_app(settings(tmp_path))
     app.state.o3_store.upsert_panel({

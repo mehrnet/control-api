@@ -22,8 +22,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/xtls/xray-core/core"
 )
 
 const (
@@ -73,13 +71,14 @@ type reporterConfig struct {
 }
 
 type reporterOptions struct {
-	Root       string
-	VantageID  string
-	CachePath  string
-	StatePath  string
-	NoPost     bool
-	OutputPath string
-	Workers    int
+	Root        string
+	VantageID   string
+	ProbeSecret string
+	CachePath   string
+	StatePath   string
+	NoPost      bool
+	OutputPath  string
+	Workers     int
 }
 
 func envOr(key, fallback string) string {
@@ -112,13 +111,24 @@ func ipv4DialContext(ctx context.Context, _ string, address string) (net.Conn, e
 	return dialer.DialContext(ctx, "tcp4", address)
 }
 
-func fetchJSON(client *http.Client, endpoint string, destination any) (float64, error) {
+func (options reporterOptions) authorization() string {
+	if strings.TrimSpace(options.VantageID) == "" || strings.TrimSpace(options.ProbeSecret) == "" {
+		return ""
+	}
+	return "Bearer " + options.VantageID + ":" + options.ProbeSecret
+}
+
+func fetchJSON(client *http.Client, endpoint string, destination any,
+	authorization string) (float64, error) {
 	started := time.Now()
 	request, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, err
 	}
 	request.Header.Set("User-Agent", "O3-Probe/1")
+	if authorization != "" {
+		request.Header.Set("Authorization", authorization)
+	}
 	response, err := client.Do(request)
 	latency := roundedMS(time.Since(started))
 	if err != nil {
@@ -159,13 +169,15 @@ func loadReporterConfig(options reporterOptions) (reporterConfig, map[string]any
 	endpoint := options.Root + "/api/v1/probe/config"
 	direct := directHTTPClient(15 * time.Second)
 	var config reporterConfig
-	latency, err := fetchJSON(direct, endpoint, &config)
+	latency, err := fetchJSON(direct, endpoint, &config, options.authorization())
 	controller := map[string]any{"ok": err == nil, "latency_ms": latency, "error": nil}
 	if err != nil {
 		controller["latency_ms"] = nil
 		controller["error"] = truncateError(err, 200)
 		config = reporterConfig{}
-		_, controlErr := fetchJSON(controlHTTPClient(15*time.Second), endpoint, &config)
+		_, controlErr := fetchJSON(
+			controlHTTPClient(15*time.Second), endpoint, &config, options.authorization(),
+		)
 		if controlErr != nil {
 			payload, readErr := os.ReadFile(options.CachePath)
 			if readErr != nil || json.Unmarshal(payload, &config) != nil {
@@ -182,7 +194,10 @@ func loadReporterConfig(options reporterOptions) (reporterConfig, map[string]any
 		var payload struct {
 			Zones []map[string]any `json:"zones"`
 		}
-		if _, zonesErr := fetchJSON(controlHTTPClient(15*time.Second), options.Root+"/api/v1/zones", &payload); zonesErr != nil {
+		if _, zonesErr := fetchJSON(
+			controlHTTPClient(15*time.Second), options.Root+"/api/v1/zones", &payload,
+			options.authorization(),
+		); zonesErr != nil {
 			return reporterConfig{}, controller, fmt.Errorf("load probe zones: %w", zonesErr)
 		}
 		config.Zones = payload.Zones
@@ -643,6 +658,54 @@ func resultMap(value result, display inputConfig) map[string]any {
 	return row
 }
 
+const (
+	reporterProbeRequestTimeout = 6 * time.Second
+	reporterProbeHardTimeout    = 16 * time.Second
+	reporterProbeCycleBudget    = 210 * time.Second
+)
+
+func isolatedProbe(ctx context.Context, row inputConfig, target string) result {
+	answer := result{Status: "unavailable"}
+	executable, err := os.Executable()
+	if err != nil {
+		answer.Error = "resolve probe executable: " + err.Error()
+		return answer
+	}
+	payload, err := json.Marshal(row)
+	if err != nil {
+		answer.Error = "encode probe input: " + err.Error()
+		return answer
+	}
+	probeContext, cancel := context.WithTimeout(ctx, reporterProbeHardTimeout)
+	defer cancel()
+	command := exec.CommandContext(
+		probeContext, executable, "probe-one", "--target", target,
+		"--timeout", reporterProbeRequestTimeout.String(),
+	)
+	command.Stdin = bytes.NewReader(payload)
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	err = command.Run()
+	if probeContext.Err() != nil {
+		answer.Error = "probe lifecycle deadline exceeded"
+		return answer
+	}
+	if err != nil {
+		message := strings.TrimSpace(stderr.String())
+		if message == "" {
+			message = err.Error()
+		}
+		answer.Error = "isolated probe failed: " + truncateError(errors.New(message), 260)
+		return answer
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &answer); err != nil {
+		return result{Status: "unavailable", Error: "decode isolated probe result: " + err.Error()}
+	}
+	return answer
+}
+
 func probeSubscriptions(rows []subscriptionRow, target string, workers int) []map[string]any {
 	// Match the legacy reporter's safety bound. Subscription controls remain
 	// visible, while no cycle can execute more than 500 proxy configurations.
@@ -666,8 +729,10 @@ func probeSubscriptions(rows []subscriptionRow, target string, workers int) []ma
 		row   inputConfig
 		value result
 	}
-	jobs := make(chan int)
-	results := make(chan outcome)
+	cycleContext, cancelCycle := context.WithTimeout(context.Background(), reporterProbeCycleBudget)
+	defer cancelCycle()
+	jobs := make(chan int, len(canonical))
+	results := make(chan outcome, len(canonical))
 	var group sync.WaitGroup
 	if workers < 1 {
 		workers = 1
@@ -679,39 +744,37 @@ func probeSubscriptions(rows []subscriptionRow, target string, workers int) []ma
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			for index := range jobs {
-				row := canonical[index]
-				configuration, tags, configErr := runtimeConfig([]inputConfig{row})
-				if configErr != nil {
-					results <- outcome{row, result{Status: "unavailable", Error: "probe runtime config failed: " + configErr.Error()}}
-					continue
+			for {
+				select {
+				case <-cycleContext.Done():
+					return
+				case index, ok := <-jobs:
+					if !ok {
+						return
+					}
+					row := canonical[index]
+					results <- outcome{row, isolatedProbe(cycleContext, row, target)}
 				}
-				instance, startErr := core.StartInstance("json", configuration)
-				if startErr != nil {
-					results <- outcome{row, result{Status: "unavailable", Error: "probe runtime failed: " + startErr.Error()}}
-					continue
-				}
-				value := probe(instance, tags[0], row, []string{target}, 12*time.Second)
-				_ = instance.Close()
-				results <- outcome{row, value}
 			}
 		}()
 	}
-	go func() {
-		for index := range canonical {
-			jobs <- index
-		}
-		close(jobs)
-		group.Wait()
-		close(results)
-	}()
+	for index := range canonical {
+		jobs <- index
+	}
+	close(jobs)
+	group.Wait()
+	close(results)
 	byConnection := map[key]result{}
 	for value := range results {
 		byConnection[key{value.row.PanelID, value.row.ConnectionID}] = value.value
 	}
 	output := []map[string]any{}
 	for _, source := range rows {
-		output = append(output, resultMap(byConnection[key{source.Config.PanelID, source.Config.ConnectionID}], source.Config))
+		value, found := byConnection[key{source.Config.PanelID, source.Config.ConnectionID}]
+		if !found {
+			value = result{Status: "unavailable", Error: "probe cycle deadline exceeded before execution"}
+		}
+		output = append(output, resultMap(value, source.Config))
 	}
 	return output
 }
@@ -738,6 +801,9 @@ func postReport(options reporterOptions, body map[string]any) (map[string]any, e
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("User-Agent", "O3-Probe/1")
+	if authorization := options.authorization(); authorization != "" {
+		request.Header.Set("Authorization", authorization)
+	}
 	response, err := controlHTTPClient(30 * time.Second).Do(request)
 	if err != nil {
 		return nil, err
@@ -759,6 +825,7 @@ func runReporter(arguments []string) error {
 	options := reporterOptions{}
 	flags.StringVar(&options.Root, "root", envOr("O3_PROBE_URL", defaultProbeRoot), "O3 controller root URL")
 	flags.StringVar(&options.VantageID, "vantage-id", envOr("O3_VANTAGE_ID", defaultVantageID), "probe vantage ID")
+	flags.StringVar(&options.ProbeSecret, "probe-secret", envOr("O3_PROBE_SECRET", ""), "probe vantage secret")
 	flags.StringVar(&options.CachePath, "cache", envOr("O3_PROBE_CONFIG_CACHE", "/tmp/o3-vantage-config.json"), "config cache path")
 	flags.StringVar(&options.StatePath, "state", envOr("O3_XRAY_PROBE_STATE", "/tmp/o3-xray-probe-state.json"), "Xray interval state path")
 	flags.BoolVar(&options.NoPost, "no-post", false, "build the report but do not submit it")

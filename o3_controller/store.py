@@ -532,6 +532,23 @@ class Store:
                        ON o3_node_incarnation_events(created_at_ms DESC)"""
                 )
                 db.execute(
+                    """CREATE TABLE IF NOT EXISTS probe_vantages (
+                           vantage_id TEXT PRIMARY KEY,
+                           name TEXT NOT NULL,
+                           secret_hash TEXT NOT NULL,
+                           primary_authority INTEGER NOT NULL DEFAULT 0,
+                           enabled INTEGER NOT NULL DEFAULT 1,
+                           created_at_ms BIGINT NOT NULL,
+                           updated_at_ms BIGINT NOT NULL,
+                           last_seen_at_ms BIGINT
+                       )"""
+                )
+                db.execute(
+                    """CREATE UNIQUE INDEX IF NOT EXISTS probe_vantages_one_primary
+                       ON probe_vantages(primary_authority)
+                       WHERE primary_authority=1"""
+                )
+                db.execute(
                     """CREATE TABLE IF NOT EXISTS probe_vantage_reports (
                            id BIGSERIAL PRIMARY KEY,
                            vantage_id TEXT NOT NULL,
@@ -1419,6 +1436,19 @@ class Store:
                     ON probe_vantage_reports(checked_at_ms);
                 CREATE INDEX IF NOT EXISTS probe_vantage_reports_by_vantage
                     ON probe_vantage_reports(vantage_id,checked_at_ms DESC);
+                CREATE TABLE IF NOT EXISTS probe_vantages (
+                    vantage_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    secret_hash TEXT NOT NULL,
+                    primary_authority INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    last_seen_at_ms INTEGER
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS probe_vantages_one_primary
+                    ON probe_vantages(primary_authority)
+                    WHERE primary_authority=1;
                 CREATE TABLE IF NOT EXISTS probe_subscription_results (
                     report_id INTEGER NOT NULL,
                     vantage_id TEXT NOT NULL,
@@ -4696,6 +4726,7 @@ class Store:
 
     def route_plan_is_healthy(self, plan_id: int) -> bool:
         """Conservatively decide whether a retained plan is a safe rollback."""
+        primary_vantage_id = self.primary_probe_vantage_id()
         with self.connect() as db:
             rows = db.execute(
                 """SELECT relay_zone,physical_zone,destination_type,path_mode
@@ -4726,9 +4757,9 @@ class Store:
                                icmp_ok,icmp_authoritative,icmp_consecutive_failures,
                                path_ok,path_authoritative,path_consecutive_failures
                         FROM zone_reachability
-                        WHERE vantage_id='cellular-primary'
+                        WHERE vantage_id=?
                           AND zone_id IN ({placeholders})""",
-                    tuple(sorted(required)),
+                    (primary_vantage_id, *tuple(sorted(required))),
                 )
             }
         if set(zones) != required:
@@ -5184,12 +5215,159 @@ class Store:
                     })
         return transitions
 
-    def reachability(self, vantage_id: str = "cellular-primary") -> dict[str, dict[str, Any]]:
+    def reachability(self, vantage_id: str | None = None) -> dict[str, dict[str, Any]]:
+        selected_vantage = vantage_id or self.primary_probe_vantage_id()
         with self.connect() as db:
             rows = db.execute(
-                "SELECT * FROM zone_reachability WHERE vantage_id=?", (vantage_id,)
+                "SELECT * FROM zone_reachability WHERE vantage_id=?", (selected_vantage,)
             ).fetchall()
         return {str(row["zone_id"]): dict(row) for row in rows}
+
+    @staticmethod
+    def _probe_vantage_id(value: str) -> str:
+        vantage_id = str(value or "").strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", vantage_id):
+            raise ValueError("probe vantage ID must contain lowercase letters, numbers, or hyphens")
+        return vantage_id
+
+    @staticmethod
+    def _probe_secret_hash(value: str) -> str:
+        return hashlib.sha256(str(value).encode()).hexdigest()
+
+    def probe_vantages(self, *, include_disabled: bool = True) -> list[dict[str, Any]]:
+        query = "SELECT * FROM probe_vantages"
+        if not include_disabled:
+            query += " WHERE enabled=1"
+        query += " ORDER BY primary_authority DESC,name,vantage_id"
+        with self.connect() as db:
+            rows = db.execute(query).fetchall()
+        return [
+            {
+                "vantage_id": str(row["vantage_id"]),
+                "name": str(row["name"]),
+                "primary": bool(row["primary_authority"]),
+                "enabled": bool(row["enabled"]),
+                "created_at_ms": int(row["created_at_ms"]),
+                "updated_at_ms": int(row["updated_at_ms"]),
+                "last_seen_at_ms": (
+                    int(row["last_seen_at_ms"])
+                    if row["last_seen_at_ms"] is not None else None
+                ),
+            }
+            for row in rows
+        ]
+
+    def probe_vantage_count(self) -> int:
+        with self.connect() as db:
+            row = db.execute("SELECT count(*) AS count FROM probe_vantages").fetchone()
+        return int(row["count"] or 0)
+
+    def primary_probe_vantage_id(self) -> str:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT vantage_id FROM probe_vantages
+                   WHERE enabled=1 AND primary_authority=1 LIMIT 1"""
+            ).fetchone()
+        return str(row["vantage_id"]) if row else "cellular-primary"
+
+    def create_probe_vantage(self, *, name: str, vantage_id: str,
+                             primary: bool = False) -> dict[str, Any]:
+        normalized_id = self._probe_vantage_id(vantage_id)
+        clean_name = str(name or "").strip()[:100]
+        if not clean_name:
+            raise ValueError("probe vantage name is required")
+        secret = _new_base62_secret(54)
+        now_ms = int(time.time() * 1000)
+        with self.connect() as db:
+            if primary:
+                db.execute(
+                    "UPDATE probe_vantages SET primary_authority=0,updated_at_ms=?",
+                    (now_ms,),
+                )
+            db.execute(
+                """INSERT INTO probe_vantages
+                   (vantage_id,name,secret_hash,primary_authority,enabled,
+                    created_at_ms,updated_at_ms,last_seen_at_ms)
+                   VALUES (?,?,?,?,1,?,?,NULL)""",
+                (normalized_id, clean_name, self._probe_secret_hash(secret),
+                 int(primary), now_ms, now_ms),
+            )
+        return {
+            "vantage_id": normalized_id, "name": clean_name,
+            "primary": bool(primary), "enabled": True, "secret": secret,
+            "created_at_ms": now_ms, "updated_at_ms": now_ms,
+            "last_seen_at_ms": None,
+        }
+
+    def update_probe_vantage(self, vantage_id: str, *, name: str | None = None,
+                             enabled: bool | None = None,
+                             primary: bool | None = None) -> dict[str, Any]:
+        normalized_id = self._probe_vantage_id(vantage_id)
+        now_ms = int(time.time() * 1000)
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM probe_vantages WHERE vantage_id=?", (normalized_id,)
+            ).fetchone()
+            if not row:
+                raise KeyError(normalized_id)
+            next_name = str(name if name is not None else row["name"]).strip()[:100]
+            if not next_name:
+                raise ValueError("probe vantage name is required")
+            next_enabled = bool(row["enabled"]) if enabled is None else bool(enabled)
+            next_primary = bool(row["primary_authority"]) if primary is None else bool(primary)
+            if next_primary and not next_enabled:
+                raise ValueError("the primary probe vantage cannot be disabled")
+            if next_primary:
+                db.execute(
+                    "UPDATE probe_vantages SET primary_authority=0,updated_at_ms=?",
+                    (now_ms,),
+                )
+            db.execute(
+                """UPDATE probe_vantages SET name=?,enabled=?,primary_authority=?,updated_at_ms=?
+                   WHERE vantage_id=?""",
+                (next_name, int(next_enabled), int(next_primary), now_ms, normalized_id),
+            )
+        return next(
+            row for row in self.probe_vantages()
+            if row["vantage_id"] == normalized_id
+        )
+
+    def rotate_probe_vantage_secret(self, vantage_id: str) -> dict[str, Any]:
+        normalized_id = self._probe_vantage_id(vantage_id)
+        secret = _new_base62_secret(54)
+        now_ms = int(time.time() * 1000)
+        with self.connect() as db:
+            cursor = db.execute(
+                """UPDATE probe_vantages SET secret_hash=?,updated_at_ms=?
+                   WHERE vantage_id=?""",
+                (self._probe_secret_hash(secret), now_ms, normalized_id),
+            )
+            if not cursor.rowcount:
+                raise KeyError(normalized_id)
+        return {"vantage_id": normalized_id, "secret": secret, "updated_at_ms": now_ms}
+
+    def authenticate_probe_vantage(self, vantage_id: str,
+                                   secret: str) -> dict[str, Any] | None:
+        try:
+            normalized_id = self._probe_vantage_id(vantage_id)
+        except ValueError:
+            return None
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT * FROM probe_vantages
+                   WHERE vantage_id=? AND enabled=1""",
+                (normalized_id,),
+            ).fetchone()
+        if not row:
+            return None
+        supplied = self._probe_secret_hash(secret)
+        expected = str(row["secret_hash"])
+        if len(supplied) != len(expected) or not secrets.compare_digest(supplied, expected):
+            return None
+        return {
+            "vantage_id": normalized_id, "name": str(row["name"]),
+            "primary": bool(row["primary_authority"]), "enabled": True,
+        }
 
     def save_probe_vantage_report(self, *, vantage_id: str, checked_at_ms: int,
                                   state: str, authoritative: bool,
@@ -5230,6 +5408,11 @@ class Store:
             if panel_id and config_id:
                 observed_configs.setdefault(panel_id, set()).add(config_id)
         with self.connect() as db:
+            db.execute(
+                """UPDATE probe_vantages SET last_seen_at_ms=?,updated_at_ms=?
+                   WHERE vantage_id=?""",
+                (received_at_ms, received_at_ms, vantage_id),
+            )
             cursor = db.execute(
                 """INSERT INTO probe_vantage_reports
                    (vantage_id,checked_at_ms,received_at_ms,state,authoritative,
@@ -5340,7 +5523,10 @@ class Store:
         latest: dict[str, dict[str, Any]] = {}
         for report in reports:
             latest.setdefault(str(report["vantage_id"]), report)
-        primary = latest.get("cellular-primary") or next(iter(latest.values()), None)
+        identities = self.probe_vantages()
+        identity_by_id = {row["vantage_id"]: row for row in identities}
+        primary_vantage_id = self.primary_probe_vantage_id()
+        primary = latest.get(primary_vantage_id) or next(iter(latest.values()), None)
         with self.connect() as db:
             subscription_rows = db.execute(
                 """SELECT * FROM probe_subscription_latest
@@ -5352,17 +5538,16 @@ class Store:
                     "SELECT panel_id,name FROM panel_registry WHERE deleted=0"
                 ).fetchall()
             }
-        subscriptions = []
-        selected_vantage = str(primary.get("vantage_id")) if primary else "cellular-primary"
+        subscriptions_by_vantage: dict[str, list[dict[str, Any]]] = {}
         for row in subscription_rows:
-            if str(row["vantage_id"]) != selected_vantage:
-                continue
             try:
                 item = json.loads(row["payload_json"] or "{}")
             except (TypeError, json.JSONDecodeError):
                 continue
             item["checked_at_ms"] = int(row["checked_at_ms"])
-            subscriptions.append(item)
+            subscriptions_by_vantage.setdefault(str(row["vantage_id"]), []).append(item)
+        selected_vantage = str(primary.get("vantage_id")) if primary else primary_vantage_id
+        subscriptions = subscriptions_by_vantage.get(selected_vantage, [])
         subscriptions.sort(key=lambda item: (
             str(item.get("panel_id") or ""),
             -1 if str(item.get("config_id") or "") == "subscription-fetch" else 0,
@@ -5491,6 +5676,10 @@ class Store:
         payload = base_payload
         network = payload.get("network") if isinstance(payload.get("network"), dict) else {}
         summary = {
+            "vantage_id": selected_vantage,
+            "vantage_name": (
+                identity_by_id.get(selected_vantage, {}).get("name") or selected_vantage
+            ),
             "state": str(base.get("state") or "unknown"),
             "authoritative": bool(base.get("authoritative")),
             "suppressed": bool(base.get("suppressed_reason")),
@@ -5526,8 +5715,82 @@ class Store:
         website_controls = (
             network.get("websites") if isinstance(network.get("websites"), list) else []
         )
+        comparison_ids = list(identity_by_id)
+        comparison_ids.extend(
+            vantage_id for vantage_id in latest if vantage_id not in identity_by_id
+        )
+        if not comparison_ids and primary:
+            comparison_ids.append(selected_vantage)
+        vantage_comparison = []
+        for vantage_id in comparison_ids:
+            identity = identity_by_id.get(vantage_id) or {
+                "vantage_id": vantage_id, "name": vantage_id,
+                "primary": vantage_id == primary_vantage_id, "enabled": True,
+                "last_seen_at_ms": None,
+            }
+            report = latest.get(vantage_id)
+            report_payload = (
+                report.get("payload") if isinstance((report or {}).get("payload"), dict)
+                else {}
+            )
+            vantage_rows = subscriptions_by_vantage.get(vantage_id, [])
+            comparable_rows = [
+                row for row in vantage_rows
+                if str(row.get("protocol") or "") != "subscription"
+                and str(row.get("config_id") or "") != "subscription-fetch"
+                and str(row.get("display_state") or "").lower() != "ignored"
+                and str(row.get("status") or "").lower() != "ignored"
+            ]
+            passing_rows = [row for row in comparable_rows if row.get("status") == "ok"]
+            latency_values = [
+                float(row["warm_ttfb_ms"]) for row in passing_rows
+                if row.get("warm_ttfb_ms") is not None
+            ]
+            panel_groups: dict[str, list[dict[str, Any]]] = {}
+            for row in comparable_rows:
+                panel_groups.setdefault(str(row.get("panel_id") or "unknown"), []).append(row)
+            vantage_comparison.append({
+                **identity,
+                "state": str((report or {}).get("state") or "awaiting"),
+                "authoritative": bool((report or {}).get("authoritative")),
+                "suppressed_reason": (report or {}).get("suppressed_reason"),
+                "checked_at_ms": (report or {}).get("checked_at_ms"),
+                "duration_ms": (report or {}).get("duration_ms"),
+                "controller_latency_ms": (report or {}).get("controller_latency_ms"),
+                "domestic": (report_payload.get("classification") or {}).get(
+                    "domestic", {"passing": 0, "total": 0},
+                ),
+                "global": (report_payload.get("classification") or {}).get(
+                    "global", {"passing": 0, "total": 0},
+                ),
+                "fleet": {
+                    "reachable": sum(
+                        row.get("path_ok") is True
+                        for row in report_payload.get("results") or []
+                    ),
+                    "tested": sum(
+                        row.get("path_ok") is not None
+                        for row in report_payload.get("results") or []
+                    ),
+                },
+                "subscriptions": {
+                    "passing": len(passing_rows), "total": len(comparable_rows),
+                    "panels_passing": sum(
+                        bool(rows) and all(row.get("status") == "ok" for row in rows)
+                        for rows in panel_groups.values()
+                    ),
+                    "panels_total": len(panel_groups),
+                    "warm_ttfb_p50_ms": self._probe_percentile(latency_values, 0.50),
+                    "warm_ttfb_p95_ms": self._probe_percentile(latency_values, 0.95),
+                },
+                "circuit_breaker": report_payload.get("circuit_breaker") or {
+                    "open": False, "reason": None, "required_vantages": 2,
+                    "confirming_vantages": 0,
+                },
+            })
         return {
             "summary": summary,
+            "vantage_comparison": vantage_comparison,
             "vantages": [
                 {key: value for key, value in row.items() if key != "payload"}
                 for row in latest.values()
@@ -5690,13 +5953,14 @@ class Store:
 
     def probe_subscription_history(self, *, range_ms: int, panel_id: str | None = None,
                                    config_id: str | None = None,
-                                   vantage_id: str = "cellular-primary") -> dict[str, Any]:
+                                   vantage_id: str | None = None) -> dict[str, Any]:
+        selected_vantage = vantage_id or self.primary_probe_vantage_id()
         now_ms = int(time.time() * 1000)
         start_ms = now_ms - max(3_600_000, int(range_ms))
         granularity = "day" if range_ms > 90 * 86_400_000 else "hour"
         bucket_ms = 86_400_000 if granularity == "day" else 3_600_000
         clauses = ["granularity=?", "vantage_id=?", "bucket_ms>=?"]
-        args: list[Any] = [granularity, vantage_id, start_ms // bucket_ms * bucket_ms]
+        args: list[Any] = [granularity, selected_vantage, start_ms // bucket_ms * bucket_ms]
         if panel_id:
             clauses.append("panel_id=?")
             args.append(panel_id)

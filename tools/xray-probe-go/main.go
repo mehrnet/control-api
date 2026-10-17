@@ -283,6 +283,13 @@ func main() {
 	// stdout before our structured reporter result. Keep genuine errors while
 	// preserving one clean JSON line per systemd invocation.
 	clog.ReplaceWithSeverityLogger(clog.Severity_Error)
+	if len(os.Args) > 1 && os.Args[1] == "probe-one" {
+		if err := runProbeOne(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "report" {
 		if err := runReporter(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -377,4 +384,43 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// runProbeOne is intentionally a process boundary around one embedded Xray
+// runtime. Some transports can block inside Xray startup or shutdown despite
+// every HTTP request having a deadline. The reporter invokes this command with
+// an OS-level context deadline, so a defective configuration cannot stall the
+// complete monitoring cycle or retain a wedged Xray runtime in the reporter.
+func runProbeOne(arguments []string) error {
+	flags := flag.NewFlagSet("probe-one", flag.ContinueOnError)
+	target := flags.String("target", defaultDelayURL, "delay-test URL")
+	timeout := flags.Duration("timeout", 6*time.Second, "timeout per HTTPS request")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	payload, err := io.ReadAll(io.LimitReader(os.Stdin, 2<<20))
+	if err != nil {
+		return fmt.Errorf("read probe input: %w", err)
+	}
+	var row inputConfig
+	if err := json.Unmarshal(payload, &row); err != nil {
+		return fmt.Errorf("decode probe input: %w", err)
+	}
+	configuration, tags, err := runtimeConfig([]inputConfig{row})
+	if err != nil {
+		return err
+	}
+	instance, err := core.StartInstance("json", configuration)
+	if err != nil {
+		return fmt.Errorf("start Xray: %w", err)
+	}
+	value := probe(instance, tags[0], row, []string{*target}, *timeout)
+	// The process itself is the lifecycle boundary. Do not call Instance.Close:
+	// some transports can block there after a perfectly valid measurement and
+	// make the parent discard a successful result at its hard deadline. Process
+	// exit releases the isolated runtime without affecting the reporter.
+	if err := json.NewEncoder(os.Stdout).Encode(value); err != nil {
+		return err
+	}
+	return nil
 }
