@@ -7007,6 +7007,45 @@ class Store:
             ).fetchone()
         return self._public_panel(updated)
 
+    def version_target_exists(self, panel_id: str, target_id: str) -> bool:
+        """Return whether a target exists, or cannot yet be disproved."""
+        with self.connect() as db:
+            table = "inbounds" if str(target_id).startswith("xui-inbound:") else "hosts"
+            latest_scan = db.execute(
+                f"SELECT max(scan_id) FROM {table} WHERE panel_id=?", (str(panel_id),)
+            ).fetchone()[0]
+            if latest_scan is None:
+                # A missing inventory is not evidence that the configured live
+                # target disappeared. Let the panel API remain authoritative.
+                return True
+            return self._version_target_exists(db, str(panel_id), str(target_id))
+
+    def version_host_candidates(self, panel_id: str) -> list[dict[str, Any]]:
+        """Return latest concrete hosts that can replace a stale revision target."""
+        with self.connect() as db:
+            latest_scan = db.execute(
+                "SELECT max(scan_id) FROM hosts WHERE panel_id=?", (str(panel_id),)
+            ).fetchone()[0]
+            if latest_scan is None:
+                return []
+            return [dict(row) for row in db.execute(
+                """SELECT host_id,remark,address,port,inbound_tag
+                   FROM hosts WHERE scan_id=? AND panel_id=? ORDER BY host_id""",
+                (latest_scan, str(panel_id)),
+            )]
+
+    def rebind_version_host(self, panel_id: str, old_target_id: str,
+                            new_target_id: str) -> bool:
+        """Atomically repair a stale target without resetting its pending bump."""
+        with self.connect() as db:
+            if not self._version_target_exists(db, panel_id, new_target_id):
+                return False
+            return bool(db.execute(
+                """UPDATE panel_registry SET version_host_id=?,updated_at=?
+                   WHERE panel_id=? AND version_host_id=? AND enabled=1 AND deleted=0""",
+                (new_target_id, utc_now(), panel_id, old_target_id),
+            ).rowcount)
+
     def complete_version_sync(self, panel_id: str, version: str) -> None:
         """Record the version observed after activating a revision target."""
         with self.connect() as db:
@@ -8219,6 +8258,17 @@ class Store:
                 """UPDATE panel_version_state SET status='error',due_at_ms=?,last_error=?,updated_at=?
                    WHERE panel_id=? AND last_change_at_ms=? AND status='applying'""",
                 (due_ms, str(error)[:1000], utc_now(), panel_id, int(expected_change_ms)),
+            ).rowcount)
+
+    def suspend_version_bump(self, panel_id: str, expected_change_ms: int,
+                             reason: str) -> bool:
+        """Stop retrying a revision that requires operator configuration."""
+        with self.connect() as db:
+            return bool(db.execute(
+                """UPDATE panel_version_state SET status='blocked',due_at_ms=NULL,
+                   last_error=?,updated_at=?
+                   WHERE panel_id=? AND last_change_at_ms=? AND status='applying'""",
+                (str(reason)[:1000], utc_now(), panel_id, int(expected_change_ms)),
             ).rowcount)
 
     def version_event_changes(self, panel_id: str, through_scan_id: int | None,

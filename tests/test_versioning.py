@@ -89,6 +89,70 @@ def test_service_updates_selected_host_and_completes_state(tmp_path):
     assert store.panel_registry()[0]["version_state"]["status"] == "idle"
 
 
+def test_deleted_revision_target_rebinds_to_unique_matching_version_host(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    seed_panel(store, version_host_id="deleted")
+    store.schedule_version_bump("p", "routing", scan_id=1, debounce_seconds=0)
+    now = utc_now()
+    with store.connect() as db:
+        db.execute("INSERT INTO scans(id,started_at,status) VALUES (1,?,'ok')", (now,))
+        db.execute(
+            "INSERT INTO hosts VALUES (?,?,?,?,?,?,?,?)",
+            (1, "p", "replacement", "Always update v2.3", "v.test", 443,
+             "meta", json.dumps({"remark": "Always update v2.3"})),
+        )
+        db.execute(
+            "UPDATE panel_version_state SET last_version='v2.3' WHERE panel_id='p'"
+        )
+
+    class Client:
+        remark = "Always update v2.3"
+
+        def __init__(self, config: PanelConfig):
+            pass
+
+        def host(self, host_id):
+            assert host_id == "replacement"
+            return {"id": host_id, "remark": type(self).remark}
+
+        def update_version_host(self, host_id, remark):
+            type(self).remark = remark
+
+    result = VersionBumpService(store, panel_factory=Client).process_due()
+    assert result["results"][0]["status"] == "bumped"
+    assert result["results"][0]["version"] == "v2.4"
+    panel = store.panel_registry()[0]
+    assert panel["version_host_id"] == "replacement"
+    assert panel["version_state"]["status"] == "idle"
+    operation = store.operations(1)[0]
+    assert any(event["stage"] == "version.target.recovered" for event in operation["events"])
+
+
+def test_deleted_revision_target_without_unique_replacement_is_suspended(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    seed_panel(store, version_host_id="deleted")
+    store.schedule_version_bump("p", "routing", scan_id=1, debounce_seconds=0)
+    now = utc_now()
+    with store.connect() as db:
+        db.execute("INSERT INTO scans(id,started_at,status) VALUES (1,?,'ok')", (now,))
+        db.execute(
+            "INSERT INTO hosts VALUES (?,?,?,?,?,?,?,?)",
+            (1, "p", "ordinary", "Ordinary host", "v.test", 443,
+             "meta", json.dumps({"remark": "Ordinary host"})),
+        )
+
+    class Client:
+        def __init__(self, config: PanelConfig):
+            raise AssertionError("a stale target must be stopped before panel access")
+
+    service = VersionBumpService(store, panel_factory=Client)
+    result = service.process_due()
+    assert result["results"][0]["status"] == "blocked"
+    assert store.panel_registry()[0]["version_state"]["status"] == "blocked"
+    assert store.operations(1)[0]["status"] == "succeeded_with_warnings"
+    assert service.process_due()["processed"] == 0
+
+
 def test_successful_bump_publishes_reusable_version_event(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     seed_panel(store)

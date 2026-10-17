@@ -50,6 +50,39 @@ class VersionBumpService:
             # Journaling must not make the panel mutation less reliable.
             pass
 
+    def _recover_stale_target(self, panel_id: str, host_id: str,
+                              operation_id: str | None) -> str | None:
+        """Rebind a deleted target when one version-bearing host is unambiguous."""
+        if self.store.version_target_exists(panel_id, host_id):
+            return host_id
+        panel = next(
+            (row for row in self.store.panel_registry() if row["panel_id"] == panel_id),
+            {},
+        )
+        state = panel.get("version_state") or {}
+        previous_version = str(state.get("last_version") or "")
+        candidates: list[dict[str, Any]] = []
+        for candidate in self.store.version_host_candidates(panel_id):
+            match = VERSION_RE.search(str(candidate.get("remark") or ""))
+            if not match:
+                continue
+            version = f"{match.group(1)}{match.group(2)}"
+            if not previous_version or version == previous_version:
+                candidates.append(candidate)
+        if len(candidates) != 1:
+            return None
+        replacement = str(candidates[0]["host_id"])
+        if not self.store.rebind_version_host(panel_id, host_id, replacement):
+            return None
+        self._event(
+            operation_id, "version.target.recovered",
+            "Rebound the deleted revision target to the matching live host",
+            level="warning",
+            details={"old_host_id": host_id, "new_host_id": replacement,
+                     "version": previous_version},
+        )
+        return replacement
+
     def synchronize_target(self, panel_id: str) -> dict[str, Any]:
         """Activate a selected revision target without spuriously bumping it.
 
@@ -122,6 +155,36 @@ class VersionBumpService:
                 if config is None:
                     raise RuntimeError("panel is no longer available")
                 host_id = str(pending["version_host_id"])
+                recovered_host_id = self._recover_stale_target(
+                    current_panel_id, host_id, current_operation_id
+                )
+                if recovered_host_id is None:
+                    message = (
+                        f"revision target {host_id} is absent from the latest inventory; "
+                        "select a live revision host"
+                    )
+                    self.store.suspend_version_bump(
+                        current_panel_id, expected, message
+                    )
+                    self._event(
+                        current_operation_id, "version.target.blocked", message,
+                        level="warning", details={"host_id": host_id},
+                    )
+                    result = {
+                        "panel_id": current_panel_id,
+                        "status": "blocked",
+                        "reason": message,
+                    }
+                    if not owns_operation:
+                        result["operation_id"] = current_operation_id
+                    results.append(result)
+                    if owns_operation:
+                        self.store.finish_operation(
+                            current_operation_id, "succeeded_with_warnings",
+                            result=result,
+                        )
+                    continue
+                host_id = recovered_host_id
                 client = self.panel_factory(config)
                 host = client.host(host_id)
                 old_match = VERSION_RE.search(str(host.get("remark") or ""))
