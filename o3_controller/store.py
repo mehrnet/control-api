@@ -4722,7 +4722,10 @@ class Store:
             }
             reachability = {
                 str(row["zone_id"]): dict(row) for row in db.execute(
-                    f"""SELECT zone_id,consecutive_failures FROM zone_reachability
+                    f"""SELECT zone_id,ssh_ok,agent_ok,consecutive_failures,
+                               icmp_ok,icmp_authoritative,icmp_consecutive_failures,
+                               path_ok,path_authoritative,path_consecutive_failures
+                        FROM zone_reachability
                         WHERE vantage_id='cellular-primary'
                           AND zone_id IN ({placeholders})""",
                     tuple(sorted(required)),
@@ -4733,7 +4736,25 @@ class Store:
         for zone_id, zone in zones.items():
             if not bool(zone.get("enabled")):
                 return False
-            if int((reachability.get(zone_id) or {}).get("consecutive_failures") or 0) >= 3:
+            report = reachability.get(zone_id) or {}
+            path_failed = (
+                bool(report.get("path_authoritative"))
+                and report.get("path_ok") is not None
+                and not bool(report.get("path_ok"))
+                and int(report.get("path_consecutive_failures") or 0) >= 3
+            )
+            icmp_failed = (
+                bool(report.get("icmp_authoritative"))
+                and report.get("icmp_ok") is not None
+                and not bool(report.get("icmp_ok"))
+                and int(report.get("icmp_consecutive_failures") or 0) >= 3
+            )
+            control_failed = (
+                not bool(report.get("agent_ok"))
+                and not bool(report.get("ssh_ok"))
+                and int(report.get("consecutive_failures") or 0) >= 3
+            )
+            if path_failed or icmp_failed or control_failed:
                 return False
         return True
 

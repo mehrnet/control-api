@@ -236,6 +236,19 @@ def test_route_archives_are_immutable_and_rollback_preserves_endpoint_leases(tmp
     assert original_row["snapshot_sha256"] == original_archive["snapshot_sha256"]
 
 
+def test_rollback_health_does_not_treat_ssh_as_customer_path(tmp_path):
+    store, run_id = seed(tmp_path)
+    plan_id = RoutingOrchestrator(store).build_plan(run_id)["plan"]["id"]
+    with store.connect() as db:
+        db.execute(
+            """UPDATE zone_reachability
+               SET ssh_ok=0,agent_ok=1,consecutive_failures=3,
+                   icmp_ok=1,icmp_authoritative=1,icmp_consecutive_failures=0
+               WHERE vantage_id='cellular-primary' AND zone_id='relay1'"""
+        )
+    assert store.route_plan_is_healthy(plan_id)
+
+
 def test_store_backfills_rendered_route_configs_without_secret_materials(tmp_path):
     store, run_id = seed(tmp_path)
     plan_id = RoutingOrchestrator(store).build_plan(run_id)["plan"]["id"]
