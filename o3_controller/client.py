@@ -916,6 +916,15 @@ class XUIClient:
         checked = 0
         updated = 0
         errors: list[str] = []
+        # The bulk client endpoints accept many inbound IDs.  Native nodes
+        # normally have the same drift after a source-side client mutation, so
+        # collapse identical deltas before contacting the panel.  The previous
+        # per-worker loop could turn ten source inbounds across ten workers
+        # into roughly 200 serial HTTP requests and block inventory/routing for
+        # minutes.
+        mutation_groups: dict[
+            tuple[tuple[str, ...], tuple[str, ...]], list[int]
+        ] = {}
         for worker in inbounds:
             if int(worker.get("nodeId") or 0) <= 0 or not worker.get("excludeFromSub", False):
                 continue
@@ -968,6 +977,13 @@ class XUIClient:
                     f"inbound {inbound_id}: client drift has no actionable email identity"
                 )
                 continue
+            mutation_groups.setdefault(
+                (tuple(detach), tuple(attach)), []
+            ).append(int(inbound_id))
+
+        for (detach_values, attach_values), inbound_ids in mutation_groups.items():
+            detach = list(detach_values)
+            attach = list(attach_values)
             try:
                 # 3x-ui treats node-owned inbound settings as a runtime
                 # projection: the generic inbound update endpoint acknowledges
@@ -976,15 +992,16 @@ class XUIClient:
                 # bulk operation out to the native worker.
                 if detach:
                     self._post("/panel/api/clients/bulkDetach", {
-                        "emails": detach, "inboundIds": [int(inbound_id)],
+                        "emails": detach, "inboundIds": inbound_ids,
                     })
                 if attach:
                     self._post("/panel/api/clients/bulkAttach", {
-                        "emails": attach, "inboundIds": [int(inbound_id)],
+                        "emails": attach, "inboundIds": inbound_ids,
                     })
-                updated += 1
+                updated += len(inbound_ids)
             except Exception as exc:
-                errors.append(f"inbound {inbound_id}: {exc}")
+                rendered = ",".join(str(value) for value in inbound_ids)
+                errors.append(f"inbounds {rendered}: {exc}")
         return {"checked": checked, "updated": updated, "errors": errors}
 
     def _destination_for_group(self, group: dict[str, Any],

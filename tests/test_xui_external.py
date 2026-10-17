@@ -205,6 +205,41 @@ def test_xui_native_scan_replaces_changed_worker_client_in_bulk():
     ]
 
 
+def test_xui_native_scan_groups_identical_worker_client_repairs():
+    class Client(XUIClient):
+        def __init__(self, config):
+            super().__init__(config)
+            self.updates = []
+
+        def _post(self, path, value):
+            self.updates.append((path, value))
+            return {}
+
+    client = Client(PanelConfig(
+        id="native", name="Native", base_url="https://panel.example",
+        panel_type="xui", xui_node_mode="native",
+    ))
+    source = {"id": 1, "nodeId": None, "tag": "in-443", "port": 443,
+              "protocol": "vless", "settings": {"clients": [
+                  {"email": "new", "id": "one", "enable": True},
+              ]}}
+    workers = [
+        {"id": inbound_id, "nodeId": node_id, "tag": f"n{node_id}-in-443",
+         "port": 443, "protocol": "vless", "excludeFromSub": True,
+         "settings": {"clients": []}}
+        for inbound_id, node_id in ((31, 7), (41, 8), (51, 9))
+    ]
+
+    result = client.repair_native_inbound_clients([source, *workers])
+
+    assert result == {"checked": 3, "updated": 3, "errors": []}
+    assert client.updates == [
+        ("/panel/api/clients/bulkAttach", {
+            "emails": ["new"], "inboundIds": [31, 41, 51],
+        }),
+    ]
+
+
 def test_xui_fingerprint_detects_source_client_changes_but_not_worker_drift():
     class Client(XUIClient):
         def __init__(self, config):
