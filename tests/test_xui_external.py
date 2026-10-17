@@ -39,6 +39,55 @@ def test_xui_inventory_uses_enabled_listener_matching_host_port():
     assert result["hosts"][0]["inbound_tag"] == "reality"
 
 
+def test_xui_inventory_repairs_but_does_not_route_native_worker_copies():
+    class Client(XUIClient):
+        def __init__(self, config):
+            super().__init__(config)
+            self.repair_input = []
+
+        def authenticate(self):
+            self.authenticated = True
+
+        def get(self, path):
+            if path == "/panel/api/inbounds/list":
+                return [
+                    {"id": 1, "tag": "reality", "enable": True,
+                     "nodeId": None, "excludeFromSub": False,
+                     "port": 8443, "protocol": "vless"},
+                    {"id": 31, "tag": "n7-reality", "enable": True,
+                     "nodeId": 7, "excludeFromSub": True,
+                     "port": 8443, "protocol": "vless"},
+                    # A user-owned remote inbound is not an O3 worker copy.
+                    {"id": 32, "tag": "custom", "enable": True,
+                     "nodeId": 7, "excludeFromSub": False,
+                     "port": 9443, "protocol": "vless"},
+                ]
+            if path == "/panel/api/hosts/list":
+                return [{"groupId": "g1", "hosts": ["edge.example.com"],
+                         "port": 8443, "inboundIds": [1], "isDisabled": False}]
+            raise AssertionError(path)
+
+        def repair_native_inbound_clients(self, inbounds):
+            self.repair_input = list(inbounds)
+            return {"checked": 1, "updated": 0, "errors": []}
+
+        def native_node_template(self):
+            return {"runtime_settings": {}, "source_setting_keys": [],
+                    "xray_template": {}, "panel_version": "v1"}
+
+    client = Client(PanelConfig(
+        id="native", name="Native", base_url="https://panel.example",
+        panel_type="xui", xui_node_mode="native",
+    ))
+    result = client.scan()
+
+    assert len(client.repair_input) == 3
+    assert [row["tag"] for row in result["cores"][0]["config"]["inbounds"]] == [
+        "reality", "custom",
+    ]
+    assert result["panel"]["inbounds"] == 2
+
+
 def test_xui_native_template_excludes_panel_identity_and_secrets():
     class Client(XUIClient):
         def authenticate(self):

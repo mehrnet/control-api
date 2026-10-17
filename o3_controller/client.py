@@ -1025,7 +1025,22 @@ class XUIClient:
                 # stale pre-repair list used to detect drift.
                 inbounds, groups = self._inventory()
             result["errors"].extend(repair["errors"])
-            enabled = [row for row in inbounds if row.get("enable", True)]
+            # Native 3x-ui worker copies are runtime replicas of a panel-local
+            # inbound, not additional customer-facing inbounds.  Keeping them
+            # in the routing inventory allocates a stable O3 inbound number for
+            # every (source inbound, worker node) pair and eventually exhausts
+            # the panel's 00-99 namespace.  They must remain in ``inbounds``
+            # above so client drift can still be repaired, but must not enter
+            # the customer topology below.  A user-owned node inbound remains
+            # visible unless it is explicitly marked as excluded from subs.
+            enabled = [
+                row for row in inbounds
+                if row.get("enable", True)
+                and not (
+                    int(row.get("nodeId") or 0) > 0
+                    and bool(row.get("excludeFromSub", False))
+                )
+            ]
             normalized = []
             for row in enabled:
                 stream = self._json_object(row.get("streamSettings"))
