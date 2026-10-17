@@ -29,6 +29,7 @@ COMPOSE = SOURCE / "docker-compose.o3.yml"
 DATABASE = Path(os.getenv("O3_DATABASE", ROOT / "data/o3.sqlite3"))
 BACKUP_DIR = Path(os.getenv("O3_BACKUP_DIR", "/var/backups/o3-controller"))
 BACKUP_MAX_AGE_SECONDS = int(os.getenv("O3_BACKUP_MAX_AGE_SECONDS", "129600"))
+DATABASE_URL = os.getenv("O3_DATABASE_URL", "").strip()
 PORTS = {"blue": 30001, "green": 30002}
 WORKER_PORTS = {"blue": 30003, "green": 30004, "legacy": 30003}
 PROJECT = os.getenv("O3_COMPOSE_PROJECT", "o3-controller")
@@ -69,6 +70,25 @@ def atomic_write(path: Path, value: str) -> None:
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
+
+
+def latest_verified_backup(pattern: str) -> Path | None:
+    """Return the newest backup with a matching verification manifest."""
+    candidates = sorted(BACKUP_DIR.glob(pattern), key=lambda item: item.stat().st_mtime)
+    for backup_path in reversed(candidates):
+        manifest_path = backup_path.with_suffix(backup_path.suffix + ".verified.json")
+        try:
+            manifest = json.loads(manifest_path.read_text())
+        except (OSError, ValueError):
+            continue
+        if (
+            manifest.get("backup") == backup_path.name
+            and bool(manifest.get("restore_catalog_verified", True))
+            and int(manifest.get("backup_bytes") or backup_path.stat().st_size)
+            == backup_path.stat().st_size
+        ):
+            return backup_path
+    return None
 
 
 @contextlib.contextmanager
@@ -259,7 +279,24 @@ def preflight(*, require_runtime: bool = True) -> dict[str, object]:
     database_ok = True
     backup = None
     backup_age_seconds = None
-    if DATABASE.exists():
+    if DATABASE_URL:
+        check = run("psql", DATABASE_URL, "-Atqc", "SELECT 1")
+        database_ok = check.stdout.strip() == "1"
+        if not database_ok:
+            raise RuntimeError("PostgreSQL availability check failed")
+        backup_path = latest_verified_backup("o3-*.dump")
+        if backup_path is None:
+            raise RuntimeError(
+                f"no integrity-checked PostgreSQL backup exists in {BACKUP_DIR}"
+            )
+        backup_age_seconds = max(0, int(time.time() - backup_path.stat().st_mtime))
+        if backup_age_seconds > BACKUP_MAX_AGE_SECONDS:
+            raise RuntimeError(
+                f"latest database backup is {backup_age_seconds}s old; "
+                f"maximum is {BACKUP_MAX_AGE_SECONDS}s"
+            )
+        backup = str(backup_path)
+    elif DATABASE.exists():
         connection = sqlite3.connect(f"file:{DATABASE}?mode=ro", uri=True, timeout=5)
         try:
             database_ok = connection.execute("SELECT 1").fetchone()[0] == 1
@@ -269,10 +306,9 @@ def preflight(*, require_runtime: bool = True) -> dict[str, object]:
             connection.close()
         if not database_ok:
             raise RuntimeError("SQLite availability/integrity check failed")
-        backups = sorted(BACKUP_DIR.glob("o3-*.sqlite3.gz"), key=lambda item: item.stat().st_mtime)
-        if not backups:
+        backup_path = latest_verified_backup("o3-*.sqlite3.gz")
+        if backup_path is None:
             raise RuntimeError(f"no integrity-checked database backup exists in {BACKUP_DIR}")
-        backup_path = backups[-1]
         backup_age_seconds = max(0, int(time.time() - backup_path.stat().st_mtime))
         if backup_age_seconds > BACKUP_MAX_AGE_SECONDS:
             raise RuntimeError(

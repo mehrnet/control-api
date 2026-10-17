@@ -142,6 +142,7 @@ def test_preflight_tolerates_one_worker_cadence(monkeypatch, tmp_path):
     monkeypatch.setattr(blue_green, "ROOT", tmp_path)
     monkeypatch.setattr(blue_green, "COMPOSE", tmp_path / "docker-compose.o3.yml")
     monkeypatch.setattr(blue_green, "DATABASE", tmp_path / "data/o3.sqlite3")
+    monkeypatch.setattr(blue_green, "DATABASE_URL", "")
     monkeypatch.setattr(blue_green, "state", _blue_green_state)
     monkeypatch.setattr(blue_green, "run", lambda *_args, **_kwargs: None)
     probes = []
@@ -166,6 +167,52 @@ def test_preflight_tolerates_one_worker_cadence(monkeypatch, tmp_path):
         ("http://127.0.0.1:30004/leaderz", "/leaderz", 1),
         ("http://127.0.0.1:30003/readyz", "/readyz", 15),
     ]
+
+
+def test_preflight_accepts_verified_postgres_backup(monkeypatch, tmp_path):
+    for path in ("Dockerfile.o3", ".env.o3"):
+        (tmp_path / path).write_text("")
+    (tmp_path / "docker-compose.o3.yml").write_text("services: {}\n")
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/o3.yaml").write_text("")
+    (tmp_path / "data").mkdir()
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    backup = backups / "o3-20261017T000000Z.dump"
+    backup.write_bytes(b"postgres-backup")
+    backup.with_suffix(".dump.verified.json").write_text(json.dumps({
+        "backup": backup.name,
+        "format": "postgresql-custom",
+        "backup_bytes": backup.stat().st_size,
+        "restore_catalog_verified": True,
+    }))
+    monkeypatch.setattr(blue_green, "SOURCE", tmp_path)
+    monkeypatch.setattr(blue_green, "ROOT", tmp_path)
+    monkeypatch.setattr(blue_green, "COMPOSE", tmp_path / "docker-compose.o3.yml")
+    monkeypatch.setattr(blue_green, "DATABASE", tmp_path / "data/o3.sqlite3")
+    monkeypatch.setattr(blue_green, "DATABASE_URL", "postgresql://o3:test@db/o3")
+    monkeypatch.setattr(blue_green, "BACKUP_DIR", backups)
+    monkeypatch.setattr(blue_green, "BACKUP_MAX_AGE_SECONDS", 10**9)
+    monkeypatch.setattr(blue_green, "state", _blue_green_state)
+
+    def command(*args, **kwargs):
+        stdout = "1\n" if args and args[0] == "psql" else ""
+        return type("Result", (), {"stdout": stdout, "stderr": "", "returncode": 0})()
+
+    monkeypatch.setattr(blue_green, "run", command)
+    monkeypatch.setattr(blue_green, "probe", lambda *_args, **_kwargs: {"ready": True})
+    monkeypatch.setattr(
+        blue_green, "probe_url",
+        lambda url, path, attempts=30: {
+            "ready": True,
+            "leader": ":30003/" in url,
+        },
+    )
+
+    result = blue_green.preflight()
+
+    assert result["database_ok"] is True
+    assert result["backup"] == str(backup)
 
 
 def test_worker_promotion_warms_contender_before_stopping_leader(monkeypatch):
