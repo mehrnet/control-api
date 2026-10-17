@@ -449,6 +449,7 @@ class RoutingOrchestrator:
         if relay_zones:
             direct_routes = {}
         inventory = self.store.routing_inventory()
+        native_xui_registered = self.store.native_xui_registered_zones()
         inbound_by_tag = {
             (row["panel_id"], row["tag"]): row for row in inventory["inbounds"]
         }
@@ -500,7 +501,12 @@ class RoutingOrchestrator:
                 "destination_port": int(inbound["port"]),
                 "destination_slot": inbound.get("external_slot"),
                 "allowed_physical_zones": (
-                    [str(value) for value in json.loads(inbound.get("xui_node_zone_ids") or "[]")]
+                    sorted(
+                        set(str(value) for value in json.loads(
+                            inbound.get("xui_node_zone_ids") or "[]"
+                        ))
+                        & native_xui_registered.get(str(inbound["panel_id"]), set())
+                    ) or ["__no_registered_native_worker__"]
                     if inbound.get("panel_type") == "xui"
                     and inbound.get("xui_node_mode", "external") == "native"
                     and int(inbound.get("port") or 0) not in XUI_WORKER_RESERVED_PORTS

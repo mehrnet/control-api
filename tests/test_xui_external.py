@@ -266,6 +266,21 @@ def test_panel_registry_accepts_native_xui_without_external_target(tmp_path):
     config = store.panel_config("native-xui")
     assert config is not None and config.xui_node_mode == "native"
 
+    store.upsert_zone({
+        "id": "sv2", "node_number": 2, "name": "Server 2",
+        "role": "physical", "address": "192.0.2.20",
+        "api_url": "http://192.0.2.20:63003", "api_token": "token-2",
+        "cell_id": "cell-1",
+    })
+    assert store.ensure_native_xui_zone_membership("sv2") == ["native-xui"]
+    assert store.ensure_native_xui_zone_membership("sv2") == []
+    config = store.panel_config("native-xui")
+    assert config is not None
+    assert config.xui_node_zone_ids == ("sv1", "sv2")
+    # Placement is recorded before rendering, but routing remains gated on a
+    # successful native-node registration.
+    assert store.native_xui_registered_zones() == {"native-xui": {"sv1"}}
+
 
 def test_panel_registry_native_canary_preserves_external_route(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")

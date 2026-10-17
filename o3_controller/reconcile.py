@@ -351,6 +351,12 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
     zone = store.zone_connection(zone_id)
     if zone is None:
         raise KeyError("zone not found")
+    ensure_native_membership = getattr(
+        store, "ensure_native_xui_zone_membership", lambda _zone_id: [],
+    )
+    native_panels_added = (
+        ensure_native_membership(zone_id) if zone["role"] == "physical" else []
+    )
     tools = Path(os.getenv("O3_AGENT_TOOLS", "/app/agent_tools"))
     state_dir = settings.database_path.parent / "desired" / zone_id
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -514,5 +520,6 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
         "status": accepted.get("status", "applied"),
         "agent_action": agent_action,
         "registration_action": registration_action,
+        "native_xui_panels_added": native_panels_added,
         "desired_hash": desired_hash[:12],
     }

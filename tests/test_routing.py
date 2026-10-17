@@ -453,7 +453,14 @@ def test_native_subset_capacity_includes_existing_pinned_workload(tmp_path):
         db.execute(
             "INSERT INTO hosts VALUES (?,?,?,?,?,?,?,?)",
             (1, "native", "3", "Reserved", "reserved.example.com", 2053,
-             "reserved", json.dumps({"is_disabled": False})),
+                "reserved", json.dumps({"is_disabled": False})),
+            )
+        db.execute(
+            """INSERT INTO o3_panel_node_registrations
+               (zone_id,panel_id,container_name,remote_node_id,remote_name,
+                management_port,updated_at)
+               VALUES (?,?,?,?,?,?,?)""",
+            ("sv1", "native", "o3-p8-native-xui", "1", "O3 sv1", 60011, now),
         )
     for relay in range(1, 4):
         store.save_probe_result(run_id, f"relay{relay}", "external:native:03", {

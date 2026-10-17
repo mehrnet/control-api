@@ -6857,6 +6857,73 @@ class Store:
                               if row["managed_core_ids"] is not None else None),
         )
 
+    def ensure_native_xui_zone_membership(self, zone_id: str) -> list[str]:
+        """Attach an active physical zone to fleet-wide native 3x-ui panels.
+
+        ``native-canary`` remains an explicit allowlist. Once promoted to
+        ``native``, a 3x-ui panel is expected on every physical server in its
+        cell so a newly provisioned edge can never receive customer routes
+        without first rendering and registering the panel worker.
+        """
+        with self.connect() as db:
+            zone = db.execute(
+                """SELECT zone_id,cell_id,role,enabled,lifecycle_state
+                   FROM o3_zones WHERE zone_id=?""",
+                (str(zone_id),),
+            ).fetchone()
+            if (
+                zone is None or str(zone["role"]) != "physical"
+                or not bool(zone["enabled"])
+                or str(zone["lifecycle_state"] or "active") != "active"
+            ):
+                return []
+            rows = db.execute(
+                """SELECT panel_id,xui_node_zone_ids FROM panel_registry
+                   WHERE enabled=1 AND deleted=0 AND o3_enabled=1
+                     AND panel_type='xui' AND xui_node_mode='native'
+                     AND o3_cell_id=?""",
+                (str(zone["cell_id"] or DEFAULT_CELL_ID),),
+            ).fetchall()
+            changed: list[str] = []
+            now = utc_now()
+            for row in rows:
+                try:
+                    selected = [
+                        str(value) for value in json.loads(row["xui_node_zone_ids"] or "[]")
+                        if str(value)
+                    ]
+                except (TypeError, json.JSONDecodeError):
+                    selected = []
+                if str(zone_id) in selected:
+                    continue
+                selected.append(str(zone_id))
+                db.execute(
+                    """UPDATE panel_registry SET xui_node_zone_ids=?,updated_at=?
+                       WHERE panel_id=?""",
+                    (json.dumps(list(dict.fromkeys(selected))), now, row["panel_id"]),
+                )
+                changed.append(str(row["panel_id"]))
+            return changed
+
+    def native_xui_registered_zones(self) -> dict[str, set[str]]:
+        """Return usable worker registrations grouped by native 3x-ui panel."""
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT DISTINCT r.panel_id,r.zone_id
+                   FROM o3_panel_node_registrations r
+                   JOIN panel_registry p ON p.panel_id=r.panel_id
+                   JOIN o3_zones z ON z.zone_id=r.zone_id
+                   WHERE p.enabled=1 AND p.deleted=0 AND p.o3_enabled=1
+                     AND p.panel_type='xui' AND p.xui_node_mode='native'
+                     AND z.enabled=1 AND z.role='physical'
+                     AND coalesce(z.lifecycle_state,'active')='active'
+                     AND z.cell_id=p.o3_cell_id"""
+            ).fetchall()
+        result: dict[str, set[str]] = {}
+        for row in rows:
+            result.setdefault(str(row["panel_id"]), set()).add(str(row["zone_id"]))
+        return result
+
     def latest_panel_snapshot(self, panel_id: str) -> dict[str, Any]:
         """Read one compact published panel snapshot without loading fleet inventory."""
         with self.connect() as db:
