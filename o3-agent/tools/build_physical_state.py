@@ -318,6 +318,11 @@ def main() -> None:
         """SELECT id FROM route_plans
            WHERE status IN ('preview','active') ORDER BY id DESC LIMIT 1"""
     ).fetchone()
+    # Every physical edge must carry every published endpoint, even while it
+    # has no active assignments.  Emergency promotion is then a DNS-only
+    # operation: preserved/custom ports already target the matching local
+    # inbound and external endpoints are already forwarded.  Edge accounting
+    # remains limited to the route-plan-selected ingress via ``is_edge``.
     assigned_by_inbound: dict[tuple[str, str, str], set[int]] = {}
     assigned_by_tag: dict[tuple[str, str], set[int]] = {}
     external_assignments_by_panel: dict[str, list[Any]] = {}
@@ -327,9 +332,9 @@ def main() -> None:
         for row in db.execute(
             """SELECT panel_id,core_id,inbound_tag,public_port
                FROM route_assignments
-               WHERE plan_id=? AND physical_zone=?
+               WHERE plan_id=?
                  AND coalesce(destination_type,'physical')='physical'""",
-            (int(desired_plan["id"]), args.node_id),
+            (int(desired_plan["id"]),),
         ):
             port = int(row["public_port"])
             authoritative_ports.add(port)
@@ -351,10 +356,9 @@ def main() -> None:
                 str(row["panel_id"]), str(row["core_id"]), str(row["inbound_tag"]),
             )
             external_inbound_keys.add(key)
-            if str(row["relay_zone"]) == args.node_id:
-                external_assignments_by_panel.setdefault(
-                    str(row["panel_id"]), [],
-                ).append(row)
+            external_assignments_by_panel.setdefault(
+                str(row["panel_id"]), [],
+            ).append(row)
 
     def is_edge(panel_id: str, inbound_number: int, public_port: int) -> bool:
         return (panel_id, f"{inbound_number:02d}", public_port) in edge_assignments
@@ -734,18 +738,14 @@ exec /app/DockerEntrypoint.sh
                         "scope": "edge" if is_edge(panel_id, inbound_number, public_port) else "hop",
                         "edge_accounted": is_edge(panel_id, inbound_number, public_port),
                     })
-            if str(panel["xui_node_mode"]) == "native":
-                continue
-
         # Native workers exist only on explicitly selected physical zones.
-        # Non-selected zones must not retain the old external destination once
-        # the panel is promoted; canary mode intentionally keeps that route.
+        # Every selected and standby physical zone retains exact master-local
+        # external routes so DNS-only failover remains possible.
         if (panel["panel_type"] == "xui"
                 and str(panel["xui_node_mode"] or "external") == "native"):
             # Native mode may deliberately retain a small number of master-local
-            # inbounds. Install only the exact external assignments whose public
-            # hostname resolves to this server. This preserves mixed native /
-            # external plans without restoring every external panel mapping.
+            # inbounds. Install every exact external assignment on every
+            # physical edge so a hostname can fail over by DNS alone.
             for assignment in external_assignments_by_panel.get(str(panel_id), []):
                 destination = str(assignment["destination_address"] or "")
                 if not destination:

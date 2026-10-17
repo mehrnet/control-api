@@ -204,6 +204,8 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
     # Promote the worker while retaining a master-local 2053 inbound. The
     # selected worker must not capture that public port, and the exact server
     # selected as its external ingress must keep forwarding it to the master.
+    # Every other physical edge pre-stages the same exact route for DNS-only
+    # failover, too.
     with store.connect() as db:
         db.execute(
             "UPDATE panel_registry SET xui_node_mode='native' WHERE panel_id='kovira'"
@@ -279,7 +281,10 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
         route["public_port"] == 34407 and route["destination_port"] == 8443
         and route["mode"] == "local" for route in selected_customer
     )
-    assert not any(route["destination_port"] == 2053 for route in selected_customer)
+    assert any(
+        route["public_port"] == 34408 and route["destination_port"] == 2053
+        and route["mode"] == "relay" for route in selected_customer
+    )
     assert not any(route["destination_port"] == 1234 for route in selected_customer)
 
     native_sv2 = tmp_path / "native-sv2"
@@ -301,3 +306,32 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
         "backend_id": "external:kovira", "core_id": "xui",
         "inbound_tag": "reserved", "scope": "hop", "edge_accounted": False,
     }]
+
+    # The external assignment is also present on an otherwise unrelated
+    # physical edge. DNS can therefore move the hostname without rebuilding
+    # desired state first.
+    with store.connect() as db:
+        db.execute(
+            """INSERT INTO o3_zones
+               (zone_id,node_number,name,role,address,api_url,api_token,cell_id,
+                enabled,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            ("sv3", 3, "Server 3", "physical", "192.0.2.30",
+             "http://192.0.2.30:63003", "token", "cell-1", 1, now, now),
+        )
+    native_sv3 = tmp_path / "native-sv3"
+    monkeypatch.setattr(sys, "argv", [
+        str(ROOT / "o3-agent" / "tools" / "build_physical_state.py"),
+        "--db", str(database), "--output", str(native_sv3), "--node-id", "sv3",
+        "--node-name", "Server 3", "--node-domain", "n-third.o3.w4r.app",
+        "--node-address", "192.0.2.30", "--node-digit", "3",
+    ])
+    module.main()
+    standby = json.loads((native_sv3 / "desired.json").read_text())
+    assert any(
+        route.get("panel_id") == "kovira"
+        and route["public_port"] == 34408
+        and route["destination_port"] == 2053
+        and route["mode"] == "relay"
+        for route in standby["routes"]
+    )
