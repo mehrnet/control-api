@@ -270,6 +270,34 @@ def test_worker_promotion_warms_contender_before_stopping_leader(monkeypatch):
     ]
 
 
+def test_worker_promotion_waits_for_threads_after_leadership(monkeypatch):
+    monkeypatch.setattr(blue_green, "compose", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(blue_green, "discover_worker_active", lambda _current: "blue")
+    monkeypatch.setattr(blue_green, "time", type("Clock", (), {"sleep": staticmethod(lambda _delay: None)}))
+
+    def probe(_url, path, attempts=30):
+        return {
+            "build_id": "new", "leader": path == "/leaderz",
+            "worker_state": "active" if path == "/leaderz" else "standby",
+        }
+
+    samples = iter([
+        (503, {"build_id": "new", "leader": True, "http_ready": True,
+               "threads": []}),
+        (200, {"build_id": "new", "leader": True, "http_ready": True,
+               "ready": True,
+               "threads": [{"name": "telemetry", "alive": True}]}),
+    ])
+    monkeypatch.setattr(blue_green, "probe_url", probe)
+    monkeypatch.setattr(blue_green, "fetch_json_allow_error", lambda _url: next(samples))
+
+    result = blue_green.promote_worker(
+        "new", current={"worker_active_slot": "blue"},
+    )
+
+    assert result["leader"]["threads"][0]["alive"] is True
+
+
 def test_worker_discovery_uses_live_leader_after_automatic_failover(monkeypatch):
     def probe(url, path, attempts=1):
         assert path == "/leaderz"

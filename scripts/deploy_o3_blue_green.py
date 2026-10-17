@@ -393,6 +393,35 @@ def smoke_test(slot: str, build_id: str) -> dict[str, object]:
     return {"ready": ready, "live": live}
 
 
+def wait_for_worker_migration_safety(url: str, build_id: str, *,
+                                     attempts: int = 60,
+                                     delay_seconds: float = 0.5) -> dict:
+    """Wait until a new leader has started every required worker thread.
+
+    Leadership is acquired before the worker loops finish registering. A
+    single immediate health sample can therefore reject a healthy contender
+    during normal startup. Keep the gate strict, but make it a bounded
+    convergence check instead of a race-prone snapshot.
+    """
+    last: dict = {}
+    for attempt in range(max(1, attempts)):
+        _, value = fetch_json_allow_error(url)
+        last = value if isinstance(value, dict) else {}
+        threads = last.get("threads") or []
+        if (last.get("build_id") == build_id and last.get("leader")
+                and last.get("http_ready") and threads
+                and all(bool(item.get("alive")) for item in threads)):
+            return last
+        if attempt + 1 < attempts:
+            time.sleep(max(0, delay_seconds))
+    raise RuntimeError(
+        "worker leader did not become migration-safe before timeout: "
+        f"build={last.get('build_id')!r}, leader={last.get('leader')!r}, "
+        f"http_ready={last.get('http_ready')!r}, "
+        f"threads={len(last.get('threads') or [])}"
+    )
+
+
 def promote_worker(build_id: str, *, current: dict[str, object] | None = None) -> dict:
     """Warm a contender, drain the leader, then restore same-version standby."""
     current = current or state()
@@ -425,17 +454,9 @@ def promote_worker(build_id: str, *, current: dict[str, object] | None = None) -
         f"http://127.0.0.1:{WORKER_PORTS[candidate]}/leaderz",
         "/leaderz", attempts=90,
     )
-    _, value = fetch_json_allow_error(
-        f"http://127.0.0.1:{WORKER_PORTS[candidate]}/healthz"
+    value = wait_for_worker_migration_safety(
+        f"http://127.0.0.1:{WORKER_PORTS[candidate]}/healthz", build_id,
     )
-    if value.get("build_id") != build_id:
-        raise RuntimeError("worker reports the wrong build id")
-    if not value.get("leader"):
-        raise RuntimeError("worker did not acquire leadership")
-    threads = value.get("threads") or []
-    if (not value.get("http_ready") or not threads
-            or not all(bool(item.get("alive")) for item in threads)):
-        raise RuntimeError("worker leader is not migration-safe")
     if not value.get("ready"):
         value["readiness_degraded_by_historical_worker_state"] = True
     compose(f"o3-worker-{standby}", "up", "-d", "--no-deps", build_id=build_id)
