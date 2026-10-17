@@ -170,6 +170,29 @@ def test_panel_resource_heads_are_compact_icon_led_and_accessible():
     assert ".panel-section-title h2,.panel-section-title h3" in css
 
 
+def test_panel_monitoring_history_has_grouped_fetch_accessible_cursor_and_mobile_rail():
+    javascript = (ROOT / "web/assets/app.js").read_text()
+    css = (ROOT / "web/assets/app.css").read_text()
+
+    monitoring = javascript[javascript.index("function panelProbeHistoryKey"):
+                            javascript.index("function panelMonitoringMarkup")]
+    assert "/probe-observability/subscriptions/history?range=" in monitoring
+    assert "&panel_id=${encodeURIComponent(panel.panel_id)}" in monitoring
+    assert "&compact=true" in monitoring
+    assert "vantage_id=" not in monitoring
+    assert "new AbortController" in monitoring
+    assert "generation!==panelProbeHistoryGeneration" in monitoring
+    assert "data-history-scrubber" in monitoring
+    assert "Gaps mean no samples; they are not zero." in monitoring
+    assert "showing the last successful history" in monitoring
+    assert "panelProbeHistoryRange=range" in javascript
+    assert "o3-panel-probe-history-range" in javascript
+    assert ".panel-history-plot-scroll" in css
+    assert "overflow-x:auto" in css
+    assert ".panel-history-series" in css
+    assert ".panel-history-tooltip-row" in css
+
+
 def test_panel_workspace_retires_inventory_modal_and_adds_lazy_parity_resources():
     html = (ROOT / "web/index.html").read_text()
     javascript = (ROOT / "web/assets/app.js").read_text()

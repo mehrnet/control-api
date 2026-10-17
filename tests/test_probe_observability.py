@@ -243,7 +243,118 @@ def test_subscription_probe_history_rolls_raw_samples_into_hourly_and_daily_rows
     assert point["failing"] == 1
     assert point["success_percent"] == 50.0
     assert point["warm_ttfb_average_ms"] == 120.0
+    compact = store.probe_subscription_history(
+        range_ms=7 * 86_400_000, panel_id="panel-a", compact=True,
+    )
+    assert compact["series"] == []
+    compact_point = compact["vantage_series"][0]["points"][0]
+    assert compact_point["samples"] == 2
+    assert compact_point["success_percent"] == 50.0
+    assert compact_point["warm_ttfb_average_ms"] == 120.0
     with store.connect() as db:
         assert db.execute(
             "SELECT count(*) FROM probe_subscription_rollups WHERE granularity='day'"
         ).fetchone()[0] == 1
+
+
+def test_subscription_history_groups_all_enabled_vantages_with_weighted_points(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.create_probe_vantage(name="m15", vantage_id="m15", primary=True)
+    store.create_probe_vantage(
+        name="Hamrah Aval", vantage_id="hamrah-aval", primary=False,
+    )
+    store.create_probe_vantage(
+        name="Disabled reserve", vantage_id="disabled-reserve", primary=False,
+    )
+    now = int(time.time() * 1000)
+    store.save_probe_vantage_report(
+        vantage_id="m15", checked_at_ms=now, state="degraded",
+        authoritative=True, suppressed_reason=None, duration_ms=800,
+        controller_latency_ms=40,
+        payload=report_payload([
+            {"panel_id": "panel-a", "config_id": "a", "status": "ok",
+             "protocol": "vless", "warm_ttfb_ms": 100},
+            {"panel_id": "panel-a", "config_id": "b", "status": "ok",
+             "protocol": "vless", "warm_ttfb_ms": 300},
+            {"panel_id": "panel-a", "config_id": "c", "status": "failed",
+             "protocol": "vless"},
+        ]),
+    )
+    store.save_probe_vantage_report(
+        vantage_id="disabled-reserve", checked_at_ms=now, state="healthy",
+        authoritative=False, suppressed_reason=None, duration_ms=900,
+        controller_latency_ms=60,
+        payload=report_payload([{
+            "panel_id": "panel-a", "config_id": "a", "status": "ok",
+            "protocol": "vless", "warm_ttfb_ms": 90,
+        }]),
+    )
+    store.update_probe_vantage("disabled-reserve", enabled=False)
+    store.save_probe_vantage_report(
+        vantage_id="hamrah-aval", checked_at_ms=now, state="degraded",
+        authoritative=False, suppressed_reason="vantage_network_degraded",
+        duration_ms=900, controller_latency_ms=60,
+        payload=report_payload([
+            {"panel_id": "panel-a", "config_id": "a", "status": "failed",
+             "protocol": "vless"},
+            {"panel_id": "panel-a", "config_id": "b", "status": "ignored",
+             "protocol": "vless"},
+            {"panel_id": "panel-a", "config_id": "c", "status": "ok",
+             "protocol": "vless", "warm_ttfb_ms": 200},
+        ]),
+    )
+
+    history = store.probe_subscription_history(
+        range_ms=24 * 3_600_000, panel_id="panel-a",
+    )
+
+    assert [(row["vantage_id"], row["name"], row["primary"])
+            for row in history["vantages"]] == [
+        ("m15", "m15", True),
+        ("hamrah-aval", "Hamrah Aval", False),
+    ]
+    grouped = {row["vantage_id"]: row for row in history["vantage_series"]}
+    assert "disabled-reserve" not in grouped
+    primary = grouped["m15"]["points"][0]
+    assert primary["samples"] == 3
+    assert primary["passing"] == 2
+    assert primary["failing"] == 1
+    assert primary["success_percent"] == 66.67
+    assert primary["warm_ttfb_average_ms"] == 200.0
+    secondary = grouped["hamrah-aval"]["points"][0]
+    assert secondary["samples"] == 3
+    assert secondary["passing"] == 1
+    assert secondary["failing"] == 1
+    assert secondary["ignored"] == 1
+    assert secondary["success_percent"] == 50.0
+    assert all(row["vantage_id"] in grouped for row in history["series"])
+
+    compact = store.probe_subscription_history(
+        range_ms=24 * 3_600_000, panel_id="panel-a", compact=True,
+    )
+    assert compact["series"] == []
+    compact_grouped = {row["vantage_id"]: row for row in compact["vantage_series"]}
+    assert compact_grouped["m15"]["points"] == grouped["m15"]["points"]
+    assert compact_grouped["hamrah-aval"]["points"] == grouped["hamrah-aval"]["points"]
+
+
+def test_subscription_history_without_explicit_vantage_reads_primary_raw_bucket(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.create_probe_vantage(name="m15", vantage_id="m15", primary=True)
+    now = int(time.time() * 1000)
+    store.save_probe_vantage_report(
+        vantage_id="m15", checked_at_ms=now, state="healthy",
+        authoritative=True, suppressed_reason=None, duration_ms=800,
+        controller_latency_ms=40,
+        payload=report_payload([{
+            "panel_id": "panel-a", "config_id": "config-1",
+            "protocol": "vless", "status": "ok", "warm_ttfb_ms": 120,
+        }]),
+    )
+
+    history = store.probe_subscription_history(
+        range_ms=24 * 3_600_000, panel_id="panel-a",
+    )
+
+    assert history["vantage_series"][0]["vantage_id"] == "m15"
+    assert history["vantage_series"][0]["points"][0]["samples"] == 1

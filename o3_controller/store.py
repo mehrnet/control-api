@@ -5973,14 +5973,19 @@ class Store:
 
     def probe_subscription_history(self, *, range_ms: int, panel_id: str | None = None,
                                    config_id: str | None = None,
-                                   vantage_id: str | None = None) -> dict[str, Any]:
-        selected_vantage = vantage_id or self.primary_probe_vantage_id()
+                                   vantage_id: str | None = None,
+                                   compact: bool = False) -> dict[str, Any]:
+        selected_vantage = str(vantage_id).strip() if vantage_id else None
         now_ms = int(time.time() * 1000)
         start_ms = now_ms - max(3_600_000, int(range_ms))
-        granularity = "day" if range_ms > 90 * 86_400_000 else "hour"
+        granularity = "day" if range_ms >= 90 * 86_400_000 else "hour"
         bucket_ms = 86_400_000 if granularity == "day" else 3_600_000
-        clauses = ["granularity=?", "vantage_id=?", "bucket_ms>=?"]
-        args: list[Any] = [granularity, selected_vantage, start_ms // bucket_ms * bucket_ms]
+        first_bucket_ms = start_ms // bucket_ms * bucket_ms
+        clauses = ["granularity=?", "bucket_ms>=?"]
+        args: list[Any] = [granularity, first_bucket_ms]
+        if selected_vantage:
+            clauses.append("vantage_id=?")
+            args.append(selected_vantage)
         if panel_id:
             clauses.append("panel_id=?")
             args.append(panel_id)
@@ -5988,12 +5993,31 @@ class Store:
             clauses.append("config_id=?")
             args.append(config_id)
         with self.connect() as db:
-            stored = [dict(row) for row in db.execute(
-                "SELECT * FROM probe_subscription_rollups WHERE " + " AND ".join(clauses)
-                + " ORDER BY bucket_ms,panel_id,config_id", tuple(args)
-            ).fetchall()]
-            raw_clauses = ["vantage_id=?", "checked_at_ms>=?"]
-            raw_args: list[Any] = [vantage_id, max(start_ms, now_ms // bucket_ms * bucket_ms)]
+            if compact:
+                stored = [dict(row) for row in db.execute(
+                    """SELECT bucket_ms,vantage_id,
+                       sum(sample_count) AS sample_count,sum(ok_count) AS ok_count,
+                       sum(failed_count) AS failed_count,
+                       sum(ignored_count) AS ignored_count,
+                       sum(warm_count) AS warm_count,sum(warm_sum_ms) AS warm_sum_ms,
+                       min(warm_min_ms) AS warm_min_ms,max(warm_max_ms) AS warm_max_ms,
+                       max(last_checked_at_ms) AS last_checked_at_ms
+                       FROM probe_subscription_rollups WHERE """
+                    + " AND ".join(clauses)
+                    + " GROUP BY bucket_ms,vantage_id ORDER BY bucket_ms,vantage_id",
+                    tuple(args),
+                ).fetchall()]
+            else:
+                stored = [dict(row) for row in db.execute(
+                    "SELECT * FROM probe_subscription_rollups WHERE "
+                    + " AND ".join(clauses)
+                    + " ORDER BY bucket_ms,panel_id,config_id", tuple(args)
+                ).fetchall()]
+            raw_clauses = ["checked_at_ms>=?"]
+            raw_args: list[Any] = [max(start_ms, now_ms // bucket_ms * bucket_ms)]
+            if selected_vantage:
+                raw_clauses.append("vantage_id=?")
+                raw_args.append(selected_vantage)
             if panel_id:
                 raw_clauses.append("panel_id=?")
                 raw_args.append(panel_id)
@@ -6005,45 +6029,216 @@ class Store:
                 + " ORDER BY checked_at_ms", tuple(raw_args)
             ).fetchall()]
         current = self._probe_rollup_rows(raw, bucket_ms)
-        merged = {
-            (row["bucket_ms"], row["panel_id"], row["config_id"]): row for row in stored
-        }
-        merged.update({
-            (row["bucket_ms"], row["panel_id"], row["config_id"]): row for row in current
-        })
-        series: dict[tuple[str, str], dict[str, Any]] = {}
-        for row in sorted(merged.values(), key=lambda value: (
-                value["panel_id"], value["config_id"], value["bucket_ms"])):
-            key = (str(row["panel_id"]), str(row["config_id"]))
-            item = series.setdefault(key, {
-                "panel_id": key[0], "config_id": key[1], "remark": row.get("remark"),
-                "protocol": row.get("protocol"), "endpoint_host": row.get("endpoint_host"),
-                "endpoint_port": row.get("endpoint_port"), "backend_alias": row.get("backend_alias"),
-                "relay_zone": row.get("relay_zone"), "physical_zone": row.get("physical_zone"),
-                "points": [],
+
+        def status_priority(status: Any) -> int:
+            value = str(status or "").lower()
+            if value and value not in {"ok", "ignored"}:
+                return 3
+            if value == "ok":
+                return 2
+            if value == "ignored":
+                return 1
+            return 0
+
+        def aggregate_vantage_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            grouped: dict[tuple[int, str], dict[str, Any]] = {}
+            for row in rows:
+                key = (int(row["bucket_ms"]), str(row["vantage_id"]))
+                item = grouped.setdefault(key, {
+                    "bucket_ms": key[0], "vantage_id": key[1], "sample_count": 0,
+                    "ok_count": 0, "failed_count": 0, "ignored_count": 0,
+                    "warm_count": 0, "warm_sum_ms": 0.0, "warm_min_ms": None,
+                    "warm_max_ms": None, "last_status": None,
+                    "last_checked_at_ms": 0,
+                })
+                for field in ("sample_count", "ok_count", "failed_count", "ignored_count",
+                              "warm_count"):
+                    item[field] += int(row.get(field) or 0)
+                item["warm_sum_ms"] += float(row.get("warm_sum_ms") or 0)
+                for field, operation in (("warm_min_ms", min), ("warm_max_ms", max)):
+                    value = row.get(field)
+                    if value is not None:
+                        item[field] = (
+                            float(value) if item[field] is None
+                            else operation(float(item[field]), float(value))
+                        )
+                checked = int(row.get("last_checked_at_ms") or 0)
+                if (checked > item["last_checked_at_ms"] or
+                        (checked == item["last_checked_at_ms"] and
+                         status_priority(row.get("last_status")) >=
+                         status_priority(item.get("last_status")))):
+                    item["last_checked_at_ms"] = checked
+                    item["last_status"] = row.get("last_status")
+            return list(grouped.values())
+
+        if compact:
+            current = aggregate_vantage_rows(current)
+            merged = {
+                (int(row["bucket_ms"]), str(row["vantage_id"])): row for row in stored
+            }
+            merged.update({
+                (int(row["bucket_ms"]), str(row["vantage_id"])): row for row in current
             })
-            for field in ("remark", "protocol", "endpoint_host", "endpoint_port",
-                          "backend_alias", "relay_zone", "physical_zone"):
-                if row.get(field) is not None:
-                    item[field] = row[field]
-            samples, warm_count = int(row.get("sample_count") or 0), int(row.get("warm_count") or 0)
-            item["points"].append({
+        else:
+            merged = {
+                (row["bucket_ms"], row["vantage_id"], row["panel_id"], row["config_id"]): row
+                for row in stored
+            }
+            merged.update({
+                (row["bucket_ms"], row["vantage_id"], row["panel_id"], row["config_id"]): row
+                for row in current
+            })
+        configured_identities = self.probe_vantages(include_disabled=True)
+        identities = [row for row in configured_identities if row.get("enabled")]
+        if not selected_vantage and configured_identities:
+            enabled_ids = {str(row["vantage_id"]) for row in identities}
+            merged = {
+                key: row for key, row in merged.items()
+                if str(row.get("vantage_id") or "") in enabled_ids
+            }
+        identity_by_id = {row["vantage_id"]: row for row in identities}
+        observed_ids = {str(row.get("vantage_id") or "") for row in merged.values()}
+        if selected_vantage:
+            observed_ids.add(selected_vantage)
+        for observed_id in sorted(observed_ids):
+            if observed_id and observed_id not in identity_by_id:
+                identity_by_id[observed_id] = {
+                    "vantage_id": observed_id, "name": observed_id,
+                    "primary": observed_id == self.primary_probe_vantage_id(),
+                    "enabled": True, "last_seen_at_ms": None,
+                }
+        if selected_vantage:
+            identity_by_id = {
+                key: value for key, value in identity_by_id.items()
+                if key == selected_vantage
+            }
+        ordered_identities = sorted(
+            identity_by_id.values(),
+            key=lambda row: (not bool(row.get("primary")), str(row.get("name") or "").lower(),
+                             str(row.get("vantage_id") or "")),
+        )
+
+        def point_payload(row: dict[str, Any]) -> dict[str, Any]:
+            samples = int(row.get("sample_count") or 0)
+            passing = int(row.get("ok_count") or 0)
+            failing = int(row.get("failed_count") or 0)
+            ignored = int(row.get("ignored_count") or 0)
+            attempted = passing + failing
+            warm_count = int(row.get("warm_count") or 0)
+            last_checked = int(row.get("last_checked_at_ms") or 0)
+            current_bucket = int(row["bucket_ms"]) == now_ms // bucket_ms * bucket_ms
+            if current_bucket and last_checked and now_ms - last_checked > 10 * 60_000:
+                data_state = "stale"
+            elif passing and failing:
+                data_state = "partial"
+            elif failing:
+                data_state = "failing"
+            elif passing:
+                data_state = "passing"
+            elif ignored:
+                data_state = "skipped"
+            else:
+                data_state = "no_samples"
+            return {
                 "bucket_ms": int(row["bucket_ms"]), "samples": samples,
-                "passing": int(row.get("ok_count") or 0),
-                "failing": int(row.get("failed_count") or 0),
-                "ignored": int(row.get("ignored_count") or 0),
-                "success_percent": round(100 * int(row.get("ok_count") or 0) / samples, 2)
-                if samples else None,
-                "warm_ttfb_average_ms": round(float(row.get("warm_sum_ms") or 0) / warm_count, 2)
-                if warm_count else None,
+                "passing": passing, "failing": failing, "ignored": ignored,
+                "success_percent": round(100 * passing / attempted, 2) if attempted else None,
+                "warm_ttfb_average_ms": round(
+                    float(row.get("warm_sum_ms") or 0) / warm_count, 2
+                ) if warm_count else None,
                 "warm_ttfb_min_ms": row.get("warm_min_ms"),
                 "warm_ttfb_max_ms": row.get("warm_max_ms"),
                 "last_status": row.get("last_status"),
-                "last_checked_at_ms": int(row.get("last_checked_at_ms") or 0),
+                "last_checked_at_ms": last_checked,
+                "data_state": data_state,
+            }
+
+        series: dict[tuple[str, str, str], dict[str, Any]] = {}
+        vantage_buckets: dict[tuple[str, int], dict[str, Any]] = {}
+        sort_key = ((lambda value: (value["vantage_id"], value["bucket_ms"])) if compact
+                    else (lambda value: (value["vantage_id"], value["panel_id"],
+                                         value["config_id"], value["bucket_ms"])))
+        for row in sorted(merged.values(), key=sort_key):
+            row_vantage_id = str(row["vantage_id"])
+            identity = identity_by_id.get(row_vantage_id, {})
+            if not compact:
+                key = (row_vantage_id, str(row["panel_id"]), str(row["config_id"]))
+                item = series.setdefault(key, {
+                    "vantage_id": row_vantage_id,
+                    "vantage_name": identity.get("name") or row_vantage_id,
+                    "primary": bool(identity.get("primary")),
+                    "panel_id": key[1], "config_id": key[2], "remark": row.get("remark"),
+                    "protocol": row.get("protocol"), "endpoint_host": row.get("endpoint_host"),
+                    "endpoint_port": row.get("endpoint_port"),
+                    "backend_alias": row.get("backend_alias"),
+                    "relay_zone": row.get("relay_zone"),
+                    "physical_zone": row.get("physical_zone"), "points": [],
+                })
+                for field in ("remark", "protocol", "endpoint_host", "endpoint_port",
+                              "backend_alias", "relay_zone", "physical_zone"):
+                    if row.get(field) is not None:
+                        item[field] = row[field]
+                item["points"].append(point_payload(row))
+
+            aggregate_key = (row_vantage_id, int(row["bucket_ms"]))
+            aggregate = vantage_buckets.setdefault(
+                aggregate_key,
+                {"bucket_ms": int(row["bucket_ms"]), "sample_count": 0,
+                 "ok_count": 0, "failed_count": 0, "ignored_count": 0,
+                 "warm_count": 0, "warm_sum_ms": 0.0, "warm_min_ms": None,
+                 "warm_max_ms": None, "last_status": None, "last_checked_at_ms": 0},
+            )
+            for field in ("sample_count", "ok_count", "failed_count", "ignored_count",
+                          "warm_count"):
+                aggregate[field] += int(row.get(field) or 0)
+            aggregate["warm_sum_ms"] += float(row.get("warm_sum_ms") or 0)
+            for field, operation in (("warm_min_ms", min), ("warm_max_ms", max)):
+                value = row.get(field)
+                if value is not None:
+                    aggregate[field] = (
+                        float(value) if aggregate[field] is None
+                        else operation(float(aggregate[field]), float(value))
+                    )
+            checked = int(row.get("last_checked_at_ms") or 0)
+            if (checked > aggregate["last_checked_at_ms"] or
+                    (checked == aggregate["last_checked_at_ms"] and
+                     status_priority(row.get("last_status")) >=
+                     status_priority(aggregate.get("last_status")))):
+                aggregate["last_checked_at_ms"] = checked
+                aggregate["last_status"] = row.get("last_status")
+
+        vantage_series = []
+        for identity in ordered_identities:
+            identity_id = str(identity["vantage_id"])
+            points = [
+                point_payload(row) for (row_id, _), row in sorted(
+                    vantage_buckets.items(), key=lambda pair: pair[0][1]
+                ) if row_id == identity_id
+            ]
+            vantage_series.append({
+                "vantage_id": identity_id,
+                "name": identity.get("name") or identity_id,
+                "primary": bool(identity.get("primary")),
+                "enabled": True,
+                "last_seen_at_ms": identity.get("last_seen_at_ms"),
+                "latest_sample_at_ms": max(
+                    (point["last_checked_at_ms"] for point in points), default=None
+                ),
+                "points": points,
             })
         return {
             "start_ms": start_ms, "end_ms": now_ms, "granularity": granularity,
-            "bucket_ms": bucket_ms, "series": list(series.values()),
+            "bucket_ms": bucket_ms,
+            "vantages": [
+                {
+                    "vantage_id": row["vantage_id"], "name": row.get("name") or row["vantage_id"],
+                    "primary": bool(row.get("primary")), "enabled": True,
+                    "last_seen_at_ms": row.get("last_seen_at_ms"),
+                }
+                for row in ordered_identities
+            ],
+            "vantage_series": vantage_series,
+            "series": [] if compact else list(series.values()),
         }
 
     def prune_probe_observability(self, retention_hours: int = 24,

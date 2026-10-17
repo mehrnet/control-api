@@ -14,6 +14,7 @@ if not shutil.which("chromium") or not shutil.which("chromedriver"):
 
 from selenium import webdriver
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.chrome.options import Options
 
@@ -70,6 +71,39 @@ def _panel_dashboard(tmp_path) -> str:
     path = tmp_path / "panel-tabs.html"
     path.write_text(dashboard_html().replace("<script>", mock + "<script>", 1))
     return path.as_uri()
+
+
+def _probe_history_dashboard(tmp_path) -> str:
+    mock = """<script>
+    const __probePanel={panel_id:'probe-panel',short_id:'probe01',name:'Probe panel',panel_type:'pasarguard',base_url:'https://panel.example.test',status:'ok',monitored_subscription_configured:true};
+    window.__historyRequests=0; window.__historyFail=false;
+    function __historyResponse(value,ok=true,status=200){return {ok,status,json:async()=>structuredClone(value),text:async()=>ok?JSON.stringify(value):'history temporarily unavailable'}}
+    function __historyPayload(){
+      const hour=3600000,now=Date.now(),bucket=Math.floor(now/hour)*hour;
+      const point=(at,success,passing,failing,ignored,latency,state='passing')=>({bucket_ms:at,samples:passing+failing+ignored,passing,failing,ignored,success_percent:success,warm_ttfb_average_ms:latency,last_checked_at_ms:at+120000,data_state:state});
+      return {start_ms:bucket-6*hour,end_ms:now,bucket_ms:hour,granularity:'hour',vantages:[
+        {vantage_id:'m15',name:'m15',primary:true,enabled:true},
+        {vantage_id:'hamrah-aval',name:'Hamrah Aval',primary:false,enabled:true}
+      ],vantage_series:[
+        {vantage_id:'m15',name:'m15',primary:true,enabled:true,points:[point(bucket-5*hour,100,4,0,0,125),point(bucket-hour,50,2,2,0,740,'partial'),point(bucket,100,4,0,0,160)]},
+        {vantage_id:'hamrah-aval',name:'Hamrah Aval',primary:false,enabled:true,points:[point(bucket-5*hour,100,4,0,0,180),point(bucket-4*hour,75,3,1,0,480,'partial'),point(bucket,25,1,3,0,980,'partial')]}
+      ],series:[]};
+    }
+    window.fetch=async function(input){
+      const url=String(input);
+      if(url.includes('/probe-observability/subscriptions/history')){window.__historyRequests+=1;return window.__historyFail?__historyResponse({},false,503):__historyResponse(__historyPayload())}
+      if(url.includes('/probe-observability?range='))return __historyResponse({subscription_panels:[{panel_id:'probe-panel',panel_name:'Probe panel',monitoring_state:'healthy',passing:1,total:1,ignored:0,warm_ttfb_p50_ms:160,warm_ttfb_p95_ms:190,subscription_endpoint_ok:true,results:[]} ]});
+      if(url.endsWith('/panels'))return __historyResponse({panels:[__probePanel]});
+      if(url.includes('/panels/')&&url.endsWith('/contract'))return __historyResponse({adapter:'pasarguard',permissions:{authoritative:true,mode:'admin',granted:[]},resources:[{id:'overview',label:'Overview',icon:'overview',access:'read'},{id:'monitoring',label:'Monitoring',icon:'activity',access:'read'}],actions:[]});
+      if(url.includes('/routing'))return __historyResponse({plan:null,assignments:[],probe_runs:[],probe_results:[]});
+      if(url.includes('/egress'))return __historyResponse({endpoints:[],route_destinations:[],coverage:{}});
+      if(url.includes('/releases/current'))return __historyResponse({zones:[]});
+      return __historyResponse({last_scan:null,panels:[__probePanel],nodes:[],zones:[],inbounds:[],hosts:[],changes:[],scan_history:[]});
+    };
+    </script>"""
+    path = tmp_path / "probe-history.html"
+    path.write_text(dashboard_html().replace("<script>", mock + "<script>", 1))
+    return path.as_uri() + "#panels/probe01/monitoring/"
 
 
 def _failed_traffic_dashboard(tmp_path) -> str:
@@ -155,6 +189,88 @@ def browser():
     driver = webdriver.Chrome(options=options)
     yield driver
     driver.quit()
+
+
+def test_probe_history_fetches_all_vantages_once_and_preserves_range(browser, tmp_path) -> None:
+    browser.get(_probe_history_dashboard(tmp_path))
+    WebDriverWait(browser, 10).until(
+        lambda page: len(page.find_elements(By.CSS_SELECTOR, ".panel-history-series")) == 2
+    )
+    assert browser.execute_script("return window.__historyRequests") == 1
+    legend = browser.find_elements(By.CSS_SELECTOR, ".panel-history-legend-item")
+    assert [(item.find_element(By.TAG_NAME, "b").text,
+             item.find_element(By.TAG_NAME, "small").text) for item in legend] == [
+        ("m15", "PRIMARY"), ("Hamrah Aval", "SECONDARY"),
+    ]
+
+    browser.find_element(By.CSS_SELECTOR, '[data-history-range="30d"]').click()
+    WebDriverWait(browser, 10).until(
+        lambda page: page.execute_script("return window.__historyRequests") == 2
+    )
+    browser.find_element(By.CSS_SELECTOR, '[data-panel-resource="overview"]').click()
+    browser.find_element(By.CSS_SELECTOR, '[data-panel-resource="monitoring"]').click()
+    WebDriverWait(browser, 5).until(
+        lambda page: "active" in page.find_element(
+            By.CSS_SELECTOR, '[data-history-range="30d"]'
+        ).get_attribute("class")
+    )
+    assert browser.execute_script("return window.__historyRequests") == 2
+
+    browser.find_element(By.CSS_SELECTOR, '[data-history-vantage="hamrah-aval"]').click()
+    WebDriverWait(browser, 5).until(
+        lambda page: len(page.find_elements(By.CSS_SELECTOR, ".panel-history-series")) == 1
+    )
+    assert browser.execute_script("return window.__historyRequests") == 2
+
+    scrubber = browser.find_element(By.CSS_SELECTOR, "[data-history-scrubber]")
+    scrubber.send_keys(Keys.ARROW_LEFT)
+    tooltip = browser.find_element(By.CSS_SELECTOR, ".panel-history-tooltip")
+    WebDriverWait(browser, 5).until(lambda page: tooltip.is_displayed())
+    assert "samples" in tooltip.text
+    assert "m15" in tooltip.text
+
+
+def test_probe_history_retains_last_success_after_refresh_failure(browser, tmp_path) -> None:
+    browser.get(_probe_history_dashboard(tmp_path))
+    WebDriverWait(browser, 10).until(
+        lambda page: len(page.find_elements(By.CSS_SELECTOR, ".panel-history-series")) == 2
+    )
+    browser.execute_script(
+        "window.__historyFail=true;window.__historyRefresh=loadPanelProbeHistory(selectedPanel(),true)"
+    )
+    WebDriverWait(browser, 10).until(
+        lambda page: page.find_elements(By.CSS_SELECTOR, ".panel-history-stale-banner")
+    )
+    assert len(browser.find_elements(By.CSS_SELECTOR, ".panel-history-series")) == 2
+    assert "last successful history" in browser.find_element(
+        By.CSS_SELECTOR, ".panel-history-stale-banner"
+    ).text
+    assert browser.execute_script("return window.__historyRequests") == 2
+
+
+def test_probe_history_mobile_plot_scrolls_inside_workspace(browser, tmp_path) -> None:
+    browser.set_window_size(390, 800)
+    browser.get(_probe_history_dashboard(tmp_path))
+    WebDriverWait(browser, 10).until(
+        lambda page: len(page.find_elements(By.CSS_SELECTOR, ".panel-history-series")) == 2
+    )
+    geometry = browser.execute_script("""
+      const rail=document.querySelector('.panel-history-plot-scroll');
+      const head=document.querySelector('.panel-history-head');
+      const legend=document.querySelector('.panel-history-legend');
+      return {
+        documentWidth:document.documentElement.scrollWidth,
+        viewport:window.innerWidth,
+        railClient:rail.clientWidth,
+        railScroll:rail.scrollWidth,
+        headDirection:getComputedStyle(head).flexDirection,
+        legendVisible:legend.getBoundingClientRect().height>0
+      };
+    """)
+    assert geometry["documentWidth"] <= geometry["viewport"] + 1
+    assert geometry["railScroll"] > geometry["railClient"]
+    assert geometry["headDirection"] == "column"
+    assert geometry["legendVisible"] is True
 
 
 def test_panel_edit_preserves_exact_resource_route(browser, tmp_path) -> None:

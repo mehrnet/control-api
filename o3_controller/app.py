@@ -3272,7 +3272,8 @@ exec sudo "$tmp"
     @app.get(prefix + "/api/v1/probe-observability/subscriptions/history")
     def probe_subscription_history(range: str = "7d", panel_id: str | None = None,
                                    config_id: str | None = None,
-                                   vantage_id: str | None = None) -> dict[str, Any]:
+                                   vantage_id: str | None = None,
+                                   compact: bool = False) -> dict[str, Any]:
         ranges = {
             "24h": 86_400_000, "7d": 7 * 86_400_000,
             "30d": 30 * 86_400_000, "90d": 90 * 86_400_000,
@@ -3284,7 +3285,7 @@ exec sudo "$tmp"
             )
         return store.probe_subscription_history(
             range_ms=ranges[range], panel_id=panel_id, config_id=config_id,
-            vantage_id=vantage_id,
+            vantage_id=vantage_id, compact=compact,
         )
 
     @app.get(prefix + "/api/v1/routes")
