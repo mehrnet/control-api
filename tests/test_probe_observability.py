@@ -96,6 +96,26 @@ def test_probe_observability_keeps_vantages_and_histories_separate(tmp_path):
     }
 
 
+def test_probe_observability_marks_old_vantage_report_stale(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.create_probe_vantage(name="m15", vantage_id="m15", primary=True)
+    checked_at_ms = int(time.time() * 1000) - 11 * 60 * 1000
+    store.save_probe_vantage_report(
+        vantage_id="m15", checked_at_ms=checked_at_ms, state="healthy",
+        authoritative=True, suppressed_reason=None, duration_ms=800,
+        controller_latency_ms=40, payload=report_payload([]),
+    )
+
+    value = store.probe_observability()
+    comparison = value["vantage_comparison"][0]
+    assert value["summary"]["state"] == "stale"
+    assert value["summary"]["authoritative"] is False
+    assert value["summary"]["suppression_reason"] == "report_stale"
+    assert comparison["state"] == "stale"
+    assert comparison["authoritative"] is False
+    assert comparison["suppressed_reason"] == "report_stale"
+
+
 def test_reachable_empty_subscription_is_distinct_from_failed_configs(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     now = int(time.time() * 1000)

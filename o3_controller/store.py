@@ -5673,6 +5673,11 @@ class Store:
                 panel.pop("results", None)
             panel_values.append(panel)
         base = primary or {}
+        stale_after_ms = 10 * 60 * 1000
+        base_checked_at_ms = int(base.get("checked_at_ms") or 0)
+        base_stale = bool(
+            base_checked_at_ms and now_ms - base_checked_at_ms > stale_after_ms
+        )
         payload = base_payload
         network = payload.get("network") if isinstance(payload.get("network"), dict) else {}
         summary = {
@@ -5680,10 +5685,12 @@ class Store:
             "vantage_name": (
                 identity_by_id.get(selected_vantage, {}).get("name") or selected_vantage
             ),
-            "state": str(base.get("state") or "unknown"),
-            "authoritative": bool(base.get("authoritative")),
-            "suppressed": bool(base.get("suppressed_reason")),
-            "suppression_reason": base.get("suppressed_reason"),
+            "state": "stale" if base_stale else str(base.get("state") or "unknown"),
+            "authoritative": bool(base.get("authoritative")) and not base_stale,
+            "suppressed": bool(base.get("suppressed_reason")) or base_stale,
+            "suppression_reason": (
+                "report_stale" if base_stale else base.get("suppressed_reason")
+            ),
             "checked_at_ms": base.get("checked_at_ms"),
             "duration_ms": base.get("duration_ms"),
             "controller_latency_ms": base.get("controller_latency_ms"),
@@ -5733,6 +5740,11 @@ class Store:
                 report.get("payload") if isinstance((report or {}).get("payload"), dict)
                 else {}
             )
+            report_checked_at_ms = int((report or {}).get("checked_at_ms") or 0)
+            report_stale = bool(
+                report_checked_at_ms
+                and now_ms - report_checked_at_ms > stale_after_ms
+            )
             vantage_rows = subscriptions_by_vantage.get(vantage_id, [])
             comparable_rows = [
                 row for row in vantage_rows
@@ -5751,9 +5763,17 @@ class Store:
                 panel_groups.setdefault(str(row.get("panel_id") or "unknown"), []).append(row)
             vantage_comparison.append({
                 **identity,
-                "state": str((report or {}).get("state") or "awaiting"),
-                "authoritative": bool((report or {}).get("authoritative")),
-                "suppressed_reason": (report or {}).get("suppressed_reason"),
+                "state": (
+                    "stale" if report_stale
+                    else str((report or {}).get("state") or "awaiting")
+                ),
+                "authoritative": (
+                    bool((report or {}).get("authoritative")) and not report_stale
+                ),
+                "suppressed_reason": (
+                    "report_stale" if report_stale
+                    else (report or {}).get("suppressed_reason")
+                ),
                 "checked_at_ms": (report or {}).get("checked_at_ms"),
                 "duration_ms": (report or {}).get("duration_ms"),
                 "controller_latency_ms": (report or {}).get("controller_latency_ms"),
