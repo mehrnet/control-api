@@ -1093,7 +1093,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 job["work_key"], "route-plan", {"reason": payload.get("reason")}
             )
             with routing_lock:
-                plan = routing.build_plan()
+                plan = routing.build_plan(
+                    rebalance=bool(payload.get("rebalance", False))
+                )
             job_context.work_key = str(job["work_key"])
             try:
                 with host_management_lock:
@@ -3896,7 +3898,10 @@ exec sudo "$tmp"
             raise HTTPException(status_code=409, detail="routing job already running")
         try:
             run_id = data.get("probe_run_id")
-            return routing.build_plan(int(run_id) if run_id is not None else None)
+            return routing.build_plan(
+                int(run_id) if run_id is not None else None,
+                rebalance=bool(data.get("rebalance", False)),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:

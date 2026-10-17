@@ -610,3 +610,36 @@ def test_direct_routes_are_consumed_per_panel_before_reuse(tmp_path):
         assert assignment["physical_zone"] == expected
         digit = int(expected[-1])
         assert assignment["public_port"] == 30000 + digit * 1000 + 200 + assignment["inbound_number"]
+
+
+def test_explicit_direct_rebalance_introduces_new_healthy_capacity(tmp_path):
+    store, run_id = seed(tmp_path)
+    with store.connect() as db:
+        db.execute("UPDATE o3_zones SET enabled=0 WHERE role='relay'")
+    store.set_route_binding(1, "sv1")
+    store.set_route_binding(2, "sv2")
+    planner = RoutingOrchestrator(store)
+    first = planner.build_plan(run_id)
+    assert {row["relay_zone"] for row in first["assignments"]} == {"sv1", "sv2"}
+
+    now = utc_now()
+    with store.connect() as db:
+        db.execute(
+            """INSERT INTO o3_zones
+               (zone_id,node_number,name,role,address,api_url,api_token,enabled,
+                created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            ("sv3", 3, "Physical 3", "physical", "sv3.example.com",
+             "http://198.51.100.3:30000", "token-s3", 1, now, now),
+        )
+    store.set_route_binding(3, "sv3")
+
+    pinned = planner.build_plan(run_id)
+    assert pinned["plan"]["id"] == first["plan"]["id"]
+    assert not any(row["relay_zone"] == "sv3" for row in pinned["assignments"])
+
+    candidate = planner.build_plan(run_id, rebalance=True)
+    assert candidate["plan"]["id"] != first["plan"]["id"]
+    assert candidate["plan"]["summary"]["rebalance_requested"] is True
+    assert candidate["plan"]["summary"]["moves_allowed"] > 0
+    assert any(row["relay_zone"] == "sv3" for row in candidate["assignments"])

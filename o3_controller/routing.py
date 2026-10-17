@@ -398,7 +398,8 @@ class RoutingOrchestrator:
         return {"run_id": run_id, "status": status, "failures": failures,
                 "results": self.store.probe_results(run_id)}
 
-    def build_plan(self, probe_run_id: int | None = None) -> dict[str, Any]:
+    def build_plan(self, probe_run_id: int | None = None, *,
+                   rebalance: bool = False) -> dict[str, Any]:
         run = self.store.latest_probe_run() if probe_run_id is None else {"id": probe_run_id}
         if not run:
             raise ValueError("no usable probe run; run probes first")
@@ -661,7 +662,7 @@ class RoutingOrchestrator:
                 }
                 previous_ingress.discard("")
                 preserved_binding = None
-                if len(previous_ingress) == 1:
+                if len(previous_ingress) == 1 and not rebalance:
                     previous_zone = next(iter(previous_ingress))
                     preserved_binding = next(
                         (binding for binding in member_bindings
@@ -784,6 +785,7 @@ class RoutingOrchestrator:
                 ),
                 "direct_distribution": dict(sorted(target_load.items())),
                 "pair_distribution": {},
+                "rebalance_requested": bool(rebalance),
                 **movement,
             }
             plan_id = self.store.save_route_plan(
