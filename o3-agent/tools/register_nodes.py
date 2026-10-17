@@ -9,6 +9,7 @@ import re
 import ssl
 import socket
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -357,8 +358,12 @@ def is_owned_node(node: dict, zone_address: str) -> bool:
     return (name.startswith("O3 ") or name.lower().startswith("o3-")) and address == zone_address.rstrip(".").lower()
 
 
-def probe_management_ports(address: str, registration: dict) -> None:
+def probe_management_ports(
+    address: str, registration: dict, channels: set[str] | None = None,
+) -> None:
     for mapping in registration.get("management_ports") or []:
+        if channels is not None and str(mapping.get("channel")) not in channels:
+            continue
         port = int(mapping["port"])
         try:
             with socket.create_connection((address, port), timeout=5):
@@ -367,6 +372,31 @@ def probe_management_ports(address: str, registration: dict) -> None:
             raise RuntimeError(
                 f"new {mapping['channel']} mapping {address}:{port} is unreachable"
             ) from exc
+
+
+def wait_for_management_ports(
+    address: str, registration: dict, channels: set[str], timeout: float = 90.0,
+) -> None:
+    """Wait for panel-provisioned listeners after registering a fresh node.
+
+    Marzban-node starts its control listener before registration, while its
+    Xray API listener is created only after the master connects and provisions
+    Xray. Requiring both before registration deadlocks fresh physical nodes.
+    """
+    if not any(
+        str(mapping.get("channel")) in channels
+        for mapping in registration.get("management_ports") or []
+    ):
+        return
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            probe_management_ports(address, registration, channels)
+            return
+        except RuntimeError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(1)
 
 
 def mark_management_switched(
@@ -520,7 +550,9 @@ def main() -> None:
         nodes = session["nodes"]
         body = registration["body"]
         try:
-            probe_management_ports(str(body["address"]), registration)
+            # The service endpoint must exist before panel registration. The
+            # Xray API endpoint is panel-provisioned and is verified afterward.
+            probe_management_ports(str(body["address"]), registration, {"service"})
         except RuntimeError as exc:
             results.append({
                 "panel_id": panel["panel_id"], "container": registration["container"],
@@ -574,6 +606,16 @@ def main() -> None:
             })
             continue
         if existing:
+            try:
+                wait_for_management_ports(
+                    str(body["address"]), registration, {"xray-api"}
+                )
+            except RuntimeError as exc:
+                results.append({
+                    "panel_id": panel["panel_id"], "container": registration["container"],
+                    "status": "error", "node_id": existing.get("id"), "detail": str(exc),
+                })
+                continue
             results.append({"panel_id": panel["panel_id"], "container": registration["container"],
                             "status": "existing", "node_id": existing.get("id")})
             db.execute(
@@ -631,6 +673,19 @@ def main() -> None:
                 None,
             )
             if live is not None and endpoint_matches(live, pending["body"]):
+                try:
+                    wait_for_management_ports(
+                        str(pending["body"]["address"]), pending["registration"],
+                        {"xray-api"},
+                    )
+                except RuntimeError as exc:
+                    results[pending["result_index"]] = {
+                        "panel_id": panel_id,
+                        "container": pending["registration"]["container"],
+                        "status": "error", "node_id": pending["node_id"],
+                        "detail": str(exc),
+                    }
+                    continue
                 db.execute(
                     """INSERT OR REPLACE INTO o3_panel_node_registrations
                        (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)

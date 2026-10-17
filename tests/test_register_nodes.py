@@ -24,6 +24,59 @@ def test_owned_node_requires_o3_name_and_current_zone_address():
         {"name": "O3 UK sv1 · core 62", "address": "sv1.o3.w4r.app.", "port": 21680},
         "sv1.o3.w4r.app",
     )
+
+
+def test_management_probe_can_check_only_bootstrap_service(monkeypatch):
+    module = load_module()
+    attempted = []
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    def connect(endpoint, timeout):
+        attempted.append(endpoint)
+        if endpoint[1] == 60001:
+            raise OSError("xray not provisioned yet")
+        return Connection()
+
+    monkeypatch.setattr(module.socket, "create_connection", connect)
+    registration = {"management_ports": [
+        {"channel": "service", "port": 60000},
+        {"channel": "xray-api", "port": 60001},
+    ]}
+    module.probe_management_ports("192.0.2.1", registration, {"service"})
+    assert attempted == [("192.0.2.1", 60000)]
+
+
+def test_post_registration_probe_waits_for_xray_listener(monkeypatch):
+    module = load_module()
+    attempts = []
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    def connect(endpoint, timeout):
+        attempts.append(endpoint)
+        if len(attempts) < 3:
+            raise OSError("starting")
+        return Connection()
+
+    monkeypatch.setattr(module.socket, "create_connection", connect)
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    module.wait_for_management_ports(
+        "192.0.2.1",
+        {"management_ports": [{"channel": "xray-api", "port": 60001}]},
+        {"xray-api"}, timeout=1,
+    )
+    assert attempts == [("192.0.2.1", 60001)] * 3
     assert not module.is_owned_node(
         {"name": "Original UK", "address": "sv1.o3.w4r.app", "port": 21680},
         "sv1.o3.w4r.app",
