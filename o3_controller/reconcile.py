@@ -259,6 +259,40 @@ def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *
     }
 
 
+def retire_node_registrations(settings: Settings, store: Store,
+                              zone_id: str) -> dict[str, Any]:
+    """Retire every controller-tracked panel registration for one zone.
+
+    This runs from the controller and therefore remains usable after the
+    provider server or its agent has already disappeared.
+    """
+    if store.zone_record(zone_id) is None:
+        raise KeyError("zone not found")
+    tools = Path(os.getenv("O3_AGENT_TOOLS", "/app/agent_tools"))
+    state_dir = settings.database_path.parent / "desired" / zone_id
+    command = [
+        sys.executable, str(tools / "register_nodes.py"),
+        "--db", str(settings.database_path),
+        "--registrations", str(state_dir / "registrations.json"),
+        "--zone-id", zone_id, "--retire-all",
+    ]
+    output = _run(command)
+    registrations = json.loads(output)
+    failed = [row for row in registrations if str(row.get("status")) == "error"]
+    if failed:
+        raise RuntimeError(
+            "panel node retirement failed: " + "; ".join(
+                f"{row.get('panel_id')}/{row.get('container')}: {row.get('detail')}"
+                for row in failed[:8]
+            )
+        )
+    return {
+        "zone_id": zone_id,
+        "registrations": len(registrations),
+        "results": registrations,
+    }
+
+
 def suspend_zone_runtime(settings: Settings, store: Store, zone_id: str) -> dict[str, Any]:
     """Atomically remove ingress routes and stop managed containers on one agent.
 

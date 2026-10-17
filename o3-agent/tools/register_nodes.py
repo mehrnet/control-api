@@ -221,6 +221,37 @@ def ensure_xui_node_inbounds(master: XUISession, remote_id: str) -> dict[str, An
     }
 
 
+def retire_xui_native_node(master: XUISession, remote_id: str) -> dict[str, Any]:
+    """Detach O3-owned worker inbounds before deleting a native 3x-ui node.
+
+    3x-ui refuses to delete a node while inbounds are attached. Native O3
+    worker copies are deliberately excluded from subscriptions, which gives
+    us a narrow ownership boundary: never remove a subscription-visible
+    inbound from this cleanup path.
+    """
+    node_id = int(remote_id)
+    attached = [
+        item for item in (master.call("/panel/api/inbounds/list") or [])
+        if int(item.get("nodeId") or 0) == node_id
+    ]
+    unsafe = [item for item in attached if not bool(item.get("excludeFromSub"))]
+    if unsafe:
+        ids = ", ".join(str(item.get("id") or "?") for item in unsafe[:8])
+        raise RuntimeError(
+            "refusing native-node retirement because subscription-visible "
+            f"inbound(s) remain attached: {ids}"
+        )
+    removed: list[int] = []
+    for item in attached:
+        inbound_id = item.get("id")
+        if inbound_id is None:
+            raise RuntimeError("attached native-node inbound has no id")
+        master.call(f"/panel/api/inbounds/del/{int(inbound_id)}", "POST", {})
+        removed.append(int(inbound_id))
+    master.call(f"/panel/api/nodes/del/{node_id}", "POST", {})
+    return {"node_id": str(node_id), "inbounds_removed": removed}
+
+
 def reconcile_xui_native(db: Any, zone_id: str, panel: Any,
                          registration: dict[str, Any]) -> dict[str, Any]:
     """Bootstrap, test and register one native 3x-ui worker atomically."""
@@ -772,14 +803,17 @@ def main() -> None:
                                     str(tracked_panel["password"] or ""),
                                     str(tracked_panel["api_token"] or ""))
                 native.login()
-                native.call(f"/panel/api/nodes/del/{tracked['remote_node_id']}", "POST", {})
+                retired_native = retire_xui_native_node(
+                    native, str(tracked["remote_node_id"]),
+                )
                 db.execute(
                     "DELETE FROM o3_panel_node_registrations WHERE zone_id=? AND panel_id=? AND container_name=?",
                     (args.zone_id, tracked["panel_id"], tracked["container_name"]),
                 )
                 results.append({"panel_id": tracked["panel_id"],
                                 "container": tracked["container_name"], "status": "retired",
-                                "node_id": tracked["remote_node_id"]})
+                                "node_id": tracked["remote_node_id"],
+                                "inbounds_removed": retired_native["inbounds_removed"]})
             except Exception as exc:
                 results.append({"panel_id": tracked["panel_id"],
                                 "container": tracked["container_name"], "status": "error",

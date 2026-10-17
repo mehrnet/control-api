@@ -18,6 +18,48 @@ def load_module():
     return module
 
 
+def test_native_xui_retirement_detaches_only_excluded_worker_inbounds():
+    module = load_module()
+    calls = []
+
+    class Session:
+        def call(self, path, method="GET", value=None, form=False):
+            calls.append((path, method, value))
+            if path == "/panel/api/inbounds/list":
+                return [
+                    {"id": 101, "nodeId": 7, "excludeFromSub": True},
+                    {"id": 102, "nodeId": 8, "excludeFromSub": True},
+                ]
+            return None
+
+    result = module.retire_xui_native_node(Session(), "7")
+
+    assert result == {"node_id": "7", "inbounds_removed": [101]}
+    assert calls == [
+        ("/panel/api/inbounds/list", "GET", None),
+        ("/panel/api/inbounds/del/101", "POST", {}),
+        ("/panel/api/nodes/del/7", "POST", {}),
+    ]
+
+
+def test_native_xui_retirement_refuses_subscription_visible_inbounds():
+    module = load_module()
+    calls = []
+
+    class Session:
+        def call(self, path, method="GET", value=None, form=False):
+            calls.append((path, method, value))
+            return [{"id": 101, "nodeId": 7, "excludeFromSub": False}]
+
+    try:
+        module.retire_xui_native_node(Session(), "7")
+    except RuntimeError as exc:
+        assert "subscription-visible" in str(exc)
+    else:
+        raise AssertionError("unsafe native-node retirement was not rejected")
+    assert calls == [("/panel/api/inbounds/list", "GET", None)]
+
+
 def test_owned_node_requires_o3_name_and_current_zone_address():
     module = load_module()
     assert module.is_owned_node(

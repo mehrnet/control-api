@@ -40,7 +40,8 @@ from .notifications import (
 )
 from .reconcile import (
     _node_connect_ipv4, ensure_fleet_manifest_current, reconcile_zone, refresh_fleet_manifest,
-    refresh_node_registrations, suspend_zone_runtime, verify_zone_current,
+    refresh_node_registrations, retire_node_registrations, suspend_zone_runtime,
+    verify_zone_current,
 )
 from .routing import RoutingOrchestrator
 from .store import Store
@@ -1250,6 +1251,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 panel_ids = {
                     str(row["panel_id"]) for row in dependencies["registrations"]
                 }
+                registration_cleanup = retire_node_registrations(
+                    settings, store, zone_id,
+                )
                 cleanup = cleanup_orphan_panel_nodes(store, panel_ids)
                 remaining = store.active_zone_dependencies(zone_id)
                 if cleanup.get("failures") or remaining["registrations"]:
@@ -1260,7 +1264,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     zone_id, "retired", "Runtime stopped and panel registrations removed",
                 )
                 return {
-                    "zone": retired, "runtime": runtime, "cleanup": cleanup,
+                    "zone": retired, "runtime": runtime,
+                    "registration_cleanup": registration_cleanup,
+                    "cleanup": cleanup,
                     "dependencies": remaining,
                 }
             except Exception as exc:

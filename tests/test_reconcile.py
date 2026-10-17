@@ -7,7 +7,7 @@ import json
 from o3_controller import reconcile
 from o3_controller.reconcile import (
     _node_connect_ipv4, _physical_build_command, desired_state_fingerprint,
-    suspend_zone_runtime, verify_zone_current,
+    retire_node_registrations, suspend_zone_runtime, verify_zone_current,
 )
 
 
@@ -249,3 +249,26 @@ def test_suspend_zone_runtime_removes_routes_and_containers_atomically(tmp_path,
     assert desired["role"] == "relay"
     assert desired["routes"] == []
     assert store.snapshot[:2] == (44, "sv2")
+
+
+def test_retire_node_registrations_runs_controller_side_cleanup(tmp_path, monkeypatch):
+    class Store:
+        def zone_record(self, zone_id):
+            assert zone_id == "sv2"
+            return {"zone_id": zone_id}
+
+    settings = SimpleNamespace(database_path=tmp_path / "o3.sqlite3")
+    commands = []
+
+    def fake_run(command, timeout=900):
+        commands.append(command)
+        return json.dumps([{
+            "panel_id": "kovira", "container": "o3-kovira-xui",
+            "status": "retired", "node_id": "17", "inbounds_removed": [31],
+        }])
+
+    monkeypatch.setattr(reconcile, "_run", fake_run)
+    result = retire_node_registrations(settings, Store(), "sv2")
+
+    assert result["registrations"] == 1
+    assert commands[0][-2:] == ["sv2", "--retire-all"]
