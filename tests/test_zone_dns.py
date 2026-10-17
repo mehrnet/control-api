@@ -95,6 +95,22 @@ def test_server_dns_never_uses_ipv6_as_an_ingress_target(tmp_path):
         manager.desired_records(zone)
 
 
+def test_server_dns_can_advertise_an_ip_separate_from_management(tmp_path):
+    store = configured_store(tmp_path)
+    cloudflare = FakeCloudflare()
+    manager = ZoneDNSManager(store, client_factory=lambda *_: cloudflare)
+    zone = register_zone(store, {
+        "zone_id": "floating-edge", "node_number": 1, "role": "physical",
+        "address": "192.0.2.10", "advertised_ipv4": "198.51.100.20",
+        "api_url": "http://192.0.2.10:63003",
+    })
+
+    manager.sync(zone)
+
+    assert cloudflare.values[zone["node_fqdn"]]["content"] == "198.51.100.20"
+    assert store.zone_connection(zone["zone_id"])["address"] == "192.0.2.10"
+
+
 def test_relay_address_and_route_binding_are_owned_independently(tmp_path):
     store = configured_store(tmp_path)
     cloudflare = FakeCloudflare()

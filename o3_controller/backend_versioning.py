@@ -67,7 +67,7 @@ class BackendVersionService:
             zones = []
             if zone_ids:
                 zone_rows = [dict(row) for row in db.execute(
-                    f"""SELECT zone_id,node_alias,role,address,observed_ipv4,
+                    f"""SELECT zone_id,node_alias,role,address,advertised_ipv4,observed_ipv4,
                                machine_id_hash,instance_id,enabled
                         FROM o3_zones WHERE zone_id IN ({placeholders}) ORDER BY zone_id""",
                     tuple(zone_ids),
@@ -81,7 +81,8 @@ class BackendVersionService:
                 zones = [{
                     "zone_id": row["zone_id"],
                     "role": row["role"],
-                    "endpoint": row.get("observed_ipv4") or row.get("address"),
+                    "endpoint": (row.get("advertised_ipv4") or
+                                 row.get("observed_ipv4") or row.get("address")),
                 } for row in zone_rows]
             tags = {(str(row["core_id"]), str(row["inbound_tag"])) for row in assignments}
             inbounds = []

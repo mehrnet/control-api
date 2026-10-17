@@ -42,6 +42,7 @@ class ZoneDNSManager:
     @staticmethod
     def _target_ip(zone: dict[str, Any]) -> str:
         candidates = [
+            str(zone.get("advertised_ipv4") or "").strip(),
             urllib.parse.urlsplit(str(zone.get("api_url") or "")).hostname,
             str(zone.get("address") or "").strip(),
         ]

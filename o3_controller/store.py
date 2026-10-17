@@ -1118,6 +1118,7 @@ class Store:
                     provision_state TEXT NOT NULL DEFAULT 'ready',
                     classification_reason TEXT,
                     address TEXT NOT NULL,
+                    advertised_ipv4 TEXT,
                     api_url TEXT NOT NULL,
                     api_token TEXT NOT NULL,
                     bedrock_id TEXT,
@@ -1902,6 +1903,7 @@ class Store:
                 "role_mode": "TEXT NOT NULL DEFAULT 'fixed'",
                 "provision_state": "TEXT NOT NULL DEFAULT 'ready'",
                 "classification_reason": "TEXT",
+                "advertised_ipv4": "TEXT",
                 "cell_id": "TEXT NOT NULL DEFAULT 'cell-1'",
                 "bedrock_id": "TEXT",
                 "bedrock_secret": "TEXT",
@@ -4933,7 +4935,7 @@ class Store:
         with self.connect() as db:
             rows = db.execute(
                 "SELECT zone_id,node_number,node_alias,name,role,role_mode,provision_state,"
-                "classification_reason,address,api_url,enabled,"
+                "classification_reason,address,advertised_ipv4,api_url,enabled,"
                 "lifecycle_state,lifecycle_detail,drain_started_at,drained_at,"
                 "retire_started_at,retired_at,"
                 "identity_state,observed_ipv4,last_heartbeat_at,bedrock_last_seen_at,"
@@ -6396,13 +6398,14 @@ class Store:
             if old:
                 db.execute(
                     """UPDATE o3_zones SET node_number=?,name=?,role=?,role_mode=?,
-                       provision_state=?,classification_reason=?,address=?,api_url=?,
+                       provision_state=?,classification_reason=?,address=?,advertised_ipv4=?,api_url=?,
                        api_token=?,cell_id=?,enabled=1,updated_at=? WHERE zone_id=?""",
                     (node_number, data.get("name", old["name"]),
                      data.get("role", old["role"]), data.get("role_mode", old["role_mode"]),
                      data.get("provision_state", old["provision_state"]),
                      data.get("classification_reason", old["classification_reason"]),
                      data.get("address", old["address"]),
+                     data.get("advertised_ipv4", old["advertised_ipv4"]),
                      data.get("api_url", old["api_url"]).rstrip("/"),
                      data.get("api_token", old["api_token"]), cell_id, now, zid),
                 )
@@ -6415,13 +6418,14 @@ class Store:
                 db.execute(
                     """INSERT INTO o3_zones
                        (zone_id,node_number,node_alias,name,role,role_mode,provision_state,
-                        classification_reason,address,api_url,api_token,cell_id,
+                        classification_reason,address,advertised_ipv4,api_url,api_token,cell_id,
                         bedrock_id,bedrock_secret,enabled,identity_state,created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,'unseen',?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,'unseen',?,?)""",
                     (zid, node_number, node_alias, data["name"], data["role"],
                      data.get("role_mode", "fixed"), data.get("provision_state", "ready"),
                      data.get("classification_reason"), data["address"],
-                     data["api_url"].rstrip("/"), data["api_token"], cell_id,
+                     data.get("advertised_ipv4"), data["api_url"].rstrip("/"),
+                     data["api_token"], cell_id,
                      _new_ulid(), _new_base62_secret(54), now, now),
                 )
             row = db.execute(
