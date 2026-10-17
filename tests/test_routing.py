@@ -221,7 +221,8 @@ def test_route_archives_are_immutable_and_rollback_preserves_endpoint_leases(tmp
     assert restored["physical_zone"] == assignment["physical_zone"]
     assert restored["relay_zone"] == assignment["relay_zone"]
     assert restored["public_port"] == active_assignment["public_port"]
-    assert restored["route_host"] == active_assignment["route_host"]
+    assert restored["route_host"] == assignment["route_host"]
+    assert restored["addresses"] == active_assignment["addresses"]
 
     archive = store.route_plan_archive(original_id)
     assert archive["snapshot_sha256"] == original_archive["snapshot_sha256"]

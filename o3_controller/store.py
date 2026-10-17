@@ -4575,10 +4575,11 @@ class Store:
                 continue
             restored.append({
                 **historical,
-                # Hostname and port are customer contracts. Restore the old
-                # backend topology beneath the current permanent lease.
+                # The public hostname(s) and port are customer contracts.
+                # route_host is the internal CNAME target and belongs to the
+                # backend topology being restored; preserving it would leave
+                # every endpoint pinned to the failed/current ingress.
                 "addresses": current.get("addresses") or historical.get("addresses") or [],
-                "route_host": current["route_host"],
                 "public_port": int(current["public_port"]),
             })
         # Endpoints created after the historical plan remain on their current
