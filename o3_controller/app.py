@@ -4690,7 +4690,14 @@ exec sudo "$tmp"
         stale_plan = bool(latest_plan_id and "plan_id" in control and
                           reported_plan_id != int(latest_plan_id))
         data_plane_failed = control.get("data_plane_health") is False
-        if not result.get("duplicate") and (stale_plan or data_plane_failed):
+        lifecycle_active = str(
+            zone_connection.get("lifecycle_state") or "active"
+        ) == "active"
+        carries_active_traffic = lifecycle_active and await run_in_threadpool(
+            store.zone_has_active_assignments, zone_id,
+        )
+        if (not result.get("duplicate") and carries_active_traffic
+                and (stale_plan or data_plane_failed)):
             reasons = []
             if stale_plan:
                 reasons.append(

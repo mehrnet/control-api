@@ -148,3 +148,33 @@ def test_historical_spool_replay_does_not_replace_newer_current_snapshot(
     assert status == 200
     current = store.current_zones()[0]
     assert current["_collected_at_ms"] == now
+
+
+def test_drained_unassigned_zone_telemetry_does_not_enqueue_reconcile(
+    tmp_path: Path,
+) -> None:
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    store.upsert_zone({
+        "id": "zone-a", "node_number": 1, "name": "Zone A", "role": "physical",
+        "address": "192.0.2.10", "api_url": "http://192.0.2.10:63003",
+        "api_token": "zone-secret",
+    })
+    with store.connect() as db:
+        db.execute(
+            "UPDATE o3_zones SET lifecycle_state='drained' WHERE zone_id='zone-a'"
+        )
+    payload = batch(1, int(time.time() * 1000), 1000, 2000)
+    payload["snapshot"]["control"].update({
+        "plan_id": 1,
+        "data_plane_health": False,
+        "data_plane_failures": [{"port": 30101}],
+    })
+
+    status, response = asyncio.run(post(
+        app, f"/{ROOT_UUID}/agent/telemetry/zone-a", payload,
+    ))
+
+    assert status == 200
+    assert response["ack_sequence"] == 1
+    assert store.reconciliation_job_status("zone:zone-a") is None

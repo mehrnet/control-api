@@ -5023,6 +5023,17 @@ class Store:
             row = db.execute("SELECT * FROM o3_zones WHERE zone_id=? AND enabled=1", (zone_id,)).fetchone()
         return dict(row) if row else None
 
+    def zone_has_active_assignments(self, zone_id: str) -> bool:
+        """Whether the active plan currently sends customer traffic through a zone."""
+        with self.connect() as db:
+            return bool(db.execute(
+                """SELECT 1 FROM route_assignments a
+                   JOIN route_plans p ON p.id=a.plan_id
+                   WHERE p.status='active'
+                     AND (a.relay_zone=? OR a.physical_zone=?) LIMIT 1""",
+                (str(zone_id), str(zone_id)),
+            ).fetchone())
+
     def reusable_enrollment(self, *, address: str, name: str,
                             role: str) -> dict[str, Any] | None:
         """Return an enrollment which never reached its first heartbeat.
