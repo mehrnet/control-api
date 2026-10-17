@@ -11,6 +11,9 @@ services:
       - .o3-client-sync.env
     environment:
       O3_XUI_DATABASE_URL: postgres://${XUI_POSTGRES_USER:-xui}:${XUI_POSTGRES_PASSWORD}@postgres:5432/${XUI_POSTGRES_DB:-xui}?sslmode=disable
+      O3_XUI_POLL_INTERVAL: ${O3_XUI_POLL_INTERVAL:-30s}
+      O3_XUI_EVENT_DEBOUNCE: ${O3_XUI_EVENT_DEBOUNCE:-2s}
+      O3_XUI_AUDIT_INTERVAL: ${O3_XUI_AUDIT_INTERVAL:-30m}
     command: ["/usr/local/bin/o3-xui-client-sync"]
     volumes:
       - ./o3-xui-client-sync:/usr/local/bin/o3-xui-client-sync:ro

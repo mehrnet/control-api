@@ -99,3 +99,102 @@ def test_cleanup_can_be_scoped_to_one_panel(monkeypatch):
 
     assert result["status"] == "ok"
     assert Client.visited == ["target"]
+
+
+def test_cleanup_native_xui_removes_only_hidden_orphan_workers(monkeypatch):
+    config = PanelConfig(
+        id="kovira", name="Kovira", base_url="https://panel",
+        username="admin", password="secret", verify_tls=False,
+        panel_type="xui",
+    )
+
+    class Store:
+        forgotten = []
+
+        def desired_panel_node_ids(self):
+            return {"kovira": {"12"}}
+
+        def panel_configs(self):
+            return (config,)
+
+        def forget_panel_node_registration(self, panel_id, node_id):
+            self.forgotten.append((panel_id, node_id))
+
+    class Client:
+        posted = []
+
+        def authenticate(self):
+            pass
+
+        def get(self, path):
+            if path.endswith("/nodes/list"):
+                return [
+                    {"id": 12, "name": "O3 node-current-192.0.2.12"},
+                    {"id": 6, "name": "O3 Server 9 sv9"},
+                    {"id": 99, "name": "Customer node"},
+                ]
+            return [
+                {"id": 600, "nodeId": 6, "excludeFromSub": True},
+                {"id": 9900, "nodeId": 99, "excludeFromSub": False},
+            ]
+
+        def _post(self, path, value):
+            self.posted.append((path, value))
+
+    client = Client()
+    monkeypatch.setattr(maintenance, "panel_client", lambda value: client)
+
+    store = Store()
+    result = maintenance.cleanup_orphan_panel_nodes(store)
+
+    assert result["status"] == "ok"
+    assert client.posted == [
+        ("/panel/api/inbounds/del/600", {}),
+        ("/panel/api/nodes/del/6", {}),
+    ]
+    assert store.forgotten == [("kovira", "6")]
+
+
+def test_cleanup_native_xui_refuses_subscription_visible_inbounds(monkeypatch):
+    config = PanelConfig(
+        id="kovira", name="Kovira", base_url="https://panel",
+        username="admin", password="secret", verify_tls=False,
+        panel_type="xui",
+    )
+
+    class Store:
+        forgotten = []
+
+        def desired_panel_node_ids(self):
+            return {"kovira": set()}
+
+        def panel_configs(self):
+            return (config,)
+
+        def forget_panel_node_registration(self, panel_id, node_id):
+            self.forgotten.append((panel_id, node_id))
+
+    class Client:
+        posted = []
+
+        def authenticate(self):
+            pass
+
+        def get(self, path):
+            if path.endswith("/nodes/list"):
+                return [{"id": 6, "name": "O3 Server 9 sv9"}]
+            return [{"id": 600, "nodeId": 6, "excludeFromSub": False}]
+
+        def _post(self, path, value):
+            self.posted.append((path, value))
+
+    client = Client()
+    monkeypatch.setattr(maintenance, "panel_client", lambda value: client)
+
+    store = Store()
+    result = maintenance.cleanup_orphan_panel_nodes(store)
+
+    assert result["status"] == "partial"
+    assert client.posted == []
+    assert store.forgotten == []
+    assert "subscription-visible" in result["failures"][0]["error"]

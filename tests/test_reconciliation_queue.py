@@ -1,6 +1,31 @@
 import time
 
-from o3_controller.store import Store
+from o3_controller.store import Store, reconciliation_lane
+
+
+def test_reconciliation_kinds_have_isolated_lanes():
+    assert reconciliation_lane("routing.replace") == "edge"
+    assert reconciliation_lane("zone.reconcile") == "node"
+    assert reconciliation_lane("panel.scan") == "panel"
+    assert reconciliation_lane("cleanup.orphans") == "maintenance"
+
+
+def test_lane_claim_never_takes_work_from_another_lane(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.enqueue_reconciliation(
+        "panel:slow", "panel.scan", scope_type="panel", scope_id="slow",
+        trigger="test", priority=999,
+    )
+    store.enqueue_reconciliation(
+        "dns:urgent", "provider.dns", scope_type="provider", scope_id="cf",
+        trigger="test", priority=1,
+    )
+
+    edge = store.claim_reconciliation_job("edge")
+    panel = store.claim_reconciliation_job("panel")
+
+    assert edge is not None and edge["work_key"] == "dns:urgent"
+    assert panel is not None and panel["work_key"] == "panel:slow"
 
 
 def enqueue(store: Store, address: str = "192.0.2.1"):

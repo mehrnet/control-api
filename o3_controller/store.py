@@ -19,6 +19,29 @@ from .topology import DEFAULT_CELL_ID, DEFAULT_CLUSTER_ID
 from .postgres_compat import PostgresConnection, create_pool
 
 
+RECONCILIATION_LANES = ("edge", "node", "panel", "maintenance")
+
+
+def reconciliation_lane(kind: str) -> str:
+    """Return the isolated execution lane for durable reconciliation work."""
+    value = str(kind or "")
+    if value in {
+        "routing.health", "routing.rollback", "routing.replan", "routing.replace",
+        "provider.dns", "zone.dns", "route.dns",
+    }:
+        return "edge"
+    if value in {
+        "zone.ip-change", "agent.release", "zone.reconcile", "zone.drain",
+        "zone.retire",
+    }:
+        return "node"
+    if value in {
+        "panel.scan", "panel.fingerprint", "panel.inventory", "scope.change",
+    }:
+        return "panel"
+    return "maintenance"
+
+
 PANEL_REGISTRY_MIGRATIONS = {
     "panel_type": "TEXT NOT NULL DEFAULT 'managed'",
     "external_target": "TEXT",
@@ -997,6 +1020,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS reconciliation_jobs (
                     work_key TEXT PRIMARY KEY,
                     kind TEXT NOT NULL,
+                    lane TEXT NOT NULL DEFAULT 'maintenance',
                     scope_type TEXT NOT NULL,
                     scope_id TEXT NOT NULL,
                     trigger TEXT NOT NULL,
@@ -1023,6 +1047,8 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS reconciliation_jobs_ready
                     ON reconciliation_jobs(status,available_at_ms,priority DESC,updated_at);
+                CREATE INDEX IF NOT EXISTS reconciliation_jobs_lane_ready
+                    ON reconciliation_jobs(lane,status,available_at_ms,priority DESC,updated_at);
                 CREATE INDEX IF NOT EXISTS reconciliation_jobs_scope
                     ON reconciliation_jobs(scope_type,scope_id,updated_at DESC);
                 CREATE INDEX IF NOT EXISTS reconciliation_jobs_retention
@@ -2197,6 +2223,7 @@ class Store:
                 row[1] for row in db.execute("PRAGMA table_info(reconciliation_jobs)")
             }
             for column, declaration in {
+                "lane": "TEXT NOT NULL DEFAULT 'maintenance'",
                 "depends_on_json": "TEXT NOT NULL DEFAULT '[]'",
                 "checkpoint_json": "TEXT NOT NULL DEFAULT '{}'",
                 "phase": "TEXT",
@@ -2207,6 +2234,27 @@ class Store:
                     db.execute(
                         f"ALTER TABLE reconciliation_jobs ADD COLUMN {column} {declaration}"
                     )
+            db.execute(
+                """UPDATE reconciliation_jobs SET lane=CASE
+                     WHEN kind IN ('routing.health','routing.rollback','routing.replan',
+                                   'routing.replace','provider.dns','zone.dns','route.dns')
+                       THEN 'edge'
+                     WHEN kind IN ('zone.ip-change','agent.release','zone.reconcile',
+                                   'zone.drain','zone.retire')
+                       THEN 'node'
+                     WHEN kind IN ('panel.scan','panel.fingerprint','panel.inventory',
+                                   'scope.change')
+                       THEN 'panel'
+                     ELSE 'maintenance' END
+                   WHERE lane IS NULL OR lane='' OR lane NOT IN
+                     ('edge','node','panel','maintenance')"""
+            )
+            db.execute(
+                """CREATE INDEX IF NOT EXISTS reconciliation_jobs_lane_ready
+                   ON reconciliation_jobs(
+                     lane,status,available_at_ms,priority DESC,updated_at
+                   )"""
+            )
             # Route entry points are independent from node ownership. Adopt the
             # historical routeN -> relayN records without changing DNS, then
             # track them under a dedicated owner so relay CRUD cannot remove or
@@ -7374,12 +7422,14 @@ class Store:
         )
 
     def ensure_native_xui_zone_membership(self, zone_id: str) -> list[str]:
-        """Attach an active physical zone to fleet-wide native 3x-ui panels.
+        """Converge fleet-wide native 3x-ui placement to usable physical zones.
 
         ``native-canary`` remains an explicit allowlist. Once promoted to
         ``native``, a 3x-ui panel is expected on every physical server in its
         cell so a newly provisioned edge can never receive customer routes
-        without first rendering and registering the panel worker.
+        without first rendering and registering the panel worker. Retired and
+        deleted zone IDs are removed at the same time; an append-only placement
+        list otherwise recreates dead panel nodes forever.
         """
         with self.connect() as db:
             zone = db.execute(
@@ -7393,6 +7443,15 @@ class Store:
                 or str(zone["lifecycle_state"] or "active") != "active"
             ):
                 return []
+            desired = [
+                str(row["zone_id"]) for row in db.execute(
+                    """SELECT zone_id FROM o3_zones
+                       WHERE cell_id=? AND role='physical' AND enabled=1
+                         AND coalesce(lifecycle_state,'active') NOT IN ('retiring','retired')
+                       ORDER BY created_at,zone_id""",
+                    (str(zone["cell_id"] or DEFAULT_CELL_ID),),
+                ).fetchall()
+            ]
             rows = db.execute(
                 """SELECT panel_id,xui_node_zone_ids FROM panel_registry
                    WHERE enabled=1 AND deleted=0 AND o3_enabled=1
@@ -7410,13 +7469,12 @@ class Store:
                     ]
                 except (TypeError, json.JSONDecodeError):
                     selected = []
-                if str(zone_id) in selected:
+                if selected == desired:
                     continue
-                selected.append(str(zone_id))
                 db.execute(
                     """UPDATE panel_registry SET xui_node_zone_ids=?,updated_at=?
                        WHERE panel_id=?""",
-                    (json.dumps(list(dict.fromkeys(selected))), now, row["panel_id"]),
+                    (json.dumps(desired), now, row["panel_id"]),
                 )
                 changed.append(str(row["panel_id"]))
             return changed
@@ -8953,7 +9011,8 @@ class Store:
                                trigger: str, payload: dict[str, Any] | None = None,
                                reason: str | None = None, priority: int = 0,
                                max_attempts: int = 5,
-                               depends_on: list[str] | None = None) -> dict[str, Any]:
+                               depends_on: list[str] | None = None,
+                               lane: str | None = None) -> dict[str, Any]:
         """Persist and coalesce desired reconciliation work by stable key.
 
         Enqueuing while a worker owns the key increments its generation. The
@@ -8963,6 +9022,9 @@ class Store:
         key = str(work_key).strip()
         if not key:
             raise ValueError("reconciliation work_key is required")
+        selected_lane = str(lane or reconciliation_lane(kind))
+        if selected_lane not in RECONCILIATION_LANES:
+            raise ValueError(f"invalid reconciliation lane: {selected_lane}")
         now, now_ms = utc_now(), int(time.time() * 1000)
         with self.connect() as db:
             existing = db.execute(
@@ -9027,7 +9089,7 @@ class Store:
                     existing_dependencies != dependencies,
                 ))
                 db.execute(
-                    """UPDATE reconciliation_jobs SET kind=?,scope_type=?,scope_id=?,
+                    """UPDATE reconciliation_jobs SET kind=?,lane=?,scope_type=?,scope_id=?,
                        trigger=?,payload_json=?,reasons_json=?,depends_on_json=?,
                        status=?,generation=generation+?,priority=max(priority,?),
                        attempts=CASE WHEN status='running' THEN attempts ELSE 0 END,
@@ -9037,7 +9099,7 @@ class Store:
                          THEN checkpoint_json ELSE '{}' END,
                        phase=CASE WHEN status IN ('pending','running') THEN phase ELSE NULL END
                        WHERE work_key=?""",
-                    (str(kind), str(scope_type), str(scope_id), str(trigger),
+                    (str(kind), selected_lane, str(scope_type), str(scope_id), str(trigger),
                      json.dumps(redact(merged_payload), ensure_ascii=False),
                      json.dumps(reasons, ensure_ascii=False),
                      json.dumps(dependencies, ensure_ascii=False),
@@ -9048,11 +9110,11 @@ class Store:
             else:
                 db.execute(
                     """INSERT INTO reconciliation_jobs
-                       (work_key,kind,scope_type,scope_id,trigger,payload_json,
+                       (work_key,kind,lane,scope_type,scope_id,trigger,payload_json,
                         reasons_json,depends_on_json,status,generation,priority,attempts,max_attempts,
                         available_at_ms,created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,'pending',1,?,0,?,?,?,?)""",
-                    (key, str(kind), str(scope_type), str(scope_id), str(trigger),
+                       VALUES (?,?,?,?,?,?,?,?,?,'pending',1,?,0,?,?,?,?)""",
+                    (key, str(kind), selected_lane, str(scope_type), str(scope_id), str(trigger),
                      json.dumps(redact(merged_payload), ensure_ascii=False),
                      json.dumps(reasons, ensure_ascii=False),
                      json.dumps(dependencies, ensure_ascii=False), int(priority),
@@ -9077,7 +9139,9 @@ class Store:
                 item[target] = fallback
         return item
 
-    def claim_reconciliation_job(self) -> dict[str, Any] | None:
+    def claim_reconciliation_job(self, lane: str | None = None) -> dict[str, Any] | None:
+        if lane is not None and lane not in RECONCILIATION_LANES:
+            raise ValueError(f"invalid reconciliation lane: {lane}")
         now, now_ms = utc_now(), int(time.time() * 1000)
         db = self.connect()
         try:
@@ -9098,12 +9162,17 @@ class Store:
                 db.commit()
             # Idle polling must not take SQLite's only writer lock. Acquire an
             # immediate transaction only after a read observes eligible work.
+            lane_sql = " AND lane=?" if lane is not None else ""
+            candidate_params: tuple[Any, ...] = (
+                (now_ms, lane, now_ms - 300_000) if lane is not None
+                else (now_ms, now_ms - 300_000)
+            )
             candidates = db.execute(
                 """SELECT work_key,depends_on_json FROM reconciliation_jobs
-                   WHERE status='pending' AND available_at_ms<=?
+                   WHERE status='pending' AND available_at_ms<=?""" + lane_sql + """
                    ORDER BY CASE WHEN available_at_ms<=? THEN 1 ELSE 0 END DESC,
                             priority DESC,available_at_ms,updated_at LIMIT 20""",
-                (now_ms, now_ms - 300_000),
+                candidate_params,
             ).fetchall()
             candidate = None
             for value in candidates:

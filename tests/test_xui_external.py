@@ -350,6 +350,14 @@ def test_panel_registry_accepts_native_xui_without_external_target(tmp_path):
     config = store.panel_config("native-xui")
     assert config is not None and config.xui_node_mode == "native"
 
+    # Historical append-only placement could retain zones after their rows
+    # were retired or deleted. Reconciliation must prune those old IDs.
+    with store.connect() as db:
+        db.execute(
+            "UPDATE panel_registry SET xui_node_zone_ids=? WHERE panel_id=?",
+            (json.dumps(["sv1", "retired-zone", "deleted-zone"]), "native-xui"),
+        )
+
     store.upsert_zone({
         "id": "sv2", "node_number": 2, "name": "Server 2",
         "role": "physical", "address": "192.0.2.20",

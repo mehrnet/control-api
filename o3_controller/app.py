@@ -44,7 +44,7 @@ from .reconcile import (
     verify_zone_current,
 )
 from .routing import RoutingOrchestrator
-from .store import Store
+from .store import RECONCILIATION_LANES, Store
 from .telemetry import (
     TelemetryCollector, _attach_access_log_health, _normalize_observability,
 )
@@ -1391,16 +1391,18 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             return {"route_number": number, "records": zone_dns.sync_route(number)}
         raise RuntimeError(f"unsupported reconciliation job kind: {kind}")
 
-    def reconciliation_loop() -> None:
+    def reconciliation_loop(lane: str) -> None:
         # Clear stale persisted health after the first successful queue read,
         # including a clean idle startup after a previous process failure.
         transient_failure = True
         last_idle_heartbeat = 0.0
         while not stop_event.is_set():
             try:
-                job = store.claim_reconciliation_job()
+                job = store.claim_reconciliation_job(lane)
             except Exception as exc:
-                store.record_worker_health("reconciliation", success=False, error=str(exc))
+                store.record_worker_health(
+                    f"reconciliation-{lane}", success=False, error=str(exc)
+                )
                 transient_failure = True
                 if stop_event.wait(1):
                     return
@@ -1408,8 +1410,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             if job is None:
                 if transient_failure or time.monotonic() - last_idle_heartbeat >= 30:
                     store.record_worker_health(
-                        "reconciliation", success=True, duration_ms=0,
-                        details={"status": "idle", "recovered": True},
+                        f"reconciliation-{lane}", success=True, duration_ms=0,
+                        details={"status": "idle", "recovered": True, "lane": lane},
                     )
                     transient_failure = False
                     last_idle_heartbeat = time.monotonic()
@@ -1431,9 +1433,10 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                          "work_key": job["work_key"]}
                 store.finish_operation(operation_id, "succeeded", result=final)
                 store.record_worker_health(
-                    "reconciliation", success=True,
+                    f"reconciliation-{lane}", success=True,
                     duration_ms=round((time.monotonic() - started) * 1000),
-                    details={"work_key": job["work_key"], "queue_status": queue_status},
+                    details={"work_key": job["work_key"], "queue_status": queue_status,
+                             "lane": lane},
                 )
                 transient_failure = False
             except Exception as exc:
@@ -1446,9 +1449,10 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     error=str(exc),
                 )
                 store.record_worker_health(
-                    "reconciliation", success=False,
+                    f"reconciliation-{lane}", success=False,
                     duration_ms=round((time.monotonic() - started) * 1000), error=str(exc),
-                    details={"work_key": job["work_key"], "queue_status": queue_status},
+                    details={"work_key": job["work_key"], "queue_status": queue_status,
+                             "lane": lane},
                 )
 
     def routing_digit(data: dict[str, Any], role: str, fallback: Any = None) -> int | None:
@@ -2450,8 +2454,14 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         app.state.o3_certificates = worker
         worker = start_worker("access-log-compiler", access_log_compiler_loop)
         app.state.o3_access_log_compiler = worker
-        worker = start_worker("reconciliation", reconciliation_loop)
-        app.state.o3_reconciliation = worker
+        reconciliation_workers = {}
+        for lane in RECONCILIATION_LANES:
+            worker = start_worker(
+                f"reconciliation-{lane}",
+                lambda selected=lane: reconciliation_loop(selected),
+            )
+            reconciliation_workers[lane] = worker
+        app.state.o3_reconciliation = reconciliation_workers
         worker = start_worker("server-provider-cache", server_provider_cache_loop)
         app.state.o3_server_provider_cache = worker
         if settings.scan_interval_seconds > 0:

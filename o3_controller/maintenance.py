@@ -4,7 +4,7 @@ import re
 from dataclasses import replace
 from typing import Any
 
-from .client import PanelClient, PanelError
+from .client import PanelClient, PanelError, panel_client
 from .store import Store
 
 
@@ -36,17 +36,24 @@ def cleanup_orphan_panel_nodes(
     removed: list[dict[str, str]] = []
     failures: list[dict[str, str]] = []
     for config in store.panel_configs():
-        if config.panel_type != "managed":
+        if config.panel_type not in {"managed", "xui"}:
             continue
         if panel_ids is not None and config.id not in panel_ids:
             continue
-        client = PanelClient(replace(config, timeout_seconds=max(90, config.timeout_seconds)))
+        prepared = replace(config, timeout_seconds=max(90, config.timeout_seconds))
+        client = panel_client(prepared) if config.panel_type == "xui" else PanelClient(prepared)
         try:
             client.authenticate()
-            payload = client.get("/api/nodes")
+            payload = client.get(
+                "/panel/api/nodes/list" if config.panel_type == "xui" else "/api/nodes"
+            )
             nodes = payload.get("nodes", []) if isinstance(payload, dict) else payload
             if not isinstance(nodes, list):
                 raise PanelError(f"{config.id}: invalid node list")
+            inbounds = (
+                client.get("/panel/api/inbounds/list") or []
+                if config.panel_type == "xui" else []
+            )
         except Exception as exc:
             failures.append({"panel_id": config.id, "node_id": "", "error": str(exc)})
             continue
@@ -56,7 +63,25 @@ def cleanup_orphan_panel_nodes(
             if not node_id or not is_o3_node(node) or node_id in keep:
                 continue
             try:
-                client.delete(f"/api/node/{node_id}")
+                if config.panel_type == "xui":
+                    attached = [
+                        item for item in inbounds
+                        if str(item.get("nodeId") or "") == node_id
+                    ]
+                    unsafe = [
+                        item for item in attached
+                        if not bool(item.get("excludeFromSub"))
+                    ]
+                    if unsafe:
+                        raise PanelError(
+                            f"{config.id}: refusing to remove O3 node {node_id}; "
+                            "subscription-visible inbounds remain attached"
+                        )
+                    for inbound in attached:
+                        client._post(f"/panel/api/inbounds/del/{int(inbound['id'])}", {})
+                    client._post(f"/panel/api/nodes/del/{int(node_id)}", {})
+                else:
+                    client.delete(f"/api/node/{node_id}")
                 store.forget_panel_node_registration(config.id, node_id)
                 removed.append({
                     "panel_id": config.id, "node_id": node_id,

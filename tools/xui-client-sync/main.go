@@ -84,6 +84,7 @@ type config struct {
 	apiToken       string
 	batchSize      int
 	pollInterval   time.Duration
+	eventDebounce  time.Duration
 	auditInterval  time.Duration
 	requestTimeout time.Duration
 	listenAddress  string
@@ -96,8 +97,9 @@ func loadConfig() (config, error) {
 		panelURL:       strings.TrimRight(strings.TrimSpace(os.Getenv("O3_XUI_PANEL_URL")), "/"),
 		apiToken:       strings.TrimSpace(os.Getenv("O3_XUI_API_TOKEN")),
 		batchSize:      envInt("O3_XUI_BATCH_SIZE", 500),
-		pollInterval:   envDuration("O3_XUI_POLL_INTERVAL", 250*time.Millisecond),
-		auditInterval:  envDuration("O3_XUI_AUDIT_INTERVAL", 5*time.Minute),
+		pollInterval:   envDuration("O3_XUI_POLL_INTERVAL", 30*time.Second),
+		eventDebounce:  envDuration("O3_XUI_EVENT_DEBOUNCE", 2*time.Second),
+		auditInterval:  envDuration("O3_XUI_AUDIT_INTERVAL", 30*time.Minute),
 		requestTimeout: envDuration("O3_XUI_REQUEST_TIMEOUT", 20*time.Second),
 		listenAddress:  envString("O3_XUI_LISTEN", ":9810"),
 		insecureTLS:    envBool("O3_XUI_INSECURE_TLS", false),
@@ -298,8 +300,16 @@ ORDER BY outbox.id LIMIT $1`, syncer.config.batchSize)
 
 func (syncer *synchronizer) process(ctx context.Context) error {
 	events, ids, err := syncer.pendingEvents(ctx)
-	if err != nil || len(ids) == 0 {
+	if err != nil {
 		return err
+	}
+	if len(ids) == 0 {
+		// An empty durable queue is a successful synchronization pass. Without
+		// this heartbeat a clean restart remains permanently unhealthy until the
+		// next expensive full drift audit.
+		syncer.pending.Store(0)
+		syncer.lastSuccess.Store(time.Now().UnixMilli())
+		return nil
 	}
 	syncer.pending.Store(int64(len(ids)))
 	type groupKey struct {
@@ -328,8 +338,21 @@ func (syncer *synchronizer) process(ctx context.Context) error {
 			if end > len(emails) {
 				end = len(emails)
 			}
-			if err := syncer.api.bulk(ctx, operation, emails[start:end], targets); err != nil {
-				return err
+			batch := emails[start:end]
+			if err := syncer.api.bulk(ctx, operation, batch, targets); err != nil {
+				// A cancelled HTTP request can finish and commit inside 3x-ui before
+				// its response reaches us. Verify the durable relation before retrying;
+				// blind retries otherwise keep the panel and PostgreSQL permanently hot.
+				converged, verifyErr := syncer.membershipConverged(
+					ctx, batch, targets, key.attached,
+				)
+				if verifyErr != nil {
+					return fmt.Errorf("%w (verification failed: %v)", err, verifyErr)
+				}
+				if !converged {
+					return err
+				}
+				log.Printf("bulk %s response failed after durable state converged; acknowledging batch", operation)
 			}
 		}
 	}
@@ -342,6 +365,70 @@ func (syncer *synchronizer) process(ctx context.Context) error {
 	syncer.lastEvent.Store(time.Now().UnixMilli())
 	syncer.lastSuccess.Store(time.Now().UnixMilli())
 	return nil
+}
+
+func (syncer *synchronizer) membershipConverged(
+	ctx context.Context, emails []string, inboundIDs []int64, attached bool,
+) (bool, error) {
+	if len(emails) == 0 || len(inboundIDs) == 0 {
+		return true, nil
+	}
+	var count int64
+	err := syncer.db.QueryRow(ctx, `
+SELECT count(*)
+FROM client_inbounds links
+JOIN clients client ON client.id=links.client_id
+WHERE client.email=ANY($1) AND links.inbound_id=ANY($2)`, emails, inboundIDs).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	if attached {
+		return count == int64(len(emails)*len(inboundIDs)), nil
+	}
+	return count == 0, nil
+}
+
+func (syncer *synchronizer) watchNotifications(ctx context.Context, wake chan<- struct{}) {
+	backoff := time.Second
+	for ctx.Err() == nil {
+		conn, err := syncer.db.Acquire(ctx)
+		if err != nil {
+			if !sleepContext(ctx, backoff) {
+				return
+			}
+			backoff = min(backoff*2, 30*time.Second)
+			continue
+		}
+		_, err = conn.Exec(ctx, "LISTEN o3_client_sync")
+		if err == nil {
+			backoff = time.Second
+			for ctx.Err() == nil {
+				if _, err = conn.Conn().WaitForNotification(ctx); err != nil {
+					break
+				}
+				select {
+				case wake <- struct{}{}:
+				default:
+				}
+			}
+		}
+		conn.Release()
+		if ctx.Err() == nil && !sleepContext(ctx, backoff) {
+			return
+		}
+		backoff = min(backoff*2, 30*time.Second)
+	}
+}
+
+func sleepContext(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (syncer *synchronizer) audit(ctx context.Context) error {
@@ -463,24 +550,46 @@ func (syncer *synchronizer) run(ctx context.Context) error {
 	if err := syncer.install(ctx); err != nil {
 		return err
 	}
-	if err := syncer.audit(ctx); err != nil {
-		syncer.failures.Add(1)
-		log.Printf("initial audit failed: %v", err)
-	}
+	// Startup must not block behind a fleet-wide drift audit. Durable outbox
+	// events are processed first; the periodic audit remains a slower safety
+	// net after the service is already available.
+	syncer.lastSuccess.Store(time.Now().UnixMilli())
 	poll := time.NewTicker(syncer.config.pollInterval)
 	audit := time.NewTicker(syncer.config.auditInterval)
 	defer poll.Stop()
 	defer audit.Stop()
+	wake := make(chan struct{}, 1)
+	go syncer.watchNotifications(ctx, wake)
+	var processTimer *time.Timer
+	var processC <-chan time.Time
 	retryDelay := time.Duration(0)
-	nextProcess := time.Time{}
+	schedule := func(delay time.Duration) {
+		if processTimer == nil {
+			processTimer = time.NewTimer(delay)
+		} else {
+			if !processTimer.Stop() {
+				select {
+				case <-processTimer.C:
+				default:
+				}
+			}
+			processTimer.Reset(delay)
+		}
+		processC = processTimer.C
+	}
+	schedule(syncer.config.eventDebounce)
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-wake:
+			schedule(syncer.config.eventDebounce)
 		case <-poll.C:
-			if !nextProcess.IsZero() && time.Now().Before(nextProcess) {
-				continue
-			}
+			// Safety-net polling recovers notifications lost during a database
+			// reconnect, but it is no longer the primary 4-Hz work source.
+			schedule(0)
+		case <-processC:
+			processC = nil
 			if err := syncer.process(ctx); err != nil {
 				syncer.failures.Add(1)
 				log.Printf("event sync failed: %v", err)
@@ -492,10 +601,9 @@ func (syncer *synchronizer) run(ctx context.Context) error {
 						retryDelay = 30 * time.Second
 					}
 				}
-				nextProcess = time.Now().Add(retryDelay)
+				schedule(retryDelay)
 			} else {
 				retryDelay = 0
-				nextProcess = time.Time{}
 			}
 		case <-audit.C:
 			if err := syncer.audit(ctx); err != nil {
