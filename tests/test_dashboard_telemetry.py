@@ -128,7 +128,7 @@ def test_primary_navigation_and_workspace_subsections_are_consolidated() -> None
     assert '<a data-page="infrastructure"' not in html
     for section in ("System", "Telemetry", "Inbounds", "Routing & hosts", "Routing & DNS", "Logs"):
         assert section in html
-    assert "if(page==='admin')return[['system','System'],['telemetry','Telemetry']]" in html
+    assert "if(page==='admin')return[['system','System'],['runs','Runs'],['telemetry','Telemetry']]" in html
     assert "if(page==='overview')return[['visualizer','Visualizer'],['graphs','Graphs']]" not in html
     assert "function setWorkspace(" in html
     assert "data-workspace-section" in html

@@ -8946,6 +8946,35 @@ class Store:
                 result.append(item)
         return result
 
+    def operation(self, operation_id: str) -> dict[str, Any] | None:
+        """Return one operation with its complete, ordered event timeline."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM controller_operations WHERE id=?",
+                (str(operation_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            item = dict(row)
+            try:
+                item["result"] = json.loads(item.pop("result_json") or "{}")
+            except json.JSONDecodeError:
+                item["result"] = {}
+            item["events"] = []
+            for event in db.execute(
+                """SELECT sequence,level,stage,message,details_json,created_at
+                   FROM controller_operation_events
+                   WHERE operation_id=? ORDER BY sequence""",
+                (str(operation_id),),
+            ):
+                value = dict(event)
+                try:
+                    value["details"] = json.loads(value.pop("details_json") or "{}")
+                except json.JSONDecodeError:
+                    value["details"] = {}
+                item["events"].append(value)
+            return item
+
     def prune_operations(self, *, retention_days: int = 30,
                          keep_latest: int = 2000) -> int:
         """Bound the operation journal without touching active work."""

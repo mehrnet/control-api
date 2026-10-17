@@ -549,6 +549,11 @@
             <section id="controllerHostStats" class="controller-host-stats" aria-label="O3 controller host resources"></section>
             <div id="adminSystemDetails" class="admin-system-grid" aria-live="polite"></div>
           </section>
+          <section id="adminRunsWorkspace" class="admin-runs-workspace hidden" aria-label="O3 operation runs">
+            <div id="adminRunsContent" aria-live="polite" aria-busy="true">
+              <div class="loading-shell loading-shell-ledger" role="status" aria-label="Loading operation runs"><div class="skeleton skeleton-row"></div><div class="skeleton skeleton-row"></div><div class="skeleton skeleton-row short"></div></div>
+            </div>
+          </section>
           <section id="graphsWorkspace" class="graphs-workspace hidden" aria-label="Fleet telemetry and retained history"></section>
         </section>
         <section id="routingSummary" class="routing-summary hidden">

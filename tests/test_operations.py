@@ -38,6 +38,25 @@ def test_operation_journal_filters_by_indexed_panel_id(tmp_path):
     assert operations[0]["panel_id"] == "panel-a"
 
 
+def test_operation_detail_returns_only_requested_timeline(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    wanted = store.start_operation("route.reconcile", panel_id="panel-a")
+    store.record_operation_event(
+        wanted, "verify", "Candidate passed", details={"zone": "sv2"},
+    )
+    store.start_operation("panel.scan", panel_id="panel-b")
+
+    operation = store.operation(wanted)
+
+    assert operation is not None
+    assert operation["id"] == wanted
+    assert [event["stage"] for event in operation["events"]] == [
+        "requested", "verify",
+    ]
+    assert operation["events"][1]["details"] == {"zone": "sv2"}
+    assert store.operation("op-missing") is None
+
+
 def test_interrupted_operations_are_visible_after_restart(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     operation_id = store.start_operation("inventory.scan", trigger="operator")

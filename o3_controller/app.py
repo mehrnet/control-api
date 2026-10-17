@@ -2801,6 +2801,53 @@ exec sudo "$tmp"
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get(prefix + "/api/v1/admin/runs")
+    def admin_runs(request: Request, limit: int = 100) -> dict[str, Any]:
+        require_root_session(request)
+        if limit < 1 or limit > 500:
+            raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
+        runs = store.operations(limit=limit, include_events=False)
+        terminal_durations = sorted(
+            int(item["duration_ms"])
+            for item in runs
+            if item.get("duration_ms") is not None
+        )
+        p95_index = max(0, min(
+            len(terminal_durations) - 1,
+            (len(terminal_durations) * 95 + 99) // 100 - 1,
+        )) if terminal_durations else None
+        statuses: dict[str, int] = {}
+        for item in runs:
+            status = str(item.get("status") or "unknown")
+            statuses[status] = statuses.get(status, 0) + 1
+        queue_summary = store.reconciliation_queue_summary()
+        return {
+            "runs": runs,
+            "summary": {
+                "statuses": statuses,
+                "p95_duration_ms": (
+                    terminal_durations[p95_index] if p95_index is not None else None
+                ),
+                "visible": len(runs),
+            },
+            "queue": {
+                "summary": queue_summary,
+                "jobs": store.reconciliation_jobs(limit=min(limit, 250)),
+            },
+        }
+
+    @app.get(prefix + "/api/v1/admin/runs/{operation_id}")
+    def admin_run(operation_id: str, request: Request) -> dict[str, Any]:
+        require_root_session(request)
+        operation = store.operation(operation_id)
+        if operation is None:
+            raise HTTPException(status_code=404, detail="operation not found")
+        jobs = [
+            job for job in store.reconciliation_jobs(limit=500)
+            if str(job.get("operation_id") or "") == str(operation_id)
+        ]
+        return {"run": operation, "jobs": jobs}
+
     @app.get(prefix + "/api/v1/operations")
     def operations(request: Request, limit: int = 100) -> dict[str, Any]:
         require_account_session(request)

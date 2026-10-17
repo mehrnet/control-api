@@ -253,7 +253,9 @@ def test_root_session_exposes_admin_capability_and_protects_admin_apis(tmp_path:
     app = create_app(settings(tmp_path))
     for path in (
         "/app/api/v1/admin/system",
+        "/app/api/v1/admin/runs",
         f"/{ROOT_UUID}/api/v1/admin/system",
+        f"/{ROOT_UUID}/api/v1/admin/runs",
         f"/{ROOT_UUID}/api/v1/admin/telemetry",
         f"/{ROOT_UUID}/api/v1/telemetry",
     ):
@@ -274,6 +276,7 @@ def test_root_session_exposes_admin_capability_and_protects_admin_apis(tmp_path:
 
     for path in (
         "/app/api/v1/admin/system",
+        "/app/api/v1/admin/runs",
         f"/{ROOT_UUID}/api/v1/admin/system",
         "/app/api/v1/admin/telemetry?range=1h",
     ):
