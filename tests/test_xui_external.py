@@ -329,7 +329,9 @@ def test_xui_inventory_keeps_custom_hosts_without_unique_inbound():
     assert result["hosts"][0]["remark"] == "v5.0"
     assert result["hosts"][0]["inbound_tag"] is None
     assert result["hosts"][0]["_xui_inbound_tags"] == ["one", "two"]
+    assert result["hosts"][0]["_xui_routable"] is False
     assert result["hosts"][1]["address"] == []
+    assert result["hosts"][1]["_xui_routable"] is False
 
 
 def test_xui_host_can_read_and_update_unmatched_custom_group():

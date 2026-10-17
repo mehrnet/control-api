@@ -54,6 +54,29 @@ def customer_route_ports(
     )
 
 
+def xui_inventory_host_is_routable(value: Any) -> bool:
+    """Defensively validate cached XUI hosts before creating worker listeners."""
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    parsed = urllib.parse.urlsplit("//" + raw)
+    hostname = str(parsed.hostname or "").rstrip(".").lower()
+    if (
+        not hostname
+        or hostname == "localhost"
+        or hostname == "always.update.please"
+        or hostname.endswith(".always.update.please")
+    ):
+        return False
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        return True
+    return not (
+        address.is_loopback or address.is_unspecified or address.is_link_local
+    )
+
+
 def authenticate(panel: Any) -> str:
     if panel["api_token"]:
         return panel["api_token"]
@@ -656,6 +679,14 @@ exec /app/DockerEntrypoint.sh
                 except (TypeError, json.JSONDecodeError):
                     continue
                 if host_payload.get("_xui_routable") is not True:
+                    continue
+                if bool(host_payload.get("is_disabled", False)) or not any(
+                    xui_inventory_host_is_routable(value)
+                    for value in host_payload.get("address") or []
+                ):
+                    # Old inventory generations may predate the adapter's
+                    # routability classification. Never turn their local-only
+                    # metadata rows into required worker listeners.
                     continue
                 routable_xui_source_ids.update(
                     int(value) for value in host_payload.get("_xui_inbound_ids") or []

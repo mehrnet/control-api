@@ -5,6 +5,7 @@ import base64
 import hashlib
 import http.client
 import http.cookiejar
+import ipaddress
 import re
 import ssl
 import time
@@ -24,6 +25,29 @@ class PanelError(RuntimeError):
 
 
 PANEL_USER_AGENT = "O3-Controller/1.0"
+
+
+def xui_host_is_routable(value: Any) -> bool:
+    """Return whether a 3x-ui custom host represents a customer endpoint."""
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    parsed = urllib.parse.urlsplit("//" + raw)
+    hostname = str(parsed.hostname or "").rstrip(".").lower()
+    if (
+        not hostname
+        or hostname == "localhost"
+        or hostname == "always.update.please"
+        or hostname.endswith(".always.update.please")
+    ):
+        return False
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        return True
+    return not (
+        address.is_loopback or address.is_unspecified or address.is_link_local
+    )
 
 
 def _inventory_fingerprint(value: Any) -> str:
@@ -1040,6 +1064,11 @@ class XUIClient:
             result["cores"] = [{"id": "xui", "name": "3x-ui", "config": {"inbounds": normalized}}]
             for group in groups:
                 destination = self._destination_for_group(group, normalized)
+                routable = (
+                    destination is not None
+                    and not bool(group.get("isDisabled", False))
+                    and any(xui_host_is_routable(value) for value in group.get("hosts") or [])
+                )
                 addresses = [
                     self._address(str(address)) for address in group.get("hosts") or []
                     if str(address).strip()
@@ -1068,7 +1097,7 @@ class XUIClient:
                     "is_disabled": bool(group.get("isDisabled", False)),
                     "_xui_inbound_ids": attached_ids,
                     "_xui_inbound_tags": attached_tags,
-                    "_xui_routable": destination is not None,
+                    "_xui_routable": routable,
                     "_host_backend": "xui",
                     "_xui_group": group,
                 })
@@ -1132,6 +1161,11 @@ class XUIClient:
         if not isinstance(group, dict):
             raise PanelError(f"{self.config.id}: 3x-ui host {host_id} returned an invalid payload")
         destination = self._destination_for_group(group, inbounds)
+        routable = (
+            destination is not None
+            and not bool(group.get("isDisabled", False))
+            and any(xui_host_is_routable(value) for value in group.get("hosts") or [])
+        )
         host_id = str(group.get("groupId") or host_id)
         attached_ids = [
             int(value) for value in group.get("inboundIds") or []
@@ -1153,7 +1187,7 @@ class XUIClient:
             "is_disabled": bool(group.get("isDisabled", False)),
             "_xui_inbound_ids": attached_ids,
             "_xui_inbound_tags": attached_tags,
-            "_xui_routable": destination is not None,
+            "_xui_routable": routable,
             "_host_backend": "xui", "_xui_group": group,
         }
 

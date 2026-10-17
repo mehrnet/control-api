@@ -229,6 +229,13 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
              })),
         )
         db.execute(
+            "INSERT INTO hosts VALUES (?,?,?,?,?,?,?,?)",
+            (1, "kovira", "info", "Info", "127.0.0.1", 1234, "info", json.dumps({
+                "address": ["127.0.0.1"], "_xui_routable": True,
+                "_xui_inbound_ids": [99],
+            })),
+        )
+        db.execute(
             "INSERT INTO probe_runs(id,started_at,status,samples,timeout_ms) "
             "VALUES (1,?,'ok',1,1000)", (now,),
         )
