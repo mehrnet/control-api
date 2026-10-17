@@ -163,7 +163,27 @@ def ensure_xui_node_inbounds(master: XUISession, remote_id: str) -> dict[str, An
             # client records still carry limits and lifecycle state in settings.
             "clientStats": [],
         })
-        result = master.call("/panel/api/inbounds/add", "POST", payload) or {}
+        try:
+            result = master.call("/panel/api/inbounds/add", "POST", payload) or {}
+        except RuntimeError:
+            # 3x-ui may asynchronously clone native-node inbounds immediately
+            # after node registration. That races this explicit repair pass:
+            # the initial list can be empty while the subsequent add reports
+            # that the port is already occupied by the now-created inbound.
+            # Adopt the matching node-owned listener and continue. Re-raise
+            # when no desired listener exists so genuine API errors remain
+            # visible and retryable.
+            refreshed = master.call("/panel/api/inbounds/list") or []
+            adopted = next((
+                item for item in refreshed
+                if int(item.get("nodeId") or 0) == node_id
+                and int(item.get("port") or 0) == identity[0]
+                and str(item.get("protocol") or "") == identity[1]
+            ), None)
+            if adopted is None:
+                raise
+            existing.add(identity)
+            continue
         created.append({
             "id": result.get("id"), "port": identity[0],
             "protocol": identity[1], "tag": result.get("tag"),
