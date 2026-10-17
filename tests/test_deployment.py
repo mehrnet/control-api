@@ -215,6 +215,16 @@ def test_preflight_accepts_verified_postgres_backup(monkeypatch, tmp_path):
     assert result["backup"] == str(backup)
 
 
+def test_runtime_database_url_reads_storage_dsn_from_runtime_env(monkeypatch, tmp_path):
+    monkeypatch.setattr(blue_green, "ROOT", tmp_path)
+    monkeypatch.setattr(blue_green, "DATABASE_URL", "")
+    (tmp_path / ".env.o3").write_text(
+        "IGNORED=value\nO3_STORAGE_DATABASE_URL='postgresql://o3:test@db/o3'\n"
+    )
+
+    assert blue_green.runtime_database_url() == "postgresql://o3:test@db/o3"
+
+
 def test_worker_promotion_warms_contender_before_stopping_leader(monkeypatch):
     calls = []
     monkeypatch.setattr(

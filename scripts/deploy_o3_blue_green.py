@@ -29,10 +29,40 @@ COMPOSE = SOURCE / "docker-compose.o3.yml"
 DATABASE = Path(os.getenv("O3_DATABASE", ROOT / "data/o3.sqlite3"))
 BACKUP_DIR = Path(os.getenv("O3_BACKUP_DIR", "/var/backups/o3-controller"))
 BACKUP_MAX_AGE_SECONDS = int(os.getenv("O3_BACKUP_MAX_AGE_SECONDS", "129600"))
-DATABASE_URL = os.getenv("O3_DATABASE_URL", "").strip()
+DATABASE_URL = str(
+    os.getenv("O3_STORAGE_DATABASE_URL") or os.getenv("O3_DATABASE_URL") or ""
+).strip()
 PORTS = {"blue": 30001, "green": 30002}
 WORKER_PORTS = {"blue": 30003, "green": 30004, "legacy": 30003}
 PROJECT = os.getenv("O3_COMPOSE_PROJECT", "o3-controller")
+
+
+def runtime_environment() -> dict[str, str]:
+    """Read the production env file without mutating the deployer's process."""
+    environment = ROOT / ".env.o3"
+    values: dict[str, str] = {}
+    try:
+        lines = environment.read_text().splitlines()
+    except OSError:
+        return values
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip().strip("'\"")
+    return values
+
+
+def runtime_database_url() -> str:
+    if DATABASE_URL:
+        return DATABASE_URL
+    values = runtime_environment()
+    return str(
+        values.get("O3_STORAGE_DATABASE_URL")
+        or values.get("O3_DATABASE_URL")
+        or ""
+    ).strip()
 
 
 def run(*args: str, check: bool = True,
@@ -279,8 +309,9 @@ def preflight(*, require_runtime: bool = True) -> dict[str, object]:
     database_ok = True
     backup = None
     backup_age_seconds = None
-    if DATABASE_URL:
-        check = run("psql", DATABASE_URL, "-Atqc", "SELECT 1")
+    database_url = runtime_database_url()
+    if database_url:
+        check = run("psql", database_url, "-Atqc", "SELECT 1")
         database_ok = check.stdout.strip() == "1"
         if not database_ok:
             raise RuntimeError("PostgreSQL availability check failed")
