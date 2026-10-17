@@ -121,9 +121,9 @@ def test_stale_physical_zone_is_removed_from_new_plan(tmp_path):
     old = {(row["panel_id"], row["host_id"]): row for row in before}
     for row in result["assignments"]:
         previous = old[(row["panel_id"], row["host_id"])]
+        assert row["public_port"] == previous["public_port"]
         if previous["physical_zone"] == "sv2":
             assert row["route_host"] == previous["route_host"]
-            assert row["public_port"] == previous["public_port"]
 
 
 def test_candidate_plan_is_invisible_until_promoted_and_history_is_retained(tmp_path):

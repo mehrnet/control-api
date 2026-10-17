@@ -692,7 +692,7 @@ class RoutingOrchestrator:
         }
 
         def stable_public_port(item: dict[str, Any], fallback: int) -> int:
-            """Keep a managed customer's 3xxxx endpoint stable across role changes."""
+            """Keep every customer's public endpoint stable across role changes."""
             lease = leases_by_host.get((item["panel_id"], str(item["host_id"])))
             try:
                 leased_port = int((lease or {})["public_port"])
@@ -704,7 +704,13 @@ class RoutingOrchestrator:
             try:
                 port = int((current or {})["managed_payload"]["port"])
             except (KeyError, TypeError, ValueError):
-                return fallback
+                previous = previous_by_host.get(
+                    (item["panel_id"], str(item["host_id"])),
+                )
+                try:
+                    port = int((previous or {})["public_port"])
+                except (KeyError, TypeError, ValueError):
+                    return fallback
             return port if 10000 <= port <= 59999 else fallback
         def dns_identities(item: dict[str, Any]) -> set[str]:
             # Every host/inbound gets an additive O3 alias. Existing public
