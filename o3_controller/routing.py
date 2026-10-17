@@ -236,6 +236,155 @@ class RoutingOrchestrator:
     def __init__(self, store: Store):
         self.store = store
 
+    def build_replacement_plan(
+        self, replacements: dict[str, str], *, source_plan_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Clone a plan while strictly substituting named infrastructure zones.
+
+        This is deliberately separate from the balancing planner. It is used
+        for a like-for-like edge replacement where every customer hostname
+        and leased port must remain untouched. Unrelated assignments retain
+        their exact backend topology.
+        """
+        normalized = {
+            str(source).strip(): str(target).strip()
+            for source, target in replacements.items()
+            if str(source).strip() and str(target).strip()
+        }
+        if not normalized:
+            raise ValueError("strict replacement requires at least one zone mapping")
+        if any(source == target for source, target in normalized.items()):
+            raise ValueError("replacement source and target zones must differ")
+
+        zones = {
+            str(zone["zone_id"]): zone
+            for zone in self.store.routable_zone_connections()
+        }
+        reachability = self.store.reachability()
+        for source, target in normalized.items():
+            target_zone = zones.get(target)
+            if target_zone is None or not _zone_is_routable(target_zone):
+                raise ValueError(f"replacement target {target} is not active and routable")
+            source_zone = self.store.zone_record(source)
+            if source_zone is None:
+                raise ValueError(f"replacement source {source} does not exist")
+            if str(source_zone.get("role")) != str(target_zone.get("role")):
+                raise ValueError(
+                    f"replacement {source}->{target} changes role "
+                    f"{source_zone.get('role')}->{target_zone.get('role')}"
+                )
+            if not _relay_is_reachable(target_zone, reachability.get(target)):
+                raise ValueError(f"replacement target {target} has no healthy customer path")
+            if not _node_host(target_zone):
+                raise ValueError(f"replacement target {target} has no managed DNS alias")
+
+        source = self.store.routing_overview(source_plan_id)
+        active = self.store.routing_overview()
+        if not source.get("plan"):
+            raise ValueError("replacement source plan does not exist")
+        if not active.get("plan"):
+            raise ValueError("there is no active route plan")
+        active_rows = {
+            (str(row["panel_id"]), str(row["host_id"])): row
+            for row in active.get("assignments") or []
+        }
+
+        def substitute(row: dict[str, Any]) -> dict[str, Any]:
+            result = dict(row)
+            edge = str(result.get("relay_zone") or "")
+            backend = str(result.get("physical_zone") or "")
+            if edge in normalized:
+                target = normalized[edge]
+                result["relay_zone"] = target
+                result["route_host"] = _node_host(zones[target])
+                # A direct physical edge owns its local backend. Peer and
+                # external backends are independent and stay untouched.
+                if backend == edge:
+                    result["physical_zone"] = target
+                result["latency_ms"] = 0.0
+                result["loss_pct"] = 0.0
+                result["score"] = 0.0
+            elif backend in normalized:
+                result["physical_zone"] = normalized[backend]
+                result["latency_ms"] = 0.0
+                result["loss_pct"] = 0.0
+                result["score"] = 0.0
+            return result
+
+        assignments: list[dict[str, Any]] = []
+        replaced = Counter()
+        for historical in source.get("assignments") or []:
+            key = (str(historical["panel_id"]), str(historical["host_id"]))
+            current = active_rows.pop(key, None)
+            if current is None:
+                continue
+            candidate = substitute({
+                **historical,
+                # Endpoint leases are immutable customer contracts even when
+                # an older retained topology is the replacement baseline.
+                "addresses": current.get("addresses") or historical.get("addresses") or [],
+                "public_port": int(current["public_port"]),
+            })
+            before = (historical.get("relay_zone"), historical.get("physical_zone"))
+            after = (candidate.get("relay_zone"), candidate.get("physical_zone"))
+            if before != after:
+                replaced[f"{before[0]}->{after[0]}"] += 1
+            assignments.append(candidate)
+        # Endpoints created after the retained baseline remain present, but
+        # must also leave a source zone selected for replacement.
+        for current in active_rows.values():
+            candidate = substitute(current)
+            before = (current.get("relay_zone"), current.get("physical_zone"))
+            after = (candidate.get("relay_zone"), candidate.get("physical_zone"))
+            if before != after:
+                replaced[f"{before[0]}->{after[0]}"] += 1
+            assignments.append(candidate)
+
+        if not replaced:
+            raise ValueError("selected source zones have no assignments in the source plan")
+
+        source_plan = source["plan"]
+        panel_distribution = {
+            panel: dict(sorted(Counter(
+                str(item["route_host"])
+                for item in assignments if str(item["panel_id"]) == panel
+            ).items()))
+            for panel in sorted({str(item["panel_id"]) for item in assignments})
+        }
+        physical_load = Counter(
+            str(item["physical_zone"]) for item in assignments
+            if str(item.get("destination_type") or "physical") == "physical"
+        )
+        edge_load = Counter(str(item["relay_zone"]) for item in assignments)
+        summary = {
+            "kind": "strict-zone-replacement",
+            "source_plan_id": int(source_plan["id"]),
+            "replacements": normalized,
+            "replacement_counts": dict(sorted(replaced.items())),
+            "preserved_endpoint_leases": True,
+            "subscription_endpoint_changes": 0,
+            "managed_hosts": len(assignments),
+            "dns_names": len({name for item in assignments for name in item["addresses"]}),
+            "managed_moves": sum(replaced.values()),
+            "relay_distribution": dict(sorted(edge_load.items())),
+            "panel_relay_distribution": panel_distribution,
+            "panel_route_distribution": panel_distribution,
+            "physical_distribution": dict(sorted(physical_load.items())),
+            "direct_distribution": dict(sorted(Counter(
+                str(item["relay_zone"]) for item in assignments
+                if str(item.get("path_mode") or "relay") == "direct"
+            ).items())),
+            "external_hosts": sum(
+                str(item.get("destination_type") or "physical") == "external"
+                for item in assignments
+            ),
+        }
+        plan_id = self.store.save_route_plan(
+            int(source_plan["probe_run_id"]), int(source_plan["scan_id"]),
+            assignments, summary,
+        )
+        return self.store.routing_overview(plan_id)
+
     def _apply_movement_policy(
         self, assignments: list[dict[str, Any]], previous_by_host: dict[tuple[str, str], dict[str, Any]],
         relay_zones: dict[str, dict[str, Any]], physical_zones: dict[str, dict[str, Any]],

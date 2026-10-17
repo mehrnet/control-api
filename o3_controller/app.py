@@ -1110,6 +1110,40 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 {"plan_id": (plan.get("plan") or {}).get("id")},
             )
             return {"plan": plan, "hosts": hosts}
+        if kind == "routing.replace":
+            replacements = payload.get("replacements") or {}
+            if not isinstance(replacements, dict):
+                raise ValueError("strict routing replacements must be an object")
+            source_plan_id = payload.get("source_plan_id")
+            store.checkpoint_reconciliation_job(
+                job["work_key"], "replacement-plan",
+                {"replacements": replacements, "source_plan_id": source_plan_id},
+            )
+            operation_event(
+                operation_id, "routing.replace.plan",
+                "Building strict edge replacement plan",
+                details={"replacements": replacements, "source_plan_id": source_plan_id},
+            )
+            with routing_lock:
+                plan = routing.build_replacement_plan(
+                    replacements,
+                    source_plan_id=(int(source_plan_id) if source_plan_id else None),
+                )
+            job_context.work_key = str(job["work_key"])
+            try:
+                with host_management_lock:
+                    hosts = managed_hosts.reconcile_diversity(
+                        plan_id=int((plan.get("plan") or {})["id"])
+                    )
+            finally:
+                job_context.work_key = None
+                job_context.phase = None
+            store.checkpoint_reconciliation_job(
+                job["work_key"], "verification",
+                {"plan_id": (plan.get("plan") or {}).get("id"),
+                 "replacements": replacements},
+            )
+            return {"plan": plan, "hosts": hosts, "replacements": replacements}
         if kind == "zone.drain":
             zone_id = str(payload.get("zone_id") or job.get("scope_id") or "")
             zone = store.zone_record(zone_id)
@@ -3440,6 +3474,26 @@ exec sudo "$tmp"
             reason=f"operator requested rollback to retained plan #{plan_id}",
         )
         return {"status": "queued", "job": job, "preview": preview}
+
+    @app.post(prefix + "/api/v1/routing/replace")
+    async def replace_route_zones(request: Request) -> dict[str, Any]:
+        require_root_session(request)
+        data = await request.json()
+        replacements = data.get("replacements") or {}
+        if not isinstance(replacements, dict) or not replacements:
+            raise HTTPException(status_code=400, detail="replacements must be a non-empty object")
+        source_plan_id = data.get("source_plan_id")
+        payload = {"replacements": replacements}
+        if source_plan_id is not None:
+            payload["source_plan_id"] = int(source_plan_id)
+        key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+        job = store.enqueue_reconciliation(
+            f"routing:replace:{key}", "routing.replace",
+            scope_type="routing", scope_id="strict-replacement",
+            trigger="operator.replace", priority=110, payload=payload,
+            reason="operator requested strict edge substitution without endpoint changes",
+        )
+        return {"status": "queued", "job": job, "payload": payload}
 
     def require_account_session(request: Request) -> None:
         if not valid_session_cookie(request.cookies.get(session_cookie)):

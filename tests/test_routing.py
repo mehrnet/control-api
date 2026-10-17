@@ -643,3 +643,61 @@ def test_explicit_direct_rebalance_introduces_new_healthy_capacity(tmp_path):
     assert candidate["plan"]["summary"]["rebalance_requested"] is True
     assert candidate["plan"]["summary"]["moves_allowed"] > 0
     assert any(row["relay_zone"] == "sv3" for row in candidate["assignments"])
+
+
+def test_strict_replacement_preserves_endpoints_and_unrelated_topology(tmp_path):
+    store, run_id = seed(tmp_path)
+    with store.connect() as db:
+        db.execute("UPDATE o3_zones SET enabled=0 WHERE role='relay'")
+        db.execute("UPDATE o3_zones SET node_alias='old1' WHERE zone_id='sv1'")
+        db.execute("UPDATE o3_zones SET node_alias='stay' WHERE zone_id='sv2'")
+        now = utc_now()
+        db.execute(
+            """INSERT INTO o3_zones
+               (zone_id,node_number,node_alias,name,role,address,api_url,api_token,
+                enabled,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            ("sv3", 3, "new1", "Physical 3", "physical", "sv3.example.com",
+             "http://198.51.100.3:30000", "token-s3", 1, now, now),
+        )
+    store.set_route_binding(1, "sv1")
+    store.set_route_binding(2, "sv2")
+    store.set_route_binding(3, "sv3")
+    original = RoutingOrchestrator(store).build_plan(run_id)
+    source_id = int(original["plan"]["id"])
+    original_rows = {
+        (row["panel_id"], row["host_id"]): row for row in original["assignments"]
+    }
+
+    candidate = RoutingOrchestrator(store).build_replacement_plan(
+        {"sv1": "sv3"}, source_plan_id=source_id,
+    )
+
+    assert candidate["plan"]["status"] == "preview"
+    assert candidate["plan"]["summary"]["subscription_endpoint_changes"] == 0
+    assert candidate["plan"]["summary"]["preserved_endpoint_leases"] is True
+    assert "sv1" not in {row["relay_zone"] for row in candidate["assignments"]}
+    for row in candidate["assignments"]:
+        old = original_rows[(row["panel_id"], row["host_id"])]
+        assert row["addresses"] == old["addresses"]
+        assert row["public_port"] == old["public_port"]
+        if old["relay_zone"] == "sv1":
+            assert row["relay_zone"] == "sv3"
+            assert row["physical_zone"] == "sv3"
+            assert row["route_host"] == "n-new1.o3.w4r.app"
+        else:
+            for field in (
+                "relay_zone", "physical_zone", "route_host", "path_mode",
+                "destination_type", "destination_address", "destination_port",
+                "destination_slot",
+            ):
+                assert row[field] == old[field]
+
+
+def test_strict_replacement_rejects_role_change(tmp_path):
+    store, run_id = seed(tmp_path)
+    source = RoutingOrchestrator(store).build_plan(run_id)
+    with pytest.raises(ValueError, match="changes role"):
+        RoutingOrchestrator(store).build_replacement_plan(
+            {"relay1": "sv1"}, source_plan_id=int(source["plan"]["id"]),
+        )
