@@ -2029,20 +2029,56 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             lock.release()
 
     def scan_loop() -> None:
-        # Known O3 mutations enqueue panel.scan immediately. This slower full
-        # inventory audit catches edits made directly in Marzban, PasarGuard,
-        # or 3x-ui, which cannot emit controller hooks themselves.
+        # Known O3 mutations enqueue panel.scan immediately.  The slower audit
+        # below catches direct edits in Marzban, PasarGuard, and 3x-ui.
+        #
+        # Do not call ``scan_all`` here.  That legacy path performs I/O
+        # outside the panel lane and could therefore overlap an already queued
+        # targeted scan/fingerprint for the same upstream panel.  A busy 3x-ui
+        # master then receives duplicate inventory reads precisely while an
+        # integration is creating clients.  One durable job per panel gives us
+        # the same audit coverage while preserving the per-panel exclusion
+        # lease, coalescing, retries and backoff.
         audit_interval = max(
             300, settings.deep_audit_interval_seconds,
             settings.scan_interval_seconds,
         )
         while not stop_event.wait(audit_interval):
+            started = time.monotonic()
+            scheduled: list[str] = []
+            failures: list[dict[str, str]] = []
             try:
-                scan_all()
-            except Exception:
-                # The failed scan is recorded when possible; the service must
-                # remain available if one panel is offline.
-                continue
+                for panel in store.panel_configs():
+                    try:
+                        job = enqueue_panel_scan(
+                            panel.id,
+                            trigger="scheduled.deep-audit",
+                            reason="scheduled independent panel inventory audit",
+                            # Leave operator repairs and externally observed
+                            # changes ahead of this safety-net audit.
+                            priority=15,
+                        )
+                        scheduled.append(str(job["work_key"]))
+                    except Exception as exc:
+                        failures.append({"panel_id": panel.id, "error": str(exc)})
+                store.record_worker_health(
+                    "scanner", success=not failures,
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                    error=failures[0]["error"] if failures else None,
+                    details={
+                        "mode": "queued-per-panel",
+                        "scheduled": scheduled,
+                        "failures": failures,
+                    },
+                )
+            except Exception as exc:
+                # A scheduling failure must never stop future audits. Existing
+                # inventory generations and queued panel jobs remain intact.
+                store.record_worker_health(
+                    "scanner", success=False,
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                    error=str(exc), details={"mode": "queued-per-panel"},
+                )
 
     def fingerprint_loop() -> None:
         """Stagger cheap external-change probes across the configured interval."""
