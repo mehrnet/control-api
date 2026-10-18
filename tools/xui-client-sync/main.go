@@ -33,6 +33,16 @@ CREATE TABLE IF NOT EXISTS o3_client_sync_outbox (
 );
 CREATE INDEX IF NOT EXISTS o3_client_sync_outbox_created
     ON o3_client_sync_outbox(created_at,id);
+CREATE INDEX IF NOT EXISTS o3_client_sync_outbox_source_created
+    ON o3_client_sync_outbox(source_inbound_id,created_at,id);
+
+-- Keep the safety-net audit away from 3x-ui's normal client-creation path.
+CREATE INDEX IF NOT EXISTS o3_xui_worker_inbound_lookup
+    ON inbounds(tag,protocol,node_id)
+    WHERE node_id IS NOT NULL AND exclude_from_sub=true;
+CREATE INDEX IF NOT EXISTS o3_xui_enabled_node_lookup
+    ON nodes(id)
+    WHERE enable=true AND name LIKE 'o3-%';
 
 CREATE OR REPLACE FUNCTION o3_capture_client_membership() RETURNS trigger AS $$
 DECLARE
@@ -87,6 +97,8 @@ type config struct {
 	eventDebounce  time.Duration
 	auditInterval  time.Duration
 	requestTimeout time.Duration
+	auditQuiet     time.Duration
+	retryAttempts  int
 	listenAddress  string
 	insecureTLS    bool
 }
@@ -101,6 +113,8 @@ func loadConfig() (config, error) {
 		eventDebounce:  envDuration("O3_XUI_EVENT_DEBOUNCE", 2*time.Second),
 		auditInterval:  envDuration("O3_XUI_AUDIT_INTERVAL", 30*time.Minute),
 		requestTimeout: envDuration("O3_XUI_REQUEST_TIMEOUT", 20*time.Second),
+		auditQuiet:     envDuration("O3_XUI_AUDIT_QUIET_WINDOW", 90*time.Second),
+		retryAttempts:  envInt("O3_XUI_RETRY_ATTEMPTS", 2),
 		listenAddress:  envString("O3_XUI_LISTEN", ":9810"),
 		insecureTLS:    envBool("O3_XUI_INSECURE_TLS", false),
 	}
@@ -109,6 +123,9 @@ func loadConfig() (config, error) {
 	}
 	if value.batchSize < 1 || value.batchSize > 5000 {
 		return config{}, errors.New("O3_XUI_BATCH_SIZE must be between 1 and 5000")
+	}
+	if value.retryAttempts < 0 || value.retryAttempts > 5 {
+		return config{}, errors.New("O3_XUI_RETRY_ATTEMPTS must be between 0 and 5")
 	}
 	return value, nil
 }
@@ -223,6 +240,16 @@ type synchronizer struct {
 	api         *apiClient
 	lastSuccess atomic.Int64
 	lastEvent   atomic.Int64
+	lastChange  atomic.Int64
+	lastProcess atomic.Int64
+	lastAudit   atomic.Int64
+	processMS   atomic.Int64
+	auditMS     atomic.Int64
+	apiMS       atomic.Int64
+	apiCalls    atomic.Int64
+	dbMS        atomic.Int64
+	dbCalls     atomic.Int64
+	auditDefers atomic.Int64
 	processed   atomic.Int64
 	failures    atomic.Int64
 	pending     atomic.Int64
@@ -233,7 +260,14 @@ func (syncer *synchronizer) install(ctx context.Context) error {
 	return err
 }
 
+func (syncer *synchronizer) measureDB(started time.Time) {
+	syncer.dbMS.Store(time.Since(started).Milliseconds())
+	syncer.dbCalls.Add(1)
+}
+
 func (syncer *synchronizer) targetIDs(ctx context.Context, sourceID int64) ([]int64, error) {
+	started := time.Now()
+	defer syncer.measureDB(started)
 	rows, err := syncer.db.Query(ctx, `
 SELECT worker.id
 FROM inbounds source
@@ -260,7 +294,45 @@ ORDER BY worker.id`, sourceID)
 	return result, rows.Err()
 }
 
+// bulkWithRecovery verifies first after an uncertain API result. A timed-out
+// 3x-ui request can still have committed; blindly retrying that write would
+// amplify load exactly when a panel is under pressure.
+func (syncer *synchronizer) bulkWithRecovery(
+	ctx context.Context, operation string, emails []string, targets []int64, attached bool,
+) error {
+	var lastErr error
+	for attempt := 0; attempt <= syncer.config.retryAttempts; attempt++ {
+		started := time.Now()
+		err := syncer.api.bulk(ctx, operation, emails, targets)
+		syncer.apiMS.Store(time.Since(started).Milliseconds())
+		syncer.apiCalls.Add(1)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		converged, verifyErr := syncer.membershipConverged(ctx, emails, targets, attached)
+		if verifyErr != nil {
+			return fmt.Errorf("%w (verification failed: %v)", err, verifyErr)
+		}
+		if converged {
+			log.Printf("bulk %s response failed after durable state converged; acknowledging batch", operation)
+			return nil
+		}
+		if attempt == syncer.config.retryAttempts {
+			break
+		}
+		delay := time.Duration(attempt+1) * 500 * time.Millisecond
+		log.Printf("bulk %s attempt %d failed; desired membership remains pending; retrying in %s: %v", operation, attempt+1, delay, err)
+		if !sleepContext(ctx, delay) {
+			return ctx.Err()
+		}
+	}
+	return lastErr
+}
+
 func (syncer *synchronizer) pendingEvents(ctx context.Context) ([]event, []int64, error) {
+	started := time.Now()
+	defer syncer.measureDB(started)
 	rows, err := syncer.db.Query(ctx, `
 SELECT outbox.id,outbox.email,outbox.source_inbound_id,
        EXISTS(SELECT 1 FROM client_inbounds current
@@ -339,20 +411,8 @@ func (syncer *synchronizer) process(ctx context.Context) error {
 				end = len(emails)
 			}
 			batch := emails[start:end]
-			if err := syncer.api.bulk(ctx, operation, batch, targets); err != nil {
-				// A cancelled HTTP request can finish and commit inside 3x-ui before
-				// its response reaches us. Verify the durable relation before retrying;
-				// blind retries otherwise keep the panel and PostgreSQL permanently hot.
-				converged, verifyErr := syncer.membershipConverged(
-					ctx, batch, targets, key.attached,
-				)
-				if verifyErr != nil {
-					return fmt.Errorf("%w (verification failed: %v)", err, verifyErr)
-				}
-				if !converged {
-					return err
-				}
-				log.Printf("bulk %s response failed after durable state converged; acknowledging batch", operation)
+			if err := syncer.bulkWithRecovery(ctx, operation, batch, targets, key.attached); err != nil {
+				return err
 			}
 		}
 	}
@@ -373,6 +433,8 @@ func (syncer *synchronizer) membershipConverged(
 	if len(emails) == 0 || len(inboundIDs) == 0 {
 		return true, nil
 	}
+	started := time.Now()
+	defer syncer.measureDB(started)
 	var count int64
 	err := syncer.db.QueryRow(ctx, `
 SELECT count(*)
@@ -432,6 +494,8 @@ func sleepContext(ctx context.Context, delay time.Duration) bool {
 }
 
 func (syncer *synchronizer) audit(ctx context.Context) error {
+	started := time.Now()
+	defer syncer.measureDB(started)
 	rows, err := syncer.db.Query(ctx, `
 SELECT source.id,client.email,true AS missing,false AS extra
 FROM client_inbounds source_link
@@ -503,7 +567,7 @@ ORDER BY 1,2`)
 				if end > len(emails) {
 					end = len(emails)
 				}
-				if err := syncer.api.bulk(ctx, operation, emails[start:end], targets); err != nil {
+				if err := syncer.bulkWithRecovery(ctx, operation, emails[start:end], targets, operation == "attach"); err != nil {
 					return err
 				}
 			}
@@ -526,6 +590,12 @@ func (syncer *synchronizer) healthServer(server *http.Server) {
 			"status": status, "last_success_ms": lastSuccess,
 			"last_event_ms": syncer.lastEvent.Load(), "processed": syncer.processed.Load(),
 			"failures": syncer.failures.Load(), "pending": syncer.pending.Load(),
+			"last_change_ms":  syncer.lastChange.Load(),
+			"last_process_ms": syncer.lastProcess.Load(), "process_duration_ms": syncer.processMS.Load(),
+			"last_audit_ms": syncer.lastAudit.Load(), "audit_duration_ms": syncer.auditMS.Load(),
+			"audit_deferrals":      syncer.auditDefers.Load(),
+			"last_api_duration_ms": syncer.apiMS.Load(), "api_calls": syncer.apiCalls.Load(),
+			"last_db_duration_ms": syncer.dbMS.Load(), "db_calls": syncer.dbCalls.Load(),
 		})
 	})
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -583,6 +653,7 @@ func (syncer *synchronizer) run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-wake:
+			syncer.lastChange.Store(time.Now().UnixMilli())
 			schedule(syncer.config.eventDebounce)
 		case <-poll.C:
 			// Safety-net polling recovers notifications lost during a database
@@ -590,7 +661,10 @@ func (syncer *synchronizer) run(ctx context.Context) error {
 			schedule(0)
 		case <-processC:
 			processC = nil
+			started := time.Now()
 			if err := syncer.process(ctx); err != nil {
+				syncer.processMS.Store(time.Since(started).Milliseconds())
+				syncer.lastProcess.Store(time.Now().UnixMilli())
 				syncer.failures.Add(1)
 				log.Printf("event sync failed: %v", err)
 				if retryDelay == 0 {
@@ -603,12 +677,26 @@ func (syncer *synchronizer) run(ctx context.Context) error {
 				}
 				schedule(retryDelay)
 			} else {
+				syncer.processMS.Store(time.Since(started).Milliseconds())
+				syncer.lastProcess.Store(time.Now().UnixMilli())
 				retryDelay = 0
 			}
 		case <-audit.C:
+			lastChange := syncer.lastChange.Load()
+			if syncer.pending.Load() > 0 || (lastChange > 0 && time.Since(time.UnixMilli(lastChange)) < syncer.config.auditQuiet) {
+				syncer.auditDefers.Add(1)
+				log.Printf("drift audit deferred: recent client membership activity")
+				continue
+			}
+			started := time.Now()
 			if err := syncer.audit(ctx); err != nil {
+				syncer.auditMS.Store(time.Since(started).Milliseconds())
+				syncer.lastAudit.Store(time.Now().UnixMilli())
 				syncer.failures.Add(1)
 				log.Printf("drift audit failed: %v", err)
+			} else {
+				syncer.auditMS.Store(time.Since(started).Milliseconds())
+				syncer.lastAudit.Store(time.Now().UnixMilli())
 			}
 		}
 	}

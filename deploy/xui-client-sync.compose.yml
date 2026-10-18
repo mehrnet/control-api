@@ -14,6 +14,10 @@ services:
       O3_XUI_POLL_INTERVAL: ${O3_XUI_POLL_INTERVAL:-30s}
       O3_XUI_EVENT_DEBOUNCE: ${O3_XUI_EVENT_DEBOUNCE:-2s}
       O3_XUI_AUDIT_INTERVAL: ${O3_XUI_AUDIT_INTERVAL:-30m}
+      # Never start the expensive full membership audit while new accounts are
+      # actively being created. The durable outbox remains immediate.
+      O3_XUI_AUDIT_QUIET_WINDOW: ${O3_XUI_AUDIT_QUIET_WINDOW:-90s}
+      O3_XUI_RETRY_ATTEMPTS: ${O3_XUI_RETRY_ATTEMPTS:-2}
       O3_XUI_BATCH_SIZE: ${O3_XUI_BATCH_SIZE:-100}
     command: ["/usr/local/bin/o3-xui-client-sync"]
     volumes:
