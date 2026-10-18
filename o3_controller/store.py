@@ -26,12 +26,12 @@ RECONCILIATION_JOB_MIGRATIONS = {
     "depends_on_json": "TEXT NOT NULL DEFAULT '[]'",
     "checkpoint_json": "TEXT NOT NULL DEFAULT '{}'",
     "phase": "TEXT",
-    "lease_expires_at_ms": "INTEGER",
+    "lease_expires_at_ms": "BIGINT",
     "cancelled_at": "TEXT",
     "claim_token": "TEXT",
     "claim_owner": "TEXT",
     "lease_epoch": "INTEGER NOT NULL DEFAULT 0",
-    "last_lease_renewed_at_ms": "INTEGER",
+    "last_lease_renewed_at_ms": "BIGINT",
     "exclusion_key": "TEXT",
 }
 
@@ -617,6 +617,22 @@ class Store:
                             "ALTER TABLE reconciliation_jobs "
                             f"ADD COLUMN {column} {declaration}"
                         )
+                # Early PostgreSQL migrations added this millisecond epoch as
+                # a 32-bit INTEGER. Current Unix milliseconds overflow it and
+                # prevent every reconciliation lane from claiming work. The
+                # conversion is idempotent and preserves any existing value.
+                lease_type = db.execute(
+                    """SELECT data_type FROM information_schema.columns
+                       WHERE table_schema=current_schema()
+                         AND table_name='reconciliation_jobs'
+                         AND column_name='last_lease_renewed_at_ms'"""
+                ).fetchone()
+                if lease_type and str(lease_type["data_type"]) != "bigint":
+                    db.execute(
+                        """ALTER TABLE reconciliation_jobs
+                           ALTER COLUMN last_lease_renewed_at_ms TYPE BIGINT
+                           USING last_lease_renewed_at_ms::BIGINT"""
+                    )
                 if not self._postgres_column_exists(
                     db, "controller_operations", "next_event_sequence"
                 ):
