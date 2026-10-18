@@ -4,9 +4,51 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/xtls/xray-core/core"
 )
+
+func healthyProbeControls() map[string]any {
+	return map[string]any{
+		"controller": map[string]any{"ok": true, "latency_ms": float64(120)},
+		"canaries":   []map[string]any{{"ok": true}},
+		"dns":        []map[string]any{{"ok": true}, {"ok": true}},
+		"websites":   []map[string]any{{"ok": true}, {"ok": true}},
+	}
+}
+
+func TestAdaptiveProbeScheduleStartsAtThreeAndBacksOff(t *testing.T) {
+	healthy := healthyProbeControls()
+	schedule := scheduleForCycle(4, healthy, probeState{})
+	if schedule.Workers != 3 || schedule.Reason != "healthy_controls" {
+		t.Fatalf("stable path should start at three workers: %#v", schedule)
+	}
+	if schedule.BatchSize != 10 || schedule.BatchPause != time.Second ||
+		schedule.JitterMin != 100*time.Millisecond || schedule.JitterMax != 300*time.Millisecond {
+		t.Fatalf("unexpected bounded schedule: %#v", schedule)
+	}
+	degraded := healthyProbeControls()
+	degraded["canaries"] = []map[string]any{{"ok": false}}
+	schedule = scheduleForCycle(4, degraded, probeState{})
+	if schedule.Workers != 2 || schedule.Reason != "degraded_controls" {
+		t.Fatalf("degraded controls must reduce concurrency: %#v", schedule)
+	}
+	schedule = scheduleForCycle(3, healthy, probeState{LastFailureRatio: 0.15})
+	if schedule.Workers != 2 || schedule.Reason != "previous_probe_failure_ratio" {
+		t.Fatalf("recent failures must reduce concurrency: %#v", schedule)
+	}
+}
+
+func TestFailureRatioAndWorkerBounds(t *testing.T) {
+	if boundedWorkers(0) != 1 || boundedWorkers(7) != 4 {
+		t.Fatal("worker bounds were not enforced")
+	}
+	rows := []map[string]any{{"status": "ok"}, {"status": "failed"}, {"status": "unavailable"}}
+	if value := failureRatio(rows); value != 2.0/3.0 {
+		t.Fatalf("unexpected failure ratio: %v", value)
+	}
+}
 
 func TestDecodeSubscriptionAndParseVLESSReality(t *testing.T) {
 	uri := "vless://11bfc336-a0cc-4fd4-95be-831579465d3d@example.com:443?encryption=none&security=reality&sni=www.example.com&fp=chrome&pbk=public-key&sid=01234567&type=tcp#Reality"

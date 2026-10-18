@@ -88,6 +88,36 @@ type reporterOptions struct {
 	Workers     int
 }
 
+// probeState is deliberately local to the vantage.  It is scheduling advice,
+// not routing evidence: a weak mobile link should make the next test gentler
+// without causing the controller to conclude anything about an O3 edge.
+type probeState struct {
+	CompletedAt          float64 `json:"completed_at"`
+	LastFailureRatio     float64 `json:"last_failure_ratio"`
+	ConsecutiveStableRun int     `json:"consecutive_stable_runs"`
+	LastWorkers          int     `json:"last_workers"`
+}
+
+type probeSchedule struct {
+	Workers    int           `json:"workers"`
+	BatchSize  int           `json:"batch_size"`
+	BatchPause time.Duration `json:"-"`
+	JitterMin  time.Duration `json:"-"`
+	JitterMax  time.Duration `json:"-"`
+	Reason     string        `json:"reason"`
+}
+
+func (schedule probeSchedule) public() map[string]any {
+	return map[string]any{
+		"workers":        schedule.Workers,
+		"batch_size":     schedule.BatchSize,
+		"batch_pause_ms": roundedMS(schedule.BatchPause),
+		"jitter_min_ms":  roundedMS(schedule.JitterMin),
+		"jitter_max_ms":  roundedMS(schedule.JitterMax),
+		"reason":         schedule.Reason,
+	}
+}
+
 func envOr(key, fallback string) string {
 	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
 		return value
@@ -360,23 +390,134 @@ func nullableString(value string) any {
 	return value
 }
 
-func xrayDue(path string, interval int) bool {
+func loadProbeState(path string) probeState {
 	payload, err := os.ReadFile(path)
 	if err != nil {
-		return true
+		return probeState{}
 	}
-	var state struct {
-		CompletedAt float64 `json:"completed_at"`
-	}
+	var state probeState
 	if json.Unmarshal(payload, &state) != nil {
-		return true
+		return probeState{}
 	}
+	return state
+}
+
+func xrayDue(state probeState, interval int) bool {
 	return float64(time.Now().UnixNano())/1e9-state.CompletedAt >= float64(interval)
 }
 
-func markXrayComplete(path string) {
-	payload, _ := json.Marshal(map[string]any{"completed_at": float64(time.Now().UnixNano()) / 1e9})
+func markXrayComplete(path string, state probeState) {
+	state.CompletedAt = float64(time.Now().UnixNano()) / 1e9
+	payload, _ := json.Marshal(state)
 	_ = atomicWrite(path, payload, 0o600)
+}
+
+func boundedWorkers(value int) int {
+	if value < 1 {
+		return 1
+	}
+	if value > 4 {
+		return 4
+	}
+	return value
+}
+
+func controlsHealthy(network map[string]any) bool {
+	controller, _ := network["controller"].(map[string]any)
+	if controller["ok"] != true {
+		return false
+	}
+	if latency, ok := controller["latency_ms"].(float64); ok && latency > 2_000 {
+		return false
+	}
+	canaries, _ := network["canaries"].([]map[string]any)
+	canaryOK := false
+	for _, row := range canaries {
+		if row["ok"] == true {
+			canaryOK = true
+			break
+		}
+	}
+	if !canaryOK {
+		return false
+	}
+	for _, key := range []string{"dns", "websites"} {
+		rows, _ := network[key].([]map[string]any)
+		if len(rows) == 0 {
+			return false
+		}
+		passing := 0
+		for _, row := range rows {
+			if row["ok"] == true {
+				passing++
+			}
+		}
+		if passing*2 < len(rows) {
+			return false
+		}
+	}
+	return true
+}
+
+func scheduleForCycle(maxWorkers int, network map[string]any, state probeState) probeSchedule {
+	maxWorkers = boundedWorkers(maxWorkers)
+	workers := maxWorkers
+	if workers > 3 {
+		workers = 3 // Start conservatively; four remains an explicit ceiling.
+	}
+	reason := "healthy_controls"
+	if !controlsHealthy(network) {
+		workers = min(workers, 2)
+		reason = "degraded_controls"
+	} else if state.LastFailureRatio >= 0.10 {
+		workers = min(workers, 2)
+		reason = "previous_probe_failure_ratio"
+	}
+	return probeSchedule{
+		Workers: workers, BatchSize: 10, BatchPause: time.Second,
+		JitterMin: 100 * time.Millisecond, JitterMax: 300 * time.Millisecond,
+		Reason: reason,
+	}
+}
+
+func randomDuration(minimum, maximum time.Duration) time.Duration {
+	if maximum <= minimum {
+		return minimum
+	}
+	span := maximum - minimum
+	bytes := make([]byte, 8)
+	if _, err := rand.Read(bytes); err != nil {
+		return minimum + span/2
+	}
+	value := binary.BigEndian.Uint64(bytes)
+	return minimum + time.Duration(value%uint64(span+1))
+}
+
+func waitContext(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		return true
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func failureRatio(rows []map[string]any) float64 {
+	if len(rows) == 0 {
+		return 0
+	}
+	failed := 0
+	for _, row := range rows {
+		if fmt.Sprint(row["status"]) != "ok" {
+			failed++
+		}
+	}
+	return float64(failed) / float64(len(rows))
 }
 
 func fetchSubscriptions(config reporterConfig) ([]subscriptionRow, []subscriptionRow) {
@@ -576,7 +717,7 @@ func isolatedProbe(ctx context.Context, row inputConfig, target string) result {
 	return answer
 }
 
-func probeSubscriptions(rows []subscriptionRow, target string, workers int) []map[string]any {
+func probeSubscriptions(rows []subscriptionRow, target string, schedule probeSchedule) []map[string]any {
 	// Match the legacy reporter's safety bound. Subscription controls remain
 	// visible, while no cycle can execute more than 500 proxy configurations.
 	if len(rows) > 500 {
@@ -601,15 +742,12 @@ func probeSubscriptions(rows []subscriptionRow, target string, workers int) []ma
 	}
 	cycleContext, cancelCycle := context.WithTimeout(context.Background(), reporterProbeCycleBudget)
 	defer cancelCycle()
-	jobs := make(chan int, len(canonical))
+	// An unbuffered queue makes the batch pause a real launch pause instead of
+	// merely delaying queueing while workers continue to drain a large backlog.
+	jobs := make(chan int)
 	results := make(chan outcome, len(canonical))
 	var group sync.WaitGroup
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > 4 {
-		workers = 4
-	}
+	workers := boundedWorkers(schedule.Workers)
 	for worker := 0; worker < workers; worker++ {
 		group.Add(1)
 		go func() {
@@ -622,14 +760,27 @@ func probeSubscriptions(rows []subscriptionRow, target string, workers int) []ma
 					if !ok {
 						return
 					}
+					if !waitContext(cycleContext, randomDuration(schedule.JitterMin, schedule.JitterMax)) {
+						return
+					}
 					row := canonical[index]
 					results <- outcome{row, isolatedProbe(cycleContext, row, target)}
 				}
 			}
 		}()
 	}
+dispatch:
 	for index := range canonical {
-		jobs <- index
+		select {
+		case <-cycleContext.Done():
+			break dispatch
+		case jobs <- index:
+		}
+		if schedule.BatchSize > 0 && (index+1)%schedule.BatchSize == 0 {
+			if !waitContext(cycleContext, schedule.BatchPause) {
+				break dispatch
+			}
+		}
 	}
 	close(jobs)
 	group.Wait()
@@ -684,7 +835,7 @@ func rewriteOutboundAddress(row inputConfig, address string) (inputConfig, error
 }
 
 func probeCandidates(tests []candidateXrayTest, rows []subscriptionRow,
-	controls []map[string]any, target string, workers int) []map[string]any {
+	controls []map[string]any, target string, schedule probeSchedule) []map[string]any {
 	type connectionKey struct{ panel, connection string }
 	controlStatus := map[connectionKey]string{}
 	for _, value := range controls {
@@ -731,7 +882,7 @@ func probeCandidates(tests []candidateXrayTest, rows []subscriptionRow,
 			}
 		}
 	}
-	results := probeSubscriptions(candidates, target, workers)
+	results := probeSubscriptions(candidates, target, schedule)
 	for _, value := range results {
 		for key, detail := range metadata[fmt.Sprint(value["config_id"])] {
 			value[key] = detail
@@ -812,7 +963,9 @@ func runReporter(arguments []string) error {
 	if interval <= 0 {
 		interval = 120
 	}
-	if xrayDue(options.StatePath, interval) {
+	state := loadProbeState(options.StatePath)
+	schedule := scheduleForCycle(options.Workers, network, state)
+	if xrayDue(state, interval) {
 		executable, controls := fetchSubscriptions(config)
 		for _, row := range controls {
 			xrayRows = append(xrayRows, rowMap(row))
@@ -821,11 +974,18 @@ func runReporter(arguments []string) error {
 		if target == "" {
 			target = defaultDelayURL
 		}
-		xrayRows = append(xrayRows, probeSubscriptions(executable, target, options.Workers)...)
+		xrayRows = append(xrayRows, probeSubscriptions(executable, target, schedule)...)
 		candidateRows = probeCandidates(
-			config.CandidateXrayTests, executable, xrayRows, target, options.Workers,
+			config.CandidateXrayTests, executable, xrayRows, target, schedule,
 		)
-		markXrayComplete(options.StatePath)
+		state.LastFailureRatio = failureRatio(xrayRows)
+		state.LastWorkers = schedule.Workers
+		if controlsHealthy(network) && state.LastFailureRatio < 0.10 {
+			state.ConsecutiveStableRun++
+		} else {
+			state.ConsecutiveStableRun = 0
+		}
+		markXrayComplete(options.StatePath, state)
 	}
 	checkedAt := time.Now().UnixMilli()
 	canaryOK := false
@@ -834,9 +994,11 @@ func runReporter(arguments []string) error {
 	}
 	body := map[string]any{
 		"vantage_id": options.VantageID, "checked_at_ms": checkedAt,
-		"address_family": "ipv4",
-		"duration_ms":    roundedMS(time.Since(cycleStarted)), "xray_probe_workers": options.Workers,
-		"vantage_canary_ok": canaryOK, "vantage_canaries": network["canaries"],
+		"address_family":      "ipv4",
+		"duration_ms":         roundedMS(time.Since(cycleStarted)),
+		"xray_probe_workers":  schedule.Workers,
+		"xray_probe_schedule": schedule.public(),
+		"vantage_canary_ok":   canaryOK, "vantage_canaries": network["canaries"],
 		"network": network, "results": zoneRows, "xray_results": xrayRows,
 		"candidate_xray_results": candidateRows,
 	}
