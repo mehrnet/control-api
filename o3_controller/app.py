@@ -1652,7 +1652,21 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 if state != "retiring":
                     if state != "drained":
                         raise RuntimeError("only a drained zone can be retired")
-                    runtime = suspend_zone_runtime(settings, store, zone_id)
+                    # A provider deletion can make an already-drained edge
+                    # unreachable before the operator retires it.  There is no
+                    # runtime left to stop in that case; continue with the
+                    # controller-side panel registration cleanup.  Do not hide
+                    # an authenticated agent/API error, since that could leave
+                    # a live runtime serving stale traffic.
+                    try:
+                        runtime = suspend_zone_runtime(settings, store, zone_id)
+                    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                        runtime = {
+                            "zone_id": zone_id,
+                            "status": "unreachable",
+                            "skipped": True,
+                            "detail": str(exc)[:500],
+                        }
                     store.set_zone_lifecycle(
                         zone_id, "retiring", "Removing managed panel registrations",
                     )
