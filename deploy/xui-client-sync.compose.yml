@@ -14,6 +14,7 @@ services:
       O3_XUI_POLL_INTERVAL: ${O3_XUI_POLL_INTERVAL:-30s}
       O3_XUI_EVENT_DEBOUNCE: ${O3_XUI_EVENT_DEBOUNCE:-2s}
       O3_XUI_AUDIT_INTERVAL: ${O3_XUI_AUDIT_INTERVAL:-30m}
+      O3_XUI_BATCH_SIZE: ${O3_XUI_BATCH_SIZE:-100}
     command: ["/usr/local/bin/o3-xui-client-sync"]
     volumes:
       - ./o3-xui-client-sync:/usr/local/bin/o3-xui-client-sync:ro

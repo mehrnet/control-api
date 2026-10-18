@@ -2147,22 +2147,18 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             )
             stage_started = time.monotonic()
             if deep_audit:
-                xui_audits = []
-                for panel in store.panel_configs():
-                    if (
-                        panel.panel_type == "xui"
-                        and panel.xui_node_mode in {"native", "native-canary"}
-                    ):
-                        audit_job = store.enqueue_reconciliation(
-                            f"xui-client-audit:{panel.id}",
-                            "panel.xui-client-audit",
-                            scope_type="panel", scope_id=panel.id,
-                            trigger="maintenance.audit", priority=5,
-                            payload={"panel_id": panel.id},
-                            reason="scheduled native-client drift safety audit",
-                        )
-                        xui_audits.append(audit_job["work_key"])
-                report["xui_client_audits"] = xui_audits
+                # Native 3x-ui installations own a PostgreSQL LISTEN/NOTIFY
+                # synchronizer beside the panel. It already performs a
+                # bounded full drift audit every 30 minutes. Scheduling the
+                # controller's legacy fleet-wide audit as well duplicated the
+                # same work and could submit one enormous bulkDetach request
+                # while bots were creating users. Keep the durable job kind
+                # for explicit operator recovery, but do not enqueue it from
+                # routine maintenance.
+                report["xui_client_audits"] = {
+                    "status": "delegated",
+                    "owner": "panel-local-o3-xui-client-sync",
+                }
                 cleanup_job = store.enqueue_reconciliation(
                     "cleanup:panel-nodes", "cleanup.orphans",
                     scope_type="fleet", scope_id="panels",
