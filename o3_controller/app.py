@@ -4013,6 +4013,11 @@ exec sudo "$tmp"
             "results": clean,
             "xray_results": xray_results,
             "candidate_xray_results": candidate_xray_results,
+            # The reporter may reduce its own concurrency when its cellular
+            # controls or previous timeout ratio are poor. Keep that local
+            # scheduling decision visible without treating it as route health.
+            "xray_probe_workers": data.get("xray_probe_workers"),
+            "xray_probe_schedule": data.get("xray_probe_schedule") or {},
             "circuit_breaker": circuit_payload,
         }
         store.save_probe_vantage_report(
