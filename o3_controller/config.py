@@ -54,6 +54,7 @@ class Settings:
     coordination_database_url: str = ""
     database_url: str = ""
     edge_promotion_enforced: bool = False
+    edge_promotion_mode: str = "dry-run"
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
@@ -182,4 +183,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
             "O3_EDGE_PROMOTION_ENFORCE",
             bool(raw.get("edge_promotion_enforced", False)),
         ),
+        edge_promotion_mode=str(os.getenv(
+            "O3_EDGE_PROMOTION_MODE", raw.get("edge_promotion_mode", "dry-run")
+        )).strip().lower().replace("_", "-"),
     )

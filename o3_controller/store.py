@@ -45,6 +45,7 @@ def reconciliation_lane(kind: str) -> str:
     value = str(kind or "")
     if value in {
         "routing.health", "routing.rollback", "routing.replan", "routing.replace",
+        "routing.promote",
         "provider.dns", "zone.dns", "route.dns",
     }:
         return "edge"
@@ -635,7 +636,8 @@ class Store:
                 db.execute(
                     """UPDATE reconciliation_jobs SET lane=CASE
                          WHEN kind IN ('routing.health','routing.rollback','routing.replan',
-                                       'routing.replace','provider.dns','zone.dns','route.dns')
+                                       'routing.replace','routing.promote','provider.dns',
+                                       'zone.dns','route.dns')
                            THEN 'edge'
                          WHEN kind IN ('zone.ip-change','agent.release','zone.reconcile',
                                        'zone.drain','zone.retire')
@@ -797,6 +799,58 @@ class Store:
                        ON edge_reachability_incident_events(
                          incident_id,sequence
                        )"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS edge_promotion_decisions (
+                           id TEXT PRIMARY KEY,
+                           mode TEXT NOT NULL,
+                           trigger TEXT NOT NULL,
+                           status TEXT NOT NULL,
+                           source_plan_id BIGINT,
+                           candidate_plan_id BIGINT,
+                           changed_assignments INTEGER NOT NULL DEFAULT 0,
+                           affected_panels_json TEXT NOT NULL DEFAULT '[]',
+                           affected_zones_json TEXT NOT NULL DEFAULT '[]',
+                           gates_json TEXT NOT NULL DEFAULT '[]',
+                           plan_json TEXT NOT NULL DEFAULT '{}',
+                           rationale TEXT,
+                           operation_id TEXT,
+                           override_id TEXT,
+                           created_at TEXT NOT NULL,
+                           updated_at TEXT NOT NULL,
+                           completed_at TEXT
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS edge_promotion_decisions_recent
+                       ON edge_promotion_decisions(updated_at DESC)"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS operator_route_overrides (
+                           id TEXT PRIMARY KEY,
+                           decision_id TEXT,
+                           plan_id BIGINT NOT NULL,
+                           status TEXT NOT NULL,
+                           locked INTEGER NOT NULL DEFAULT 0,
+                           reason TEXT NOT NULL,
+                           actor TEXT,
+                           protected_zones_json TEXT NOT NULL DEFAULT '[]',
+                           baseline_json TEXT NOT NULL DEFAULT '{}',
+                           last_outcome TEXT,
+                           last_outcome_json TEXT NOT NULL DEFAULT '{}',
+                           expires_at_ms BIGINT,
+                           created_at TEXT NOT NULL,
+                           updated_at TEXT NOT NULL,
+                           released_at TEXT
+                       )"""
+                )
+                db.execute(
+                    """CREATE UNIQUE INDEX IF NOT EXISTS one_active_route_override
+                       ON operator_route_overrides(status) WHERE status='active'"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS operator_route_overrides_recent
+                       ON operator_route_overrides(updated_at DESC)"""
                 )
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS probe_subscription_results (
@@ -1765,6 +1819,48 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS edge_incident_events_recent
                     ON edge_reachability_incident_events(incident_id,sequence);
+                CREATE TABLE IF NOT EXISTS edge_promotion_decisions (
+                    id TEXT PRIMARY KEY,
+                    mode TEXT NOT NULL,
+                    trigger TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    source_plan_id INTEGER,
+                    candidate_plan_id INTEGER,
+                    changed_assignments INTEGER NOT NULL DEFAULT 0,
+                    affected_panels_json TEXT NOT NULL DEFAULT '[]',
+                    affected_zones_json TEXT NOT NULL DEFAULT '[]',
+                    gates_json TEXT NOT NULL DEFAULT '[]',
+                    plan_json TEXT NOT NULL DEFAULT '{}',
+                    rationale TEXT,
+                    operation_id TEXT,
+                    override_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS edge_promotion_decisions_recent
+                    ON edge_promotion_decisions(updated_at DESC);
+                CREATE TABLE IF NOT EXISTS operator_route_overrides (
+                    id TEXT PRIMARY KEY,
+                    decision_id TEXT,
+                    plan_id INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    locked INTEGER NOT NULL DEFAULT 0,
+                    reason TEXT NOT NULL,
+                    actor TEXT,
+                    protected_zones_json TEXT NOT NULL DEFAULT '[]',
+                    baseline_json TEXT NOT NULL DEFAULT '{}',
+                    last_outcome TEXT,
+                    last_outcome_json TEXT NOT NULL DEFAULT '{}',
+                    expires_at_ms INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    released_at TEXT
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS one_active_route_override
+                    ON operator_route_overrides(status) WHERE status='active';
+                CREATE INDEX IF NOT EXISTS operator_route_overrides_recent
+                    ON operator_route_overrides(updated_at DESC);
                 CREATE TABLE IF NOT EXISTS probe_vantage_reports (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     vantage_id TEXT NOT NULL,
@@ -2565,8 +2661,9 @@ class Store:
             )
             db.execute(
                 """UPDATE reconciliation_jobs SET lane=CASE
-                     WHEN kind IN ('routing.health','routing.rollback','routing.replan',
-                                   'routing.replace','provider.dns','zone.dns','route.dns')
+                         WHEN kind IN ('routing.health','routing.rollback','routing.replan',
+                                       'routing.replace','routing.promote','provider.dns',
+                                       'zone.dns','route.dns')
                        THEN 'edge'
                      WHEN kind IN ('zone.ip-change','agent.release','zone.reconcile',
                                    'zone.drain','zone.retire')
@@ -4822,7 +4919,8 @@ class Store:
                         )
             latest = db.execute(
                 """SELECT * FROM route_plans
-                   WHERE status IN ('active','preview') ORDER BY id DESC LIMIT 1"""
+                   WHERE status IN ('active','preview','observed')
+                   ORDER BY id DESC LIMIT 1"""
             ).fetchone()
             if latest:
                 previous_hash = latest["assignment_hash"]
@@ -5092,6 +5190,47 @@ class Store:
                 "UPDATE route_plans SET status='active' WHERE id=?", (int(plan_id),)
             )
         return int(prior[0]) if prior else None
+
+    def hold_route_plan(self, plan_id: int, *, reason: str) -> None:
+        """Keep a dry-run or approval candidate out of agent desired state."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT status,summary FROM route_plans WHERE id=?", (int(plan_id),)
+            ).fetchone()
+            if row is None:
+                raise KeyError(plan_id)
+            if str(row["status"]) == "active":
+                return
+            try:
+                summary = json.loads(row["summary"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                summary = {}
+            summary["hold_reason"] = str(reason)
+            summary["held_at"] = utc_now()
+            db.execute(
+                "UPDATE route_plans SET status='observed',summary=? WHERE id=?",
+                (json.dumps(summary), int(plan_id)),
+            )
+
+    def stage_held_route_plan(self, plan_id: int) -> None:
+        """Expose one retained candidate to staged agent reconciliation."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT status FROM route_plans WHERE id=?", (int(plan_id),)
+            ).fetchone()
+            if row is None:
+                raise KeyError(plan_id)
+            if str(row["status"]) == "failed":
+                raise ValueError(f"route plan {plan_id} has failed verification")
+            if str(row["status"]) == "active":
+                return
+            db.execute(
+                """UPDATE route_plans SET status='superseded'
+                   WHERE status='preview' AND id!=?""", (int(plan_id),)
+            )
+            db.execute(
+                "UPDATE route_plans SET status='preview' WHERE id=?", (int(plan_id),)
+            )
 
     def fail_route_plan(self, plan_id: int, error: str) -> None:
         """Reject a candidate without deleting it or disturbing the active plan."""
@@ -5628,6 +5767,224 @@ class Store:
                 item["details"] = {}
             values.append(item)
         return values
+
+    @staticmethod
+    def _public_edge_promotion_decision(row: Any) -> dict[str, Any]:
+        item = dict(row)
+        for column, public_name, fallback in (
+            ("affected_panels_json", "affected_panels", []),
+            ("affected_zones_json", "affected_zones", []),
+            ("gates_json", "gates", []),
+            ("plan_json", "plan", {}),
+        ):
+            try:
+                item[public_name] = json.loads(item.pop(column) or json.dumps(fallback))
+            except (TypeError, json.JSONDecodeError):
+                item[public_name] = fallback
+        return item
+
+    def save_edge_promotion_decision(
+        self, *, mode: str, trigger: str, status: str,
+        source_plan_id: int | None, candidate_plan_id: int | None,
+        changed_assignments: int, affected_panels: list[str],
+        affected_zones: list[str], gates: list[dict[str, Any]],
+        plan: dict[str, Any], rationale: str,
+        operation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist the exact evidence and proposed action before any promotion."""
+        decision_id = f"promotion-{_new_ulid()}"
+        now = utc_now()
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO edge_promotion_decisions
+                   (id,mode,trigger,status,source_plan_id,candidate_plan_id,
+                    changed_assignments,affected_panels_json,affected_zones_json,
+                    gates_json,plan_json,rationale,operation_id,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (decision_id, str(mode), str(trigger), str(status),
+                 source_plan_id, candidate_plan_id, int(changed_assignments),
+                 json.dumps(sorted(set(map(str, affected_panels)))),
+                 json.dumps(sorted(set(map(str, affected_zones)))),
+                 json.dumps(redact(gates), ensure_ascii=False),
+                 json.dumps(redact(plan), ensure_ascii=False),
+                 str(rationale)[:4000], operation_id, now, now),
+            )
+            row = db.execute(
+                "SELECT * FROM edge_promotion_decisions WHERE id=?", (decision_id,)
+            ).fetchone()
+        return self._public_edge_promotion_decision(row)
+
+    def update_edge_promotion_decision(
+        self, decision_id: str, status: str, *, rationale: str | None = None,
+        operation_id: str | None = None, override_id: str | None = None,
+        completed: bool = False,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM edge_promotion_decisions WHERE id=?", (decision_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(decision_id)
+            db.execute(
+                """UPDATE edge_promotion_decisions SET status=?,
+                   rationale=coalesce(?,rationale),
+                   operation_id=coalesce(?,operation_id),
+                   override_id=coalesce(?,override_id),updated_at=?,
+                   completed_at=CASE WHEN ? THEN ? ELSE completed_at END
+                   WHERE id=?""",
+                (str(status), rationale, operation_id, override_id, now,
+                 int(bool(completed)), now, str(decision_id)),
+            )
+            updated = db.execute(
+                "SELECT * FROM edge_promotion_decisions WHERE id=?", (decision_id,)
+            ).fetchone()
+        return self._public_edge_promotion_decision(updated)
+
+    def edge_promotion_decision(self, decision_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM edge_promotion_decisions WHERE id=?", (str(decision_id),)
+            ).fetchone()
+        return self._public_edge_promotion_decision(row) if row else None
+
+    def edge_promotion_decisions(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM edge_promotion_decisions
+                   ORDER BY updated_at DESC LIMIT ?""",
+                (max(1, min(int(limit), 500)),),
+            ).fetchall()
+        return [self._public_edge_promotion_decision(row) for row in rows]
+
+    def edge_promotion_decision_for_candidate(
+        self, candidate_plan_id: int,
+    ) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT * FROM edge_promotion_decisions
+                   WHERE candidate_plan_id=? ORDER BY created_at DESC LIMIT 1""",
+                (int(candidate_plan_id),),
+            ).fetchone()
+        return self._public_edge_promotion_decision(row) if row else None
+
+    @staticmethod
+    def _public_route_override(row: Any) -> dict[str, Any]:
+        item = dict(row)
+        item["locked"] = bool(item.get("locked"))
+        for column, public_name, fallback in (
+            ("protected_zones_json", "protected_zones", []),
+            ("baseline_json", "baseline", {}),
+            ("last_outcome_json", "last_outcome_details", {}),
+        ):
+            try:
+                item[public_name] = json.loads(item.pop(column) or json.dumps(fallback))
+            except (TypeError, json.JSONDecodeError):
+                item[public_name] = fallback
+        return item
+
+    def create_operator_route_override(
+        self, *, decision_id: str | None, plan_id: int, locked: bool,
+        reason: str, actor: str | None, protected_zones: list[str],
+        baseline: dict[str, Any], expires_at_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Give a human-owned route plan precedence over normal automation."""
+        override_id = f"override-{_new_ulid()}"
+        now = utc_now()
+        with self.connect() as db:
+            db.execute(
+                """UPDATE operator_route_overrides SET status='superseded',
+                   released_at=?,updated_at=? WHERE status='active'""",
+                (now, now),
+            )
+            db.execute(
+                """INSERT INTO operator_route_overrides
+                   (id,decision_id,plan_id,status,locked,reason,actor,
+                    protected_zones_json,baseline_json,expires_at_ms,
+                    created_at,updated_at)
+                   VALUES (?,?,?,'active',?,?,?,?,?,?,?,?)""",
+                (override_id, decision_id, int(plan_id), int(bool(locked)),
+                 str(reason)[:2000], actor,
+                 json.dumps(sorted(set(map(str, protected_zones)))),
+                 json.dumps(redact(baseline), ensure_ascii=False),
+                 expires_at_ms, now, now),
+            )
+            row = db.execute(
+                "SELECT * FROM operator_route_overrides WHERE id=?", (override_id,)
+            ).fetchone()
+        return self._public_route_override(row)
+
+    def active_operator_route_override(self, *, now_ms: int | None = None
+                                       ) -> dict[str, Any] | None:
+        current_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT * FROM operator_route_overrides
+                   WHERE status='active' ORDER BY created_at DESC LIMIT 1"""
+            ).fetchone()
+            if row is not None and row["expires_at_ms"] is not None \
+                    and int(row["expires_at_ms"]) <= current_ms:
+                now = utc_now()
+                db.execute(
+                    """UPDATE operator_route_overrides SET status='expired',
+                       released_at=?,updated_at=? WHERE id=? AND status='active'""",
+                    (now, now, row["id"]),
+                )
+                row = None
+        return self._public_route_override(row) if row else None
+
+    def release_operator_route_override(self, override_id: str, *, actor: str | None = None
+                                        ) -> dict[str, Any]:
+        now = utc_now()
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM operator_route_overrides WHERE id=?", (override_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(override_id)
+            detail = {"released_by": actor} if actor else {}
+            db.execute(
+                """UPDATE operator_route_overrides SET status='released',
+                   last_outcome='released',last_outcome_json=?,released_at=?,updated_at=?
+                   WHERE id=?""",
+                (json.dumps(detail), now, now, override_id),
+            )
+            updated = db.execute(
+                "SELECT * FROM operator_route_overrides WHERE id=?", (override_id,)
+            ).fetchone()
+        return self._public_route_override(updated)
+
+    def update_operator_route_override_outcome(
+        self, override_id: str, outcome: str, details: dict[str, Any],
+    ) -> tuple[dict[str, Any], bool]:
+        """Persist monitoring comparisons and return whether the outcome changed."""
+        now = utc_now()
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM operator_route_overrides WHERE id=?", (override_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(override_id)
+            changed = str(row["last_outcome"] or "") != str(outcome)
+            db.execute(
+                """UPDATE operator_route_overrides SET last_outcome=?,
+                   last_outcome_json=?,updated_at=? WHERE id=?""",
+                (str(outcome), json.dumps(redact(details), ensure_ascii=False),
+                 now, override_id),
+            )
+            updated = db.execute(
+                "SELECT * FROM operator_route_overrides WHERE id=?", (override_id,)
+            ).fetchone()
+        return self._public_route_override(updated), changed
+
+    def operator_route_overrides(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM operator_route_overrides
+                   ORDER BY updated_at DESC LIMIT ?""",
+                (max(1, min(int(limit), 500)),),
+            ).fetchall()
+        return [self._public_route_override(row) for row in rows]
 
     def request_panel_inventory(self, panel_id: str) -> dict[str, Any]:
         now, now_ms = utc_now(), int(time.time() * 1000)
@@ -8777,6 +9134,150 @@ class Store:
                 "SELECT * FROM zone_plan_state WHERE zone_id=?", (zone_id,)
             ).fetchone()
         return dict(row) if row else None
+
+    def edge_candidate_readiness(self, zone_ids: list[str], *,
+                                 plan_id: int | None = None,
+                                 now_ms: int | None = None) -> dict[str, dict[str, Any]]:
+        """Return one cached readiness snapshot without contacting any edge.
+
+        Dry-run decisions must describe the evidence the controller already has
+        without accidentally turning observation into a live probe or route
+        mutation. Guarded promotion stages the candidate later and reuses the
+        normal agent verification path before DNS is written.
+        """
+        selected = sorted({str(value) for value in zone_ids if str(value)})
+        if not selected:
+            return {}
+        current_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        placeholders = ",".join("?" for _ in selected)
+        with self.connect() as db:
+            zones = {
+                str(row["zone_id"]): dict(row) for row in db.execute(
+                    f"""SELECT zone_id,name,role,last_heartbeat_at,lifecycle_state
+                        FROM o3_zones WHERE zone_id IN ({placeholders})""",
+                    tuple(selected),
+                ).fetchall()
+            }
+            currents = {
+                str(row["zone_id"]): dict(row) for row in db.execute(
+                    f"""SELECT zone_id,collected_at_ms,status,payload_json
+                        FROM controller_zone_current
+                        WHERE zone_id IN ({placeholders})""",
+                    tuple(selected),
+                ).fetchall()
+            }
+            plan_states = {
+                str(row["zone_id"]): dict(row) for row in db.execute(
+                    f"""SELECT * FROM zone_plan_state
+                        WHERE zone_id IN ({placeholders})""",
+                    tuple(selected),
+                ).fetchall()
+            }
+            # zone_reachability is intentionally only the primary vantage's
+            # hysteresis state. Keep it as a compatibility fallback, but use
+            # the durable per-vantage reports below for multi-vantage gates.
+            reachability: dict[str, list[dict[str, Any]]] = {}
+            for row in db.execute(
+                f"""SELECT r.* FROM zone_reachability r
+                    LEFT JOIN probe_vantages v ON v.vantage_id=r.vantage_id
+                    WHERE r.zone_id IN ({placeholders})
+                      AND (v.vantage_id IS NULL OR v.enabled=1)""",
+                tuple(selected),
+            ).fetchall():
+                reachability.setdefault(str(row["zone_id"]), []).append(dict(row))
+            registration_counts = {
+                str(row["zone_id"]): int(row["amount"])
+                for row in db.execute(
+                    f"""SELECT zone_id,count(*) AS amount
+                        FROM o3_panel_node_registrations
+                        WHERE zone_id IN ({placeholders}) GROUP BY zone_id""",
+                    tuple(selected),
+                ).fetchall()
+            }
+        vantage_evidence: dict[str, dict[str, dict[str, Any]]] = {}
+        for report in self.recent_probe_vantage_reports(current_ms - 180_000):
+            vantage_id = str(report.get("vantage_id") or "")
+            if not vantage_id or not report.get("authoritative"):
+                continue
+            payload = report.get("payload") or {}
+            for item in payload.get("results") or []:
+                zone_id = str(item.get("zone_id") or "")
+                if zone_id not in selected or not item.get("path_authoritative"):
+                    continue
+                # Reports arrive newest first. One vantage contributes at most
+                # one vote to any edge readiness decision.
+                vantage_evidence.setdefault(zone_id, {}).setdefault(
+                    vantage_id, item,
+                )
+        result: dict[str, dict[str, Any]] = {}
+        for zone_id in selected:
+            zone = zones.get(zone_id) or {}
+            current_row = currents.get(zone_id) or {}
+            try:
+                payload = json.loads(current_row.get("payload_json") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                payload = {}
+            heartbeat_age = None
+            try:
+                stamp = datetime.fromisoformat(
+                    str(zone.get("last_heartbeat_at") or "").replace("Z", "+00:00")
+                )
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                heartbeat_age = max(
+                    0, (datetime.now(timezone.utc) - stamp.astimezone(timezone.utc)).total_seconds()
+                )
+            except (TypeError, ValueError):
+                pass
+            telemetry_age_ms = (
+                current_ms - int(current_row.get("collected_at_ms") or 0)
+                if current_row.get("collected_at_ms") else None
+            )
+            evidence_by_vantage = vantage_evidence.get(zone_id) or {}
+            if evidence_by_vantage:
+                fresh_authoritative = [
+                    {**item, "vantage_id": vantage_id}
+                    for vantage_id, item in evidence_by_vantage.items()
+                ]
+            else:
+                fresh_authoritative = [
+                    row for row in reachability.get(zone_id, [])
+                    if int(row.get("path_authoritative") or 0) == 1
+                    and current_ms - int(row.get("checked_at_ms") or 0) <= 180_000
+                ]
+            path_passes = sum(row.get("path_ok") in (1, True) for row in fresh_authoritative)
+            path_failures = sum(row.get("path_ok") in (0, False) for row in fresh_authoritative)
+            state = plan_states.get(zone_id) or {}
+            result[zone_id] = {
+                "zone_id": zone_id,
+                "zone_name": zone.get("name") or zone_id,
+                "role": zone.get("role"),
+                "lifecycle_state": zone.get("lifecycle_state") or "active",
+                "heartbeat_age_seconds": heartbeat_age,
+                "agent_online": bool(
+                    heartbeat_age is not None and heartbeat_age <= 180
+                    and current_row.get("status") == "connected"
+                    and telemetry_age_ms is not None and telemetry_age_ms <= 120_000
+                ),
+                "telemetry_age_ms": telemetry_age_ms,
+                "configuration_match": payload.get("configuration_match"),
+                "routing_map_health": payload.get("routing_map_health"),
+                "data_plane_health": payload.get("data_plane_health"),
+                "reported_plan_id": payload.get("plan_id"),
+                "controller_plan_id": state.get("plan_id"),
+                "candidate_plan_acknowledged": bool(
+                    plan_id is not None
+                    and int(state.get("plan_id") or 0) == int(plan_id)
+                    and int(payload.get("plan_id") or 0) == int(plan_id)
+                ),
+                "authoritative_path_passes": path_passes,
+                "authoritative_path_failures": path_failures,
+                "authoritative_vantages": sorted(
+                    str(row.get("vantage_id")) for row in fresh_authoritative
+                ),
+                "panel_registrations": registration_counts.get(zone_id, 0),
+            }
+        return result
 
     def latest_inventory_scan_id(self) -> int | None:
         with self.connect() as db:

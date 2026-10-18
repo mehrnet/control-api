@@ -134,7 +134,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     controller_host = ControllerHostSampler(settings.database_path.parent)
     providers = ProviderRegistry(store)
     server_providers = ServerProviderRegistry(store)
-    edge_lifecycle = EdgeLifecycleService(store)
+    edge_lifecycle = EdgeLifecycleService(
+        store, default_mode=settings.edge_promotion_mode,
+    )
     edge_lifecycle.bootstrap()
     routing = RoutingOrchestrator(
         store, edge_promotion_enforced=settings.edge_promotion_enforced,
@@ -1092,7 +1094,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 operation_id, "routing.plan", "Rebuilding the route plan",
                 details={"panel_id": panel_id, "scan_id": payload.get("scan_id")},
             )
-            before_rows = store.routing_overview().get("assignments") or []
+            active_before = store.routing_overview()
+            before_rows = active_before.get("assignments") or []
             checkpoint("route-plan", {"panel_id": panel_id})
             with routing_lock:
                 plan = routing.build_plan()
@@ -1118,6 +1121,70 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 if before.get(key) != after.get(key)
             }
             affected_panels.add(panel_id)
+            route_changes = {
+                key for key in set(before) | set(after)
+                if before.get(key) != after.get(key)
+            }
+            if route_changes:
+                candidate_plan = plan.get("plan") or {}
+                retained_decision = (
+                    store.edge_promotion_decision_for_candidate(int(candidate_plan["id"]))
+                    if candidate_plan.get("status") == "observed" else None
+                )
+                if retained_decision:
+                    return {
+                        "plan": plan, "decision": retained_decision,
+                        "hosts": {
+                            "status": "deferred",
+                            "reason": "candidate remains retained for observation",
+                        },
+                        "affected_panel_ids": sorted(affected_panels),
+                    }
+                decision = edge_lifecycle.evaluate_candidate(
+                    active_before, plan, trigger=f"panel-inventory:{panel_id}",
+                    operation_id=operation_id,
+                )
+                allowed, disposition, override = edge_lifecycle.automation_disposition([])
+                mode = str(decision.get("mode") or "dry-run")
+                failed_gates = [
+                    gate for gate in decision.get("gates") or []
+                    if gate.get("required") and gate.get("status") == "failed"
+                ]
+                if mode != "guarded" or not allowed or failed_gates:
+                    candidate_plan_id = int(decision.get("candidate_plan_id") or 0)
+                    active_plan_id = int(decision.get("source_plan_id") or 0)
+                    if candidate_plan_id and candidate_plan_id != active_plan_id:
+                        store.hold_route_plan(
+                            candidate_plan_id,
+                            reason=("dry-run observation" if mode == "dry-run" else
+                                    "operator approval required" if mode == "approval-required"
+                                    else disposition if not allowed
+                                    else "readiness gates blocked promotion"),
+                        )
+                    status = (
+                        "suppressed-by-override" if not allowed else
+                        "blocked" if failed_gates else str(decision.get("status"))
+                    )
+                    if status != decision.get("status"):
+                        decision = store.update_edge_promotion_decision(
+                            str(decision["id"]), status,
+                            rationale=(disposition if not allowed else
+                                       f"{len(failed_gates)} readiness gate(s) failed"),
+                            operation_id=operation_id, completed=not allowed or bool(failed_gates),
+                        )
+                    publish_system_step(
+                        "system.routing.decision",
+                        title="Panel-driven route promotion dry-run",
+                        step="inventory plan", status=status,
+                        details=_promotion_decision_details(
+                            decision, disposition=disposition if override else None,
+                        ), icon="🧭",
+                    )
+                    return {
+                        "plan": plan, "decision": decision,
+                        "hosts": {"status": "deferred", "reason": status},
+                        "affected_panel_ids": sorted(affected_panels),
+                    }
             checkpoint("panel-write", {
                 "panel_id": panel_id,
                 "affected_panel_ids": sorted(affected_panels),
@@ -1150,7 +1217,82 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             if not isinstance(transitions, list):
                 raise ValueError("routing health transitions must be a list")
             vantage_id = str(payload.get("vantage_id") or "unknown")
-            return remediate_reachability(transitions, vantage_id)
+            return remediate_reachability(
+                transitions, vantage_id, operation_id=operation_id,
+            )
+        if kind == "routing.promote":
+            decision_id = str(payload.get("decision_id") or job.get("scope_id") or "")
+            decision = store.edge_promotion_decision(decision_id)
+            if decision is None:
+                raise RuntimeError(f"promotion decision {decision_id} no longer exists")
+            if str(decision.get("status")) in {"promoted", "forced"}:
+                return {"status": "unchanged", "decision": decision}
+            skip_gates = bool(payload.get("skip_gates"))
+            locked = bool(payload.get("locked"))
+            reason = str(payload.get("reason") or "").strip()
+            if skip_gates and not reason:
+                raise ValueError("a reason is required when readiness gates are skipped")
+            checkpoint("operator-promotion", {
+                "decision_id": decision_id, "skip_gates": skip_gates,
+                "locked": locked,
+            })
+            active_override = store.active_operator_route_override()
+            try:
+                hosts = _apply_promotion_decision(
+                    decision, skip_gates=skip_gates,
+                    operator_override_id=(
+                        str(active_override["id"]) if active_override else None
+                    ),
+                )
+            except Exception as exc:
+                store.update_edge_promotion_decision(
+                    decision_id, "failed",
+                    rationale=f"Operator promotion failed: {type(exc).__name__}: {str(exc)[:1000]}",
+                    operation_id=operation_id, completed=True,
+                )
+                raise
+            override = None
+            status = "forced" if skip_gates else "promoted"
+            if skip_gates:
+                plan = decision.get("plan") or {}
+                protected = sorted(set(map(str, plan.get("target_zones") or [])))
+                override = store.create_operator_route_override(
+                    decision_id=decision_id,
+                    plan_id=int(decision["candidate_plan_id"]), locked=locked,
+                    reason=reason, actor="root", protected_zones=protected,
+                    baseline={
+                        "decision_status": decision.get("status"),
+                        "failed_gates": [
+                            gate for gate in decision.get("gates") or []
+                            if gate.get("status") == "failed"
+                        ],
+                        "created_from_plan": decision.get("source_plan_id"),
+                    },
+                )
+            decision = store.update_edge_promotion_decision(
+                decision_id, status,
+                rationale=(
+                    f"Root operator skipped readiness gates: {reason}" if skip_gates
+                    else "Root operator approved the validated candidate."
+                ),
+                operation_id=operation_id,
+                override_id=str(override["id"]) if override else None,
+                completed=True,
+            )
+            publish_system_step(
+                "system.routing.operator-promotion",
+                title="Operator route promotion completed",
+                step="human override" if skip_gates else "human approval",
+                status=status,
+                details=(
+                    _promotion_decision_details(decision)
+                    + (f"\nOverride: {override['id']}\nLocked: "
+                       f"{'yes' if override['locked'] else 'no'}" if override else "")
+                ),
+                icon="⚡",
+            )
+            return {"status": status, "decision": decision,
+                    "override": override, "hosts": hosts}
         if kind == "routing.rollback":
             source_plan_id = int(payload.get("source_plan_id") or 0)
             if source_plan_id <= 0:
@@ -2070,6 +2212,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             # Re-evaluate direct route placement from the latest inventory so
             # newly added/removed servers are reflected without operator work.
             stage_started = time.monotonic()
+            active_before_audit = store.routing_overview()
             if routing_lock.acquire(blocking=False):
                 try:
                     report["plan"] = routing.build_plan()
@@ -2271,7 +2414,49 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             stage_started = time.monotonic()
             candidate_plan = ((report.get("plan") or {}).get("plan") or {})
             managed_moves = int((candidate_plan.get("summary") or {}).get("managed_moves") or 0)
-            if deep_audit or managed_moves or candidate_plan.get("status") == "preview":
+            promotion_deferred = False
+            if candidate_plan.get("status") == "observed":
+                promotion_deferred = True
+                report["promotion_decision"] = (
+                    store.edge_promotion_decision_for_candidate(
+                        int(candidate_plan["id"])
+                    ) if candidate_plan.get("id") else None
+                )
+            elif candidate_plan.get("status") == "preview":
+                decision = edge_lifecycle.evaluate_candidate(
+                    active_before_audit, report["plan"], trigger="maintenance.deep-audit",
+                )
+                report["promotion_decision"] = decision
+                allowed, disposition, override = edge_lifecycle.automation_disposition([])
+                failed_gates = [
+                    gate for gate in decision.get("gates") or []
+                    if gate.get("required") and gate.get("status") == "failed"
+                ]
+                if edge_lifecycle.mode() != "guarded" or not allowed or failed_gates:
+                    candidate_id = int(decision.get("candidate_plan_id") or 0)
+                    if candidate_id:
+                        store.hold_route_plan(
+                            candidate_id,
+                            reason=("dry-run observation" if edge_lifecycle.mode() == "dry-run"
+                                    else "operator approval required"
+                                    if edge_lifecycle.mode() == "approval-required"
+                                    else disposition if not allowed
+                                    else "readiness gates blocked promotion"),
+                        )
+                    promotion_deferred = True
+                    publish_system_step(
+                        "system.routing.decision",
+                        title="Maintenance route promotion dry-run",
+                        step="deep audit plan", status=str(decision.get("status")),
+                        details=_promotion_decision_details(
+                            decision, disposition=disposition if override else None,
+                        ), icon="🧭",
+                    )
+            if promotion_deferred:
+                report["hosts"] = {
+                    "status": "deferred", "reason": "promotion policy retained candidate",
+                }
+            elif deep_audit or managed_moves or candidate_plan.get("status") == "preview":
                 try:
                     report["hosts"] = managed_hosts.reconcile_diversity(
                         verify_live=deep_audit,
@@ -2343,6 +2528,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
 
     def reachability_remediation_once(
         transitions: list[dict[str, Any]] | None = None,
+        *, apply: bool = True,
     ) -> dict[str, Any]:
         """Re-plan and move managed ingress without walking the whole fleet.
 
@@ -2404,6 +2590,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             report["finished_at"] = datetime.now(timezone.utc).isoformat()
             return report
 
+        if not apply:
+            report["status"] = "preview"
+            report["finished_at"] = datetime.now(timezone.utc).isoformat()
+            return report
+
         if not host_management_lock.acquire(blocking=False):
             report["failures"].append({
                 "scope": "managed-hosts", "error": "host management job busy",
@@ -2446,8 +2637,90 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             for row in rows
         }
 
+    def _promotion_decision_details(decision: dict[str, Any], *,
+                                    disposition: str | None = None) -> str:
+        plan = decision.get("plan") or {}
+        gates = decision.get("gates") or []
+        gate_counts = {
+            status: sum(item.get("status") == status for item in gates)
+            for status in ("passed", "pending", "failed")
+        }
+        changes = plan.get("changes") or []
+        routes = []
+        for change in changes[:12]:
+            before, after = change.get("from") or {}, change.get("to") or {}
+            routes.append(
+                f"• {change.get('panel_id')}/{change.get('host_id')}: "
+                f"{before.get('edge') or 'none'} → {after.get('edge') or 'none'}; "
+                f"backend {before.get('backend') or 'none'} → "
+                f"{after.get('backend') or 'none'}"
+            )
+        if len(changes) > len(routes):
+            routes.append(f"• …and {len(changes) - len(routes)} additional assignment(s)")
+        failed_gates = [
+            f"• {item.get('zone_id')} / {item.get('gate')}: {item.get('detail')}"
+            for item in gates if item.get("status") == "failed"
+        ][:8]
+        sections = [
+            f"Mode: {decision.get('mode')}",
+            f"Decision: {decision.get('id')}",
+            f"Active plan: #{decision.get('source_plan_id') or '—'}",
+            f"Candidate plan: #{decision.get('candidate_plan_id') or '—'}",
+            f"Assignments affected: {decision.get('changed_assignments', 0)}",
+            "Panels: " + (", ".join(decision.get("affected_panels") or []) or "none"),
+            "Zones: " + (", ".join(decision.get("affected_zones") or []) or "none"),
+            ("Readiness: "
+             f"{gate_counts['passed']} passed · {gate_counts['pending']} pending · "
+             f"{gate_counts['failed']} failed"),
+            f"Decision state: {decision.get('status')}",
+            f"Reason: {decision.get('rationale')}",
+        ]
+        if disposition:
+            sections.append(f"Operator ownership: {disposition}")
+        if routes:
+            sections.extend(["Proposed backend changes:", *routes])
+        if failed_gates:
+            sections.extend(["Failed readiness gates:", *failed_gates])
+        if decision.get("mode") == "dry-run":
+            sections.append(
+                "Action: observation only. No route, DNS, panel host, or active plan was changed."
+            )
+        return "\n".join(sections)[:3900]
+
+    def _apply_promotion_decision(decision: dict[str, Any], *,
+                                  skip_gates: bool = False,
+                                  operator_override_id: str | None = None) -> dict[str, Any]:
+        candidate_plan_id = int(decision.get("candidate_plan_id") or 0)
+        if not candidate_plan_id:
+            raise RuntimeError("promotion decision has no candidate plan")
+        failures = [
+            item for item in decision.get("gates") or []
+            if item.get("required") and item.get("status") == "failed"
+        ]
+        if failures and not skip_gates:
+            raise RuntimeError(
+                f"candidate has {len(failures)} failed readiness gate(s)"
+            )
+        if not host_management_lock.acquire(blocking=False):
+            raise RuntimeError("managed-host promotion lane is busy")
+        try:
+            store.stage_held_route_plan(candidate_plan_id)
+            hosts = managed_hosts.reconcile_diversity(
+                panel_ids=set(map(str, decision.get("affected_panels") or [])),
+                plan_id=candidate_plan_id,
+                operator_override_id=operator_override_id,
+            )
+        finally:
+            host_management_lock.release()
+        if store.active_route_plan_id() != candidate_plan_id:
+            raise RuntimeError(
+                f"candidate plan #{candidate_plan_id} did not become active"
+            )
+        return hosts
+
     def remediate_reachability(transitions: list[dict[str, Any]],
-                               vantage_id: str) -> dict[str, Any]:
+                               vantage_id: str, *,
+                               operation_id: str | None = None) -> dict[str, Any]:
         blocked = [row for row in transitions if row["state"] == "blocked"]
         recovered = [row for row in transitions if row["state"] == "recovered"]
         if not system_remediation_lock.acquire(blocking=False):
@@ -2460,15 +2733,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             return {"status": "busy", "transitions": len(transitions)}
         try:
             before = store.routing_overview()
-            publish_system_step(
-                "system.remediation.started", title="Route remediation started",
-                step="2/4 · planning", status="running",
-                details=(
-                    f"Evaluating {len(before.get('assignments') or [])} managed assignments "
-                    f"after {len(blocked)} blocked and {len(recovered)} recovered zone event(s)."
-                ), icon="🧭",
-            )
-            report = reachability_remediation_once(transitions)
+            allowed, disposition, override = edge_lifecycle.automation_disposition(transitions)
+            report = reachability_remediation_once(transitions, apply=False)
             if report.get("status") == "busy":
                 publish_system_step(
                     "system.remediation.deferred", title="Route remediation deferred",
@@ -2478,39 +2744,96 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 )
                 return report
             after = report.get("plan") or store.routing_overview()
-            previous = _assignment_state(before.get("assignments") or [])
-            current = _assignment_state(after.get("assignments") or [])
-            changed = sorted(key for key in set(previous) | set(current) if previous.get(key) != current.get(key))
-            assignments = after.get("assignments") or []
-            ingress = sorted({str(row.get("relay_zone") or row.get("physical_zone")) for row in assignments})
-            backends = sorted({str(row.get("physical_zone")) for row in assignments})
-            plan = after.get("plan") or {}
-            publish_system_step(
-                "system.routing.candidate", title="Candidate route plan built",
-                step="3/4 · staged verification", status="verifying" if changed else "stable",
-                details=(
-                    f"Plan: #{plan.get('id', '—')}\n"
-                    f"Assignments: {len(assignments)}\n"
-                    "No assignment change is active until route, panel, and DNS verification succeeds."
-                ), icon="🗺️",
+            decision = edge_lifecycle.evaluate_candidate(
+                before, after, trigger=f"reachability:{vantage_id}",
+                operation_id=operation_id,
             )
-            failures = report.get("failures") or []
-            active_plan_id = store.active_route_plan_id()
-            candidate_plan_id = int(plan.get("id") or 0)
-            promoted = bool(candidate_plan_id and active_plan_id == candidate_plan_id)
+            report["decision"] = decision
+            report["operator_override"] = override
+            outcome_override, outcome_changed = edge_lifecycle.record_override_outcome(
+                transitions
+            )
+            if outcome_changed and outcome_override:
+                outcome = str(outcome_override.get("last_outcome") or "attention")
+                publish_system_step(
+                    "system.operator-override.outcome",
+                    title="Operator route override reassessed",
+                    step="stateful comparison", status=outcome,
+                    details=(
+                        f"Override: {outcome_override['id']}\n"
+                        f"Plan: #{outcome_override['plan_id']}\n"
+                        f"Outcome: {outcome}\n"
+                        "Automation retained the operator-owned history and compared the "
+                        "new path evidence with its previous outcome."
+                    ), icon="⚠️" if outcome in {"broke", "issue-persists"} else "🟢",
+                )
+
+            mode = str(decision.get("mode") or "dry-run")
+            should_apply = bool(
+                allowed and mode == "guarded"
+                and decision.get("status") not in {"unchanged", "blocked"}
+                and int(decision.get("changed_assignments") or 0) > 0
+            )
+            candidate_plan_id = int(decision.get("candidate_plan_id") or 0)
+            active_plan_id = int(decision.get("source_plan_id") or 0)
+            if (candidate_plan_id and candidate_plan_id != active_plan_id
+                    and not should_apply):
+                store.hold_route_plan(
+                    candidate_plan_id,
+                    reason=("dry-run observation" if mode == "dry-run" else
+                            "operator approval required" if mode == "approval-required" else
+                            disposition if not allowed else "readiness gates blocked promotion"),
+                )
+            promoted = False
+            if should_apply:
+                try:
+                    report["hosts"] = _apply_promotion_decision(
+                        decision,
+                        operator_override_id=(str(override["id"]) if override else None),
+                    )
+                    promoted = True
+                    decision = store.update_edge_promotion_decision(
+                        str(decision["id"]), "promoted",
+                        rationale="Staging, verification, DNS write, panel verification, and atomic promotion succeeded.",
+                        operation_id=operation_id, completed=True,
+                    )
+                    if override:
+                        store.release_operator_route_override(
+                            str(override["id"]), actor="automation:confirmed-protected-edge-failure"
+                        )
+                    report["decision"] = decision
+                    report["status"] = "ok"
+                except Exception as exc:
+                    decision = store.update_edge_promotion_decision(
+                        str(decision["id"]), "failed",
+                        rationale=f"Guarded promotion failed: {type(exc).__name__}: {str(exc)[:1000]}",
+                        operation_id=operation_id, completed=True,
+                    )
+                    report["decision"] = decision
+                    report.setdefault("failures", []).append({
+                        "scope": "guarded-promotion", "error": str(exc),
+                    })
+                    report["status"] = "partial"
+            elif not allowed and int(decision.get("changed_assignments") or 0) > 0:
+                decision = store.update_edge_promotion_decision(
+                    str(decision["id"]), "suppressed-by-override",
+                    rationale=disposition, operation_id=operation_id, completed=True,
+                )
+                report["decision"] = decision
+                report["status"] = "suppressed"
+
             publish_system_step(
-                "system.remediation.completed",
-                title="Route remediation promoted" if promoted else "Route candidate rejected",
-                step="4/4 · reconcile", status="healthy" if promoted else "unchanged",
-                details=((
-                    f"Active plan: #{candidate_plan_id}\n"
-                    f"Promoted assignment changes: {len(changed)}\n"
-                    f"DNS operations: {int((report.get('hosts') or {}).get('dns_records') or 0)}"
-                ) if promoted else (
-                    f"Candidate plan: #{candidate_plan_id or '—'}\n"
-                    f"Active plan remains: #{active_plan_id or '—'}\n"
-                    f"Candidate changes applied: 0\nFailures: {len(failures)}"
-                )), icon="✅" if promoted else "⚠️",
+                "system.routing.decision",
+                title=("Route promotion completed" if promoted else
+                       "Route promotion dry-run" if mode == "dry-run" else
+                       "Route promotion decision"),
+                step="plan and readiness", status=(
+                    "healthy" if promoted else str(decision.get("status") or "observed")
+                ),
+                details=_promotion_decision_details(
+                    decision, disposition=disposition if override else None,
+                ),
+                icon="✅" if promoted else "🧭",
             )
             return report
         except Exception as exc:
@@ -3123,6 +3446,15 @@ exec sudo "$tmp"
             "storage": storage,
             "release": release,
             "edge_promotions": store.edge_promotions(),
+            "edge_promotion_policy": {
+                "mode": edge_lifecycle.mode(),
+                "enforced_routing_eligibility": settings.edge_promotion_enforced,
+                "required_vantages": edge_lifecycle.policy.required_vantages,
+                "required_rounds": edge_lifecycle.policy.required_rounds,
+                "soak_seconds": edge_lifecycle.policy.soak_seconds,
+            },
+            "edge_promotion_decisions": store.edge_promotion_decisions(limit=30),
+            "operator_route_overrides": store.operator_route_overrides(limit=30),
             "edge_incidents": store.edge_reachability_incidents(limit=30),
             "panel_freshness": store.panel_inventory_freshness(),
         }
@@ -3173,6 +3505,97 @@ exec sudo "$tmp"
             "evidence": store.edge_promotion_evidence(zone_id),
             "enforced": settings.edge_promotion_enforced,
         }
+
+    @app.get(prefix + "/api/v1/admin/edge-promotions")
+    def admin_edge_promotions(request: Request, limit: int = 100) -> dict[str, Any]:
+        require_root_session(request)
+        if limit < 1 or limit > 500:
+            raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
+        return {
+            "policy": {
+                "mode": edge_lifecycle.mode(),
+                "available_modes": ["dry-run", "approval-required", "guarded"],
+                "required_vantages": edge_lifecycle.policy.required_vantages,
+                "required_rounds": edge_lifecycle.policy.required_rounds,
+                "soak_seconds": edge_lifecycle.policy.soak_seconds,
+                "evidence_ttl_seconds": edge_lifecycle.policy.evidence_ttl_seconds,
+                "dry_run": edge_lifecycle.mode() == "dry-run",
+            },
+            "decisions": store.edge_promotion_decisions(limit=limit),
+            "overrides": store.operator_route_overrides(limit=limit),
+        }
+
+    @app.put(prefix + "/api/v1/admin/edge-promotions/policy")
+    async def update_edge_promotion_policy(request: Request) -> dict[str, Any]:
+        require_root_session(request)
+        data = await request.json()
+        try:
+            mode = edge_lifecycle.set_mode(str(data.get("mode") or ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        publish_system_step(
+            "system.routing.policy", title="Route promotion policy changed",
+            step="operator policy", status=mode,
+            details=(
+                f"Promotion mode: {mode}\n"
+                + ("Candidates will be retained and reported without changing routes or DNS."
+                   if mode == "dry-run" else
+                   "Candidates require explicit root approval before promotion."
+                   if mode == "approval-required" else
+                   "Candidates may promote only after required readiness gates pass.")
+            ), icon="🧭",
+        )
+        return {"mode": mode, "dry_run": mode == "dry-run"}
+
+    @app.post(prefix + "/api/v1/admin/edge-promotions/{decision_id}/promote")
+    async def promote_edge_decision(decision_id: str, request: Request) -> dict[str, Any]:
+        require_root_session(request)
+        data = await request.json()
+        decision = store.edge_promotion_decision(decision_id)
+        if decision is None:
+            raise HTTPException(status_code=404, detail="promotion decision not found")
+        skip_gates = bool(data.get("skip_gates", False))
+        locked = bool(data.get("locked", False))
+        reason = str(data.get("reason") or "").strip()
+        if skip_gates and not reason:
+            raise HTTPException(
+                status_code=400,
+                detail="a human-readable reason is required when readiness gates are skipped",
+            )
+        if locked and not skip_gates:
+            raise HTTPException(
+                status_code=400,
+                detail="locking is available only for an explicit gate-skipping override",
+            )
+        job = store.enqueue_reconciliation(
+            f"routing:promote:{decision_id}", "routing.promote",
+            scope_type="routing", scope_id=decision_id,
+            trigger="operator.promote", priority=125,
+            payload={
+                "decision_id": decision_id, "skip_gates": skip_gates,
+                "locked": locked, "reason": reason,
+            },
+            reason=("root operator forced candidate promotion" if skip_gates
+                    else "root operator approved candidate promotion"),
+        )
+        return {"status": "queued", "job": job, "decision": decision}
+
+    @app.post(prefix + "/api/v1/admin/edge-promotions/overrides/{override_id}/release")
+    def release_edge_override(override_id: str, request: Request) -> dict[str, Any]:
+        require_root_session(request)
+        try:
+            override = store.release_operator_route_override(override_id, actor="root")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="operator override not found") from exc
+        publish_system_step(
+            "system.routing.override-released", title="Operator route override released",
+            step="operator policy", status="released",
+            details=(
+                f"Override: {override_id}\nPlan: #{override['plan_id']}\n"
+                "Normal promotion policy may manage this route again."
+            ), icon="🟢",
+        )
+        return {"status": "released", "override": override}
 
     @app.get(prefix + "/api/v1/admin/telemetry")
     def admin_telemetry(request: Request, range: str = "1h") -> dict[str, Any]:
@@ -3601,6 +4024,29 @@ exec sudo "$tmp"
                         "authoritative checks before resolution."
                     ),
                     icon="🟢", zone_id=zone_id, zone_name=zone_name,
+                )
+        if is_primary_vantage:
+            override, override_changed = edge_lifecycle.record_override_outcome(
+                transitions
+            )
+            if override_changed and override:
+                outcome = str(override.get("last_outcome") or "monitoring")
+                detail = override.get("last_outcome_details") or {}
+                publish_system_step(
+                    "system.operator-override.outcome",
+                    title="Operator route override reassessed",
+                    step="stateful path comparison", status=outcome,
+                    details=(
+                        f"Override: {override['id']}\n"
+                        f"Plan: #{override['plan_id']}\n"
+                        f"Outcome: {outcome}\n"
+                        f"Healthy protected edges: "
+                        f"{', '.join(detail.get('healthy_zones') or []) or 'none'}\n"
+                        f"Blocked protected edges: "
+                        f"{', '.join(detail.get('blocked_zones') or []) or 'none'}\n"
+                        "The operator-owned plan remains active; this report compares new "
+                        "authoritative evidence with the retained previous outcome."
+                    ), icon="⚠️" if outcome in {"broke", "issue-persists"} else "🟢",
                 )
         if active_transitions:
             store.enqueue_reconciliation(

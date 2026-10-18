@@ -291,7 +291,8 @@ class ManagedHostService:
 
     def reconcile_diversity(self, *, verify_live: bool = False,
                             panel_ids: set[str] | None = None,
-                            plan_id: int | None = None) -> dict[str, Any]:
+                            plan_id: int | None = None,
+                            operator_override_id: str | None = None) -> dict[str, Any]:
         """Reconcile only changed hosts using staged, bounded transactions."""
         started = time.perf_counter()
         timings: dict[str, float] = {}
@@ -342,6 +343,17 @@ class ManagedHostService:
         previous_plan_id = (
             int(active_routing["plan"]["id"]) if active_routing.get("plan") else None
         )
+        active_override = (
+            self.store.active_operator_route_override()
+            if hasattr(self.store, "active_operator_route_override") else None
+        )
+        if (plan_id is not None and previous_plan_id != int(plan["id"])
+                and active_override
+                and str(active_override.get("id")) != str(operator_override_id or "")):
+            raise HostManagementError(
+                "candidate promotion is owned by active operator override "
+                f"{active_override['id']}"
+            )
 
         def reject_candidate(exc: Exception) -> None:
             if plan_id is None or int(plan["id"]) == previous_plan_id:

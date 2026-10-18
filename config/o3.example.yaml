@@ -6,6 +6,9 @@ server:
   account_secret: ""
 database: data/o3.sqlite3
 scan_interval_seconds: 300
+# Retain and report route/DNS candidates without changing production.
+# Change to approval-required or guarded only after reviewing observations.
+edge_promotion_mode: dry-run
 
 # Inventory-only panel adapters. Prefer api_token in production.
 # For a local panel, base_url can be https://127.0.0.1:8005 with verify_tls: false.
