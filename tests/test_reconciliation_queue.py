@@ -230,6 +230,24 @@ def test_provider_jobs_union_resource_lists_while_coalescing(tmp_path):
     assert later["payload"]["route_numbers"] == [3]
 
 
+def test_panel_queue_summary_exposes_per_panel_backlog(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.enqueue_reconciliation(
+        "scan:kovira", "panel.scan", scope_type="panel", scope_id="kovira",
+        trigger="test", priority=1,
+    )
+    store.enqueue_reconciliation(
+        "fingerprint:aex", "panel.fingerprint", scope_type="panel", scope_id="aex",
+        trigger="test", priority=1,
+    )
+    claimed = store.claim_reconciliation_job("panel")
+    summary = {row["panel_id"]: row for row in store.panel_queue_summary()}
+
+    assert summary["kovira"]["pending"] + summary["kovira"]["running"] == 1
+    assert summary["aex"]["pending"] + summary["aex"]["running"] == 1
+    finish(store, claimed)
+
+
 def test_dependencies_block_claim_until_prerequisite_succeeds(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     store.enqueue_reconciliation(

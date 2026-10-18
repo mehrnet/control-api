@@ -123,6 +123,33 @@ def test_xui_native_template_excludes_panel_identity_and_secrets():
     assert template["panel_version"] == "v3.9.0"
 
 
+def test_xui_native_template_is_reused_for_short_lived_inventory_reads():
+    class Client(XUIClient):
+        calls = 0
+
+        def authenticate(self):
+            self.authenticated = True
+
+        def _post_read(self, path, value):
+            type(self).calls += 1
+            return {} if path == "/panel/api/setting/all" else {"xraySetting": {}}
+
+        def _request(self, path, method="GET", value=None, accept="application/json"):
+            type(self).calls += 1
+            return '<script>window.X_UI_CUR_VER="v3.10.2"</script>'
+
+    config = PanelConfig(
+        id="native-cache", name="Native", base_url="https://panel.example",
+        panel_type="xui", xui_node_mode="native",
+    )
+    Client(config).native_node_template()
+    Client(config).native_node_template()
+
+    # One settings request, one Xray request, one version document; the second
+    # inventory read must not make three more master-panel calls.
+    assert Client.calls == 3
+
+
 def test_xui_native_scan_reconciles_added_and_deleted_worker_clients():
     class Client(XUIClient):
         def __init__(self, config):

@@ -8,6 +8,7 @@ import http.cookiejar
 import ipaddress
 import re
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -664,6 +665,14 @@ class PanelClient:
 class XUIClient:
     """Adapter for a 3x-ui panel using its session/CSRF API."""
 
+    # Native template reads require three additional authenticated requests.
+    # The template only changes when the operator changes worker-relevant
+    # runtime/Xray settings, so sharing a short-lived result avoids turning an
+    # ordinary inventory/fingerprint cycle into needless master-panel load.
+    _native_template_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+    _native_template_lock = threading.Lock()
+    _native_template_ttl_seconds = 600.0
+
     def __init__(self, config: PanelConfig):
         self.config = config
         self.authenticated = False
@@ -764,6 +773,12 @@ class XUIClient:
         subscription settings deliberately remain unique to each worker.
         Inbounds and clients are synchronized by 3x-ui's native node API.
         """
+        cache_key = "\x1f".join((self.config.id, self.config.base_url, self.config.proxy_url or ""))
+        now = time.monotonic()
+        with self._native_template_lock:
+            cached = self._native_template_cache.get(cache_key)
+            if cached and now - cached[0] < self._native_template_ttl_seconds:
+                return dict(cached[1])
         self.authenticate()
         settings = self._post_read("/panel/api/setting/all", {}) or {}
         xray = self._post_read("/panel/api/xray/", {}) or {}
@@ -776,13 +791,16 @@ class XUIClient:
             "outboundDownThreshold", "warpUpdateInterval",
         )
         runtime = {key: settings[key] for key in allowed if key in settings}
-        return {
+        result = {
             "runtime_settings": runtime,
             "xray_template": xray.get("xraySetting", {}) if isinstance(xray, dict) else {},
             "xray_outbound_test_url": xray.get("outboundTestUrl") if isinstance(xray, dict) else None,
             "source_setting_keys": sorted(str(key) for key in settings),
             "panel_version": version_match.group(1).strip() if version_match else "",
         }
+        with self._native_template_lock:
+            self._native_template_cache[cache_key] = (time.monotonic(), dict(result))
+        return result
 
     @staticmethod
     def _json_object(value: Any) -> dict[str, Any]:

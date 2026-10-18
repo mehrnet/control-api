@@ -55,6 +55,8 @@ class Settings:
     database_url: str = ""
     edge_promotion_enforced: bool = False
     edge_promotion_mode: str = "dry-run"
+    panel_slow_threshold_ms: int = 5_000
+    panel_slow_cooldown_seconds: int = 120
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
@@ -186,4 +188,10 @@ def load_settings(path: str | Path | None = None) -> Settings:
         edge_promotion_mode=str(os.getenv(
             "O3_EDGE_PROMOTION_MODE", raw.get("edge_promotion_mode", "dry-run")
         )).strip().lower().replace("_", "-"),
+        panel_slow_threshold_ms=max(250, int(os.getenv(
+            "O3_PANEL_SLOW_THRESHOLD_MS", raw.get("panel_slow_threshold_ms", 5_000)
+        ))),
+        panel_slow_cooldown_seconds=max(0, int(os.getenv(
+            "O3_PANEL_SLOW_COOLDOWN_SECONDS", raw.get("panel_slow_cooldown_seconds", 120)
+        ))),
     )

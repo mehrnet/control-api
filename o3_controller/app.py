@@ -143,6 +143,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     dns_preview = DNSPreviewService(store)
     job_context = threading.local()
+    panel_budget_lock = threading.Lock()
+    panel_budget: dict[str, dict[str, Any]] = {}
+
+    def panel_budget_state(panel_id: str) -> dict[str, Any]:
+        with panel_budget_lock:
+            return dict(panel_budget.get(panel_id) or {})
+
+    def record_panel_budget(panel_id: str, operation: str, duration_ms: int,
+                            *, success: bool, deferred: bool = False) -> dict[str, Any]:
+        """Track upstream cost separately from panel inventory freshness.
+
+        This is deliberately process-local: it is a protective throttle, not
+        durable control-plane state. A new replica starts conservatively clean,
+        while durable job coalescing continues to protect the panel fleet-wide.
+        """
+        now = time.monotonic()
+        with panel_budget_lock:
+            row = panel_budget.setdefault(panel_id, {
+                "scan_count": 0, "fingerprint_count": 0, "deferred_count": 0,
+                "last_duration_ms": 0, "last_operation": None,
+                "last_success": None, "cooldown_until": 0.0,
+            })
+            row[f"{operation}_count"] = int(row.get(f"{operation}_count") or 0) + 1
+            row["last_duration_ms"] = int(duration_ms)
+            row["last_operation"] = operation
+            row["last_success"] = bool(success)
+            if deferred:
+                row["deferred_count"] = int(row.get("deferred_count") or 0) + 1
+            if success and duration_ms >= settings.panel_slow_threshold_ms:
+                row["cooldown_until"] = max(
+                    float(row.get("cooldown_until") or 0),
+                    now + settings.panel_slow_cooldown_seconds,
+                )
+            row["cooldown_remaining_ms"] = max(
+                0, round((float(row.get("cooldown_until") or 0) - now) * 1000),
+            )
+            return dict(row)
+
+    def panel_nonessential_deferred(panel_id: str) -> int:
+        state = panel_budget_state(panel_id)
+        return max(0, round((float(state.get("cooldown_until") or 0) - time.monotonic()) * 1000))
     telemetry = TelemetryCollector(
         store,
         interval_seconds=settings.telemetry_interval_seconds,
@@ -1001,6 +1042,14 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
             if not panel_id:
                 raise ValueError("panel scan job has no panel id")
+            nonessential = str(job.get("trigger") or "") in {
+                "scheduled.deep-audit", "panel.freshness.due",
+            }
+            cooldown_ms = panel_nonessential_deferred(panel_id) if nonessential else 0
+            if cooldown_ms:
+                record_panel_budget(panel_id, "scan", 0, success=True, deferred=True)
+                return {"panel_id": panel_id, "status": "deferred",
+                        "reason": "panel-api-cooldown", "retry_after_ms": cooldown_ms}
             checkpoint("inventory-read", {"panel_id": panel_id})
             scan_id = scan_panel_inventory(
                 wait_seconds=120, panel_id=panel_id, operation_id=operation_id
@@ -1011,8 +1060,25 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             panel = store.panel_config(panel_id)
             if panel is None:
                 raise RuntimeError(f"panel {panel_id} no longer exists")
+            cooldown_ms = panel_nonessential_deferred(panel_id)
+            if cooldown_ms:
+                record_panel_budget(panel_id, "fingerprint", 0, success=True, deferred=True)
+                return {"panel_id": panel_id, "changed": False, "status": "deferred",
+                        "reason": "panel-api-cooldown", "retry_after_ms": cooldown_ms}
             checkpoint("fingerprint-read", {"panel_id": panel_id})
-            fingerprint = panel_client(panel).fingerprint()
+            started = time.monotonic()
+            try:
+                fingerprint = panel_client(panel).fingerprint()
+            except Exception:
+                record_panel_budget(
+                    panel_id, "fingerprint", round((time.monotonic() - started) * 1000),
+                    success=False,
+                )
+                raise
+            record_panel_budget(
+                panel_id, "fingerprint", round((time.monotonic() - started) * 1000),
+                success=True,
+            )
             setting_key = f"panel_fingerprint:{panel_id}"
             previous = str(store.controller_setting(setting_key, "") or "")
             store.save_controller_setting(setting_key, fingerprint)
@@ -1802,6 +1868,10 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         try:
             result = panel_client(panel).scan()
         except Exception as exc:
+            record_panel_budget(
+                panel_id, "scan", round((time.monotonic() - started) * 1000),
+                success=False,
+            )
             store.fail_panel_inventory(panel_id, str(exc))
             store.record_worker_health(
                 f"inventory-{panel.id}", success=False,
@@ -1815,6 +1885,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                          "preserved_last_good": True},
             )
             raise
+
+        record_panel_budget(
+            panel_id, "scan", round((time.monotonic() - started) * 1000),
+            success=not bool(result.get("errors") or []),
+        )
 
         wait_seconds = max(0.0, float(wait_seconds))
         wait_started = time.monotonic()
@@ -3478,6 +3553,16 @@ exec sudo "$tmp"
             "queue": {
                 "summary": store.reconciliation_queue_summary(),
                 "jobs": store.reconciliation_jobs(limit=100),
+                "panels": store.panel_queue_summary(),
+            },
+            "panel_api_budget": {
+                "slow_threshold_ms": settings.panel_slow_threshold_ms,
+                "cooldown_seconds": settings.panel_slow_cooldown_seconds,
+                "panels": [
+                    {"panel_id": panel.id, **panel_budget_state(panel.id),
+                     "cooldown_remaining_ms": panel_nonessential_deferred(panel.id)}
+                    for panel in store.panel_configs()
+                ],
             },
             "storage": storage,
             "release": release,
@@ -5808,19 +5893,21 @@ exec sudo "$tmp"
 
     @app.post(prefix + "/api/v1/scan")
     def scan() -> dict[str, Any]:
+        # A full operator scan is an intent, not a global lock.  Enqueue each
+        # panel independently so a slow upstream cannot stall the rest of the
+        # fleet or collide with a client-creation burst.
         operation_id = store.start_operation("inventory.scan", trigger="operator")
-        try:
-            scan_id = scan_all(operation_id=operation_id)
-            result = {
-                "operation_id": operation_id, "scan_id": scan_id,
-                "overview": store.overview()["last_scan"],
-            }
-            store.finish_operation(operation_id, "succeeded", result=result)
-            return result
-        except Exception as exc:
-            error = exc.detail if isinstance(exc, HTTPException) else str(exc)
-            store.finish_operation(operation_id, "failed", error=str(error))
-            raise
+        jobs = []
+        for panel in store.panel_configs():
+            job = enqueue_panel_scan(
+                panel.id, trigger="operator.full-scan",
+                reason="operator requested full inventory scan", priority=110,
+            )
+            jobs.append({"panel_id": panel.id, "work_key": job["work_key"],
+                         "generation": job["generation"]})
+        result = {"operation_id": operation_id, "status": "accepted", "jobs": jobs}
+        store.finish_operation(operation_id, "succeeded", result=result)
+        return result
 
     @app.post(prefix + "/api/v1/panels/{panel_id}/scan")
     def scan_panel(panel_id: str) -> dict[str, Any]:

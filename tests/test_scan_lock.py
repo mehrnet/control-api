@@ -41,7 +41,7 @@ async def post(app, path: str) -> tuple[int, bytes]:
     return start["status"], body
 
 
-def test_scan_initialization_failure_does_not_leak_process_lock(
+def test_full_scan_is_queued_per_panel_without_global_snapshot_lock(
     tmp_path: Path, monkeypatch,
 ) -> None:
     settings = Settings(
@@ -53,28 +53,16 @@ def test_scan_initialization_failure_does_not_leak_process_lock(
         controller_cidrs="127.0.0.1/32",
         telemetry_interval_seconds=3600,
     )
-    original = Store.begin_scan
-    attempts = 0
-
-    def fail_once(self: Store) -> int:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise sqlite3.OperationalError("database is busy")
-        return original(self)
-
-    monkeypatch.setattr(Store, "begin_scan", fail_once)
     app = create_app(settings)
     path = f"/{ROOT_UUID}/api/v1/scan"
 
     async def run() -> tuple[int, bytes]:
-        with pytest.raises(sqlite3.OperationalError, match="database is busy"):
-            await post(app, path)
         return await post(app, path)
 
     status, body = asyncio.run(run())
     assert status == 200
-    assert b'"scan_id":1' in body
+    assert b'"status":"accepted"' in body
+    assert b'"jobs":[]' in body
 
 
 def test_targeted_scan_seeds_unaffected_panels_from_latest_generation(

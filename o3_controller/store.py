@@ -11020,6 +11020,28 @@ class Store:
             "oldest_pending_age_ms": max(0, now_ms - int(oldest)) if oldest else 0,
         }
 
+    def panel_queue_summary(self) -> list[dict[str, Any]]:
+        """Compact per-panel queue state for root operational visibility."""
+        now_ms = int(time.time() * 1000)
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT scope_id AS panel_id,
+                          sum(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending,
+                          sum(CASE WHEN status='running' THEN 1 ELSE 0 END) AS running,
+                          sum(CASE WHEN status IN ('dead','blocked') THEN 1 ELSE 0 END) AS failed,
+                          min(CASE WHEN status='pending' THEN available_at_ms END) AS oldest_pending_at_ms
+                   FROM reconciliation_jobs
+                   WHERE scope_type='panel'
+                   GROUP BY scope_id ORDER BY scope_id"""
+            ).fetchall()
+        return [{
+            **dict(row),
+            "pending": int(row["pending"] or 0), "running": int(row["running"] or 0),
+            "failed": int(row["failed"] or 0),
+            "oldest_pending_age_ms": max(0, now_ms - int(row["oldest_pending_at_ms"]))
+            if row["oldest_pending_at_ms"] else 0,
+        } for row in rows]
+
     def start_operation(self, kind: str, *, trigger: str = "internal",
                         panel_id: str | None = None,
                         resource_id: str | None = None,
