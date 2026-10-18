@@ -9193,16 +9193,26 @@ class Store:
                 db.commit()
             # Idle polling must not take SQLite's only writer lock. Acquire an
             # immediate transaction only after a read observes eligible work.
-            lane_sql = " AND lane=?" if lane is not None else ""
+            lane_sql = " AND pending.lane=?" if lane is not None else ""
             candidate_params: tuple[Any, ...] = (
                 (now_ms, lane, now_ms - 300_000) if lane is not None
                 else (now_ms, now_ms - 300_000)
             )
             candidates = db.execute(
-                """SELECT work_key,depends_on_json FROM reconciliation_jobs
-                   WHERE status='pending' AND available_at_ms<=?""" + lane_sql + """
-                   ORDER BY CASE WHEN available_at_ms<=? THEN 1 ELSE 0 END DESC,
-                            priority DESC,available_at_ms,updated_at LIMIT 20""",
+                """SELECT pending.work_key,pending.depends_on_json
+                   FROM reconciliation_jobs AS pending
+                   WHERE pending.status='pending' AND pending.available_at_ms<=?"""
+                + lane_sql + """
+                   AND NOT EXISTS (
+                     SELECT 1 FROM reconciliation_jobs AS active
+                     WHERE active.status='running'
+                       AND active.lane=pending.lane
+                       AND active.scope_type=pending.scope_type
+                       AND active.scope_id=pending.scope_id
+                   )
+                   ORDER BY CASE WHEN pending.available_at_ms<=? THEN 1 ELSE 0 END DESC,
+                            pending.priority DESC,pending.available_at_ms,
+                            pending.updated_at LIMIT 20""",
                 candidate_params,
             ).fetchall()
             candidate = None

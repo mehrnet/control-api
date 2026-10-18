@@ -29,6 +29,32 @@ def test_lane_claim_never_takes_work_from_another_lane(tmp_path):
     assert panel is not None and panel["work_key"] == "panel:slow"
 
 
+def test_panel_lane_serializes_each_panel_but_not_the_fleet(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    for key, kind, panel, priority in (
+        ("fingerprint:a", "panel.fingerprint", "a", 100),
+        ("scan:a", "panel.scan", "a", 90),
+        ("scan:b", "panel.scan", "b", 80),
+    ):
+        store.enqueue_reconciliation(
+            key, kind, scope_type="panel", scope_id=panel,
+            trigger="test", priority=priority,
+        )
+
+    first = store.claim_reconciliation_job("panel")
+    second = store.claim_reconciliation_job("panel")
+
+    assert first is not None and first["work_key"] == "fingerprint:a"
+    assert second is not None and second["work_key"] == "scan:b"
+    assert store.claim_reconciliation_job("panel") is None
+
+    store.finish_reconciliation_job(
+        first["work_key"], int(first["claimed_generation"])
+    )
+    third = store.claim_reconciliation_job("panel")
+    assert third is not None and third["work_key"] == "scan:a"
+
+
 def enqueue(store: Store, address: str = "192.0.2.1"):
     return store.enqueue_reconciliation(
         "zone-ip:sv1", "zone.ip-change", scope_type="zone", scope_id="sv1",
