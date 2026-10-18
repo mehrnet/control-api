@@ -190,6 +190,33 @@ def test_running_jobs_recover_after_controller_restart(tmp_path):
     assert recovered["attempts"] == 2
 
 
+def test_lease_heartbeat_extends_only_the_current_claim(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    enqueue(store)
+    claimed = store.claim_reconciliation_job()
+    assert claimed is not None
+    with store.connect() as db:
+        before = db.execute(
+            "SELECT lease_expires_at_ms FROM reconciliation_jobs WHERE work_key=?",
+            (claimed["work_key"],),
+        ).fetchone()[0]
+    store.renew_reconciliation_job_lease(
+        claimed["work_key"], claim_token=claimed["claim_token"],
+        lease_epoch=claimed["lease_epoch"],
+    )
+    with store.connect() as db:
+        after = db.execute(
+            "SELECT lease_expires_at_ms FROM reconciliation_jobs WHERE work_key=?",
+            (claimed["work_key"],),
+        ).fetchone()[0]
+    assert after >= before
+    with pytest.raises(LostJobLease):
+        store.renew_reconciliation_job_lease(
+            claimed["work_key"], claim_token="wrong",
+            lease_epoch=claimed["lease_epoch"],
+        )
+
+
 def test_idle_claim_does_not_wait_for_sqlite_writer_lock(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     writer = store.connect()

@@ -10903,6 +10903,28 @@ class Store:
             if not cursor.rowcount:
                 raise LostJobLease(f"reconciliation lease lost for {work_key}")
 
+    def renew_reconciliation_job_lease(self, work_key: str, *,
+                                        claim_token: str, lease_epoch: int) -> None:
+        """Extend a live job lease without changing its visible checkpoint.
+
+        Reconciliation can legitimately spend many minutes waiting for an
+        agent, provider, or staged container drain.  Correctness must not rely
+        on every individual implementation remembering to call checkpoint().
+        The worker loop owns this lightweight heartbeat for the whole claim.
+        """
+        now_ms = int(time.time() * 1000)
+        with self.connect() as db:
+            cursor = db.execute(
+                """UPDATE reconciliation_jobs SET lease_expires_at_ms=?,
+                   last_lease_renewed_at_ms=?,updated_at=?
+                   WHERE work_key=? AND status='running' AND claim_token=?
+                     AND lease_epoch=?""",
+                (now_ms + 15 * 60 * 1000, now_ms, utc_now(), str(work_key),
+                 str(claim_token), int(lease_epoch)),
+            )
+            if not cursor.rowcount:
+                raise LostJobLease(f"reconciliation lease lost for {work_key}")
+
     def cancel_reconciliation_job(self, work_key: str) -> dict[str, Any]:
         now = utc_now()
         with self.connect() as db:

@@ -1727,8 +1727,41 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             )
             job_context.claim_token = str(job["claim_token"])
             job_context.lease_epoch = int(job["lease_epoch"])
+            lease_stop = threading.Event()
+            lease_lost: list[Exception] = []
+
+            def renew_lease() -> None:
+                # Renewal is deliberately independent of operation checkpoints:
+                # external calls can block for several minutes.  If ownership
+                # is lost, finishing the job will reject publication and the
+                # next owner can safely converge from durable desired state.
+                while not lease_stop.wait(30):
+                    try:
+                        store.renew_reconciliation_job_lease(
+                            str(job["work_key"]),
+                            claim_token=str(job["claim_token"]),
+                            lease_epoch=int(job["lease_epoch"]),
+                        )
+                    except LostJobLease as exc:
+                        lease_lost.append(exc)
+                        return
+                    except Exception:
+                        # A transient database/network failure must not turn
+                        # an otherwise valid claim into a false lease loss.
+                        # The next heartbeat retries before the 15-minute
+                        # expiry, while the durable completion check remains
+                        # the final ownership fence.
+                        continue
+
+            lease_thread = threading.Thread(
+                target=renew_lease,
+                name=f"o3-lease-{str(job['work_key'])[:32]}", daemon=True,
+            )
+            lease_thread.start()
             try:
                 result = run_reconciliation_job(job, operation_id)
+                if lease_lost:
+                    raise LostJobLease(str(lease_lost[-1]))
                 queue_status = store.finish_reconciliation_job(
                     job["work_key"], int(job["claimed_generation"]),
                     claim_token=str(job["claim_token"]),
@@ -1778,6 +1811,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                              "lane": lane},
                 )
             finally:
+                lease_stop.set()
+                lease_thread.join(timeout=1)
                 job_context.work_key = None
                 job_context.phase = None
                 job_context.claim_token = None
