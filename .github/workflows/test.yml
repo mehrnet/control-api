@@ -117,7 +117,8 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Record immutable controller digest
-        run: echo 'controller image digest: ${{ steps.controller-image.outputs.digest }}'
+        run: |
+          echo 'controller image digest: ${{ steps.controller-image.outputs.digest }}'
 
   publish-production:
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
