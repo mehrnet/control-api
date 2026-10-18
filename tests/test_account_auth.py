@@ -334,6 +334,57 @@ def test_root_session_exposes_admin_capability_and_protects_admin_apis(tmp_path:
         assert status == 200
 
 
+def test_account_bearer_authenticates_session_and_app_alias(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    authorization = {"authorization": f"Bearer {ACCOUNT_ID}:{ACCOUNT_SECRET}"}
+
+    status, _, body = request(app, "GET", "/auth/session", headers=authorization)
+    assert status == 200
+    assert json.loads(body) == {
+        "authenticated": True,
+        "account_id": ACCOUNT_ID,
+        "role": "root",
+        "capabilities": ["admin"],
+    }
+
+    status, _, body = request(
+        app, "GET", "/app/", headers={**authorization, "accept": "text/html"},
+    )
+    assert status == 200
+    assert b"Fleet overview" in body
+
+    status, _, body = request(
+        app, "GET", "/app/api/v1/panels", headers=authorization,
+    )
+    assert status == 200
+    assert json.loads(body) == {"panels": []}
+
+
+def test_invalid_account_bearer_is_rejected_by_session_and_app_alias(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    invalid = {"authorization": f"Bearer {ACCOUNT_ID}:{'B' * 43}"}
+
+    status, _, body = request(app, "GET", "/auth/session", headers=invalid)
+    assert status == 200
+    assert json.loads(body) == {
+        "authenticated": False,
+        "account_id": None,
+        "role": None,
+        "capabilities": [],
+    }
+
+    status, _, body = request(
+        app, "GET", "/app/api/v1/panels", headers=invalid,
+    )
+    assert status == 401
+    assert json.loads(body)["detail"] == "authentication required"
+
+    status, _, _ = request(
+        app, "GET", "/app/", headers={**invalid, "accept": "text/html"},
+    )
+    assert status == 303
+
+
 def test_general_overview_omits_root_only_controller_state(tmp_path: Path) -> None:
     app = create_app(settings(tmp_path))
     status, _, body = request(app, "GET", f"/{ROOT_UUID}/api/v1/overview")

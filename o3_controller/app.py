@@ -410,7 +410,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if path == "/app":
             return RedirectResponse("/app/", status_code=307)
         if path.startswith("/app/"):
-            if not valid_session_cookie(request.cookies.get(session_cookie)):
+            if not (
+                valid_session_cookie(request.cookies.get(session_cookie))
+                or account_token_valid(request)
+            ):
                 if path == "/app/" or "text/html" in request.headers.get("accept", ""):
                     return RedirectResponse("/", status_code=303)
                 return JSONResponse({"detail": "authentication required"}, status_code=401)
@@ -3422,7 +3425,10 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
 
     @app.get("/auth/session")
     def account_session(request: Request) -> dict[str, Any]:
-        authenticated = valid_session_cookie(request.cookies.get(session_cookie))
+        authenticated = (
+            valid_session_cookie(request.cookies.get(session_cookie))
+            or account_token_valid(request)
+        )
         return {
             "authenticated": authenticated,
             "account_id": settings.account_id if authenticated else None,
@@ -4701,7 +4707,10 @@ exec sudo "$tmp"
         return {"status": "queued", "job": job, "payload": payload}
 
     def require_account_session(request: Request) -> None:
-        if not valid_session_cookie(request.cookies.get(session_cookie)):
+        if not (
+            valid_session_cookie(request.cookies.get(session_cookie))
+            or account_token_valid(request)
+        ):
             raise HTTPException(status_code=401, detail="authentication required")
 
     def require_root_session(request: Request) -> None:
