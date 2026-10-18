@@ -1,0 +1,12 @@
+[Unit]
+Description=Run a bounded O3 API and worker failover drill
+After=docker.service caddy.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/o3-git-deploy.env
+ExecStart=/usr/bin/python3 /opt/o3-deploy/current/scripts/deploy_o3_blue_green.py drill
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

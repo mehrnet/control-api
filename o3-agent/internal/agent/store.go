@@ -27,6 +27,14 @@ type EdgeState struct {
 	PolicyHash string `json:"policy_hash"`
 }
 
+type UpdateState struct {
+	Pending       bool   `json:"pending"`
+	TargetRelease string `json:"target_release,omitempty"`
+	Error         string `json:"error,omitempty"`
+	RequestedAt   string `json:"requested_at,omitempty"`
+	FinishedAt    string `json:"finished_at,omitempty"`
+}
+
 type Store struct{ Dir string }
 
 func (s Store) load(name string, out any) error {
@@ -101,6 +109,14 @@ func (s Store) Edge() (EdgeState, error) {
 }
 
 func (s Store) SaveEdge(state EdgeState) error { return s.save("edge.json", state) }
+
+func (s Store) LoadUpdate(state *UpdateState) error {
+	return s.load("update.json", state)
+}
+
+func (s Store) SaveUpdate(state UpdateState) error {
+	return s.save("update.json", state)
+}
 
 func (s Store) LoadNetworkProfile(snapshot *netopt.Snapshot) error {
 	return s.load("network-profile.json", snapshot)

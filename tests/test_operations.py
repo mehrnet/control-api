@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 
 from o3_controller.store import Store
 
@@ -55,6 +56,23 @@ def test_operation_detail_returns_only_requested_timeline(tmp_path):
     ]
     assert operation["events"][1]["details"] == {"zone": "sv2"}
     assert store.operation("op-missing") is None
+
+
+def test_operation_event_sequence_is_atomic_across_writers(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    operation_id = store.start_operation("concurrent", trigger="test")
+
+    def write(index: int) -> None:
+        store.record_operation_event(
+            operation_id, f"step-{index}", f"Concurrent event {index}",
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(write, range(32)))
+
+    operation = store.operation(operation_id)
+    sequences = [event["sequence"] for event in operation["events"]]
+    assert sequences == list(range(1, 34))
 
 
 def test_interrupted_operations_are_visible_after_restart(tmp_path):

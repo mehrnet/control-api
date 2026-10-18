@@ -397,6 +397,93 @@ func TestAgentManagementPortIsReported(t *testing.T) {
 	}
 }
 
+func TestAgentUpdateFailureIsPersistedAndReported(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	s, err := New(Config{
+		NodeID: "relay-1", Role: "relay", Token: "secret", Version: "current-release",
+		StateDir: stateDir, Listen: "0.0.0.0:63003",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.updateMu.Lock()
+	s.updateState = UpdateState{Pending: true, TargetRelease: "next-release", RequestedAt: "2026-10-18T00:00:00Z"}
+	s.updateMu.Unlock()
+	s.finishUpdate(errors.New("promotion gate failed"))
+
+	restarted, err := New(Config{
+		NodeID: "relay-1", Role: "relay", Token: "secret", Version: "current-release",
+		StateDir: stateDir, Listen: "0.0.0.0:63003",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := request(t, restarted.Handler(), http.MethodGet, "/v1/status", "secret", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d %s", w.Code, w.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["update_pending"] != false || payload["update_error"] != "promotion gate failed" {
+		t.Fatalf("unexpected persisted update state: %+v", payload)
+	}
+	if payload["update_release"] != "next-release" {
+		t.Fatalf("update release=%v", payload["update_release"])
+	}
+}
+
+func TestAgentUpdateCompletesWhenTargetReleaseStarts(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	store := Store{Dir: stateDir}
+	if err := store.SaveUpdate(UpdateState{
+		Pending: true, TargetRelease: "new-release", RequestedAt: "2026-10-18T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(Config{
+		NodeID: "relay-1", Role: "relay", Token: "secret", Version: "new-release",
+		StateDir: stateDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := s.updateSnapshot()
+	if state.Pending || state.Error != "" || state.FinishedAt == "" {
+		t.Fatalf("target release did not complete update state: %+v", state)
+	}
+}
+
+func TestAgentUpdateSchedulingPersistsExactFailure(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	s, err := New(Config{
+		NodeID: "relay-1", Role: "relay", Token: "secret", Version: "old-release",
+		StateDir: stateDir, ControllerURL: "not-a-controller-url",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.scheduleUpdate(context.Background(), updateRequest{
+		Release:        strings.Repeat("a", 64),
+		LauncherSHA256: strings.Repeat("b", 64),
+	})
+	if err == nil || !strings.Contains(err.Error(), "controller URL") {
+		t.Fatalf("unexpected scheduling error: %v", err)
+	}
+	restarted, err := New(Config{
+		NodeID: "relay-1", Role: "relay", Token: "secret", Version: "old-release",
+		StateDir: stateDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := restarted.updateSnapshot()
+	if state.Pending || !strings.Contains(state.Error, "controller URL") {
+		t.Fatalf("exact scheduling failure was not retained: %+v", state)
+	}
+}
+
 func TestPlanAndApplyRelay(t *testing.T) {
 	s, err := New(Config{NodeID: "relay-1", Role: "relay", Token: "secret", StateDir: filepath.Join(t.TempDir(), "state"), ApplyEnabled: true})
 	if err != nil {

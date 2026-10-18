@@ -34,6 +34,9 @@ BRANCH = os.getenv("O3_GIT_BRANCH", "production")
 SSH_KEY = os.getenv("O3_GIT_SSH_KEY", "/root/.ssh/o3-controller-deploy")
 KEEP_RELEASES = max(2, int(os.getenv("O3_KEEP_RELEASES", "3")))
 OCI_IMAGE = os.getenv("O3_OCI_IMAGE", "").strip().rstrip(":")
+REQUIRE_DIGEST = os.getenv("O3_DEPLOY_REQUIRE_DIGEST", "").lower() in {
+    "1", "true", "yes", "on",
+}
 AGENT_BUILDS = DEPLOY_HOME / "agent-builds"
 SYSTEMD_DIR = Path(os.getenv("O3_SYSTEMD_DIR", "/etc/systemd/system"))
 HANDOFF_ENV = "O3_GIT_DEPLOY_HANDOFF"
@@ -48,6 +51,8 @@ MANAGED_UNITS = (
     "o3-controller-backup.timer",
     "o3-git-deploy.service",
     "o3-git-deploy.timer",
+    "o3-failure-drill.service",
+    "o3-failure-drill.timer",
     "o3-storage-maintenance.service",
     "o3-storage-maintenance.timer",
 )
@@ -438,6 +443,10 @@ def validate_release(release: Path, revision: str) -> None:
     missing = [item for item in required if not (release / item).is_file()]
     if missing:
         raise RuntimeError("release is incomplete: " + ", ".join(missing))
+    if REQUIRE_DIGEST and not OCI_IMAGE:
+        raise RuntimeError(
+            "O3_DEPLOY_REQUIRE_DIGEST requires O3_OCI_IMAGE"
+        )
     artifact_delivery = bool(os.getenv("O3_GITHUB_STATUS_TOKEN", "").strip())
     if not OCI_IMAGE and not artifact_delivery:
         # Compatibility fallback for installations which have not enrolled in
@@ -457,8 +466,30 @@ def prepare_controller_image(revision: str, release: Path | None = None) -> str 
     if remote:
         pulled = run("docker", "pull", remote, check=False).returncode == 0
     if pulled:
-        run("docker", "tag", remote, local)
+        digest_output = run(
+            "docker", "image", "inspect", "--format", "{{json .RepoDigests}}",
+            remote, capture=True,
+        ).stdout.strip()
+        try:
+            repo_digests = json.loads(digest_output)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("registry image did not expose a content digest") from exc
+        prefix = OCI_IMAGE + "@sha256:"
+        canonical = next(
+            (value for value in repo_digests if str(value).startswith(prefix)), None
+        )
+        if not canonical:
+            raise RuntimeError("registry image digest does not match O3_OCI_IMAGE")
+        # Pull and tag by immutable content identity. The mutable revision tag
+        # is used only to discover the digest and can no longer change the
+        # candidate after this point.
+        run("docker", "pull", canonical)
+        run("docker", "tag", canonical, local)
     else:
+        if REQUIRE_DIGEST:
+            raise RuntimeError(
+                f"immutable registry image is unavailable for revision {revision}"
+            )
         try:
             download_controller_artifact(revision)
         except Exception:
@@ -542,6 +573,24 @@ def download_controller_artifact(revision: str) -> None:
         run("docker", "load", "--input", str(image))
 
 
+def controller_image_digest(image: str) -> str:
+    """Return the immutable registry digest, or the local content image ID."""
+    raw = run(
+        "docker", "image", "inspect", "--format",
+        "{{json .RepoDigests}}|{{.Id}}", image, capture=True,
+    ).stdout.strip()
+    repo_raw, _, image_id = raw.partition("|")
+    try:
+        values = json.loads(repo_raw or "[]")
+    except json.JSONDecodeError:
+        values = []
+    digest = next(
+        (str(value).rsplit("@", 1)[1] for value in values if "@sha256:" in str(value)),
+        "",
+    )
+    return digest or image_id
+
+
 def deploy_release(release: Path, revision: str, *, dry_run: bool) -> None:
     image = prepare_controller_image(revision, release) if not dry_run else None
     command = [
@@ -556,6 +605,7 @@ def deploy_release(release: Path, revision: str, *, dry_run: bool) -> None:
     env.update({"O3_SOURCE_ROOT": str(release), "O3_DEPLOY_ROOT": str(RUNTIME)})
     if image:
         env["O3_IMAGE"] = image
+        env["O3_IMAGE_DIGEST"] = controller_image_digest(image)
     run(*command, cwd=release, env=env)
 
 

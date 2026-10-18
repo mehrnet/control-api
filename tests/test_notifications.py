@@ -411,6 +411,118 @@ def test_reachability_only_emits_confirmed_block_and_recovery_transitions(tmp_pa
     assert [row["state"] for row in blocked_again] == ["blocked"]
 
 
+def test_edge_incident_timeline_debounces_and_waits_for_stable_recovery(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.upsert_zone({
+        "id": "edge-1", "name": "Edge 1", "role": "physical", "node_number": 1,
+        "address": "192.0.2.10", "api_url": "http://192.0.2.10:63003",
+        "api_token": "x",
+    })
+    failed = [{
+        "zone_id": "edge-1", "ssh_ok": False, "agent_ok": True,
+        "path_ok": False, "path_authoritative": True, "error": "timeout",
+    }]
+    healthy = [{
+        "zone_id": "edge-1", "ssh_ok": True, "agent_ok": True,
+        "path_ok": True, "path_authoritative": True, "latency_ms": 24,
+    }]
+
+    actions = []
+    for checked_at_ms in (1_000, 31_000, 61_000):
+        transitions = store.save_reachability(
+            "cellular-primary", checked_at_ms, failed,
+        )
+        actions.extend(store.update_edge_reachability_incidents(
+            vantage_id="cellular-primary", checked_at_ms=checked_at_ms,
+            results=failed, transitions=transitions, active_zone_ids={"edge-1"},
+        ))
+    assert [item["action"] for item in actions] == ["opened"]
+    incident = store.edge_reachability_incidents(include_events=True)[0]
+    assert incident["state"] == "open"
+    assert incident["affected_live"] is True
+    assert [event["event_type"] for event in incident["events"]] == [
+        "failure_suspected", "failure_confirmed",
+    ]
+
+    # Three healthy checks satisfy route hysteresis, but the incident remains
+    # recovering until the additional stability window has elapsed.
+    for checked_at_ms in (91_000, 121_000, 151_000):
+        transitions = store.save_reachability(
+            "cellular-primary", checked_at_ms, healthy,
+        )
+        assert store.update_edge_reachability_incidents(
+            vantage_id="cellular-primary", checked_at_ms=checked_at_ms,
+            results=healthy, transitions=transitions, active_zone_ids={"edge-1"},
+        ) == []
+    assert store.edge_reachability_incidents()[0]["state"] == "recovering"
+
+    resolved = []
+    for checked_at_ms in (181_000, 211_000, 241_000, 271_000):
+        transitions = store.save_reachability(
+            "cellular-primary", checked_at_ms, healthy,
+        )
+        resolved.extend(store.update_edge_reachability_incidents(
+            vantage_id="cellular-primary", checked_at_ms=checked_at_ms,
+            results=healthy, transitions=transitions, active_zone_ids={"edge-1"},
+        ))
+    assert [item["action"] for item in resolved] == ["resolved"]
+    incident = store.edge_reachability_incidents(include_events=True)[0]
+    assert incident["state"] == "resolved"
+    assert incident["active"] is False
+    assert [event["event_type"] for event in incident["events"]] == [
+        "failure_suspected", "failure_confirmed", "recovery_observed",
+        "recovery_confirmed",
+    ]
+
+
+def test_edge_incident_transient_failure_is_retained_without_opening(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    failed = [{
+        "zone_id": "edge-1", "path_ok": False, "path_authoritative": True,
+        "ssh_ok": False, "agent_ok": True,
+    }]
+    healthy = [{
+        "zone_id": "edge-1", "path_ok": True, "path_authoritative": True,
+        "ssh_ok": True, "agent_ok": True,
+    }]
+    assert store.update_edge_reachability_incidents(
+        vantage_id="cellular-primary", checked_at_ms=1_000, results=failed,
+        transitions=[], active_zone_ids=set(),
+    ) == []
+    assert store.update_edge_reachability_incidents(
+        vantage_id="cellular-primary", checked_at_ms=31_000, results=healthy,
+        transitions=[], active_zone_ids=set(),
+    ) == []
+    incident = store.edge_reachability_incidents(include_events=True)[0]
+    assert incident["state"] == "dismissed"
+    assert incident["active"] is False
+    assert [event["event_type"] for event in incident["events"]] == [
+        "failure_suspected", "transient_cleared",
+    ]
+
+
+def test_edge_incident_adopts_a_block_confirmed_before_controller_upgrade(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    failed = [{
+        "zone_id": "edge-1", "path_ok": False, "path_authoritative": True,
+        "ssh_ok": False, "agent_ok": True,
+    }]
+    for checked_at_ms in (1_000, 31_000, 61_000):
+        store.save_reachability("cellular-primary", checked_at_ms, failed)
+
+    # Simulate the first report after deploying incident persistence: the
+    # effective reachability state is already blocked, so no fresh transition
+    # is emitted by save_reachability.
+    transitions = store.save_reachability("cellular-primary", 91_000, failed)
+    assert transitions == []
+    actions = store.update_edge_reachability_incidents(
+        vantage_id="cellular-primary", checked_at_ms=91_000, results=failed,
+        transitions=transitions, active_zone_ids={"edge-1"},
+    )
+    assert [item["action"] for item in actions] == ["opened"]
+    assert store.edge_reachability_incidents()[0]["state"] == "open"
+
+
 def test_icmp_alone_is_diagnostic_and_only_data_plane_failure_blocks(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     store.upsert_zone({

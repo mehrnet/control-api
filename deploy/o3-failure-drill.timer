@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule weekly O3 failover drills
+
+[Timer]
+OnCalendar=Sun *-*-* 04:30:00
+RandomizedDelaySec=30m
+Persistent=true
+Unit=o3-failure-drill.service
+
+[Install]
+WantedBy=timers.target

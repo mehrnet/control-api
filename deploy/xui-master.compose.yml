@@ -28,7 +28,9 @@ services:
     mem_limit: 768m
 
   panel:
-    image: ${XUI_IMAGE:-ghcr.io/mhsanaei/3x-ui:v3.9.0}
+    # v3.10.2 includes the PostgreSQL node-traffic merge fix that prevents
+    # client mutations from queueing behind unchanged per-client counters.
+    image: ${XUI_IMAGE:-ghcr.io/mhsanaei/3x-ui:v3.10.2}
     restart: unless-stopped
     depends_on:
       postgres:

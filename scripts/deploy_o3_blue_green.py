@@ -35,6 +35,7 @@ DATABASE_URL = str(
 PORTS = {"blue": 30001, "green": 30002}
 WORKER_PORTS = {"blue": 30003, "green": 30004, "legacy": 30003}
 PROJECT = os.getenv("O3_COMPOSE_PROJECT", "o3-controller")
+DRILL_HISTORY = ROOT / "data/failure-drills.jsonl"
 
 
 def runtime_environment() -> dict[str, str]:
@@ -539,6 +540,8 @@ def deploy(build_id: str, *, no_build: bool = False, dry_run: bool = False) -> d
         "worker_active_slot": worker["active_slot"],
         "worker_standby_slot": worker["standby_slot"],
         "workers_synchronized": True,
+        "image": os.getenv("O3_IMAGE", f"o3-controller:{build_id}"),
+        "image_digest": os.getenv("O3_IMAGE_DIGEST") or None,
     }
     atomic_write(STATE, json.dumps(value, separators=(",", ":")) + "\n")
     print(json.dumps(value))
@@ -605,6 +608,81 @@ def status() -> dict[str, object]:
     return value
 
 
+def record_drill(value: dict[str, object]) -> None:
+    DRILL_HISTORY.parent.mkdir(parents=True, exist_ok=True)
+    with DRILL_HISTORY.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(value, separators=(",", ":")) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    if DRILL_HISTORY.stat().st_size > 2 * 1024 * 1024:
+        lines = DRILL_HISTORY.read_text(encoding="utf-8").splitlines()[-1000:]
+        atomic_write(DRILL_HISTORY, "\n".join(lines) + "\n")
+
+
+def failure_drill() -> dict[str, object]:
+    """Exercise API failover and standby recovery without changing a release."""
+    check = preflight()
+    current = state()
+    active = str(current["active_slot"])
+    standby = "green" if active == "blue" else "blue"
+    build_id = str(current.get("build_id") or "unknown")
+    started = int(time.time())
+    result: dict[str, object] = {
+        "status": "running", "started_at": started, "build_id": build_id,
+        "active_slot": active, "standby_slot": standby, "preflight": check,
+    }
+    try:
+        smoke_test(active, build_id)
+        smoke_test(standby, build_id)
+        drain(active, enabled=True)
+        try:
+            public_url = os.getenv(
+                "O3_PUBLIC_HEALTH_URL", "http://127.0.0.1/readyz"
+            )
+            failover = probe_url(public_url, "/readyz", attempts=20)
+            if failover.get("build_id") != build_id:
+                raise RuntimeError("Caddy failover served an unexpected build")
+            result["api_failover"] = {"status": "passed", "served": failover}
+        finally:
+            drain(active, enabled=False)
+            smoke_test(active, build_id)
+
+        worker_active = discover_worker_active(current)
+        worker_standby = "green" if worker_active == "blue" else "blue"
+        compose(f"o3-worker-{worker_standby}", "stop", build_id=build_id)
+        try:
+            leader = probe_url(
+                f"http://127.0.0.1:{WORKER_PORTS[worker_active]}/leaderz",
+                "/leaderz", attempts=10,
+            )
+            if not leader.get("leader"):
+                raise RuntimeError("worker leader was lost while standby was stopped")
+        finally:
+            compose(f"o3-worker-{worker_standby}", "up", "-d", "--no-deps",
+                    build_id=build_id)
+        recovered = probe_url(
+            f"http://127.0.0.1:{WORKER_PORTS[worker_standby]}/livez",
+            "/livez", attempts=30,
+        )
+        if recovered.get("leader"):
+            raise RuntimeError("recovered worker standby unexpectedly owns leadership")
+        result["worker_standby_recovery"] = {
+            "status": "passed", "active": worker_active,
+            "standby": worker_standby,
+        }
+        result["status"] = "passed"
+    except Exception as exc:
+        result["status"] = "failed"
+        result["error"] = str(exc)
+        raise
+    finally:
+        result["finished_at"] = int(time.time())
+        result["duration_seconds"] = int(result["finished_at"]) - started
+        record_drill(result)
+    print(json.dumps(result))
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Deploy O3 without restarting Caddy")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -616,6 +694,7 @@ def main() -> None:
     rollback_parser.add_argument("--dry-run", action="store_true")
     sub.add_parser("preflight")
     sub.add_parser("status")
+    sub.add_parser("drill")
     args = parser.parse_args()
     if args.command == "status":
         print(json.dumps(status()))
@@ -625,6 +704,8 @@ def main() -> None:
             deploy(args.build_id, no_build=args.no_build, dry_run=args.dry_run)
         elif args.command == "rollback":
             rollback(dry_run=args.dry_run)
+        elif args.command == "drill":
+            failure_drill()
         else:
             print(json.dumps(preflight()))
 

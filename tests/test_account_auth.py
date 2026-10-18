@@ -514,3 +514,46 @@ def test_server_provider_control_routes_require_account_session(tmp_path):
     )
     for method, path in routes:
         assert request(app, method, path, body={} if method == "POST" else None)[0] == 401
+
+
+def test_panel_actions_are_accepted_as_idempotent_durable_jobs(tmp_path):
+    app = create_app(settings(tmp_path))
+    app.state.o3_store.upsert_panel({
+        "id": "kovira", "name": "Kovira", "panel_type": "xui",
+        "base_url": "https://panel.example.test", "username": "admin",
+        "password": "secret", "external_target": "203.0.113.10",
+        "external_slot": 1,
+    })
+    session = sign_in(app)
+    headers = {
+        "cookie": f"o3_session={session}",
+        "idempotency-key": "disable-user-request-1",
+    }
+    path = "/app/api/v1/panels/kovira/actions"
+    payload = {
+        "resource": "users", "action": "disable",
+        "ids": ["customer@example.test"], "params": {},
+    }
+    status, _, body = request(app, "POST", path, headers=headers, body=payload)
+    assert status == 202
+    accepted = json.loads(body)
+    assert accepted["status"] == "accepted"
+    assert accepted["work_key"] == "panel-action:kovira:disable-user-request-1"
+
+    jobs = app.state.o3_store.reconciliation_jobs(limit=20)
+    job = next(row for row in jobs if row["work_key"] == accepted["work_key"])
+    assert job["kind"] == "panel.action"
+    assert job["lane"] == "panel"
+    assert job["exclusion_key"] == "panel:kovira"
+    assert job["payload"]["ids"] == ["customer@example.test"]
+
+    # A transport retry with the same key coalesces instead of executing the
+    # upstream mutation twice.
+    status, _, retry_body = request(app, "POST", path, headers=headers, body=payload)
+    assert status == 202
+    assert json.loads(retry_body)["work_key"] == accepted["work_key"]
+    matching = [
+        row for row in app.state.o3_store.reconciliation_jobs(limit=20)
+        if row["work_key"] == accepted["work_key"]
+    ]
+    assert len(matching) == 1

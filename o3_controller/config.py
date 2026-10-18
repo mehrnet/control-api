@@ -53,6 +53,7 @@ class Settings:
     traffic_max_packets_per_second: int = 20_000_000
     coordination_database_url: str = ""
     database_url: str = ""
+    edge_promotion_enforced: bool = False
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
@@ -68,6 +69,11 @@ def load_settings(path: str | Path | None = None) -> Settings:
         return value
 
     raw = expand(raw)
+    def env_bool(name: str, fallback: bool = False) -> bool:
+        value = os.getenv(name)
+        if value is None:
+            return bool(fallback)
+        return value.strip().lower() in {"1", "true", "yes", "on"}
     server = raw.get("server", {})
     root_uuid = os.getenv("O3_ROOT_UUID", server.get("root_uuid", ""))
     if not root_uuid:
@@ -172,4 +178,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
         database_url=str(os.getenv(
             "O3_STORAGE_DATABASE_URL", raw.get("database_url", ""),
         )).strip(),
+        edge_promotion_enforced=env_bool(
+            "O3_EDGE_PROMOTION_ENFORCE",
+            bool(raw.get("edge_promotion_enforced", False)),
+        ),
     )

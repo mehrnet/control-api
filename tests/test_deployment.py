@@ -69,6 +69,45 @@ def test_worker_failure_restores_web_and_old_worker(monkeypatch):
     ]
 
 
+def test_failure_drill_exercises_api_failover_and_worker_standby(monkeypatch):
+    calls = []
+    monkeypatch.setattr(blue_green, "preflight", lambda: {"database_ok": True})
+    monkeypatch.setattr(blue_green, "state", _blue_green_state)
+    monkeypatch.setattr(
+        blue_green, "smoke_test",
+        lambda slot, build: calls.append(("smoke", slot, build)) or {"ready": True},
+    )
+    monkeypatch.setattr(
+        blue_green, "drain",
+        lambda slot, enabled, **_kwargs: calls.append(("drain", slot, enabled)) or {"drained": enabled},
+    )
+    monkeypatch.setattr(blue_green, "discover_worker_active", lambda _state: "blue")
+    monkeypatch.setattr(
+        blue_green, "compose",
+        lambda service, *args, **_kwargs: calls.append(("compose", service, args)),
+    )
+
+    def probe_url(url, _path, attempts=30):
+        calls.append(("probe", url, attempts))
+        if ":30004" in url:
+            return {"leader": False, "build_id": "old-build"}
+        return {"leader": True, "build_id": "old-build"}
+
+    monkeypatch.setattr(blue_green, "probe_url", probe_url)
+    reports = []
+    monkeypatch.setattr(blue_green, "record_drill", reports.append)
+
+    result = blue_green.failure_drill()
+
+    assert result["status"] == "passed"
+    assert result["api_failover"]["status"] == "passed"
+    assert result["worker_standby_recovery"]["status"] == "passed"
+    assert ("drain", "blue", True) in calls
+    assert ("drain", "blue", False) in calls
+    assert ("compose", "o3-worker-green", ("stop",)) in calls
+    assert reports[-1]["status"] == "passed"
+
+
 def test_switch_validation_failure_restores_fragment(tmp_path, monkeypatch):
     fragment = tmp_path / "active.caddy"
     fragment.write_text("reverse_proxy http://127.0.0.1:30001\n")
@@ -419,20 +458,27 @@ def test_successful_git_deploy_records_exact_revision(tmp_path, monkeypatch):
 
 def test_immutable_controller_image_is_verified_and_tagged(monkeypatch):
     revision = "1" * 40
+    digest = "sha256:" + "a" * 64
     calls = []
     monkeypatch.setattr(git_deploy, "OCI_IMAGE", "ghcr.io/mehrnet/o3-controller")
 
     def fake_run(*args, **kwargs):
         calls.append(args)
-        return type("Result", (), {"stdout": revision + "\n", "returncode": 0})()
+        stdout = revision + "\n"
+        if args[:5] == ("docker", "image", "inspect", "--format", "{{json .RepoDigests}}"):
+            stdout = json.dumps([f"ghcr.io/mehrnet/o3-controller@{digest}"])
+        return type("Result", (), {"stdout": stdout, "returncode": 0})()
 
     monkeypatch.setattr(git_deploy, "run", fake_run)
     image = git_deploy.prepare_controller_image(revision)
 
     assert image == f"o3-controller:{revision}"
     assert calls[0] == ("docker", "pull", f"ghcr.io/mehrnet/o3-controller:{revision}")
-    assert calls[1] == (
-        "docker", "tag", f"ghcr.io/mehrnet/o3-controller:{revision}", image,
+    assert calls[2] == (
+        "docker", "pull", f"ghcr.io/mehrnet/o3-controller@{digest}",
+    )
+    assert calls[3] == (
+        "docker", "tag", f"ghcr.io/mehrnet/o3-controller@{digest}", image,
     )
 
 
@@ -478,6 +524,9 @@ def test_deploy_uses_prebuilt_image_without_local_build(tmp_path, monkeypatch):
         lambda _revision, _release=None: f"o3-controller:{revision}",
     )
     monkeypatch.setattr(
+        git_deploy, "controller_image_digest", lambda _image: "sha256:" + "b" * 64,
+    )
+    monkeypatch.setattr(
         git_deploy, "run",
         lambda *args, **kwargs: calls.append((args, kwargs)),
     )
@@ -487,6 +536,7 @@ def test_deploy_uses_prebuilt_image_without_local_build(tmp_path, monkeypatch):
     args, options = calls[0]
     assert "--no-build" in args
     assert options["env"]["O3_IMAGE"] == f"o3-controller:{revision}"
+    assert options["env"]["O3_IMAGE_DIGEST"] == "sha256:" + "b" * 64
 
 
 def test_local_git_inbox_trusts_only_its_exact_path(tmp_path, monkeypatch):

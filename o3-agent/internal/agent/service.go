@@ -85,7 +85,7 @@ type Service struct {
 	runCancel         context.CancelFunc
 	shuttingDown      bool
 	updateMu          sync.Mutex
-	updatePending     bool
+	updateState       UpdateState
 	access            *accesslog.Collector
 	telemetry         *telemetryspool.Collector
 	optimizer         networkOptimizer
@@ -263,6 +263,17 @@ func New(cfg Config) (*Service, error) {
 		return nil, fmt.Errorf("load agent identity: %w", err)
 	}
 	service := &Service{cfg: cfg, store: store, identity: identity, docker: dockerruntime.Docker{Concurrency: cfg.Concurrency, Timeout: 45 * time.Second, Stagger: cfg.ContainerStagger}, nft: nft.CommandRunner{}, host: host, started: time.Now()}
+	if err := store.LoadUpdate(&service.updateState); err != nil {
+		return nil, fmt.Errorf("load update state: %w", err)
+	}
+	if service.updateState.Pending && service.updateState.TargetRelease == cfg.Version {
+		service.updateState.Pending = false
+		service.updateState.Error = ""
+		service.updateState.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		if err := store.SaveUpdate(service.updateState); err != nil {
+			return nil, fmt.Errorf("complete update state: %w", err)
+		}
+	}
 	if err := store.LoadIncarnation(&service.incarnation); err != nil {
 		return nil, fmt.Errorf("load incarnation state: %w", err)
 	}
@@ -415,7 +426,9 @@ func (s *Service) upgradeURL(release string) (string, error) {
 	return parsed.String(), nil
 }
 
-func (s *Service) scheduleUpdate(ctx context.Context, wanted updateRequest) (string, error) {
+func (s *Service) scheduleUpdate(ctx context.Context, wanted updateRequest) (
+	status string, resultErr error,
+) {
 	if !validHexDigest(wanted.Release) || !validHexDigest(wanted.LauncherSHA256) {
 		return "", errors.New("invalid agent release manifest")
 	}
@@ -423,18 +436,27 @@ func (s *Service) scheduleUpdate(ctx context.Context, wanted updateRequest) (str
 		return "current", nil
 	}
 	s.updateMu.Lock()
-	if s.updatePending {
+	if s.updateState.Pending {
 		s.updateMu.Unlock()
 		return "pending", nil
 	}
-	s.updatePending = true
+	s.updateState = UpdateState{
+		Pending:       true,
+		TargetRelease: wanted.Release,
+		RequestedAt:   time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if err := s.store.SaveUpdate(s.updateState); err != nil {
+		s.updateMu.Unlock()
+		return "", fmt.Errorf("persist update state: %w", err)
+	}
 	s.updateMu.Unlock()
 	failed := true
 	defer func() {
 		if failed {
-			s.updateMu.Lock()
-			s.updatePending = false
-			s.updateMu.Unlock()
+			if resultErr == nil {
+				resultErr = errors.New("update scheduling failed")
+			}
+			s.finishUpdate(resultErr)
 		}
 	}()
 
@@ -485,15 +507,35 @@ func (s *Service) scheduleUpdate(ctx context.Context, wanted updateRequest) (str
 	go func() {
 		output, runErr := command.CombinedOutput()
 		if runErr != nil {
+			detail := fmt.Errorf("%w: %s", runErr, strings.TrimSpace(string(output)))
 			slog.Error("automatic agent update failed", "release", wanted.Release,
 				"err", runErr, "output", strings.TrimSpace(string(output)))
-			s.updateMu.Lock()
-			s.updatePending = false
-			s.updateMu.Unlock()
+			s.finishUpdate(detail)
 		}
 	}()
 	failed = false
 	return "scheduled", nil
+}
+
+func (s *Service) finishUpdate(updateErr error) {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+	s.updateState.Pending = false
+	s.updateState.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	if updateErr != nil {
+		s.updateState.Error = updateErr.Error()
+	} else {
+		s.updateState.Error = ""
+	}
+	if err := s.store.SaveUpdate(s.updateState); err != nil {
+		slog.Error("persist agent update result", "err", err)
+	}
+}
+
+func (s *Service) updateSnapshot() UpdateState {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+	return s.updateState
 }
 
 func (s *Service) update(w http.ResponseWriter, r *http.Request) {
@@ -859,12 +901,16 @@ func (s *Service) heartbeat(ctx context.Context) {
 			s.statusMu.Unlock()
 			return
 		}
+		update := s.updateSnapshot()
 		encoded, _ := json.Marshal(map[string]any{
 			"node_id": s.cfg.NodeID, "role": s.currentRole(), "version": s.cfg.Version,
 			"instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash,
 			"boot_id": s.identity.BootID, "kernel_boot_id": s.identity.KernelBootID,
 			"lease_generation": s.incarnationSnapshot().LeaseGeneration,
 			"management_port":  apiPort,
+			"update_pending":   update.Pending,
+			"update_error":     update.Error,
+			"update_release":   update.TargetRelease,
 		})
 		body := bytes.NewReader(encoded)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.ControllerURL, body)
@@ -999,9 +1045,12 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 	s.statusMu.RUnlock()
 	optimizer := s.optimizer.Snapshot()
 	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "kernel_boot_id": s.identity.KernelBootID, "incarnation": s.incarnationSnapshot(), "management_port": managementPort(s.cfg.Listen), "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "plan_id": applied.PlanID, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "network_optimizer": optimizer, "network_optimizer_state": optimizer.State, "network_optimizer_critical_ready": optimizer.CriticalReady, "network_profile_revision": optimizer.ProfileRevision, "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "route-plan-revision-v1", "data-plane-listener-health-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1", "durable-access-spool-v2", "adaptive-access-spool-v1", "agent-port-discovery-v1", "self-update-v1", "dynamic-net-profile-v1", "incarnation-id-v1", "exclusive-incarnation-lease-v1"}}
-	s.updateMu.Lock()
-	response["update_pending"] = s.updatePending
-	s.updateMu.Unlock()
+	update := s.updateSnapshot()
+	response["update_pending"] = update.Pending
+	response["update_error"] = update.Error
+	response["update_release"] = update.TargetRelease
+	response["update_requested_at"] = update.RequestedAt
+	response["update_finished_at"] = update.FinishedAt
 	response["configuration_match"] = applied.Generation > 0 && !reconciling && lastError == ""
 	response["service_health"] = dockerAvailable
 	response["routing_map_health"] = nftAvailable && s.nft.TableExists()

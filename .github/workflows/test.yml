@@ -78,7 +78,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      actions: write
+      packages: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -97,30 +97,32 @@ jobs:
           print("agent release", manifest["release"])
           PY
       - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v6
+        id: controller-image
         with:
           context: .
           file: Dockerfile.o3
           target: runtime
-          tags: o3-controller:${{ github.sha }}
-          outputs: type=docker,dest=/tmp/o3-controller.tar
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ github.sha }}
           build-args: O3_GIT_REVISION=${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/mehrnet/o3-controller
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Upload immutable controller image
-        uses: actions/upload-artifact@v4
-        # GitHub recalculates artifact quota only every 6-12 hours. The
-        # production deployer can build this exact tested revision locally
-        # when the otherwise-successful image upload is temporarily refused.
-        continue-on-error: true
+      - name: Record immutable controller digest
+        run: echo '${{ steps.controller-image.outputs.digest }}' | tee controller-image.digest
+      - uses: actions/upload-artifact@v4
         with:
-          name: o3-controller-${{ github.sha }}
-          path: /tmp/o3-controller.tar
-          compression-level: 0
-          retention-days: 3
+          name: o3-controller-digest-${{ github.sha }}
+          path: controller-image.digest
+          retention-days: 30
 
   publish-production:
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'

@@ -1,6 +1,16 @@
 import time
 
-from o3_controller.store import Store, reconciliation_lane
+import pytest
+
+from o3_controller.store import LostJobLease, Store, reconciliation_lane
+
+
+def finish(store: Store, claimed: dict, *, error: str | None = None) -> str:
+    return store.finish_reconciliation_job(
+        claimed["work_key"], int(claimed["claimed_generation"]),
+        claim_token=str(claimed["claim_token"]),
+        lease_epoch=int(claimed["lease_epoch"]), error=error,
+    )
 
 
 def test_reconciliation_kinds_have_isolated_lanes():
@@ -48,11 +58,28 @@ def test_panel_lane_serializes_each_panel_but_not_the_fleet(tmp_path):
     assert second is not None and second["work_key"] == "scan:b"
     assert store.claim_reconciliation_job("panel") is None
 
-    store.finish_reconciliation_job(
-        first["work_key"], int(first["claimed_generation"])
-    )
+    finish(store, first)
     third = store.claim_reconciliation_job("panel")
     assert third is not None and third["work_key"] == "scan:a"
+
+
+def test_mutation_scope_serializes_the_same_panel_across_lanes(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.enqueue_reconciliation(
+        "scan:a", "panel.scan", scope_type="panel", scope_id="a",
+        trigger="test", priority=100,
+    )
+    store.enqueue_reconciliation(
+        "audit:a", "panel.xui-client-audit", scope_type="panel", scope_id="a",
+        trigger="test", priority=100,
+    )
+
+    claimed = store.claim_reconciliation_job("panel")
+
+    assert claimed is not None and claimed["work_key"] == "scan:a"
+    assert store.claim_reconciliation_job("maintenance") is None
+    finish(store, claimed)
+    assert store.claim_reconciliation_job("maintenance")["work_key"] == "audit:a"
 
 
 def enqueue(store: Store, address: str = "192.0.2.1"):
@@ -87,9 +114,7 @@ def test_event_arriving_during_claim_is_requeued_after_completion(tmp_path):
     updated = enqueue(store, "192.0.2.3")
     assert updated["status"] == "running"
     assert updated["generation"] == 2
-    assert store.finish_reconciliation_job(
-        claimed["work_key"], claimed["claimed_generation"]
-    ) == "pending"
+    assert finish(store, claimed) == "pending"
 
     next_claim = store.claim_reconciliation_job()
     assert next_claim is not None
@@ -115,9 +140,7 @@ def test_duplicate_event_during_claim_does_not_livelock_job(tmp_path):
     assert claimed["claimed_generation"] == 1
     assert duplicate["status"] == "running"
     assert duplicate["generation"] == 1
-    assert store.finish_reconciliation_job(
-        claimed["work_key"], claimed["claimed_generation"]
-    ) == "succeeded"
+    assert finish(store, claimed) == "succeeded"
 
 
 def test_aged_work_outranks_fresh_high_priority_maintenance(tmp_path):
@@ -149,9 +172,7 @@ def test_failed_jobs_back_off_and_eventually_dead_letter(tmp_path):
         trigger="test", payload={"zone_id": "sv1"}, max_attempts=1,
     )
     claimed = store.claim_reconciliation_job()
-    status = store.finish_reconciliation_job(
-        claimed["work_key"], claimed["claimed_generation"], error="offline"
-    )
+    status = finish(store, claimed, error="offline")
     assert status == "dead"
     job = store.reconciliation_jobs()[0]
     assert job["status"] == "dead"
@@ -200,9 +221,7 @@ def test_provider_jobs_union_resource_lists_while_coalescing(tmp_path):
     assert second["payload"]["route_numbers"] == [1, 2]
 
     claimed = store.claim_reconciliation_job()
-    assert store.finish_reconciliation_job(
-        claimed["work_key"], claimed["claimed_generation"]
-    ) == "succeeded"
+    assert finish(store, claimed) == "succeeded"
     later = store.enqueue_reconciliation(
         "dns-provider:o3", "provider.dns", scope_type="provider", scope_id="o3",
         trigger="heartbeat", payload={"zone_ids": ["sv3"], "route_numbers": [3]},
@@ -224,9 +243,7 @@ def test_dependencies_block_claim_until_prerequisite_succeeds(tmp_path):
 
     claimed = store.claim_reconciliation_job()
     assert claimed["work_key"] == "physical:sv1"
-    store.finish_reconciliation_job(
-        claimed["work_key"], claimed["claimed_generation"]
-    )
+    finish(store, claimed)
     assert store.claim_reconciliation_job()["work_key"] == "relay:r1"
 
 
@@ -251,7 +268,9 @@ def test_checkpoint_extends_lease_and_is_exposed(tmp_path):
     claimed = store.claim_reconciliation_job()
     previous_lease = claimed["lease_expires_at_ms"]
     store.checkpoint_reconciliation_job(
-        claimed["work_key"], "physical-staging", {"completed": ["sv1"]}
+        claimed["work_key"], "physical-staging", {"completed": ["sv1"]},
+        claim_token=str(claimed["claim_token"]),
+        lease_epoch=int(claimed["lease_epoch"]),
     )
     current = store.reconciliation_jobs()[0]
     assert current["phase"] == "physical-staging"
@@ -274,9 +293,7 @@ def test_terminal_dependency_blocks_job_and_retry_unblocks_it(tmp_path):
     )
     claimed = store.claim_reconciliation_job()
     assert claimed["work_key"] == physical["work_key"]
-    store.finish_reconciliation_job(
-        claimed["work_key"], claimed["claimed_generation"], error="offline"
-    )
+    finish(store, claimed, error="offline")
 
     assert store.claim_reconciliation_job() is None
     blocked = next(
@@ -304,3 +321,14 @@ def test_expired_job_lease_is_recovered(tmp_path):
     recovered = store.claim_reconciliation_job()
     assert recovered["work_key"] == claimed["work_key"]
     assert recovered["attempts"] == 2
+    assert recovered["claim_token"] != claimed["claim_token"]
+    assert recovered["lease_epoch"] > claimed["lease_epoch"]
+
+    with pytest.raises(LostJobLease):
+        finish(store, claimed)
+    store.checkpoint_reconciliation_job(
+        recovered["work_key"], "verified", {"ok": True},
+        claim_token=str(recovered["claim_token"]),
+        lease_epoch=int(recovered["lease_epoch"]),
+    )
+    assert finish(store, recovered) == "succeeded"

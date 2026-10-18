@@ -55,10 +55,28 @@ runner="$release/scripts/deploy_o3_from_git.py"
 [ -r "$runner" ] || { echo "release has no deployment runner" >&2; exit 4; }
 python3 -m py_compile "$runner"
 
-# Validate committed unit files before installing anything under /etc.
-systemd-analyze verify \
-  "$release/deploy/o3-git-deploy.service" \
-  "$release/deploy/o3-git-deploy.timer"
+# Validate every Git-owned unit before installing anything under /etc. Keep
+# this list aligned with MANAGED_UNITS in deploy_o3_from_git.py so a cold
+# install and a normal self-update converge to the same host configuration.
+managed_units="
+host-storage-cleanup.service
+host-storage-cleanup.timer
+o3-controller-backup.service
+o3-controller-backup.timer
+o3-git-deploy.service
+o3-git-deploy.timer
+o3-failure-drill.service
+o3-failure-drill.timer
+o3-storage-maintenance.service
+o3-storage-maintenance.timer
+"
+unit_paths=""
+for unit in $managed_units; do
+  [ -r "$release/deploy/$unit" ] || { echo "missing deployment unit: $unit" >&2; exit 4; }
+  unit_paths="$unit_paths $release/deploy/$unit"
+done
+# shellcheck disable=SC2086
+systemd-analyze verify $unit_paths
 
 tmp_link="$deploy_home/.current.$$"
 ln -s "$release" "$tmp_link"
@@ -67,16 +85,17 @@ mv -Tf "$tmp_link" "$deploy_home/current"
 if [ ! -e "$env_file" ]; then
   install -m 0600 "$release/deploy/o3-git-deploy.env.example" "$env_file"
 fi
-install -m 0644 "$release/deploy/o3-git-deploy.service" \
-  /etc/systemd/system/o3-git-deploy.service
-install -m 0644 "$release/deploy/o3-git-deploy.timer" \
-  /etc/systemd/system/o3-git-deploy.timer
+for unit in $managed_units; do
+  install -m 0644 "$release/deploy/$unit" "/etc/systemd/system/$unit"
+done
 systemctl daemon-reload
 
 # Confirm that the runner can read the selected revision before scheduling it.
 O3_GIT_DEPLOY_HOME="$deploy_home" O3_DEPLOY_ROOT="$runtime_root" \
 O3_GIT_REMOTE="$remote" O3_GIT_BRANCH="$branch" O3_GIT_SSH_KEY="$ssh_key" \
   python3 "$runner" status >/dev/null
-systemctl enable --now o3-git-deploy.timer
+systemctl enable --now \
+  host-storage-cleanup.timer o3-controller-backup.timer o3-git-deploy.timer \
+  o3-failure-drill.timer o3-storage-maintenance.timer
 
 echo "O3 Git deployment runner installed: revision=$revision timer=enabled"

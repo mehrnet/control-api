@@ -28,7 +28,16 @@ RECONCILIATION_JOB_MIGRATIONS = {
     "phase": "TEXT",
     "lease_expires_at_ms": "INTEGER",
     "cancelled_at": "TEXT",
+    "claim_token": "TEXT",
+    "claim_owner": "TEXT",
+    "lease_epoch": "INTEGER NOT NULL DEFAULT 0",
+    "last_lease_renewed_at_ms": "INTEGER",
+    "exclusion_key": "TEXT",
 }
+
+
+class LostJobLease(RuntimeError):
+    """Raised when a worker attempts to publish after losing its job lease."""
 
 
 def reconciliation_lane(kind: str) -> str:
@@ -45,7 +54,8 @@ def reconciliation_lane(kind: str) -> str:
     }:
         return "node"
     if value in {
-        "panel.scan", "panel.fingerprint", "panel.inventory", "scope.change",
+        "panel.scan", "panel.fingerprint", "panel.inventory", "panel.action",
+        "scope.change",
     }:
         return "panel"
     return "maintenance"
@@ -468,6 +478,30 @@ class Store:
                        )"""
                 )
                 db.execute(
+                    """CREATE TABLE IF NOT EXISTS panel_inventory_heads (
+                           panel_id TEXT PRIMARY KEY,
+                           desired_generation BIGINT NOT NULL DEFAULT 0,
+                           observed_generation BIGINT NOT NULL DEFAULT 0,
+                           published_generation BIGINT NOT NULL DEFAULT 0,
+                           state TEXT NOT NULL DEFAULT 'idle',
+                           content_hash TEXT,
+                           routing_hash TEXT,
+                           last_requested_at TEXT,
+                           last_started_at TEXT,
+                           last_good_at TEXT,
+                           last_failed_at TEXT,
+                           next_due_at_ms BIGINT,
+                           consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                           last_error TEXT,
+                           source_scan_id BIGINT,
+                           updated_at TEXT NOT NULL
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS panel_inventory_heads_due
+                       ON panel_inventory_heads(state,next_due_at_ms)"""
+                )
+                db.execute(
                     """CREATE TABLE IF NOT EXISTS route_plan_snapshots (
                            plan_id INTEGER PRIMARY KEY,
                            snapshot_sha256 TEXT NOT NULL,
@@ -484,6 +518,64 @@ class Store:
                            config_json TEXT NOT NULL,
                            captured_at TEXT NOT NULL,
                            UNIQUE(plan_id,zone_id,config_sha256)
+                       )"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS edge_promotions (
+                           zone_id TEXT PRIMARY KEY,
+                           generation BIGINT NOT NULL DEFAULT 1,
+                           state TEXT NOT NULL,
+                           candidate_address TEXT,
+                           active_address TEXT,
+                           previous_address TEXT,
+                           required_vantages INTEGER NOT NULL DEFAULT 2,
+                           required_probe_rounds INTEGER NOT NULL DEFAULT 3,
+                           successful_probe_rounds INTEGER NOT NULL DEFAULT 0,
+                           failed_probe_rounds INTEGER NOT NULL DEFAULT 0,
+                           soak_started_at_ms BIGINT,
+                           soak_until_ms BIGINT,
+                           evidence_expires_at_ms BIGINT,
+                           promoted_at TEXT,
+                           quarantined_at TEXT,
+                           failure_reason TEXT,
+                           operator_override INTEGER NOT NULL DEFAULT 0,
+                           operation_id TEXT,
+                           created_at TEXT NOT NULL,
+                           updated_at TEXT NOT NULL
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS edge_promotions_state
+                       ON edge_promotions(state,updated_at)"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS edge_promotion_evidence (
+                           id BIGSERIAL PRIMARY KEY,
+                           zone_id TEXT NOT NULL,
+                           generation BIGINT NOT NULL,
+                           gate_name TEXT NOT NULL,
+                           vantage_id TEXT,
+                           probe_round INTEGER,
+                           status TEXT NOT NULL,
+                           latency_ms DOUBLE PRECISION,
+                           details_json TEXT NOT NULL DEFAULT '{}',
+                           observed_at_ms BIGINT NOT NULL,
+                           expires_at_ms BIGINT
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS edge_promotion_evidence_zone
+                       ON edge_promotion_evidence(zone_id,generation,observed_at_ms DESC)"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS edge_address_history (
+                           zone_id TEXT NOT NULL,
+                           address TEXT NOT NULL,
+                           disposition TEXT NOT NULL,
+                           reason TEXT,
+                           first_seen_at TEXT NOT NULL,
+                           last_seen_at TEXT NOT NULL,
+                           PRIMARY KEY(zone_id,address)
                        )"""
                 )
                 for table, column, declaration in (
@@ -524,6 +616,22 @@ class Store:
                             "ALTER TABLE reconciliation_jobs "
                             f"ADD COLUMN {column} {declaration}"
                         )
+                if not self._postgres_column_exists(
+                    db, "controller_operations", "next_event_sequence"
+                ):
+                    db.execute(
+                        "ALTER TABLE controller_operations ADD COLUMN "
+                        "next_event_sequence BIGINT NOT NULL DEFAULT 1"
+                    )
+                db.execute(
+                    """UPDATE controller_operations AS operation
+                       SET next_event_sequence=greatest(
+                         operation.next_event_sequence,
+                         coalesce((SELECT max(event.sequence)
+                                   FROM controller_operation_events AS event
+                                   WHERE event.operation_id=operation.id),1)
+                       )"""
+                )
                 db.execute(
                     """UPDATE reconciliation_jobs SET lane=CASE
                          WHEN kind IN ('routing.health','routing.rollback','routing.replan',
@@ -533,7 +641,7 @@ class Store:
                                        'zone.drain','zone.retire')
                            THEN 'node'
                          WHEN kind IN ('panel.scan','panel.fingerprint','panel.inventory',
-                                       'scope.change')
+                                       'panel.action','scope.change')
                            THEN 'panel'
                          ELSE 'maintenance' END
                        WHERE lane IS NULL OR lane='' OR lane NOT IN
@@ -544,6 +652,15 @@ class Store:
                        ON reconciliation_jobs(
                          lane,status,available_at_ms,priority DESC,updated_at
                        )"""
+                )
+                db.execute(
+                    """UPDATE reconciliation_jobs
+                       SET exclusion_key=scope_type || ':' || scope_id
+                       WHERE exclusion_key IS NULL OR exclusion_key=''"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS reconciliation_jobs_exclusion
+                       ON reconciliation_jobs(exclusion_key,status,lease_expires_at_ms)"""
                 )
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS o3_node_incarnations (
@@ -631,6 +748,55 @@ class Store:
                 db.execute(
                     """CREATE INDEX IF NOT EXISTS probe_vantage_reports_by_vantage
                        ON probe_vantage_reports(vantage_id,checked_at_ms DESC)"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS edge_reachability_incidents (
+                           id TEXT PRIMARY KEY,
+                           zone_id TEXT NOT NULL,
+                           state TEXT NOT NULL,
+                           active INTEGER NOT NULL DEFAULT 1,
+                           affected_live INTEGER NOT NULL DEFAULT 0,
+                           first_observed_at_ms BIGINT NOT NULL,
+                           confirmed_at_ms BIGINT,
+                           recovery_started_at_ms BIGINT,
+                           resolved_at_ms BIGINT,
+                           last_observed_at_ms BIGINT NOT NULL,
+                           failure_observations INTEGER NOT NULL DEFAULT 0,
+                           recovery_observations INTEGER NOT NULL DEFAULT 0,
+                           vantage_ids_json TEXT NOT NULL DEFAULT '[]',
+                           latest_evidence_json TEXT NOT NULL DEFAULT '{}',
+                           next_event_sequence BIGINT NOT NULL DEFAULT 1,
+                           created_at TEXT NOT NULL,
+                           updated_at TEXT NOT NULL
+                       )"""
+                )
+                db.execute(
+                    """CREATE UNIQUE INDEX IF NOT EXISTS edge_incidents_one_active
+                       ON edge_reachability_incidents(zone_id) WHERE active=1"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS edge_incidents_recent
+                       ON edge_reachability_incidents(updated_at DESC)"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS edge_reachability_incident_events (
+                           id BIGSERIAL PRIMARY KEY,
+                           incident_id TEXT NOT NULL,
+                           sequence BIGINT NOT NULL,
+                           event_type TEXT NOT NULL,
+                           state TEXT NOT NULL,
+                           vantage_id TEXT,
+                           observed_at_ms BIGINT NOT NULL,
+                           evidence_json TEXT NOT NULL DEFAULT '{}',
+                           created_at TEXT NOT NULL,
+                           UNIQUE(incident_id,sequence)
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS edge_incident_events_recent
+                       ON edge_reachability_incident_events(
+                         incident_id,sequence
+                       )"""
                 )
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS probe_subscription_results (
@@ -899,6 +1065,26 @@ class Store:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS panel_inventory_heads (
+                    panel_id TEXT PRIMARY KEY,
+                    desired_generation INTEGER NOT NULL DEFAULT 0,
+                    observed_generation INTEGER NOT NULL DEFAULT 0,
+                    published_generation INTEGER NOT NULL DEFAULT 0,
+                    state TEXT NOT NULL DEFAULT 'idle',
+                    content_hash TEXT,
+                    routing_hash TEXT,
+                    last_requested_at TEXT,
+                    last_started_at TEXT,
+                    last_good_at TEXT,
+                    last_failed_at TEXT,
+                    next_due_at_ms INTEGER,
+                    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    source_scan_id INTEGER,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS panel_inventory_heads_due
+                    ON panel_inventory_heads(state,next_due_at_ms);
                 CREATE TABLE IF NOT EXISTS o3_cells (
                     cell_id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -1079,6 +1265,11 @@ class Store:
                     updated_at TEXT NOT NULL,
                     claimed_at TEXT,
                     lease_expires_at_ms INTEGER,
+                    claim_token TEXT,
+                    claim_owner TEXT,
+                    lease_epoch INTEGER NOT NULL DEFAULT 0,
+                    last_lease_renewed_at_ms INTEGER,
+                    exclusion_key TEXT,
                     cancelled_at TEXT,
                     finished_at TEXT,
                     error TEXT
@@ -1089,6 +1280,8 @@ class Store:
                     ON reconciliation_jobs(lane,status,available_at_ms,priority DESC,updated_at);
                 CREATE INDEX IF NOT EXISTS reconciliation_jobs_scope
                     ON reconciliation_jobs(scope_type,scope_id,updated_at DESC);
+                CREATE INDEX IF NOT EXISTS reconciliation_jobs_exclusion
+                    ON reconciliation_jobs(exclusion_key,status,lease_expires_at_ms);
                 CREATE INDEX IF NOT EXISTS reconciliation_jobs_retention
                     ON reconciliation_jobs(status,updated_at);
                 CREATE TABLE IF NOT EXISTS controller_operations (
@@ -1107,7 +1300,8 @@ class Store:
                     updated_at TEXT NOT NULL,
                     duration_ms INTEGER,
                     error TEXT,
-                    result_json TEXT NOT NULL DEFAULT '{}'
+                    result_json TEXT NOT NULL DEFAULT '{}',
+                    next_event_sequence INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE INDEX IF NOT EXISTS controller_operations_recent
                     ON controller_operations(updated_at DESC);
@@ -1386,6 +1580,54 @@ class Store:
                     captured_at TEXT NOT NULL,
                     UNIQUE(plan_id,zone_id,config_sha256)
                 );
+                CREATE TABLE IF NOT EXISTS edge_promotions (
+                    zone_id TEXT PRIMARY KEY,
+                    generation INTEGER NOT NULL DEFAULT 1,
+                    state TEXT NOT NULL,
+                    candidate_address TEXT,
+                    active_address TEXT,
+                    previous_address TEXT,
+                    required_vantages INTEGER NOT NULL DEFAULT 2,
+                    required_probe_rounds INTEGER NOT NULL DEFAULT 3,
+                    successful_probe_rounds INTEGER NOT NULL DEFAULT 0,
+                    failed_probe_rounds INTEGER NOT NULL DEFAULT 0,
+                    soak_started_at_ms INTEGER,
+                    soak_until_ms INTEGER,
+                    evidence_expires_at_ms INTEGER,
+                    promoted_at TEXT,
+                    quarantined_at TEXT,
+                    failure_reason TEXT,
+                    operator_override INTEGER NOT NULL DEFAULT 0,
+                    operation_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS edge_promotions_state
+                    ON edge_promotions(state,updated_at);
+                CREATE TABLE IF NOT EXISTS edge_promotion_evidence (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    zone_id TEXT NOT NULL,
+                    generation INTEGER NOT NULL,
+                    gate_name TEXT NOT NULL,
+                    vantage_id TEXT,
+                    probe_round INTEGER,
+                    status TEXT NOT NULL,
+                    latency_ms REAL,
+                    details_json TEXT NOT NULL DEFAULT '{}',
+                    observed_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS edge_promotion_evidence_zone
+                    ON edge_promotion_evidence(zone_id,generation,observed_at_ms DESC);
+                CREATE TABLE IF NOT EXISTS edge_address_history (
+                    zone_id TEXT NOT NULL,
+                    address TEXT NOT NULL,
+                    disposition TEXT NOT NULL,
+                    reason TEXT,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    PRIMARY KEY(zone_id,address)
+                );
                 CREATE TABLE IF NOT EXISTS managed_hosts (
                     panel_id TEXT NOT NULL,
                     host_id TEXT NOT NULL,
@@ -1484,6 +1726,45 @@ class Store:
                     path_consecutive_failures INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY(vantage_id,zone_id)
                 );
+                CREATE TABLE IF NOT EXISTS edge_reachability_incidents (
+                    id TEXT PRIMARY KEY,
+                    zone_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    affected_live INTEGER NOT NULL DEFAULT 0,
+                    first_observed_at_ms INTEGER NOT NULL,
+                    confirmed_at_ms INTEGER,
+                    recovery_started_at_ms INTEGER,
+                    resolved_at_ms INTEGER,
+                    last_observed_at_ms INTEGER NOT NULL,
+                    failure_observations INTEGER NOT NULL DEFAULT 0,
+                    recovery_observations INTEGER NOT NULL DEFAULT 0,
+                    vantage_ids_json TEXT NOT NULL DEFAULT '[]',
+                    latest_evidence_json TEXT NOT NULL DEFAULT '{}',
+                    next_event_sequence INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS edge_incidents_one_active
+                    ON edge_reachability_incidents(zone_id) WHERE active=1;
+                CREATE INDEX IF NOT EXISTS edge_incidents_recent
+                    ON edge_reachability_incidents(updated_at DESC);
+                CREATE TABLE IF NOT EXISTS edge_reachability_incident_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    incident_id TEXT NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    vantage_id TEXT,
+                    observed_at_ms INTEGER NOT NULL,
+                    evidence_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    UNIQUE(incident_id,sequence),
+                    FOREIGN KEY(incident_id) REFERENCES edge_reachability_incidents(id)
+                        ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS edge_incident_events_recent
+                    ON edge_reachability_incident_events(incident_id,sequence);
                 CREATE TABLE IF NOT EXISTS probe_vantage_reports (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     vantage_id TEXT NOT NULL,
@@ -2265,6 +2546,23 @@ class Store:
                     db.execute(
                         f"ALTER TABLE reconciliation_jobs ADD COLUMN {column} {declaration}"
                     )
+            operation_columns = {
+                row[1] for row in db.execute("PRAGMA table_info(controller_operations)")
+            }
+            if "next_event_sequence" not in operation_columns:
+                db.execute(
+                    "ALTER TABLE controller_operations ADD COLUMN "
+                    "next_event_sequence INTEGER NOT NULL DEFAULT 1"
+                )
+            db.execute(
+                """UPDATE controller_operations
+                   SET next_event_sequence=max(
+                     next_event_sequence,
+                     coalesce((SELECT max(event.sequence)
+                               FROM controller_operation_events AS event
+                               WHERE event.operation_id=controller_operations.id),1)
+                   )"""
+            )
             db.execute(
                 """UPDATE reconciliation_jobs SET lane=CASE
                      WHEN kind IN ('routing.health','routing.rollback','routing.replan',
@@ -2274,7 +2572,7 @@ class Store:
                                    'zone.drain','zone.retire')
                        THEN 'node'
                      WHEN kind IN ('panel.scan','panel.fingerprint','panel.inventory',
-                                   'scope.change')
+                                   'panel.action','scope.change')
                        THEN 'panel'
                      ELSE 'maintenance' END
                    WHERE lane IS NULL OR lane='' OR lane NOT IN
@@ -2285,6 +2583,15 @@ class Store:
                    ON reconciliation_jobs(
                      lane,status,available_at_ms,priority DESC,updated_at
                    )"""
+            )
+            db.execute(
+                """UPDATE reconciliation_jobs
+                   SET exclusion_key=scope_type || ':' || scope_id
+                   WHERE exclusion_key IS NULL OR exclusion_key=''"""
+            )
+            db.execute(
+                """CREATE INDEX IF NOT EXISTS reconciliation_jobs_exclusion
+                   ON reconciliation_jobs(exclusion_key,status,lease_expires_at_ms)"""
             )
             # Route entry points are independent from node ownership. Adopt the
             # historical routeN -> relayN records without changing DNS, then
@@ -5115,6 +5422,349 @@ class Store:
             "complete": bool(rows) and counts.get("confirmed", 0) == len(rows),
         }
 
+    def bootstrap_edge_promotions(self) -> list[dict[str, Any]]:
+        """Adopt live edges without changing routing, and discover idle nodes.
+
+        This migration is deliberately observational. Zones already referenced
+        by the active plan are grandfathered as promoted; unused zones start as
+        discovered and must pass the promotion workflow before enforcement can
+        safely admit them to a future plan.
+        """
+        now = utc_now()
+        with self.connect() as db:
+            active = {
+                str(row[0])
+                for row in db.execute(
+                    """SELECT a.relay_zone FROM route_assignments a
+                       JOIN route_plans p ON p.id=a.plan_id WHERE p.status='active'
+                       UNION
+                       SELECT a.physical_zone FROM route_assignments a
+                       JOIN route_plans p ON p.id=a.plan_id WHERE p.status='active'"""
+                ).fetchall()
+                if row[0]
+            }
+            zones = db.execute(
+                """SELECT zone_id,address,advertised_ipv4,observed_ipv4
+                   FROM o3_zones WHERE enabled=1
+                     AND coalesce(lifecycle_state,'active')='active'"""
+            ).fetchall()
+            for zone in zones:
+                zone_id = str(zone["zone_id"])
+                address = str(
+                    zone["advertised_ipv4"] or zone["observed_ipv4"]
+                    or zone["address"] or ""
+                )
+                state = "promoted" if zone_id in active else "discovered"
+                db.execute(
+                    """INSERT INTO edge_promotions
+                       (zone_id,generation,state,candidate_address,active_address,
+                        required_vantages,required_probe_rounds,promoted_at,
+                        created_at,updated_at)
+                       VALUES (?,1,?,?,?,2,3,?,?,?)
+                       ON CONFLICT(zone_id) DO NOTHING""",
+                    (zone_id, state,
+                     None if state == "promoted" else address,
+                     address if state == "promoted" else None,
+                     now if state == "promoted" else None, now, now),
+                )
+                if address:
+                    db.execute(
+                        """INSERT INTO edge_address_history
+                           (zone_id,address,disposition,reason,first_seen_at,last_seen_at)
+                           VALUES (?,?,?,?,?,?)
+                           ON CONFLICT(zone_id,address) DO UPDATE SET
+                             last_seen_at=excluded.last_seen_at""",
+                        (zone_id, address,
+                         "active" if state == "promoted" else "observed",
+                         "adopted from active route plan" if state == "promoted"
+                         else "discovered without active assignments", now, now),
+                    )
+            rows = db.execute(
+                "SELECT * FROM edge_promotions ORDER BY zone_id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def edge_promotion(self, zone_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM edge_promotions WHERE zone_id=?", (str(zone_id),)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def edge_promotions(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM edge_promotions ORDER BY zone_id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def begin_edge_promotion_candidate(self, zone_id: str, address: str, *,
+                                       operation_id: str | None = None,
+                                       operator_override: bool = False
+                                       ) -> dict[str, Any]:
+        """Start a new fenced generation for an observed edge address."""
+        self.bootstrap_edge_promotions()
+        now = utc_now()
+        with self.connect() as db:
+            current = db.execute(
+                "SELECT * FROM edge_promotions WHERE zone_id=?", (str(zone_id),)
+            ).fetchone()
+            if current is None:
+                raise KeyError(zone_id)
+            if str(current["state"]) == "retired":
+                raise ValueError("retired edge cannot accept a promotion candidate")
+            generation = int(current["generation"]) + 1
+            previous = str(current["active_address"] or "") or None
+            changed = db.execute(
+                """UPDATE edge_promotions SET generation=?,state='staging',
+                   candidate_address=?,previous_address=?,successful_probe_rounds=0,
+                   failed_probe_rounds=0,soak_started_at_ms=NULL,soak_until_ms=NULL,
+                   evidence_expires_at_ms=NULL,failure_reason=NULL,
+                   operator_override=?,operation_id=?,updated_at=?
+                   WHERE zone_id=? AND generation=? AND state!='retired'""",
+                (generation, str(address), previous, int(operator_override),
+                 operation_id, now, str(zone_id), int(current["generation"])),
+            ).rowcount
+            if changed != 1:
+                raise ValueError("edge promotion generation changed")
+            db.execute(
+                """INSERT INTO edge_address_history
+                   (zone_id,address,disposition,reason,first_seen_at,last_seen_at)
+                   VALUES (?,?,'candidate','reported by authenticated agent',?,?)
+                   ON CONFLICT(zone_id,address) DO UPDATE SET
+                     disposition='candidate',reason=excluded.reason,
+                     last_seen_at=excluded.last_seen_at""",
+                (str(zone_id), str(address), now, now),
+            )
+            row = db.execute(
+                "SELECT * FROM edge_promotions WHERE zone_id=?", (str(zone_id),)
+            ).fetchone()
+        return dict(row)
+
+    def transition_edge_promotion(self, zone_id: str, *, expected_generation: int,
+                                  from_states: set[str], state: str,
+                                  values: dict[str, Any] | None = None) -> dict[str, Any]:
+        allowed_columns = {
+            "candidate_address", "active_address", "previous_address",
+            "required_vantages", "required_probe_rounds",
+            "successful_probe_rounds", "failed_probe_rounds",
+            "soak_started_at_ms", "soak_until_ms", "evidence_expires_at_ms",
+            "promoted_at", "quarantined_at", "failure_reason",
+            "operator_override", "operation_id",
+        }
+        updates = {key: value for key, value in (values or {}).items()
+                   if key in allowed_columns}
+        assignments = ["state=?", "updated_at=?"]
+        parameters: list[Any] = [str(state), utc_now()]
+        for key, value in updates.items():
+            assignments.append(f"{key}=?")
+            parameters.append(value)
+        placeholders = ",".join("?" for _ in from_states)
+        parameters.extend([str(zone_id), int(expected_generation), *sorted(from_states)])
+        with self.connect() as db:
+            cursor = db.execute(
+                f"""UPDATE edge_promotions SET {','.join(assignments)}
+                    WHERE zone_id=? AND generation=? AND state IN ({placeholders})""",
+                tuple(parameters),
+            )
+            if not cursor.rowcount:
+                raise ValueError("edge promotion generation or state changed")
+            if state == "promoted":
+                candidate = updates.get("active_address") or db.execute(
+                    "SELECT candidate_address FROM edge_promotions WHERE zone_id=?",
+                    (str(zone_id),),
+                ).fetchone()[0]
+                if candidate:
+                    db.execute(
+                        """UPDATE edge_address_history SET disposition='superseded',
+                           reason='replaced by a promoted address',last_seen_at=?
+                           WHERE zone_id=? AND disposition='active' AND address!=?""",
+                        (utc_now(), str(zone_id), str(candidate)),
+                    )
+                    db.execute(
+                        """UPDATE edge_address_history SET disposition='active',
+                           reason='promotion completed',last_seen_at=?
+                           WHERE zone_id=? AND address=?""",
+                        (utc_now(), str(zone_id), str(candidate)),
+                    )
+            row = db.execute(
+                "SELECT * FROM edge_promotions WHERE zone_id=?", (str(zone_id),)
+            ).fetchone()
+        return dict(row)
+
+    def record_edge_promotion_evidence(
+        self, zone_id: str, generation: int, gate_name: str, status: str, *,
+        vantage_id: str | None = None, probe_round: int | None = None,
+        latency_ms: float | None = None, details: dict[str, Any] | None = None,
+        expires_at_ms: int | None = None,
+    ) -> int:
+        with self.connect() as db:
+            cursor = db.execute(
+                """INSERT INTO edge_promotion_evidence
+                   (zone_id,generation,gate_name,vantage_id,probe_round,status,
+                    latency_ms,details_json,observed_at_ms,expires_at_ms)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (str(zone_id), int(generation), str(gate_name), vantage_id,
+                 probe_round, str(status), latency_ms,
+                 json.dumps(redact(details or {}), ensure_ascii=False),
+                 int(time.time() * 1000), expires_at_ms),
+            )
+            return int(cursor.lastrowid or 0)
+
+    def edge_promotion_evidence(self, zone_id: str, *, limit: int = 200
+                                ) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM edge_promotion_evidence WHERE zone_id=?
+                   ORDER BY observed_at_ms DESC,id DESC LIMIT ?""",
+                (str(zone_id), max(1, min(int(limit), 1000))),
+            ).fetchall()
+        values = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["details"] = json.loads(item.pop("details_json") or "{}")
+            except json.JSONDecodeError:
+                item["details"] = {}
+            values.append(item)
+        return values
+
+    def request_panel_inventory(self, panel_id: str) -> dict[str, Any]:
+        now, now_ms = utc_now(), int(time.time() * 1000)
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO panel_inventory_heads
+                   (panel_id,desired_generation,state,last_requested_at,
+                    next_due_at_ms,updated_at)
+                   VALUES (?,1,'queued',?,?,?)
+                   ON CONFLICT(panel_id) DO UPDATE SET
+                     desired_generation=panel_inventory_heads.desired_generation+1,
+                     state=CASE WHEN panel_inventory_heads.state='fetching'
+                       THEN panel_inventory_heads.state ELSE 'queued' END,
+                     last_requested_at=excluded.last_requested_at,
+                     next_due_at_ms=excluded.next_due_at_ms,
+                     updated_at=excluded.updated_at""",
+                (str(panel_id), now, now_ms, now),
+            )
+            row = db.execute(
+                "SELECT * FROM panel_inventory_heads WHERE panel_id=?",
+                (str(panel_id),),
+            ).fetchone()
+        return dict(row)
+
+    def start_panel_inventory(self, panel_id: str) -> dict[str, Any]:
+        now = utc_now()
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO panel_inventory_heads
+                   (panel_id,desired_generation,observed_generation,state,
+                    last_started_at,updated_at)
+                   VALUES (?,1,1,'fetching',?,?)
+                   ON CONFLICT(panel_id) DO UPDATE SET
+                     observed_generation=panel_inventory_heads.desired_generation,
+                     state='fetching',last_started_at=excluded.last_started_at,
+                     updated_at=excluded.updated_at""",
+                (str(panel_id), now, now),
+            )
+            row = db.execute(
+                "SELECT * FROM panel_inventory_heads WHERE panel_id=?",
+                (str(panel_id),),
+            ).fetchone()
+        return dict(row)
+
+    def complete_panel_inventory(self, panel_id: str, scan_id: int, *,
+                                 content_hash: str, routing_hash: str,
+                                 next_due_seconds: int) -> dict[str, Any]:
+        now, now_ms = utc_now(), int(time.time() * 1000)
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM panel_inventory_heads WHERE panel_id=?",
+                (str(panel_id),),
+            ).fetchone()
+            if row is None:
+                raise KeyError(panel_id)
+            observed = int(row["observed_generation"])
+            desired = int(row["desired_generation"])
+            state = "queued" if desired > observed else "idle"
+            db.execute(
+                """UPDATE panel_inventory_heads SET published_generation=?,
+                   state=?,content_hash=?,routing_hash=?,last_good_at=?,
+                   next_due_at_ms=?,consecutive_failures=0,last_error=NULL,
+                   source_scan_id=?,updated_at=? WHERE panel_id=?""",
+                (observed, state, str(content_hash), str(routing_hash), now,
+                 now_ms + max(10, int(next_due_seconds)) * 1000,
+                 int(scan_id), now, str(panel_id)),
+            )
+            updated = db.execute(
+                "SELECT * FROM panel_inventory_heads WHERE panel_id=?",
+                (str(panel_id),),
+            ).fetchone()
+        return dict(updated)
+
+    def fail_panel_inventory(self, panel_id: str, error: str) -> dict[str, Any]:
+        now, now_ms = utc_now(), int(time.time() * 1000)
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO panel_inventory_heads
+                   (panel_id,desired_generation,state,last_failed_at,next_due_at_ms,
+                    consecutive_failures,last_error,updated_at)
+                   VALUES (?,1,'failed',?,?,1,?,?)
+                   ON CONFLICT(panel_id) DO UPDATE SET
+                     state='failed',last_failed_at=excluded.last_failed_at,
+                     consecutive_failures=panel_inventory_heads.consecutive_failures+1,
+                     last_error=excluded.last_error,
+                     next_due_at_ms=? + min(1800,
+                       15 * (1 << min(6,panel_inventory_heads.consecutive_failures))) * 1000,
+                     updated_at=excluded.updated_at""",
+                (str(panel_id), now, now_ms + 15_000, str(error)[:2000], now, now_ms),
+            )
+            row = db.execute(
+                "SELECT * FROM panel_inventory_heads WHERE panel_id=?",
+                (str(panel_id),),
+            ).fetchone()
+        return dict(row)
+
+    def panel_inventory_freshness(self) -> list[dict[str, Any]]:
+        now_ms = int(time.time() * 1000)
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT h.*,p.name,p.enabled,p.deleted
+                   FROM panel_inventory_heads h
+                   LEFT JOIN panel_registry p ON p.panel_id=h.panel_id
+                   ORDER BY h.panel_id"""
+            ).fetchall()
+        values = []
+        for row in rows:
+            item = dict(row)
+            due = int(item.get("next_due_at_ms") or 0)
+            item["stale"] = bool(
+                item.get("enabled") and not item.get("deleted") and due and now_ms > due
+            )
+            item["age_ms"] = max(0, now_ms - due) if item["stale"] else 0
+            values.append(item)
+        return values
+
+    def due_panel_inventories(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Return enabled panel heads whose durable freshness deadline is due."""
+        now_ms = int(time.time() * 1000)
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT p.panel_id,p.name,
+                          coalesce(h.state,'missing') AS state,
+                          coalesce(h.desired_generation,0) AS desired_generation,
+                          coalesce(h.published_generation,0) AS published_generation,
+                          h.next_due_at_ms,h.consecutive_failures,h.last_error
+                   FROM panel_registry p
+                   LEFT JOIN panel_inventory_heads h ON h.panel_id=p.panel_id
+                   WHERE p.enabled=1 AND p.deleted=0
+                     AND coalesce(h.state,'missing')!='fetching'
+                     AND (h.panel_id IS NULL OR h.state='queued'
+                          OR h.next_due_at_ms IS NULL OR h.next_due_at_ms<=?)
+                   ORDER BY coalesce(h.next_due_at_ms,0),p.panel_id LIMIT ?""",
+                (now_ms, max(1, min(int(limit), 500))),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def zone_connections(self) -> list[dict[str, Any]]:
         with self.connect() as db:
             return [dict(row) for row in db.execute(
@@ -5125,9 +5775,11 @@ class Store:
         """Zones eligible for new assignments; draining zones remain manageable."""
         with self.connect() as db:
             return [dict(row) for row in db.execute(
-                """SELECT * FROM o3_zones
-                   WHERE enabled=1 AND coalesce(lifecycle_state,'active')='active'
-                   ORDER BY node_number IS NULL,node_number,zone_id"""
+                """SELECT z.*,ep.state AS edge_promotion_state,
+                          ep.generation AS edge_promotion_generation
+                   FROM o3_zones z LEFT JOIN edge_promotions ep ON ep.zone_id=z.zone_id
+                   WHERE z.enabled=1 AND coalesce(z.lifecycle_state,'active')='active'
+                   ORDER BY z.node_number IS NULL,z.node_number,z.zone_id"""
             )]
 
     def zone_connection(self, zone_id: str) -> dict[str, Any] | None:
@@ -5303,6 +5955,296 @@ class Store:
                 "SELECT * FROM zone_reachability WHERE vantage_id=?", (selected_vantage,)
             ).fetchall()
         return {str(row["zone_id"]): dict(row) for row in rows}
+
+    @staticmethod
+    def _edge_incident_evidence(item: dict[str, Any]) -> dict[str, Any]:
+        """Keep decision evidence useful without retaining an entire probe payload."""
+        return {
+            key: item.get(key) for key in (
+                "ssh_ok", "agent_ok", "latency_ms", "icmp_ok",
+                "icmp_authoritative", "packet_loss_pct", "icmp_latency_ms",
+                "data_plane_ok", "xray_ok", "xray_checks", "path_ok",
+                "path_authoritative", "path_consecutive_successes",
+                "path_consecutive_failures", "signal", "error",
+            ) if item.get(key) is not None
+        }
+
+    @staticmethod
+    def _record_edge_incident_event(
+        db: Any, incident_id: str, event_type: str, state: str,
+        vantage_id: str, observed_at_ms: int, evidence: dict[str, Any],
+    ) -> None:
+        row = db.execute(
+            """UPDATE edge_reachability_incidents
+               SET next_event_sequence=next_event_sequence+1
+               WHERE id=? RETURNING next_event_sequence-1 AS sequence""",
+            (incident_id,),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError(f"edge incident {incident_id} disappeared")
+        db.execute(
+            """INSERT INTO edge_reachability_incident_events
+               (incident_id,sequence,event_type,state,vantage_id,observed_at_ms,
+                evidence_json,created_at) VALUES (?,?,?,?,?,?,?,?)""",
+            (incident_id, int(row["sequence"]), event_type, state,
+             vantage_id, int(observed_at_ms), json.dumps(evidence), utc_now()),
+        )
+
+    def update_edge_reachability_incidents(
+        self, *, vantage_id: str, checked_at_ms: int,
+        results: list[dict[str, Any]], transitions: list[dict[str, Any]],
+        active_zone_ids: set[str], recovery_stability_ms: int = 120_000,
+        recovery_observations: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Advance the durable edge incident timeline.
+
+        A first failed path is retained as a suspicion but never announced.
+        ``save_reachability`` supplies confirmed transitions after its existing
+        three-report hysteresis. Recovery then remains visible as recovering
+        until a further stable window has elapsed. A failure in that window
+        reopens the same incident instead of creating notification flapping.
+        """
+        transition_by_zone = {
+            str(row.get("zone_id")): row for row in transitions if row.get("zone_id")
+        }
+        actions: list[dict[str, Any]] = []
+        required_recoveries = max(3, int(recovery_observations))
+        stable_for_ms = max(0, int(recovery_stability_ms))
+        with self.connect() as db:
+            for item in results:
+                zone_id = str(item.get("zone_id") or "")
+                if not zone_id:
+                    continue
+                transition = transition_by_zone.get(zone_id)
+                authoritative = item.get("path_authoritative") is True
+                path_ok = item.get("path_ok") if authoritative else None
+                row = db.execute(
+                    """SELECT * FROM edge_reachability_incidents
+                       WHERE zone_id=? AND active=1 ORDER BY created_at DESC LIMIT 1""",
+                    (zone_id,),
+                ).fetchone()
+                if row is None and path_ok is False and transition is None:
+                    retained = db.execute(
+                        """SELECT path_ok,path_authoritative,path_consecutive_failures
+                           FROM zone_reachability
+                           WHERE vantage_id=? AND zone_id=?""",
+                        (vantage_id, zone_id),
+                    ).fetchone()
+                    if (retained is not None
+                            and int(retained["path_authoritative"] or 0) == 1
+                            and retained["path_ok"] is not None
+                            and int(retained["path_ok"]) == 0
+                            and int(retained["path_consecutive_failures"] or 0) >= 3):
+                        transition = {
+                            "zone_id": zone_id, "state": "blocked",
+                            "signal": "retained-data-plane",
+                            "path_consecutive_failures": int(
+                                retained["path_consecutive_failures"] or 0
+                            ),
+                        }
+                evidence = self._edge_incident_evidence({**item, **(transition or {})})
+                now = utc_now()
+
+                if row is None and path_ok is False:
+                    incident_id = f"edge-{_new_ulid()}"
+                    db.execute(
+                        """INSERT INTO edge_reachability_incidents
+                           (id,zone_id,state,active,affected_live,
+                            first_observed_at_ms,last_observed_at_ms,
+                            failure_observations,recovery_observations,
+                            vantage_ids_json,latest_evidence_json,created_at,updated_at)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (incident_id, zone_id, "suspected", 1,
+                         int(zone_id in active_zone_ids), int(checked_at_ms),
+                         int(checked_at_ms), 1, 0, json.dumps([vantage_id]),
+                         json.dumps(evidence), now, now),
+                    )
+                    self._record_edge_incident_event(
+                        db, incident_id, "failure_suspected", "suspected",
+                        vantage_id, checked_at_ms, evidence,
+                    )
+                    row = db.execute(
+                        "SELECT * FROM edge_reachability_incidents WHERE id=?",
+                        (incident_id,),
+                    ).fetchone()
+                elif row is None and transition and transition.get("state") == "recovered":
+                    # Preserve a coherent recovery timeline after an upgrade
+                    # from a controller version that did not retain incidents.
+                    incident_id = f"edge-{_new_ulid()}"
+                    db.execute(
+                        """INSERT INTO edge_reachability_incidents
+                           (id,zone_id,state,active,affected_live,
+                            first_observed_at_ms,confirmed_at_ms,
+                            recovery_started_at_ms,last_observed_at_ms,
+                            failure_observations,recovery_observations,
+                            vantage_ids_json,latest_evidence_json,created_at,updated_at)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (incident_id, zone_id, "recovering", 1,
+                         int(zone_id in active_zone_ids), int(checked_at_ms),
+                         int(checked_at_ms), int(checked_at_ms), int(checked_at_ms),
+                         0, int(transition.get("path_consecutive_successes") or 3),
+                         json.dumps([vantage_id]), json.dumps(evidence), now, now),
+                    )
+                    self._record_edge_incident_event(
+                        db, incident_id, "recovery_observed", "recovering",
+                        vantage_id, checked_at_ms, evidence,
+                    )
+                    row = db.execute(
+                        "SELECT * FROM edge_reachability_incidents WHERE id=?",
+                        (incident_id,),
+                    ).fetchone()
+
+                if row is None:
+                    continue
+                incident_id = str(row["id"])
+                state = str(row["state"])
+                vantages = set(json.loads(row["vantage_ids_json"] or "[]"))
+                vantages.add(vantage_id)
+                failures = int(row["failure_observations"] or 0)
+                recoveries = int(row["recovery_observations"] or 0)
+                recovery_started = row["recovery_started_at_ms"]
+
+                if authoritative and path_ok is False:
+                    failures += 1 if int(row["last_observed_at_ms"]) != int(checked_at_ms) else 0
+                    recoveries = 0
+                    if state == "recovering":
+                        state = "open"
+                        recovery_started = None
+                        self._record_edge_incident_event(
+                            db, incident_id, "recovery_interrupted", state,
+                            vantage_id, checked_at_ms, evidence,
+                        )
+                    if transition and transition.get("state") == "blocked" and state != "open":
+                        state = "open"
+                        self._record_edge_incident_event(
+                            db, incident_id, "failure_confirmed", state,
+                            vantage_id, checked_at_ms, evidence,
+                        )
+                        actions.append({
+                            "action": "opened", "incident_id": incident_id,
+                            "zone_id": zone_id, "state": state,
+                            "affected_live": bool(zone_id in active_zone_ids),
+                            "first_observed_at_ms": int(row["first_observed_at_ms"]),
+                            "observed_at_ms": int(checked_at_ms),
+                            "failure_observations": failures,
+                            "evidence": evidence,
+                        })
+                        db.execute(
+                            "UPDATE edge_reachability_incidents SET confirmed_at_ms=? WHERE id=?",
+                            (int(checked_at_ms), incident_id),
+                        )
+                elif authoritative and path_ok is True:
+                    if state == "suspected":
+                        state = "dismissed"
+                        self._record_edge_incident_event(
+                            db, incident_id, "transient_cleared", state,
+                            vantage_id, checked_at_ms, evidence,
+                        )
+                        db.execute(
+                            """UPDATE edge_reachability_incidents
+                               SET state=?,active=0,resolved_at_ms=?,last_observed_at_ms=?,
+                                   recovery_observations=1,vantage_ids_json=?,
+                                   latest_evidence_json=?,updated_at=? WHERE id=?""",
+                            (state, int(checked_at_ms), int(checked_at_ms),
+                             json.dumps(sorted(vantages)), json.dumps(evidence), now,
+                             incident_id),
+                        )
+                        continue
+                    if transition and transition.get("state") == "recovered" and state == "open":
+                        state = "recovering"
+                        recovery_started = int(checked_at_ms)
+                        recoveries = int(transition.get("path_consecutive_successes") or 3)
+                        self._record_edge_incident_event(
+                            db, incident_id, "recovery_observed", state,
+                            vantage_id, checked_at_ms, evidence,
+                        )
+                    elif state == "recovering":
+                        recoveries += 1 if int(row["last_observed_at_ms"]) != int(checked_at_ms) else 0
+                    if (state == "recovering" and recovery_started is not None
+                            and recoveries >= required_recoveries
+                            and int(checked_at_ms) - int(recovery_started) >= stable_for_ms):
+                        state = "resolved"
+                        self._record_edge_incident_event(
+                            db, incident_id, "recovery_confirmed", state,
+                            vantage_id, checked_at_ms, evidence,
+                        )
+                        actions.append({
+                            "action": "resolved", "incident_id": incident_id,
+                            "zone_id": zone_id, "state": state,
+                            "affected_live": bool(row["affected_live"]),
+                            "first_observed_at_ms": int(row["first_observed_at_ms"]),
+                            "confirmed_at_ms": row["confirmed_at_ms"],
+                            "observed_at_ms": int(checked_at_ms),
+                            "recovery_observations": recoveries,
+                            "evidence": evidence,
+                        })
+                        db.execute(
+                            """UPDATE edge_reachability_incidents
+                               SET state=?,active=0,resolved_at_ms=?,last_observed_at_ms=?,
+                                   recovery_observations=?,vantage_ids_json=?,
+                                   latest_evidence_json=?,updated_at=? WHERE id=?""",
+                            (state, int(checked_at_ms), int(checked_at_ms), recoveries,
+                             json.dumps(sorted(vantages)), json.dumps(evidence), now,
+                             incident_id),
+                        )
+                        continue
+
+                db.execute(
+                    """UPDATE edge_reachability_incidents
+                       SET state=?,affected_live=?,recovery_started_at_ms=?,
+                           last_observed_at_ms=?,failure_observations=?,
+                           recovery_observations=?,vantage_ids_json=?,
+                           latest_evidence_json=?,updated_at=? WHERE id=?""",
+                    (state, int(bool(row["affected_live"]) or zone_id in active_zone_ids),
+                     recovery_started, int(checked_at_ms), failures, recoveries,
+                     json.dumps(sorted(vantages)), json.dumps(evidence), now,
+                     incident_id),
+                )
+        return actions
+
+    def edge_reachability_incidents(
+        self, *, limit: int = 100, active_only: bool = False,
+        include_events: bool = False,
+    ) -> list[dict[str, Any]]:
+        where = " WHERE active=1" if active_only else ""
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM edge_reachability_incidents" + where
+                + " ORDER BY updated_at DESC LIMIT ?", (max(1, min(int(limit), 500)),),
+            ).fetchall()
+            zones = {
+                str(row["zone_id"]): dict(row) for row in db.execute(
+                    "SELECT zone_id,name,node_alias,address FROM o3_zones"
+                ).fetchall()
+            }
+            incidents = [dict(row) for row in rows]
+            for incident in incidents:
+                zone = zones.get(str(incident["zone_id"])) or {}
+                incident["zone_name"] = zone.get("name") or incident["zone_id"]
+                incident["node_alias"] = zone.get("node_alias")
+                incident["address"] = zone.get("address")
+                incident["active"] = bool(incident["active"])
+                incident["affected_live"] = bool(incident["affected_live"])
+                incident["vantage_ids"] = json.loads(
+                    incident.pop("vantage_ids_json") or "[]"
+                )
+                incident["latest_evidence"] = json.loads(
+                    incident.pop("latest_evidence_json") or "{}"
+                )
+                if include_events:
+                    events = db.execute(
+                        """SELECT * FROM edge_reachability_incident_events
+                           WHERE incident_id=? ORDER BY sequence""",
+                        (incident["id"],),
+                    ).fetchall()
+                    incident["events"] = []
+                    for event_row in events:
+                        event = dict(event_row)
+                        event["evidence"] = json.loads(
+                            event.pop("evidence_json") or "{}"
+                        )
+                        incident["events"].append(event)
+        return incidents
 
     @staticmethod
     def _probe_vantage_id(value: str) -> str:
@@ -9043,7 +9985,8 @@ class Store:
                                reason: str | None = None, priority: int = 0,
                                max_attempts: int = 5,
                                depends_on: list[str] | None = None,
-                               lane: str | None = None) -> dict[str, Any]:
+                               lane: str | None = None,
+                               exclusion_key: str | None = None) -> dict[str, Any]:
         """Persist and coalesce desired reconciliation work by stable key.
 
         Enqueuing while a worker owns the key increments its generation. The
@@ -9056,6 +9999,11 @@ class Store:
         selected_lane = str(lane or reconciliation_lane(kind))
         if selected_lane not in RECONCILIATION_LANES:
             raise ValueError(f"invalid reconciliation lane: {selected_lane}")
+        selected_exclusion = str(
+            exclusion_key or f"{scope_type}:{scope_id}"
+        ).strip()
+        if not selected_exclusion:
+            raise ValueError("reconciliation exclusion_key is required")
         now, now_ms = utc_now(), int(time.time() * 1000)
         with self.connect() as db:
             existing = db.execute(
@@ -9121,7 +10069,7 @@ class Store:
                 ))
                 db.execute(
                     """UPDATE reconciliation_jobs SET kind=?,lane=?,scope_type=?,scope_id=?,
-                       trigger=?,payload_json=?,reasons_json=?,depends_on_json=?,
+                       trigger=?,payload_json=?,reasons_json=?,depends_on_json=?,exclusion_key=?,
                        status=?,generation=generation+?,priority=max(priority,?),
                        attempts=CASE WHEN status='running' THEN attempts ELSE 0 END,
                        max_attempts=?,available_at_ms=?,updated_at=?,finished_at=NULL,
@@ -9134,6 +10082,7 @@ class Store:
                      json.dumps(redact(merged_payload), ensure_ascii=False),
                      json.dumps(reasons, ensure_ascii=False),
                      json.dumps(dependencies, ensure_ascii=False),
+                     selected_exclusion,
                      "running" if running else "pending", int(desired_changed),
                      int(priority),
                      max(1, int(max_attempts)), now_ms, now, key),
@@ -9142,13 +10091,14 @@ class Store:
                 db.execute(
                     """INSERT INTO reconciliation_jobs
                        (work_key,kind,lane,scope_type,scope_id,trigger,payload_json,
-                        reasons_json,depends_on_json,status,generation,priority,attempts,max_attempts,
+                        reasons_json,depends_on_json,exclusion_key,status,generation,priority,attempts,max_attempts,
                         available_at_ms,created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,'pending',1,?,0,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,'pending',1,?,0,?,?,?,?)""",
                     (key, str(kind), selected_lane, str(scope_type), str(scope_id), str(trigger),
                      json.dumps(redact(merged_payload), ensure_ascii=False),
                      json.dumps(reasons, ensure_ascii=False),
-                     json.dumps(dependencies, ensure_ascii=False), int(priority),
+                     json.dumps(dependencies, ensure_ascii=False), selected_exclusion,
+                     int(priority),
                      max(1, int(max_attempts)), now_ms, now, now),
                 )
             row = db.execute(
@@ -9170,7 +10120,8 @@ class Store:
                 item[target] = fallback
         return item
 
-    def claim_reconciliation_job(self, lane: str | None = None) -> dict[str, Any] | None:
+    def claim_reconciliation_job(self, lane: str | None = None, *,
+                                 owner: str | None = None) -> dict[str, Any] | None:
         if lane is not None and lane not in RECONCILIATION_LANES:
             raise ValueError(f"invalid reconciliation lane: {lane}")
         now, now_ms = utc_now(), int(time.time() * 1000)
@@ -9185,7 +10136,8 @@ class Store:
                 db.execute("BEGIN IMMEDIATE")
                 db.execute(
                     """UPDATE reconciliation_jobs SET status='pending',available_at_ms=?,
-                       updated_at=?,claimed_at=NULL,error='job lease expired'
+                       updated_at=?,claimed_at=NULL,error='job lease expired',
+                       claim_token=NULL,claim_owner=NULL,last_lease_renewed_at_ms=NULL
                        WHERE status='running' AND lease_expires_at_ms IS NOT NULL
                          AND lease_expires_at_ms<?""",
                     (now_ms, now, now_ms),
@@ -9206,9 +10158,7 @@ class Store:
                    AND NOT EXISTS (
                      SELECT 1 FROM reconciliation_jobs AS active
                      WHERE active.status='running'
-                       AND active.lane=pending.lane
-                       AND active.scope_type=pending.scope_type
-                       AND active.scope_id=pending.scope_id
+                       AND active.exclusion_key=pending.exclusion_key
                    )
                    ORDER BY CASE WHEN pending.available_at_ms<=? THEN 1 ELSE 0 END DESC,
                             pending.priority DESC,pending.available_at_ms,
@@ -9257,13 +10207,21 @@ class Store:
                 db.commit()
                 return None
             generation = int(row["generation"])
-            db.execute(
+            claim_token = secrets.token_urlsafe(24)
+            claim_owner = str(owner or f"pid:{os.getpid()}")[:200]
+            updated = db.execute(
                 """UPDATE reconciliation_jobs SET status='running',
                    claimed_generation=?,attempts=attempts+1,claimed_at=?,
-                   updated_at=?,operation_id=NULL,error=NULL,lease_expires_at_ms=?
-                   WHERE work_key=?""",
-                (generation, now, now, now_ms + 15 * 60 * 1000, row["work_key"]),
+                   updated_at=?,operation_id=NULL,error=NULL,lease_expires_at_ms=?,
+                   claim_token=?,claim_owner=?,lease_epoch=lease_epoch+1,
+                   last_lease_renewed_at_ms=?
+                   WHERE work_key=? AND status='pending'""",
+                (generation, now, now, now_ms + 15 * 60 * 1000,
+                 claim_token, claim_owner, now_ms, row["work_key"]),
             )
+            if not updated.rowcount:
+                db.commit()
+                return None
             claimed = db.execute(
                 "SELECT * FROM reconciliation_jobs WHERE work_key=?",
                 (row["work_key"],),
@@ -9277,26 +10235,33 @@ class Store:
             db.close()
 
     def attach_reconciliation_operation(self, work_key: str,
-                                        operation_id: str) -> None:
+                                        operation_id: str, *,
+                                        claim_token: str,
+                                        lease_epoch: int) -> None:
         with self.connect() as db:
-            db.execute(
+            cursor = db.execute(
                 """UPDATE reconciliation_jobs SET operation_id=?,updated_at=?
-                   WHERE work_key=? AND status='running'""",
-                (str(operation_id), utc_now(), str(work_key)),
+                   WHERE work_key=? AND status='running' AND claim_token=?
+                     AND lease_epoch=?""",
+                (str(operation_id), utc_now(), str(work_key), str(claim_token),
+                 int(lease_epoch)),
             )
+            if not cursor.rowcount:
+                raise LostJobLease(f"reconciliation lease lost for {work_key}")
 
     def finish_reconciliation_job(self, work_key: str, claimed_generation: int,
-                                  *, error: str | None = None) -> str:
+                                  *, claim_token: str, lease_epoch: int,
+                                  error: str | None = None) -> str:
         """Finish one claim, preserving events coalesced during execution."""
         now, now_ms = utc_now(), int(time.time() * 1000)
         with self.connect() as db:
             row = db.execute(
-                "SELECT * FROM reconciliation_jobs WHERE work_key=?", (str(work_key),)
+                """SELECT * FROM reconciliation_jobs WHERE work_key=?
+                   AND status='running' AND claim_token=? AND lease_epoch=?""",
+                (str(work_key), str(claim_token), int(lease_epoch)),
             ).fetchone()
             if not row:
-                return "missing"
-            if str(row["status"]) == "cancelled":
-                return "cancelled"
+                raise LostJobLease(f"reconciliation lease lost for {work_key}")
             changed = int(row["generation"]) > int(claimed_generation)
             if error is None and not changed:
                 status, available, attempts, final_error = "succeeded", now_ms, 0, None
@@ -9314,23 +10279,35 @@ class Store:
                     delay = min(300, 5 * (3 ** max(0, attempts - 1)))
                     available = now_ms + delay * 1000
                 final_error = str(error)[:2000]
-            db.execute(
+            cursor = db.execute(
                 """UPDATE reconciliation_jobs SET status=?,available_at_ms=?,
-                   attempts=?,updated_at=?,finished_at=?,error=?,lease_expires_at_ms=NULL
-                   WHERE work_key=?""",
-                (status, available, attempts, now, finished, final_error, str(work_key)),
+                   attempts=?,updated_at=?,finished_at=?,error=?,lease_expires_at_ms=NULL,
+                   claim_token=NULL,claim_owner=NULL,last_lease_renewed_at_ms=NULL
+                   WHERE work_key=? AND status='running' AND claim_token=?
+                     AND lease_epoch=?""",
+                (status, available, attempts, now, finished, final_error, str(work_key),
+                 str(claim_token), int(lease_epoch)),
             )
+            if not cursor.rowcount:
+                raise LostJobLease(f"reconciliation lease lost for {work_key}")
         return status
 
     def checkpoint_reconciliation_job(self, work_key: str, phase: str,
-                                      checkpoint: dict[str, Any]) -> None:
+                                      checkpoint: dict[str, Any], *,
+                                      claim_token: str, lease_epoch: int) -> None:
+        now_ms = int(time.time() * 1000)
         with self.connect() as db:
-            db.execute(
+            cursor = db.execute(
                 """UPDATE reconciliation_jobs SET phase=?,checkpoint_json=?,updated_at=?,
-                   lease_expires_at_ms=? WHERE work_key=? AND status='running'""",
+                   lease_expires_at_ms=?,last_lease_renewed_at_ms=?
+                   WHERE work_key=? AND status='running' AND claim_token=?
+                     AND lease_epoch=?""",
                 (str(phase), json.dumps(redact(checkpoint), ensure_ascii=False), utc_now(),
-                 int(time.time() * 1000) + 15 * 60 * 1000, str(work_key)),
+                 now_ms + 15 * 60 * 1000, now_ms, str(work_key), str(claim_token),
+                 int(lease_epoch)),
             )
+            if not cursor.rowcount:
+                raise LostJobLease(f"reconciliation lease lost for {work_key}")
 
     def cancel_reconciliation_job(self, work_key: str) -> dict[str, Any]:
         now = utc_now()
@@ -9404,7 +10381,9 @@ class Store:
             cursor = db.execute(
                 """UPDATE reconciliation_jobs SET status='pending',
                    available_at_ms=?,updated_at=?,claimed_at=NULL,
-                   lease_expires_at_ms=NULL,error='controller restarted while job was running'
+                   lease_expires_at_ms=NULL,claim_token=NULL,claim_owner=NULL,
+                   last_lease_renewed_at_ms=NULL,
+                   error='controller restarted while job was running'
                    WHERE status='running'""",
                 (now_ms, now),
             )
@@ -9471,16 +10450,24 @@ class Store:
             )
         return operation_id
 
+    @staticmethod
+    def _next_operation_sequence(db: Any, operation_id: str) -> int:
+        row = db.execute(
+            """UPDATE controller_operations
+               SET next_event_sequence=next_event_sequence+1
+               WHERE id=? RETURNING next_event_sequence""",
+            (str(operation_id),),
+        ).fetchone()
+        if row is None:
+            raise KeyError(operation_id)
+        return int(row[0])
+
     def record_operation_event(self, operation_id: str, stage: str, message: str,
                                *, level: str = "info",
                                details: dict[str, Any] | None = None) -> None:
         now = utc_now()
         with self.connect() as db:
-            sequence = int(db.execute(
-                """SELECT coalesce(max(sequence),0)+1
-                   FROM controller_operation_events WHERE operation_id=?""",
-                (str(operation_id),),
-            ).fetchone()[0])
+            sequence = self._next_operation_sequence(db, operation_id)
             db.execute(
                 """INSERT INTO controller_operation_events
                    (operation_id,sequence,level,stage,message,details_json,created_at)
@@ -9515,11 +10502,7 @@ class Store:
                 ))
             except (TypeError, ValueError):
                 duration_ms = None
-            sequence = int(db.execute(
-                """SELECT coalesce(max(sequence),0)+1
-                   FROM controller_operation_events WHERE operation_id=?""",
-                (str(operation_id),),
-            ).fetchone()[0])
+            sequence = self._next_operation_sequence(db, operation_id)
             db.execute(
                 """INSERT INTO controller_operation_events
                    (operation_id,sequence,level,stage,message,details_json,created_at)
@@ -9543,11 +10526,7 @@ class Store:
             ).fetchall()
             for row in rows:
                 operation_id = str(row["id"])
-                sequence = int(db.execute(
-                    """SELECT coalesce(max(sequence),0)+1
-                       FROM controller_operation_events WHERE operation_id=?""",
-                    (operation_id,),
-                ).fetchone()[0])
+                sequence = self._next_operation_sequence(db, operation_id)
                 db.execute(
                     """INSERT INTO controller_operation_events
                        (operation_id,sequence,level,stage,message,details_json,created_at)

@@ -17,6 +17,7 @@ from typing import Any
 from .store import Store
 from .ports import AGENT_API_PORT
 from .topology import customer_port
+from .edge_lifecycle import EdgeLifecycleService
 
 
 # Agent heartbeats are frequent. Keeping a generous three-minute window avoids
@@ -233,8 +234,17 @@ def _min_cost_physical_assignment(items: list[dict[str, Any]], physical_ids: lis
 
 
 class RoutingOrchestrator:
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, *, edge_promotion_enforced: bool = False):
         self.store = store
+        self.edge_promotion_enforced = bool(edge_promotion_enforced)
+
+    def _zone_is_eligible(self, zone: dict[str, Any]) -> bool:
+        return (
+            _zone_is_routable(zone)
+            and EdgeLifecycleService.eligible(
+                zone, enforced=self.edge_promotion_enforced,
+            )
+        )
 
     def build_replacement_plan(
         self, replacements: dict[str, str], *, source_plan_id: int | None = None,
@@ -263,7 +273,7 @@ class RoutingOrchestrator:
         reachability = self.store.reachability()
         for source, target in normalized.items():
             target_zone = zones.get(target)
-            if target_zone is None or not _zone_is_routable(target_zone):
+            if target_zone is None or not self._zone_is_eligible(target_zone):
                 raise ValueError(f"replacement target {target} is not active and routable")
             source_zone = self.store.zone_record(source)
             if source_zone is None:
@@ -463,7 +473,10 @@ class RoutingOrchestrator:
             raise ValueError("samples must be between 3 and 20")
         if not 100 <= timeout_ms <= 5000:
             raise ValueError("timeout_ms must be between 100 and 5000")
-        zones = [zone for zone in self.store.routable_zone_connections() if _zone_is_routable(zone)]
+        zones = [
+            zone for zone in self.store.routable_zone_connections()
+            if self._zone_is_eligible(zone)
+        ]
         reachability = self.store.reachability()
         relays = [zone for zone in zones if zone["role"] == "relay" and _node_host(zone)
                   and _relay_is_reachable(zone, reachability.get(str(zone["zone_id"])))]
@@ -558,7 +571,10 @@ class RoutingOrchestrator:
             (row["source_zone"], row["target_zone"]): row
             for row in probes if row["received"] > 0 and row["median_ms"] is not None
         }
-        zones = [zone for zone in self.store.routable_zone_connections() if _zone_is_routable(zone)]
+        zones = [
+            zone for zone in self.store.routable_zone_connections()
+            if self._zone_is_eligible(zone)
+        ]
         zones_by_id = {str(zone["zone_id"]): zone for zone in zones}
         route_bindings = self.store.route_bindings()
         reachability = self.store.reachability()
