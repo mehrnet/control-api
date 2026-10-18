@@ -112,6 +112,12 @@ def main() -> None:
                     user, args.maintenance_db,
                     "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                     f"WHERE datname='{database}' AND pid <> pg_backend_pid(); "
+                )
+                # PostgreSQL does not allow DROP DATABASE in the same command
+                # batch as another statement.  Keep both calls separate so a
+                # successful drill cannot leave a disposable DB behind.
+                docker_psql(
+                    user, args.maintenance_db,
                     f'DROP DATABASE IF EXISTS "{database}"',
                 )
             except Exception:
