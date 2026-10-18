@@ -85,6 +85,15 @@ def test_server_provider_test_is_available_before_save():
     assert "payload.region_allowlist=" in script
 
 
+def test_saved_server_provider_secrets_are_preloaded_masked_for_editing():
+    script = (ROOT / "web/assets/app.js").read_text()
+
+    assert "async function preloadServerProviderSecrets(provider)" in script
+    assert "if(provider)preloadServerProviderSecrets(provider)" in script
+    assert "Saved credential loaded. Use the eye button to reveal it." in script
+    assert "All API requests for this account use this proxy." in script
+
+
 def test_cloud_actions_require_confirmation_when_destructive():
     html = (ROOT / "web/index.html").read_text()
     script = (ROOT / "web/assets/app.js").read_text()
