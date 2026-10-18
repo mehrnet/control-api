@@ -78,6 +78,32 @@ from .panel_adapters import PanelResourceAdapter
 logger = logging.getLogger("o3.controller")
 
 
+def evaluate_worker_freshness(
+    worker_rows: list[dict[str, Any]], *, required_workers: set[str],
+    cadence: dict[str, int], now: datetime,
+) -> tuple[bool, list[str]]:
+    """Annotate worker history while gating only active worker contracts."""
+    observed_workers: set[str] = set()
+    workers_fresh = True
+    for row in worker_rows:
+        worker = str(row.get("worker") or "")
+        observed_workers.add(worker)
+        stamp = row.get("last_started_at") or row.get("last_success_at")
+        try:
+            age = max(0.0, (now - datetime.fromisoformat(str(stamp))).total_seconds())
+        except (TypeError, ValueError):
+            age = None
+        maximum = cadence.get(worker, 300)
+        row["age_seconds"] = age
+        row["max_age_seconds"] = maximum
+        row["fresh"] = age is not None and age <= maximum
+        row["readiness_critical"] = worker in required_workers
+        if row["readiness_critical"] and not row["fresh"]:
+            workers_fresh = False
+    missing_workers = sorted(required_workers - observed_workers)
+    return workers_fresh and not missing_workers, missing_workers
+
+
 def resolve_probe_endpoint(candidates: list[dict[str, Any]]) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
     """Resolve endpoint attribution only when every candidate agrees."""
     signatures: dict[tuple[Any, ...], dict[str, Any]] = {}
@@ -2743,7 +2769,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         worker_rows = store.worker_health() if database_ok else []
         cadence = {
             "telemetry": max(90, settings.telemetry_interval_seconds * 3),
-            "reconciliation": 90,
             "versioning": 30,
             "certificates": 180,
             "access-log-compiler": 60,
@@ -2752,33 +2777,21 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "panel-fingerprints": max(300, settings.scan_interval_seconds * 3),
             "maintenance": max(300, settings.maintenance_interval_seconds * 3),
         }
-        worker_fresh = True
+        cadence.update({f"reconciliation-{lane}": 90 for lane in RECONCILIATION_LANES})
         required_workers = {
-            "telemetry", "reconciliation", "versioning", "certificates",
+            "telemetry", "versioning", "certificates",
             "access-log-compiler",
             "server-provider-cache",
+            *(f"reconciliation-{lane}" for lane in RECONCILIATION_LANES),
         }
         if settings.scan_interval_seconds > 0:
             required_workers.add("panel-fingerprints")
         if settings.maintenance_interval_seconds > 0:
             required_workers.add("maintenance")
-        observed_workers: set[str] = set()
-        for row in worker_rows:
-            observed_workers.add(str(row.get("worker")))
-            stamp = row.get("last_started_at") or row.get("last_success_at")
-            try:
-                age = max(0.0, (now - datetime.fromisoformat(str(stamp))).total_seconds())
-            except (TypeError, ValueError):
-                age = None
-            maximum = cadence.get(str(row.get("worker")), 300)
-            row["age_seconds"] = age
-            row["max_age_seconds"] = maximum
-            row["fresh"] = age is not None and age <= maximum
-            if str(row.get("worker")) in required_workers and not row["fresh"]:
-                worker_fresh = False
-        missing_workers = sorted(required_workers - observed_workers)
-        if missing_workers:
-            worker_fresh = False
+        worker_fresh, missing_workers = evaluate_worker_freshness(
+            worker_rows, required_workers=required_workers,
+            cadence=cadence, now=now,
+        )
         leader_required = settings.process_role in {"all", "worker"}
         threads_ok = not leader_required or bool(thread_rows) and all(
             item["alive"] for item in thread_rows
