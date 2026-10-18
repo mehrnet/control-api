@@ -187,6 +187,32 @@ def test_ipv6_heartbeat_keeps_the_last_verified_ipv4_endpoint(tmp_path: Path) ->
     assert store.zone_connection("dual-stack-node")["api_url"] == "http://8.8.4.4:63003"
 
 
+def test_bootstrap_reconcile_is_a_durable_node_job(tmp_path: Path,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    store.upsert_zone({
+        "id": "queued-bootstrap", "name": "Queued bootstrap", "role": "relay",
+        "address": "8.8.8.8", "api_url": "http://8.8.8.8:63003",
+        "api_token": "node-secret",
+    })
+    monkeypatch.setattr(
+        "o3_controller.app.reconcile_zone",
+        lambda *_args, **_kwargs: pytest.fail("bootstrap endpoint must not reconcile inline"),
+    )
+    reconcile = endpoint(
+        app, "/00000000-0000-4000-8000-000000000099/agent/reconcile/{zone_id}",
+    )
+    response = reconcile("queued-bootstrap")
+
+    assert response["status"] == "accepted"
+    job = store.reconciliation_job("zone:queued-bootstrap")
+    assert job is not None
+    assert job["kind"] == "zone.reconcile"
+    assert job["status"] == "pending"
+    assert job["payload"]["force_node_refresh"] is True
+
+
 def test_agent_installer_preserves_an_existing_docker_runtime() -> None:
     script = Path("o3-agent/install/install.sh").read_text()
     assert "if ! command -v docker" in script

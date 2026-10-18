@@ -622,12 +622,12 @@ echo "O3 agent installation is running as o3-bootstrap.service."
 echo "Progress: journalctl -fu o3-bootstrap.service"
 """
 
-    def classify_auto_zone(zone_id: str) -> None:
-        """Classify a newly enrolled node without exposing it to routing early."""
+    def classify_auto_zone(zone_id: str) -> dict[str, Any]:
+        """Classify a newly enrolled node inside its durable node-lane job."""
         try:
             zone = store.zone_connection(zone_id)
             if not zone or zone.get("role_mode") != "auto" or zone.get("role") != "auto":
-                return
+                return {"zone_id": zone_id, "status": "not-applicable"}
             observed = None
             started = time.monotonic()
             for _ in range(12):
@@ -647,7 +647,7 @@ echo "Progress: journalctl -fu o3-bootstrap.service"
                     store.save_bedrock_probe(zone_id, ok=False, error=str(exc))
                 store.upsert_zone({**zone, "id": zone_id, "provision_state": "probe_failed",
                     "classification_reason": json.dumps(diagnostic)}, zone_id)
-                return
+                return {"zone_id": zone_id, "status": "probe-failed", "diagnostic": diagnostic}
             host = observed["observability"].get("host") or {}
             hardware = host.get("hardware") or {}
             cpu_count = int(hardware.get("cpu_logical_count") or (host.get("load") or {}).get("cpu_count") or 0)
@@ -694,22 +694,27 @@ echo "Progress: journalctl -fu o3-bootstrap.service"
             reconcile_zone(settings, store, zone_id, force_node_refresh=(effective_role == "physical"))
             ready = store.zone_connection(zone_id) or classified
             store.upsert_zone({**ready, "id": zone_id, "provision_state": "ready"}, zone_id)
+            return {"zone_id": zone_id, "status": "ready", "role": effective_role,
+                    "node_number": number, "reason": reason}
         except Exception as exc:
             current = store.zone_connection(zone_id)
             if current:
                 store.upsert_zone({**current, "id": zone_id, "provision_state": "error",
                     "classification_reason": json.dumps({"error": str(exc)})}, zone_id)
-        finally:
-            with auto_classification_guard:
-                auto_classifications.discard(zone_id)
+            raise
 
-    def start_auto_classification(zone_id: str) -> None:
-        with auto_classification_guard:
-            if zone_id in auto_classifications:
-                return
-            auto_classifications.add(zone_id)
-        threading.Thread(target=classify_auto_zone, args=(zone_id,),
-                         name=f"o3-classify-{zone_id}", daemon=True).start()
+    def start_auto_classification(zone_id: str) -> dict[str, Any]:
+        """Persist auto enrollment classification instead of spawning a thread.
+
+        Duplicate heartbeats coalesce on the zone key, survive worker handoff,
+        and expose progress/error state in the normal reconciliation timeline.
+        """
+        return store.enqueue_reconciliation(
+            f"zone-classify:{zone_id}", "zone.classify", scope_type="zone",
+            scope_id=zone_id, trigger="agent.enrollment", priority=90,
+            payload={"zone_id": zone_id},
+            reason="new auto-provisioned edge requires classification", max_attempts=8,
+        )
 
     def upgrade_command(zone_id: str) -> str:
         zone = store.zone_connection(zone_id)
@@ -958,11 +963,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         store.upsert_zone({**zone, "id": zone_id, "address": address,
                            "api_url": candidate_url}, zone_id)
         try:
-            # A control-plane-only port migration must not rebuild containers,
-            # routes, DNS, or customer-facing configuration. An IP change still
-            # requires the full endpoint reconciliation.
-            if address != old_address:
-                reconcile_zone(settings, store, zone_id, force_node_refresh=True)
             store.observe_zone_identity(
                 zone_id, ipv4=address, state="online",
                 machine_id_hash=identity["machine_id_hash"],
@@ -977,6 +977,16 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         # fleet-wide threads.
         if address == old_address:
             return
+
+        # Identity verification above is intentionally synchronous: it is the
+        # security boundary for accepting a new advertised endpoint.  All
+        # state-changing convergence follows through the leased node lane.
+        store.enqueue_reconciliation(
+            f"zone:{zone_id}", "zone.reconcile", scope_type="zone",
+            scope_id=zone_id, trigger="heartbeat.ip-change", priority=105,
+            payload={"zone_id": zone_id, "force_node_refresh": True},
+            reason=f"zone endpoint changed from {old_address} to {address}",
+        )
 
         assignments = store.routing_overview().get("assignments") or []
         dependent_relays = sorted({
@@ -1030,6 +1040,16 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 "zone_id": zone_id, "address": payload["address"],
                 "management_port": management_port,
             }
+        if kind == "zone.classify":
+            zone_id = str(payload.get("zone_id") or job.get("scope_id") or "")
+            if not zone_id:
+                raise ValueError("auto classification job has no zone id")
+            checkpoint("agent-readiness", {"zone_id": zone_id})
+            result = classify_auto_zone(zone_id)
+            checkpoint("classification-complete", {
+                "zone_id": zone_id, "status": result.get("status"),
+            })
+            return result
         if kind == "agent.release":
             zone_id = str(payload.get("zone_id") or job.get("scope_id") or "")
             release = str(payload.get("release") or "")
@@ -6057,18 +6077,16 @@ exec sudo "$tmp"
 
     @app.post(prefix + "/agent/reconcile/{zone_id}")
     def bootstrap_reconcile(zone_id: str) -> dict[str, Any]:
-        with reconcile_locks_guard:
-            zone_lock = reconcile_locks.setdefault(zone_id, threading.Lock())
-        if not zone_lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="this zone is already reconciling")
-        try:
-            return reconcile_zone(settings, store, zone_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        finally:
-            zone_lock.release()
+        if store.zone_connection(zone_id) is None:
+            raise HTTPException(status_code=404, detail=f"zone not found: {zone_id}")
+        job = store.enqueue_reconciliation(
+            f"zone:{zone_id}", "zone.reconcile", scope_type="zone",
+            scope_id=zone_id, trigger="agent.bootstrap", priority=110,
+            payload={"zone_id": zone_id, "force_node_refresh": True},
+            reason="agent requested initial desired state", max_attempts=10,
+        )
+        return {"status": "accepted", "work_key": job["work_key"],
+                "generation": job["generation"], "zone_id": zone_id}
 
     @app.post(prefix + "/api/v1/scan")
     def scan() -> dict[str, Any]:
