@@ -7689,8 +7689,7 @@ class Store:
             for row in self.endpoint_leases()
         }
         endpoints = []
-        zone_targets: dict[str, list[dict[str, Any]]] = {}
-        representative_ports: list[dict[str, Any]] = []
+        representative_endpoints: list[dict[str, Any]] = []
         active_ingress_zones: set[str] = set()
         for row in assignments:
             key = (str(row["panel_id"]), str(row["host_id"]))
@@ -7700,12 +7699,6 @@ class Store:
             ingress_zone = str(row.get("relay_zone") or row.get("physical_zone") or "")
             if ingress_zone:
                 active_ingress_zones.add(ingress_zone)
-            if port and len(representative_ports) < 3 and not any(
-                target["port"] == port for target in representative_ports
-            ):
-                representative_ports.append({
-                    "port": port, "panel_id": key[0], "host_id": key[1],
-                })
             for name in names:
                 host = str(name or "").strip().rstrip(".").lower()
                 if not host or not port:
@@ -7719,35 +7712,49 @@ class Store:
                     "path_mode": row.get("path_mode"),
                 }
                 endpoints.append(item)
-                targets = zone_targets.setdefault(ingress_zone, [])
-                if len(targets) < 3 and not any(
-                    target["host"] == host and target["port"] == port for target in targets
-                ):
-                    targets.append({
-                        "host": host, "port": port, "panel_id": key[0],
-                        "host_id": key[1], "target_role": "active-ingress",
-                    })
-        # Standby route candidates have no customer hostname pointed at them,
-        # but their staged nftables maps should still accept the same stable
-        # public ports. Probe those candidates by direct address so sequential
-        # failures can quarantine them before the planner needs them. Never mix
-        # these checks into an active ingress zone: a direct-IP success must not
-        # mask a blocked customer-facing hostname.
-        for zone in self.routable_zone_connections():
-            zone_id = str(zone.get("zone_id") or "")
-            if not zone_id or zone_id in active_ingress_zones:
-                continue
-            host = str(zone.get("observed_ipv4") or zone.get("address") or "").strip()
-            if not host:
-                continue
-            zone_targets[zone_id] = [
-                {
-                    **target, "host": host,
-                    "target_role": "standby-candidate",
+                selector = {
+                    "panel_id": key[0], "host_id": key[1],
+                    "endpoint_host": host, "endpoint_port": port,
                 }
-                for target in representative_ports
-            ]
+                if len(representative_endpoints) < 12 and selector not in representative_endpoints:
+                    representative_endpoints.append(selector)
+        # Candidate addresses are never emitted as raw TCP/SSH/ICMP targets.
+        # Iranian vantages clone a known-good subscription outbound and replace
+        # only its network destination, preserving SNI, Host and credentials.
+        with self.connect() as db:
+            promotions = {
+                str(row["zone_id"]): dict(row) for row in db.execute(
+                    "SELECT * FROM edge_promotions"
+                ).fetchall()
+            }
+        candidate_xray_tests = []
+        for zone in self.zone_connections():
+            zone_id = str(zone.get("zone_id") or "")
+            if not zone_id:
+                continue
+            promotion = promotions.get(zone_id) or {}
+            if zone_id in active_ingress_zones and not promotion.get("candidate_address"):
+                continue
+            address = str(
+                promotion.get("candidate_address")
+                or zone.get("observed_ipv4") or zone.get("advertised_ipv4")
+                or zone.get("address") or ""
+            ).strip()
+            try:
+                if ipaddress.ip_address(address).version != 4:
+                    continue
+            except ValueError:
+                continue
+            generation = int(promotion.get("generation") or 0)
+            identity = f"{zone_id}\0{generation}\0{address}"
+            candidate_xray_tests.append({
+                "test_id": hashlib.sha256(identity.encode()).hexdigest()[:20],
+                "zone_id": zone_id, "candidate_address": address,
+                "generation": generation,
+                "selectors": representative_endpoints[:3],
+            })
         return {
+            "probe_contract_version": 2,
             "generated_at_ms": int(time.time() * 1000),
             "address_family": "ipv4",
             "panels": [
@@ -7758,7 +7765,8 @@ class Store:
                 for row in panels
             ],
             "endpoints": endpoints,
-            "zone_targets": zone_targets,
+            "zone_targets": {},
+            "candidate_xray_tests": candidate_xray_tests[:64],
             "xray_targets": [
                 "https://www.google.com/generate_204",
                 "https://www.youtube.com/generate_204",
@@ -9210,6 +9218,33 @@ class Store:
                     tuple(selected),
                 ).fetchall()
             }
+            promotions = {
+                str(row["zone_id"]): dict(row) for row in db.execute(
+                    f"""SELECT * FROM edge_promotions
+                        WHERE zone_id IN ({placeholders})""",
+                    tuple(selected),
+                ).fetchall()
+            }
+            candidate_evidence: dict[str, dict[str, list[dict[str, Any]]]] = {}
+            for row in db.execute(
+                f"""SELECT * FROM edge_promotion_evidence
+                    WHERE zone_id IN ({placeholders})
+                      AND gate_name='customer_path'
+                      AND observed_at_ms>=?
+                    ORDER BY observed_at_ms DESC,id DESC""",
+                (*selected, current_ms - 600_000),
+            ).fetchall():
+                item = dict(row)
+                promotion = promotions.get(str(item["zone_id"])) or {}
+                if (int(item.get("generation") or 0)
+                        != int(promotion.get("generation") or -1)):
+                    continue
+                vantage_id = str(item.get("vantage_id") or "")
+                if not vantage_id:
+                    continue
+                candidate_evidence.setdefault(str(item["zone_id"]), {}).setdefault(
+                    vantage_id, []
+                ).append(item)
         vantage_evidence: dict[str, dict[str, dict[str, Any]]] = {}
         for report in self.recent_probe_vantage_reports(current_ms - 180_000):
             vantage_id = str(report.get("vantage_id") or "")
@@ -9250,7 +9285,29 @@ class Store:
                 if current_row.get("collected_at_ms") else None
             )
             evidence_by_vantage = vantage_evidence.get(zone_id) or {}
-            if evidence_by_vantage:
+            candidate_rounds = candidate_evidence.get(zone_id) or {}
+            candidate_pass_vantages = []
+            candidate_fail_vantages = []
+            candidate_round_counts: dict[str, dict[str, int]] = {}
+            for vantage_id, rows in candidate_rounds.items():
+                latest = rows[:3]
+                passed = sum(row.get("status") == "passed" for row in latest)
+                failed = sum(row.get("status") == "failed" for row in latest)
+                candidate_round_counts[vantage_id] = {
+                    "observed": len(latest), "passed": passed, "failed": failed,
+                }
+                if len(latest) == 3 and passed == 3:
+                    candidate_pass_vantages.append(vantage_id)
+                if len(latest) == 3 and failed == 3:
+                    candidate_fail_vantages.append(vantage_id)
+            if candidate_rounds:
+                fresh_authoritative = []
+                path_passes = len(candidate_pass_vantages)
+                path_failures = len(candidate_fail_vantages)
+                authoritative_vantages = sorted(
+                    set(candidate_pass_vantages + candidate_fail_vantages)
+                )
+            elif evidence_by_vantage:
                 fresh_authoritative = [
                     {**item, "vantage_id": vantage_id}
                     for vantage_id, item in evidence_by_vantage.items()
@@ -9261,8 +9318,16 @@ class Store:
                     if int(row.get("path_authoritative") or 0) == 1
                     and current_ms - int(row.get("checked_at_ms") or 0) <= 180_000
                 ]
-            path_passes = sum(row.get("path_ok") in (1, True) for row in fresh_authoritative)
-            path_failures = sum(row.get("path_ok") in (0, False) for row in fresh_authoritative)
+            if not candidate_rounds:
+                path_passes = sum(
+                    row.get("path_ok") in (1, True) for row in fresh_authoritative
+                )
+                path_failures = sum(
+                    row.get("path_ok") in (0, False) for row in fresh_authoritative
+                )
+                authoritative_vantages = sorted(
+                    str(row.get("vantage_id")) for row in fresh_authoritative
+                )
             state = plan_states.get(zone_id) or {}
             result[zone_id] = {
                 "zone_id": zone_id,
@@ -9288,9 +9353,8 @@ class Store:
                 ),
                 "authoritative_path_passes": path_passes,
                 "authoritative_path_failures": path_failures,
-                "authoritative_vantages": sorted(
-                    str(row.get("vantage_id")) for row in fresh_authoritative
-                ),
+                "authoritative_vantages": authoritative_vantages,
+                "candidate_probe_rounds": candidate_round_counts,
                 "panel_registrations": registration_counts.get(zone_id, 0),
             }
         return result

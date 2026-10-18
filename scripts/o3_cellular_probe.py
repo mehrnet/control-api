@@ -204,64 +204,6 @@ def network_controls(controller: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def ssh_probe(host: str) -> tuple[bool, float | None, str | None]:
-    started = time.monotonic()
-    try:
-        result = subprocess.run(
-            ["ssh", "-4", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-             "-o", "ConnectionAttempts=1", "-o", "ProxyCommand=none",
-             "-o", "ProxyJump=none", "-o", "ControlMaster=no",
-             "-o", "ControlPath=none", "-o", "StrictHostKeyChecking=accept-new",
-             "root@" + host, "true"],
-            capture_output=True, text=True, timeout=8,
-        )
-        ok = result.returncode == 0
-        return (
-            ok, round((time.monotonic() - started) * 1000, 2) if ok else None,
-            None if ok else (result.stderr.strip()[-250:] or "SSH command failed"),
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, None, f"SSH session failed: {type(exc).__name__}"
-
-
-def data_plane_probe(targets: list[dict[str, Any]]) -> tuple[bool | None, list[dict[str, Any]]]:
-    if not targets:
-        return None, []
-    with ThreadPoolExecutor(max_workers=min(3, len(targets))) as pool:
-        futures = [pool.submit(tcp, str(row["host"]), int(row["port"]), 5.0) for row in targets]
-        results = []
-        for target, future in zip(targets, futures):
-            ok, latency, error = future.result()
-            results.append({
-                "host": target["host"], "port": int(target["port"]),
-                "panel_id": target.get("panel_id"), "host_id": target.get("host_id"),
-                "target_role": target.get("target_role", "active-ingress"),
-                "ok": ok, "latency_ms": latency, "error": error,
-            })
-    return any(row["ok"] for row in results), results
-
-
-def probe_zone(zone: dict[str, Any], zone_targets: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
-    endpoint = urllib.parse.urlsplit(str(zone.get("api_url") or ""))
-    host = endpoint.hostname or str(zone.get("observed_ipv4") or zone.get("address") or "")
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        ssh_future = pool.submit(ssh_probe, host)
-        agent_future = pool.submit(tcp, host, endpoint.port or 63003, 5.0)
-        icmp_future = pool.submit(icmp, host)
-        path_future = pool.submit(data_plane_probe, zone_targets.get(str(zone["zone_id"])) or [])
-        ssh_ok, latency, ssh_error = ssh_future.result()
-        agent_ok, _, agent_error = agent_future.result()
-        icmp_ok, packet_loss, icmp_latency, icmp_error = icmp_future.result()
-        data_plane_ok, data_plane_targets = path_future.result()
-    return {
-        "zone_id": zone["zone_id"], "ssh_ok": ssh_ok, "agent_ok": agent_ok,
-        "latency_ms": latency, "error": ssh_error or agent_error or icmp_error,
-        "icmp_ok": icmp_ok, "packet_loss_pct": packet_loss,
-        "icmp_latency_ms": icmp_latency, "data_plane_ok": data_plane_ok,
-        "data_plane_targets": data_plane_targets,
-    }
-
-
 def xray_due(interval_seconds: int) -> bool:
     try:
         state = json.loads(XRAY_STATE_PATH.read_text())
@@ -349,13 +291,11 @@ def run() -> None:
     cycle_started = time.monotonic()
     config, controller = load_config()
     network = network_controls(controller)
-    zones = config.get("zones")
-    if not isinstance(zones, list):
-        zone_payload, _ = fetch_json(ROOT + "/api/v1/zones", direct=False)
-        zones = zone_payload.get("zones") or []
-    zone_targets = config.get("zone_targets") or {}
-    with ThreadPoolExecutor(max_workers=min(16, max(1, len(zones)))) as pool:
-        results = list(pool.map(lambda zone: probe_zone(zone, zone_targets), zones))
+    # Never expose O3 edge/candidate addresses to an Iranian ISP through SSH,
+    # ICMP, agent-port or raw-TCP probes. General vantage controls above remain
+    # active. The production Go reporter supplies protocol-level Xray evidence;
+    # this compatibility reporter deliberately submits no direct node results.
+    results = []
 
     xray_results = []
     if xray_due(int(config.get("xray_interval_seconds") or 120)):

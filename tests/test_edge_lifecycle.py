@@ -253,6 +253,31 @@ def test_candidate_readiness_counts_latest_independent_vantage_votes(tmp_path):
     assert readiness["authoritative_vantages"] == ["hamrah-aval", "m15"]
 
 
+def test_candidate_readiness_requires_three_rounds_from_both_vantages(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    add_zone(store, "edge-1")
+    service = EdgeLifecycleService(store)
+    service.bootstrap()
+    now_ms = int(time.time() * 1000)
+    generation = int(store.edge_promotion("edge-1")["generation"])
+    for vantage_id in ("hamrah-aval", "m15"):
+        for round_number in range(3):
+            store.record_edge_promotion_evidence(
+                "edge-1", generation, "customer_path", "passed",
+                vantage_id=vantage_id, probe_round=round_number,
+                expires_at_ms=now_ms + 600_000,
+            )
+
+    readiness = store.edge_candidate_readiness(
+        ["edge-1"], now_ms=now_ms,
+    )["edge-1"]
+
+    assert readiness["authoritative_path_passes"] == 2
+    assert readiness["authoritative_path_failures"] == 0
+    assert readiness["authoritative_vantages"] == ["hamrah-aval", "m15"]
+    assert readiness["candidate_probe_rounds"]["hamrah-aval"]["passed"] == 3
+
+
 def test_operator_override_outcome_requires_independent_vantage_agreement(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     add_zone(store, "edge-1")

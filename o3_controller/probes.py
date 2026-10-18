@@ -116,33 +116,23 @@ def partition_reachability_transitions(
 
 
 def path_evidence(item: dict[str, Any], *, vantage_authoritative: bool) -> dict[str, Any]:
-    """Classify a user-facing path independently from administrative SSH."""
-    raw_path = item.get("data_plane_ok")
-    data_plane_ok = raw_path if isinstance(raw_path, bool) else None
+    """Classify an O3 customer path only from protocol-level Xray evidence.
+
+    Administrative reachability and raw socket checks are intentionally not
+    accepted here. Iranian vantages may use those checks for unrelated network
+    controls, but must never expose an O3 edge address through them.
+    """
     raw_xray = item.get("xray_ok")
     xray_ok = raw_xray if isinstance(raw_xray, bool) else None
-    icmp_ok = item.get("icmp_ok") if isinstance(item.get("icmp_ok"), bool) else None
-    fallback_failed = (
-        item.get("ssh_ok") is False
-        and item.get("agent_ok") is False
-        and icmp_ok is False
-        and item.get("icmp_authoritative") is True
-    )
-    # A successful protocol-level check proves that the customer path works,
-    # even if an administrative or representative TCP probe failed. A failed
-    # Xray check is deliberately not sufficient to condemn a whole zone: the
-    # individual subscription, hostname, SNI, or panel rendering may be at
-    # fault. It remains visible as diagnostic evidence and only corroborates a
-    # failed representative customer-port probe.
     if xray_ok is True:
         path_ok = True
-    elif data_plane_ok is not None:
-        path_ok = data_plane_ok
+    elif xray_ok is False and item.get("xray_failure_authoritative") is True:
+        path_ok = False
     else:
-        path_ok = False if fallback_failed else None
+        path_ok = None
     authoritative = bool(
         vantage_authoritative
-        and (xray_ok is True or data_plane_ok is not None or fallback_failed)
+        and (xray_ok is True or path_ok is False)
     )
     return {"path_ok": path_ok, "path_authoritative": authoritative}
 

@@ -87,6 +87,36 @@ func TestParsedOutboundPreservesEndpointAndProtocolNames(t *testing.T) {
 	}
 }
 
+func TestCandidateRewriteChangesOnlyNetworkDestination(t *testing.T) {
+	row, ok := parseShareLink("vless://id@edge.example.com:443?security=tls&sni=sni.example.com&type=ws&host=host.example.com&path=%2Fws", true)
+	if !ok {
+		t.Fatal("link was not parsed")
+	}
+	rewritten, err := rewriteOutboundAddress(row.Config, "192.0.2.44")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outbound map[string]any
+	if err := json.Unmarshal(rewritten.Outbound, &outbound); err != nil {
+		t.Fatal(err)
+	}
+	settings := outbound["settings"].(map[string]any)
+	endpoint := settings["vnext"].([]any)[0].(map[string]any)
+	stream := outbound["streamSettings"].(map[string]any)
+	if endpoint["address"] != "192.0.2.44" {
+		t.Fatalf("candidate address was not installed: %#v", endpoint)
+	}
+	if stream["tlsSettings"].(map[string]any)["serverName"] != "sni.example.com" {
+		t.Fatal("candidate rewrite changed SNI")
+	}
+	if stream["wsSettings"].(map[string]any)["headers"].(map[string]any)["Host"] != "host.example.com" {
+		t.Fatal("candidate rewrite changed HTTP Host")
+	}
+	if rewritten.EndpointHost != "edge.example.com" {
+		t.Fatal("candidate rewrite changed the user-facing endpoint identity")
+	}
+}
+
 func TestSubscriptionFetchRowMatchesPythonContract(t *testing.T) {
 	value := rowMap(subscriptionRow{Config: inputConfig{
 		PanelID: "panel-1", ConfigID: "subscription-fetch",

@@ -32,7 +32,7 @@ class PromotionPolicy:
     required_vantages: int = 2
     required_rounds: int = 3
     soak_seconds: int = 300
-    evidence_ttl_seconds: int = 180
+    evidence_ttl_seconds: int = 600
 
 
 class EdgeLifecycleService:

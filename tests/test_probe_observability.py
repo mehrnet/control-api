@@ -129,7 +129,7 @@ def test_reachable_empty_subscription_is_distinct_from_failed_configs(tmp_path):
     assert panel["subscription_endpoint_ok"] is True
 
 
-def test_probe_config_checks_active_hostname_but_standby_candidate_by_ip(tmp_path):
+def test_probe_config_uses_xray_only_for_standby_candidate_ip(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     store.routing_overview = lambda: {"assignments": [{
         "panel_id": "panel-a", "host_id": "host-1", "remark": "DE",
@@ -138,22 +138,21 @@ def test_probe_config_checks_active_hostname_but_standby_candidate_by_ip(tmp_pat
         "physical_zone": "live", "path_mode": "direct",
     }]}
     store.endpoint_leases = lambda: []
-    store.routable_zone_connections = lambda: [
+    store.zone_connections = lambda: [
         {"zone_id": "live", "address": "192.0.2.10"},
         {"zone_id": "standby", "observed_ipv4": "192.0.2.20"},
     ]
 
     value = store.vantage_probe_config()
+    assert value["probe_contract_version"] == 2
     assert value["xray_delay_test_url"] == "https://www.gstatic.com/generate_204"
-    assert value["zone_targets"]["live"] == [{
-        "host": "customer.example", "port": 31234,
+    assert value["zone_targets"] == {}
+    candidate = value["candidate_xray_tests"][0]
+    assert candidate["zone_id"] == "standby"
+    assert candidate["candidate_address"] == "192.0.2.20"
+    assert candidate["selectors"] == [{
         "panel_id": "panel-a", "host_id": "host-1",
-        "target_role": "active-ingress",
-    }]
-    assert value["zone_targets"]["standby"] == [{
-        "host": "192.0.2.20", "port": 31234,
-        "panel_id": "panel-a", "host_id": "host-1",
-        "target_role": "standby-candidate",
+        "endpoint_host": "customer.example", "endpoint_port": 31234,
     }]
 
 

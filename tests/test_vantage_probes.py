@@ -72,7 +72,22 @@ def test_degraded_vantage_cannot_authorize_path_failure():
         "ssh_ok": False, "agent_ok": False, "icmp_ok": False,
         "icmp_authoritative": True, "data_plane_ok": False,
     }, vantage_authoritative=False)
-    assert evidence == {"path_ok": False, "path_authoritative": False}
+    assert evidence == {"path_ok": None, "path_authoritative": False}
+
+
+def test_o3_path_ignores_administrative_and_raw_socket_failures():
+    evidence = path_evidence({
+        "ssh_ok": False, "agent_ok": False, "icmp_ok": False,
+        "icmp_authoritative": True, "data_plane_ok": False,
+    }, vantage_authoritative=True)
+    assert evidence == {"path_ok": None, "path_authoritative": False}
+
+
+def test_two_failed_xray_controls_can_authorize_customer_path_failure():
+    evidence = path_evidence({
+        "xray_ok": False, "xray_failure_authoritative": True,
+    }, vantage_authoritative=True)
+    assert evidence == {"path_ok": False, "path_authoritative": True}
 
 
 def test_successful_xray_check_vetoes_failed_representative_tcp_probe():

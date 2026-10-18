@@ -52,22 +52,29 @@ type monitoredPanel struct {
 	SubscriptionURL string `json:"subscription_url"`
 }
 
-type dataPlaneTarget struct {
-	Host       string `json:"host"`
-	Port       int    `json:"port"`
-	PanelID    string `json:"panel_id,omitempty"`
-	HostID     string `json:"host_id,omitempty"`
-	TargetRole string `json:"target_role,omitempty"`
+type candidateSelector struct {
+	PanelID      string `json:"panel_id"`
+	HostID       string `json:"host_id"`
+	EndpointHost string `json:"endpoint_host"`
+	EndpointPort int    `json:"endpoint_port"`
+}
+
+type candidateXrayTest struct {
+	TestID           string              `json:"test_id"`
+	ZoneID           string              `json:"zone_id"`
+	CandidateAddress string              `json:"candidate_address"`
+	Generation       int                 `json:"generation"`
+	Selectors        []candidateSelector `json:"selectors"`
 }
 
 type reporterConfig struct {
-	GeneratedAtMS       int64                        `json:"generated_at_ms"`
-	Panels              []monitoredPanel             `json:"panels"`
-	Zones               []map[string]any             `json:"zones"`
-	ZoneTargets         map[string][]dataPlaneTarget `json:"zone_targets"`
-	XrayTargets         []string                     `json:"xray_targets"`
-	XrayDelayTestURL    string                       `json:"xray_delay_test_url"`
-	XrayIntervalSeconds int                          `json:"xray_interval_seconds"`
+	GeneratedAtMS       int64               `json:"generated_at_ms"`
+	Panels              []monitoredPanel    `json:"panels"`
+	Zones               []map[string]any    `json:"zones"`
+	CandidateXrayTests  []candidateXrayTest `json:"candidate_xray_tests"`
+	XrayTargets         []string            `json:"xray_targets"`
+	XrayDelayTestURL    string              `json:"xray_delay_test_url"`
+	XrayIntervalSeconds int                 `json:"xray_interval_seconds"`
 }
 
 type reporterOptions struct {
@@ -216,17 +223,6 @@ func truncateError(err error, length int) string {
 	return value
 }
 
-func tcpProbe(host string, port int, timeout time.Duration) (bool, *float64, string) {
-	started := time.Now()
-	connection, err := net.DialTimeout("tcp4", net.JoinHostPort(host, strconv.Itoa(port)), timeout)
-	if err != nil {
-		return false, nil, truncateError(err, 250)
-	}
-	connection.Close()
-	latency := roundedMS(time.Since(started))
-	return true, &latency, ""
-}
-
 var (
 	packetLossPattern = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)%\s+packet loss`)
 	rttPattern        = regexp.MustCompile(`(?:rtt|round-trip) min/avg/max/(?:mdev|stddev) = [0-9.]+/([0-9.]+)/`)
@@ -362,132 +358,6 @@ func nullableString(value string) any {
 		return nil
 	}
 	return value
-}
-
-func sshProbe(host string) (bool, any, string) {
-	started := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	arguments := []string{
-		"-4",
-		"-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ConnectionAttempts=1",
-		"-o", "ProxyCommand=none", "-o", "ProxyJump=none", "-o", "ControlMaster=no",
-		"-o", "ControlPath=none", "-o", "StrictHostKeyChecking=accept-new",
-		"root@" + host, "true",
-	}
-	output, err := exec.CommandContext(ctx, "ssh", arguments...).CombinedOutput()
-	if err != nil {
-		message := strings.TrimSpace(string(output))
-		if message == "" {
-			message = truncateError(err, 250)
-		}
-		if len(message) > 250 {
-			message = message[len(message)-250:]
-		}
-		return false, nil, message
-	}
-	return true, roundedMS(time.Since(started)), ""
-}
-
-func dataPlaneProbe(targets []dataPlaneTarget) (any, []map[string]any) {
-	if len(targets) == 0 {
-		return nil, []map[string]any{}
-	}
-	rows := make([]map[string]any, len(targets))
-	semaphore := make(chan struct{}, 3)
-	var group sync.WaitGroup
-	for index, target := range targets {
-		group.Add(1)
-		go func(index int, target dataPlaneTarget) {
-			defer group.Done()
-			semaphore <- struct{}{}
-			ok, latency, errorText := tcpProbe(target.Host, target.Port, 5*time.Second)
-			<-semaphore
-			role := target.TargetRole
-			if role == "" {
-				role = "active-ingress"
-			}
-			rows[index] = map[string]any{
-				"host": target.Host, "port": target.Port, "panel_id": target.PanelID,
-				"host_id": target.HostID, "target_role": role, "ok": ok,
-				"latency_ms": latency, "error": nullableString(errorText),
-			}
-		}(index, target)
-	}
-	group.Wait()
-	anyOK := false
-	for _, row := range rows {
-		anyOK = anyOK || row["ok"] == true
-	}
-	return anyOK, rows
-}
-
-func zoneString(zone map[string]any, key string) string {
-	return strings.TrimSpace(fmt.Sprint(zone[key]))
-}
-
-func probeZone(zone map[string]any, targets map[string][]dataPlaneTarget) map[string]any {
-	zoneID := zoneString(zone, "zone_id")
-	apiURL, _ := url.Parse(zoneString(zone, "api_url"))
-	host := apiURL.Hostname()
-	if host == "" {
-		host = zoneString(zone, "observed_ipv4")
-	}
-	if host == "" {
-		host = zoneString(zone, "address")
-	}
-	agentPort := 63003
-	if value, err := strconv.Atoi(apiURL.Port()); err == nil {
-		agentPort = value
-	}
-	type sshValue struct {
-		ok      bool
-		latency any
-		error   string
-	}
-	type tcpValue struct {
-		ok    bool
-		error string
-	}
-	type icmpValue struct {
-		ok, loss, latency any
-		error             string
-	}
-	sshChannel := make(chan sshValue, 1)
-	agentChannel := make(chan tcpValue, 1)
-	icmpChannel := make(chan icmpValue, 1)
-	pathChannel := make(chan struct {
-		ok   any
-		rows []map[string]any
-	}, 1)
-	go func() { ok, latency, err := sshProbe(host); sshChannel <- sshValue{ok, latency, err} }()
-	go func() { ok, _, err := tcpProbe(host, agentPort, 5*time.Second); agentChannel <- tcpValue{ok, err} }()
-	go func() { ok, loss, latency, err := icmpProbe(host); icmpChannel <- icmpValue{ok, loss, latency, err} }()
-	go func() {
-		ok, rows := dataPlaneProbe(targets[zoneID])
-		pathChannel <- struct {
-			ok   any
-			rows []map[string]any
-		}{ok, rows}
-	}()
-	ssh := <-sshChannel
-	agent := <-agentChannel
-	icmp := <-icmpChannel
-	path := <-pathChannel
-	errorText := ssh.error
-	if errorText == "" {
-		errorText = agent.error
-	}
-	if errorText == "" {
-		errorText = icmp.error
-	}
-	return map[string]any{
-		"zone_id": zoneID, "ssh_ok": ssh.ok, "agent_ok": agent.ok,
-		"latency_ms": ssh.latency, "error": nullableString(errorText),
-		"icmp_ok": icmp.ok, "packet_loss_pct": icmp.loss,
-		"icmp_latency_ms": icmp.latency, "data_plane_ok": path.ok,
-		"data_plane_targets": path.rows,
-	}
 }
 
 func xrayDue(path string, interval int) bool {
@@ -779,6 +649,97 @@ func probeSubscriptions(rows []subscriptionRow, target string, workers int) []ma
 	return output
 }
 
+func rewriteOutboundAddress(row inputConfig, address string) (inputConfig, error) {
+	var outbound map[string]any
+	if err := json.Unmarshal(row.Outbound, &outbound); err != nil {
+		return row, err
+	}
+	settings, _ := outbound["settings"].(map[string]any)
+	if settings == nil {
+		return row, errors.New("outbound has no settings")
+	}
+	updated := false
+	for _, key := range []string{"vnext", "servers"} {
+		values, _ := settings[key].([]any)
+		if len(values) == 0 {
+			continue
+		}
+		server, _ := values[0].(map[string]any)
+		if server == nil {
+			continue
+		}
+		server["address"] = address
+		updated = true
+		break
+	}
+	if !updated {
+		return row, errors.New("outbound has no rewritable destination")
+	}
+	payload, err := json.Marshal(outbound)
+	if err != nil {
+		return row, err
+	}
+	row.Outbound = payload
+	return row, nil
+}
+
+func probeCandidates(tests []candidateXrayTest, rows []subscriptionRow,
+	controls []map[string]any, target string, workers int) []map[string]any {
+	type connectionKey struct{ panel, connection string }
+	controlStatus := map[connectionKey]string{}
+	for _, value := range controls {
+		controlStatus[connectionKey{
+			fmt.Sprint(value["panel_id"]), fmt.Sprint(value["connection_id"]),
+		}] = fmt.Sprint(value["status"])
+	}
+	byEndpoint := map[string][]inputConfig{}
+	for _, row := range rows {
+		key := fmt.Sprintf("%s\x00%s\x00%d", row.Config.PanelID,
+			strings.ToLower(row.Config.EndpointHost), row.Config.EndpointPort)
+		byEndpoint[key] = append(byEndpoint[key], row.Config)
+	}
+	candidates := []subscriptionRow{}
+	metadata := map[string]map[string]any{}
+	for _, test := range tests {
+		for selectorIndex, selector := range test.Selectors {
+			key := fmt.Sprintf("%s\x00%s\x00%d", selector.PanelID,
+				strings.ToLower(selector.EndpointHost), selector.EndpointPort)
+			matches := byEndpoint[key]
+			if len(matches) == 0 {
+				continue
+			}
+			source := matches[0]
+			status := controlStatus[connectionKey{source.PanelID, source.ConnectionID}]
+			if status != "ok" {
+				continue
+			}
+			candidate, err := rewriteOutboundAddress(source, test.CandidateAddress)
+			if err != nil {
+				continue
+			}
+			candidate.ConfigID = fmt.Sprintf("candidate:%s:%d", test.TestID, selectorIndex)
+			candidate.ConnectionID = candidate.ConfigID
+			candidates = append(candidates, subscriptionRow{Config: candidate})
+			metadata[candidate.ConfigID] = map[string]any{
+				"test_id": test.TestID, "zone_id": test.ZoneID,
+				"candidate_address": test.CandidateAddress,
+				"generation":        test.Generation, "control_status": status,
+				"source_panel_id":      source.PanelID,
+				"source_connection_id": source.ConnectionID,
+				"source_endpoint_host": source.EndpointHost,
+				"source_endpoint_port": source.EndpointPort,
+			}
+		}
+	}
+	results := probeSubscriptions(candidates, target, workers)
+	for _, value := range results {
+		for key, detail := range metadata[fmt.Sprint(value["config_id"])] {
+			value[key] = detail
+		}
+	}
+	return results
+}
+
 func unavailableRows(rows []subscriptionRow, message string) []map[string]any {
 	output := make([]map[string]any, 0, len(rows))
 	for _, source := range rows {
@@ -841,20 +802,12 @@ func runReporter(arguments []string) error {
 		return err
 	}
 	network := networkControls(controller)
-	zoneRows := make([]map[string]any, len(config.Zones))
-	semaphore := make(chan struct{}, 16)
-	var group sync.WaitGroup
-	for index, zone := range config.Zones {
-		group.Add(1)
-		go func(index int, zone map[string]any) {
-			defer group.Done()
-			semaphore <- struct{}{}
-			zoneRows[index] = probeZone(zone, config.ZoneTargets)
-			<-semaphore
-		}(index, zone)
-	}
-	group.Wait()
+	// O3 node addresses must never be exposed by administrative probes from an
+	// Iranian vantage. General DNS/web/canary controls above remain enabled;
+	// customer-path evidence below is exclusively generated through Xray.
+	zoneRows := []map[string]any{}
 	xrayRows := []map[string]any{}
+	candidateRows := []map[string]any{}
 	interval := config.XrayIntervalSeconds
 	if interval <= 0 {
 		interval = 120
@@ -869,6 +822,9 @@ func runReporter(arguments []string) error {
 			target = defaultDelayURL
 		}
 		xrayRows = append(xrayRows, probeSubscriptions(executable, target, options.Workers)...)
+		candidateRows = probeCandidates(
+			config.CandidateXrayTests, executable, xrayRows, target, options.Workers,
+		)
 		markXrayComplete(options.StatePath)
 	}
 	checkedAt := time.Now().UnixMilli()
@@ -882,6 +838,7 @@ func runReporter(arguments []string) error {
 		"duration_ms":    roundedMS(time.Since(cycleStarted)), "xray_probe_workers": options.Workers,
 		"vantage_canary_ok": canaryOK, "vantage_canaries": network["canaries"],
 		"network": network, "results": zoneRows, "xray_results": xrayRows,
+		"candidate_xray_results": candidateRows,
 	}
 	if options.OutputPath != "" {
 		payload, _ := json.MarshalIndent(body, "", "  ")
@@ -892,7 +849,8 @@ func runReporter(arguments []string) error {
 	if options.NoPost {
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{
 			"checked_at_ms": checkedAt, "zones": len(zoneRows), "xray_results": len(xrayRows),
-			"status": "dry-run", "posted_to_o3": false, "output": options.OutputPath,
+			"candidate_xray_results": len(candidateRows),
+			"status":                 "dry-run", "posted_to_o3": false, "output": options.OutputPath,
 		})
 	}
 	response, err := postReport(options, body)
@@ -902,5 +860,6 @@ func runReporter(arguments []string) error {
 	response["checked_at_ms"] = checkedAt
 	response["zones"] = len(zoneRows)
 	response["xray_results"] = len(xrayRows)
+	response["candidate_xray_results"] = len(candidateRows)
 	return json.NewEncoder(os.Stdout).Encode(response)
 }

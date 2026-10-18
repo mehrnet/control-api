@@ -1,10 +1,20 @@
 # O3 cellular reachability reporter
 
 This binary is the production cellular reachability reporter. It fetches the
-same controller contract as the original Python reporter, checks network and
-zone health, fetches monitored subscriptions, runs their supported configs
-through isolated embedded Xray runtimes, and submits the same report contract to
-`/api/v1/reachability/report`.
+same controller contract as the original Python reporter, checks independent
+vantage-health controls, fetches monitored subscriptions, runs their supported
+configs through isolated embedded Xray runtimes, and submits the same report
+contract to `/api/v1/reachability/report`.
+
+Iranian vantages never SSH, ping, open the agent port, or issue raw TCP probes
+to O3 edge and candidate addresses. Active paths are measured through their
+real subscription configurations. Candidate paths clone a control that passed
+in the same cycle and replace only Xray's network destination address; SNI,
+HTTP Host, credentials, protocol, transport, security, and port are preserved.
+Promotion requires three sequential passing rounds from both configured Iranian
+vantages and starts in controller dry-run mode. DNS/web/ICMP controls aimed at
+unrelated Iranian and global services remain enabled to establish whether the
+vantage itself is healthy.
 
 The primary delay follows v2rayNG's native `MeasureOutboundDelay` behavior: it
 uses `https://www.gstatic.com/generate_204` by default, lets Xray resolve the

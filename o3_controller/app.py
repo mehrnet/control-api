@@ -3800,8 +3800,9 @@ exec sudo "$tmp"
             for zone in zone_rows
         }
 
+        probe_config = store.vantage_probe_config()
         endpoint_map: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
-        for row in store.vantage_probe_config().get("endpoints") or []:
+        for row in probe_config.get("endpoints") or []:
             key = (
                 str(row.get("panel_id") or ""),
                 str(row.get("host") or "").lower(), int(row.get("port") or 0),
@@ -3867,13 +3868,67 @@ exec sudo "$tmp"
                         evidence_id
                     ] = item["status"] == "ok"
 
-        clean = []
+        expected_candidate_tests = {
+            str(row.get("test_id") or ""): row
+            for row in probe_config.get("candidate_xray_tests") or []
+            if row.get("test_id")
+        }
+        candidate_xray_results = []
+        candidate_by_zone: dict[str, list[dict[str, Any]]] = {}
+        for raw in data.get("candidate_xray_results") or []:
+            if not isinstance(raw, dict):
+                continue
+            test_id = str(raw.get("test_id") or "")[:100]
+            expected = expected_candidate_tests.get(test_id)
+            if not expected:
+                continue
+            zone_id = str(raw.get("zone_id") or "")
+            address = str(raw.get("candidate_address") or "")
+            generation = int(raw.get("generation") or 0)
+            if (zone_id != str(expected.get("zone_id") or "")
+                    or address != str(expected.get("candidate_address") or "")
+                    or generation != int(expected.get("generation") or 0)):
+                continue
+            source_key = (
+                str(raw.get("source_panel_id") or ""),
+                str(raw.get("source_endpoint_host") or "").lower(),
+                int(raw.get("source_endpoint_port") or 0),
+            )
+            allowed_sources = {
+                (
+                    str(selector.get("panel_id") or ""),
+                    str(selector.get("endpoint_host") or "").lower(),
+                    int(selector.get("endpoint_port") or 0),
+                )
+                for selector in expected.get("selectors") or []
+            }
+            if source_key not in allowed_sources or raw.get("control_status") != "ok":
+                continue
+            item = {
+                "test_id": test_id, "zone_id": zone_id,
+                "candidate_address": address, "generation": generation,
+                "control_status": "ok",
+                "source_panel_id": source_key[0],
+                "source_connection_id": str(raw.get("source_connection_id") or "")[:128],
+                "source_endpoint_host": source_key[1],
+                "source_endpoint_port": source_key[2],
+                "status": str(raw.get("status") or "unknown")[:32],
+                "native_delay_ms": raw.get("native_delay_ms"),
+                "warm_min_ttfb_ms": raw.get("warm_min_ttfb_ms"),
+                "error": str(raw.get("error") or "")[:500] or None,
+            }
+            if item["status"] not in {"ok", "failed", "unavailable"}:
+                continue
+            candidate_xray_results.append(item)
+            candidate_by_zone.setdefault(zone_id, []).append(item)
+
+        clean_by_zone: dict[str, dict[str, Any]] = {}
         for item in results:
             if not isinstance(item, dict) or str(item.get("zone_id")) not in known:
                 continue
             zone_id = str(item["zone_id"])
             xray_checks = list((xray_by_zone.get(zone_id) or {}).values())
-            clean.append({
+            clean_by_zone[zone_id] = {
                 "zone_id": zone_id,
                 "ssh_ok": bool(item.get("ssh_ok")),
                 "agent_ok": bool(item.get("agent_ok")),
@@ -3888,15 +3943,32 @@ exec sudo "$tmp"
                 "data_plane_targets": item.get("data_plane_targets") or [],
                 "xray_ok": any(xray_checks) if xray_checks else None,
                 "xray_checks": len(xray_checks),
+                "xray_failure_authoritative": bool(
+                    len(xray_checks) >= 2 and not any(xray_checks)
+                ),
                 "error": str(item.get("error") or "")[:300] or None,
+            }
+        # Current agents submit no direct node probes. Build active-edge rows
+        # entirely from subscription-level Xray observations.
+        for zone_id, checks in xray_by_zone.items():
+            values = list(checks.values())
+            row = clean_by_zone.setdefault(zone_id, {"zone_id": zone_id})
+            row.update({
+                "ssh_ok": False, "agent_ok": False, "latency_ms": None,
+                "icmp_ok": None, "packet_loss_pct": None,
+                "icmp_latency_ms": None, "data_plane_ok": None,
+                "data_plane_targets": [], "xray_ok": any(values),
+                "xray_checks": len(values),
+                "xray_failure_authoritative": bool(
+                    len(values) >= 2 and not any(values)
+                ),
+                "error": None, "node_probe_suppressed": True,
+                "evidence_kind": "xray-only",
             })
-        # ICMP is comparative, not absolute. Two responding peers prove an
-        # isolated block. A responding independent Iranian canary proves that
-        # a simultaneous fleet-wide block is also real rather than a local
-        # connectivity outage at this vantage.
-        responding_peers = sum(item.get("icmp_ok") is True for item in clean)
+        clean = list(clean_by_zone.values())
+        responding_peers = 0
         canary_ok = data.get("vantage_canary_ok") is True
-        icmp_authoritative = canary_ok or responding_peers >= 2
+        icmp_authoritative = False
         for item in clean:
             item["icmp_authoritative"] = icmp_authoritative
             evidence = path_evidence(
@@ -3940,6 +4012,7 @@ exec sudo "$tmp"
             "classification": classification,
             "results": clean,
             "xray_results": xray_results,
+            "candidate_xray_results": candidate_xray_results,
             "circuit_breaker": circuit_payload,
         }
         store.save_probe_vantage_report(
@@ -3951,6 +4024,37 @@ exec sudo "$tmp"
             controller_latency_ms=classification.get("controller_latency_ms"),
             payload=stored_payload,
         )
+        if classification["authoritative"] and not suppression_reason:
+            # Three 120-second rounds from both vantages need a window longer
+            # than four minutes. Keep ten minutes of fenced candidate evidence.
+            expires_at_ms = checked_at_ms + 600_000
+            for zone_id, rows in candidate_by_zone.items():
+                successful = [row for row in rows if row["status"] == "ok"]
+                failed = [row for row in rows if row["status"] in {"failed", "unavailable"}]
+                if successful:
+                    status = "passed"
+                    latency_values = [
+                        float(row.get("native_delay_ms") or row.get("warm_min_ttfb_ms"))
+                        for row in successful
+                        if row.get("native_delay_ms") is not None
+                        or row.get("warm_min_ttfb_ms") is not None
+                    ]
+                elif len(failed) >= 2:
+                    status = "failed"
+                    latency_values = []
+                else:
+                    continue
+                first = rows[0]
+                store.record_edge_promotion_evidence(
+                    zone_id, int(first["generation"]), "customer_path", status,
+                    vantage_id=vantage_id, probe_round=checked_at_ms,
+                    latency_ms=min(latency_values) if latency_values else None,
+                    details={
+                        "test_id": first["test_id"], "address": first["candidate_address"],
+                        "controls": len(rows), "successful": len(successful),
+                        "failed": len(failed), "mode": "xray-address-override",
+                    }, expires_at_ms=expires_at_ms,
+                )
         notice_key = f"probe_notice_state:{vantage_id}"
         observed_notice_state = str(suppression_reason or "healthy")
         notice_state, publish_notice = advance_notice_state(
@@ -4071,6 +4175,7 @@ exec sudo "$tmp"
             "suppressed_reason": suppression_reason,
             "circuit_breaker": circuit_payload,
             "xray_results": len(xray_results),
+            "candidate_xray_results": len(candidate_xray_results),
         }
 
     @app.get(prefix + "/api/v1/probe-observability")
