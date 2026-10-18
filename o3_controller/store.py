@@ -556,7 +556,7 @@ class Store:
                            generation BIGINT NOT NULL,
                            gate_name TEXT NOT NULL,
                            vantage_id TEXT,
-                           probe_round INTEGER,
+                           probe_round BIGINT,
                            status TEXT NOT NULL,
                            latency_ms DOUBLE PRECISION,
                            details_json TEXT NOT NULL DEFAULT '{}',
@@ -632,6 +632,19 @@ class Store:
                         """ALTER TABLE reconciliation_jobs
                            ALTER COLUMN last_lease_renewed_at_ms TYPE BIGINT
                            USING last_lease_renewed_at_ms::BIGINT"""
+                    )
+                probe_round_type = db.execute(
+                    """SELECT data_type FROM information_schema.columns
+                       WHERE table_schema=current_schema()
+                         AND table_name='edge_promotion_evidence'
+                         AND column_name='probe_round'"""
+                ).fetchone()
+                if (probe_round_type
+                        and str(probe_round_type["data_type"]) != "bigint"):
+                    db.execute(
+                        """ALTER TABLE edge_promotion_evidence
+                           ALTER COLUMN probe_round TYPE BIGINT
+                           USING probe_round::BIGINT"""
                     )
                 if not self._postgres_column_exists(
                     db, "controller_operations", "next_event_sequence"
@@ -1680,7 +1693,7 @@ class Store:
                     generation INTEGER NOT NULL,
                     gate_name TEXT NOT NULL,
                     vantage_id TEXT,
-                    probe_round INTEGER,
+                           probe_round BIGINT,
                     status TEXT NOT NULL,
                     latency_ms REAL,
                     details_json TEXT NOT NULL DEFAULT '{}',
