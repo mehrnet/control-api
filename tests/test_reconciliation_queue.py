@@ -17,6 +17,8 @@ def test_reconciliation_kinds_have_isolated_lanes():
     assert reconciliation_lane("routing.replace") == "edge"
     assert reconciliation_lane("zone.reconcile") == "node"
     assert reconciliation_lane("panel.scan") == "panel"
+    assert reconciliation_lane("panel.version-bump") == "panel"
+    assert reconciliation_lane("routing.rollback-drill") == "edge"
     assert reconciliation_lane("panel.xui-client-audit") == "maintenance"
     assert reconciliation_lane("cleanup.orphans") == "maintenance"
 
@@ -61,6 +63,25 @@ def test_panel_lane_serializes_each_panel_but_not_the_fleet(tmp_path):
     finish(store, first)
     third = store.claim_reconciliation_job("panel")
     assert third is not None and third["work_key"] == "scan:a"
+
+
+def test_manual_version_job_waits_for_its_fresh_inventory(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.enqueue_reconciliation(
+        "panel-scan:a", "panel.scan", scope_type="panel", scope_id="a",
+        trigger="operator.version-bump", priority=115,
+    )
+    store.enqueue_reconciliation(
+        "panel-version-bump:a", "panel.version-bump", scope_type="panel", scope_id="a",
+        trigger="operator.version-bump", priority=114,
+        depends_on=["panel-scan:a"],
+    )
+    scan = store.claim_reconciliation_job("panel")
+    assert scan is not None and scan["work_key"] == "panel-scan:a"
+    assert store.claim_reconciliation_job("panel") is None
+    finish(store, scan)
+    version = store.claim_reconciliation_job("panel")
+    assert version is not None and version["work_key"] == "panel-version-bump:a"
 
 
 def test_mutation_scope_serializes_the_same_panel_across_lanes(tmp_path):
@@ -305,6 +326,16 @@ def test_cancel_and_operator_retry_are_durable(tmp_path):
     assert retried["status"] == "pending"
     assert retried["attempts"] == 0
     assert store.claim_reconciliation_job()["work_key"] == "zone-ip:sv1"
+
+
+def test_running_job_cannot_be_hidden_by_cancellation(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    enqueue(store)
+    claimed = store.claim_reconciliation_job()
+    assert claimed is not None
+    with pytest.raises(ValueError, match="cannot be cancelled safely"):
+        store.cancel_reconciliation_job(claimed["work_key"])
+    assert store.reconciliation_job_status(claimed["work_key"]) == "running"
 
 
 def test_checkpoint_extends_lease_and_is_exposed(tmp_path):

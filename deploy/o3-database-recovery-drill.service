@@ -1,0 +1,12 @@
+[Unit]
+Description=Exercise O3 PostgreSQL backup restoration in a disposable database
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/o3-controller/.env.o3
+ExecStart=/usr/bin/python3 /opt/o3-deploy/current/scripts/verify_o3_postgres_recovery.py /var/backups/o3-controller
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

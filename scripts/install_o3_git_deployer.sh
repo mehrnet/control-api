@@ -63,6 +63,8 @@ host-storage-cleanup.service
 host-storage-cleanup.timer
 o3-controller-backup.service
 o3-controller-backup.timer
+o3-database-recovery-drill.service
+o3-database-recovery-drill.timer
 o3-git-deploy.service
 o3-git-deploy.timer
 o3-failure-drill.service
@@ -95,7 +97,7 @@ O3_GIT_DEPLOY_HOME="$deploy_home" O3_DEPLOY_ROOT="$runtime_root" \
 O3_GIT_REMOTE="$remote" O3_GIT_BRANCH="$branch" O3_GIT_SSH_KEY="$ssh_key" \
   python3 "$runner" status >/dev/null
 systemctl enable --now \
-  host-storage-cleanup.timer o3-controller-backup.timer o3-git-deploy.timer \
+  host-storage-cleanup.timer o3-controller-backup.timer o3-database-recovery-drill.timer o3-git-deploy.timer \
   o3-failure-drill.timer o3-storage-maintenance.timer
 
 echo "O3 Git deployment runner installed: revision=$revision timer=enabled"

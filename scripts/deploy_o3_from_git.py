@@ -49,6 +49,8 @@ MANAGED_UNITS = (
     "host-storage-cleanup.timer",
     "o3-controller-backup.service",
     "o3-controller-backup.timer",
+    "o3-database-recovery-drill.service",
+    "o3-database-recovery-drill.timer",
     "o3-git-deploy.service",
     "o3-git-deploy.timer",
     "o3-failure-drill.service",

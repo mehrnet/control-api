@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule weekly O3 database recovery verification
+
+[Timer]
+OnCalendar=Sat *-*-* 04:30:00
+RandomizedDelaySec=30m
+Persistent=true
+Unit=o3-database-recovery-drill.service
+
+[Install]
+WantedBy=timers.target

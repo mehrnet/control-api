@@ -45,7 +45,7 @@ def reconciliation_lane(kind: str) -> str:
     value = str(kind or "")
     if value in {
         "routing.health", "routing.rollback", "routing.replan", "routing.replace",
-        "routing.promote",
+        "routing.promote", "routing.rollback-drill",
         "provider.dns", "zone.dns", "route.dns",
     }:
         return "edge"
@@ -56,7 +56,7 @@ def reconciliation_lane(kind: str) -> str:
         return "node"
     if value in {
         "panel.scan", "panel.fingerprint", "panel.inventory", "panel.action",
-        "scope.change",
+        "panel.version-bump", "scope.change",
     }:
         return "panel"
     return "maintenance"
@@ -10933,6 +10933,12 @@ class Store:
             ).fetchone()
             if row is None:
                 raise KeyError(work_key)
+            if str(row["status"]) == "running":
+                # A running job may already have staged an agent/DNS/provider
+                # mutation. Marking it cancelled would only hide that fact;
+                # it cannot safely interrupt the external side effect. Let the
+                # bounded operation finish and use retry/rollback afterwards.
+                raise ValueError("running jobs cannot be cancelled safely")
             db.execute(
                 """UPDATE reconciliation_jobs SET status='cancelled',cancelled_at=?,
                    finished_at=?,updated_at=?,lease_expires_at_ms=NULL,
@@ -11015,6 +11021,14 @@ class Store:
                 (max(1, min(int(limit), 500)),),
             ).fetchall()
         return [self._reconciliation_job(row) for row in rows]
+
+    def reconciliation_job(self, work_key: str) -> dict[str, Any] | None:
+        """Read one durable job, including its final checkpoint/result metadata."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM reconciliation_jobs WHERE work_key=?", (str(work_key),)
+            ).fetchone()
+        return self._reconciliation_job(row) if row is not None else None
 
     def reconciliation_job_status(self, work_key: str) -> str | None:
         with self.connect() as db:

@@ -148,22 +148,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def panel_budget_state(panel_id: str) -> dict[str, Any]:
         with panel_budget_lock:
-            return dict(panel_budget.get(panel_id) or {})
+            cached = panel_budget.get(panel_id)
+        if cached is not None:
+            return dict(cached)
+        # A worker takeover starts with no process memory.  Persisted circuit
+        # state prevents it from immediately resuming background reads against
+        # a panel that the former leader had already identified as slow.
+        saved = store.controller_setting(f"panel_api_budget:{panel_id}", {})
+        value = dict(saved) if isinstance(saved, dict) else {}
+        with panel_budget_lock:
+            panel_budget[panel_id] = value
+        return value
 
     def record_panel_budget(panel_id: str, operation: str, duration_ms: int,
                             *, success: bool, deferred: bool = False) -> dict[str, Any]:
         """Track upstream cost separately from panel inventory freshness.
 
-        This is deliberately process-local: it is a protective throttle, not
-        durable control-plane state. A new replica starts conservatively clean,
-        while durable job coalescing continues to protect the panel fleet-wide.
+        The latest state is stored in the shared controller database.  Local
+        memory is only a short-lived cache, so a newly elected worker observes
+        an existing cooldown before it schedules optional panel reads.
         """
-        now = time.monotonic()
+        now_ms = int(time.time() * 1000)
         with panel_budget_lock:
             row = panel_budget.setdefault(panel_id, {
                 "scan_count": 0, "fingerprint_count": 0, "deferred_count": 0,
                 "last_duration_ms": 0, "last_operation": None,
-                "last_success": None, "cooldown_until": 0.0,
+                "last_success": None, "cooldown_until_ms": 0,
             })
             row[f"{operation}_count"] = int(row.get(f"{operation}_count") or 0) + 1
             row["last_duration_ms"] = int(duration_ms)
@@ -172,18 +182,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if deferred:
                 row["deferred_count"] = int(row.get("deferred_count") or 0) + 1
             if success and duration_ms >= settings.panel_slow_threshold_ms:
-                row["cooldown_until"] = max(
-                    float(row.get("cooldown_until") or 0),
-                    now + settings.panel_slow_cooldown_seconds,
+                row["cooldown_until_ms"] = max(
+                    int(row.get("cooldown_until_ms") or 0),
+                    now_ms + settings.panel_slow_cooldown_seconds * 1000,
                 )
             row["cooldown_remaining_ms"] = max(
-                0, round((float(row.get("cooldown_until") or 0) - now) * 1000),
+                0, int(row.get("cooldown_until_ms") or 0) - now_ms,
             )
-            return dict(row)
+            row["updated_at_ms"] = now_ms
+            value = dict(row)
+        try:
+            store.save_controller_setting(f"panel_api_budget:{panel_id}", value)
+        except Exception:
+            # Budget persistence improves takeover behavior, but a transient
+            # database error must never make the upstream operation fail.
+            pass
+        return value
 
     def panel_nonessential_deferred(panel_id: str) -> int:
         state = panel_budget_state(panel_id)
-        return max(0, round((float(state.get("cooldown_until") or 0) - time.monotonic()) * 1000))
+        return max(0, int(state.get("cooldown_until_ms") or 0) - int(time.time() * 1000))
     telemetry = TelemetryCollector(
         store,
         interval_seconds=settings.telemetry_interval_seconds,
@@ -1054,7 +1072,49 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             scan_id = scan_panel_inventory(
                 wait_seconds=120, panel_id=panel_id, operation_id=operation_id
             )
+            checkpoint("inventory-complete", {"panel_id": panel_id, "scan_id": scan_id})
             return {"panel_id": panel_id, "scan_id": scan_id}
+        if kind == "panel.version-bump":
+            panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
+            panel = store.panel_config(panel_id)
+            if panel is None:
+                raise RuntimeError(f"panel {panel_id} no longer exists")
+            if not panel.version_host_id:
+                raise RuntimeError("configure a subscription revision host first")
+            # The dependent inventory job has completed before this claim.  A
+            # short artificial due time keeps the ordinary debounce worker
+            # from racing this explicit operator request; this job owns the
+            # immediate claim by advancing the logical clock locally.
+            scan_job_key = str(payload.get("scan_work_key") or "")
+            scan_job = store.reconciliation_job(scan_job_key) if scan_job_key else None
+            scan_id = (scan_job or {}).get("checkpoint", {}).get("scan_id")
+            if scan_id is None:
+                raise RuntimeError("manual revision requires its completed inventory scan")
+            scan_id = int(scan_id)
+            checkpoint("version-schedule", {"panel_id": panel_id, "scan_id": scan_id})
+            if not store.schedule_version_bump(
+                panel_id,
+                "manual revision update after fresh inventory scan",
+                scan_id=scan_id,
+                debounce_seconds=60,
+            ):
+                raise RuntimeError("subscription revision is disabled")
+            checkpoint("version-apply", {"panel_id": panel_id, "scan_id": scan_id})
+            processed = versioning.process_due(
+                now_ms=int(time.time() * 1000) + 61_000,
+                panel_id=panel_id,
+                operation_id=operation_id,
+            )
+            result = next(
+                (row for row in processed["results"] if row["panel_id"] == panel_id),
+                None,
+            )
+            if not result:
+                raise RuntimeError("manual revision claim was superseded")
+            if result.get("status") in {"error", "blocked"}:
+                raise RuntimeError(str(result.get("error") or result.get("reason")
+                                       or "version update failed"))
+            return {"panel_id": panel_id, "scan_id": scan_id, **result}
         if kind == "panel.fingerprint":
             panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
             panel = store.panel_config(panel_id)
@@ -1396,6 +1456,52 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 "active_plan_id": store.active_route_plan_id(),
                 "preview": preview,
                 "hosts": hosts,
+            }
+        if kind == "routing.rollback-drill":
+            source_plan_id = int(payload.get("source_plan_id") or 0)
+            if source_plan_id <= 0:
+                raise ValueError("rollback drill has no retained source plan")
+            preview = store.rollback_plan_preview(source_plan_id)
+            if preview.get("active_plan_id") == source_plan_id:
+                raise ValueError("rollback drill requires a non-active retained plan")
+            checkpoint("rollback-drill-archive", {
+                "source_plan_id": source_plan_id, "preview": preview,
+            })
+            archive = store.route_plan_archive(source_plan_id)
+            active = store.routing_overview()
+            # ``clone_route_plan_for_rollback`` is deliberately not called:
+            # it records a real candidate plan.  A drill must prove rollback
+            # eligibility without adding a plan that an operator could mistake
+            # for an actual staged remediation.
+            candidate = store.routing_overview(source_plan_id)
+            decision = edge_lifecycle.evaluate_candidate(
+                active, candidate, trigger="scheduled.rollback-drill",
+                operation_id=operation_id,
+            )
+            checkpoint("rollback-drill-gates", {
+                "source_plan_id": source_plan_id,
+                "decision_id": decision.get("id"),
+                "healthy_source": bool(archive.get("healthy")),
+            })
+            ready = bool(preview.get("healthy")) and not any(
+                gate.get("required") and gate.get("status") == "failed"
+                for gate in decision.get("gates") or []
+            )
+            operation_event(
+                operation_id, "routing.rollback.drill",
+                "Retained route rollback drill completed",
+                level="info" if ready else "warning",
+                details={"source_plan_id": source_plan_id, "ready": ready,
+                         "decision_id": decision.get("id"), "preview": preview},
+            )
+            return {
+                "status": "ready" if ready else "attention",
+                "dry_run": True,
+                "source_plan_id": source_plan_id,
+                "preview": preview,
+                "decision": decision,
+                "snapshot_sha256": archive.get("snapshot_sha256"),
+                "would_mutate": [],
             }
         if kind == "routing.replan":
             checkpoint("route-plan", {"reason": payload.get("reason")})
@@ -3869,6 +3975,8 @@ exec sudo "$tmp"
             return {"job": store.cancel_reconciliation_job(work_key)}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="job not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get(prefix + "/api/v1/zones")
     def zones(detail: bool = False) -> dict[str, Any]:
@@ -4515,6 +4623,28 @@ exec sudo "$tmp"
             reason=f"operator requested rollback to retained plan #{plan_id}",
         )
         return {"status": "queued", "job": job, "preview": preview}
+
+    @app.post(prefix + "/api/v1/admin/routing/plans/{plan_id}/rollback-drill")
+    def drill_route_plan_rollback(plan_id: int, request: Request) -> dict[str, Any]:
+        """Exercise rollback eligibility without staging or promoting a route."""
+        require_root_session(request)
+        try:
+            preview = store.rollback_plan_preview(plan_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="route plan not found") from exc
+        if preview.get("active_plan_id") == int(plan_id):
+            raise HTTPException(
+                status_code=409,
+                detail="choose a retained non-active plan for a rollback drill",
+            )
+        job = store.enqueue_reconciliation(
+            f"routing:rollback-drill:{plan_id}", "routing.rollback-drill",
+            scope_type="routing", scope_id=str(plan_id),
+            trigger="operator.rollback-drill", priority=35,
+            payload={"source_plan_id": int(plan_id)},
+            reason=f"root requested rollback readiness drill for retained plan #{plan_id}",
+        )
+        return {"status": "queued", "dry_run": True, "job": job, "preview": preview}
 
     @app.post(prefix + "/api/v1/routing/replace")
     async def replace_route_zones(request: Request) -> dict[str, Any]:
@@ -6255,7 +6385,7 @@ exec sudo "$tmp"
                 detail=f"revision target was saved but could not be synchronized: {exc}",
             ) from exc
 
-    @app.post(prefix + "/api/v1/panels/{panel_id}/version-bump")
+    @app.post(prefix + "/api/v1/panels/{panel_id}/version-bump", status_code=202)
     def bump_panel_version_now(panel_id: str) -> dict[str, Any]:
         panel = next(
             (row for row in store.panel_registry() if row["panel_id"] == panel_id),
@@ -6265,75 +6395,29 @@ exec sudo "$tmp"
             raise HTTPException(status_code=404, detail="panel not found")
         if not panel.get("version_host_id"):
             raise HTTPException(status_code=400, detail="configure a subscription revision host first")
-        operation_id = store.start_operation(
-            "subscription.version.bump", trigger="operator", panel_id=panel_id,
-            resource_id=str(panel.get("version_host_id") or ""),
+        # This used to synchronously acquire the global inventory lock and
+        # call the panel API from the request thread.  It is now an ordered,
+        # durable chain: the scan gets the fresh source of truth, then the
+        # revision job runs in the panel lane.  Repeated clicks coalesce.
+        scan_job = enqueue_panel_scan(
+            panel_id, trigger="operator.version-bump",
+            reason="operator requested a fresh subscription revision",
+            priority=115,
         )
-        if not version_lock.acquire(blocking=False):
-            store.finish_operation(
-                operation_id, "failed", error="a version update is already running"
-            )
-            raise HTTPException(status_code=409, detail="a version update is already running")
-        try:
-            # A periodic inventory pass may already be in progress. Queue this
-            # operator action behind it and then run a genuinely fresh scan so
-            # the revision acknowledges all changes made before the click.
-            scan_id = scan_all(
-                wait_seconds=120, panel_id=panel_id, operation_id=operation_id
-            )
-            snapshot = store.panel_scan_status(scan_id, panel_id)
-            if not snapshot or snapshot.get("status") != "ok":
-                detail = (snapshot or {}).get("error") or "panel inventory scan did not complete"
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"revision was not bumped because the fresh panel scan failed: {detail}",
-                )
-            # Replace any older delayed claim with one immediate claim tied to
-            # this scan. Completing it acknowledges every change observed up
-            # to scan_id, so none can leak into the next debounce window.
-            if not store.schedule_version_bump(
-                panel_id,
-                "manual revision update after fresh inventory scan",
-                scan_id=scan_id,
-                debounce_seconds=0,
-            ):
-                raise HTTPException(status_code=400, detail="subscription revision is disabled")
-            processed = versioning.process_due(
-                panel_id=panel_id, operation_id=operation_id
-            )
-            result = next(
-                (row for row in processed["results"] if row["panel_id"] == panel_id),
-                None,
-            )
-            if not result:
-                raise HTTPException(status_code=409, detail="manual revision claim was superseded")
-            if result.get("status") == "error":
-                raise HTTPException(status_code=502, detail=result.get("error") or "version update failed")
-            refreshed = next(
-                row for row in store.panel_registry() if row["panel_id"] == panel_id
-            )
-            deliveries = ((result.get("notifications") or {}).get("deliveries") or [])
-            has_failure = any(
-                str(item.get("status") or "").lower() == "failed"
-                for item in deliveries
-            )
-            response = {
-                "operation_id": operation_id, "scan_id": scan_id,
-                "version": result["version"], "panel": refreshed,
-                "notifications": result.get("notifications"),
-            }
-            store.finish_operation(
-                operation_id,
-                "succeeded_with_warnings" if has_failure else "succeeded",
-                result=response,
-            )
-            return response
-        except Exception as exc:
-            error = exc.detail if isinstance(exc, HTTPException) else str(exc)
-            store.finish_operation(operation_id, "failed", error=str(error))
-            raise
-        finally:
-            version_lock.release()
+        version_job = store.enqueue_reconciliation(
+            f"panel-version-bump:{panel_id}", "panel.version-bump",
+            scope_type="panel", scope_id=panel_id,
+            trigger="operator.version-bump", priority=114,
+            payload={"panel_id": panel_id, "scan_work_key": scan_job["work_key"]},
+            reason="operator requested an immediate subscription revision",
+            depends_on=[str(scan_job["work_key"])],
+        )
+        return {
+            "accepted": True,
+            "panel_id": panel_id,
+            "scan_job": scan_job["work_key"],
+            "version_job": version_job["work_key"],
+        }
 
     @app.get(prefix + "/api/v1/panels/{panel_id}/notifications")
     def panel_notifications(panel_id: str) -> dict[str, Any]:
