@@ -7467,12 +7467,13 @@ class Store:
                 and now_ms - item["checked_at_ms"] > LEGACY_PROBE_SUBSCRIPTION_STALE_MS
             )
             if cycle_freshness == "checking":
+                # Starting a new cycle does not invalidate the last completed
+                # observation.  Keep its status, latency, and error intact so
+                # consumers do not render a fleet-wide outage for the whole
+                # duration of a constrained probe cycle.  Freshness is an
+                # independent lifecycle signal.
                 item["observed_status"] = item.get("status")
-                item["status"] = "checking"
                 item["freshness_state"] = "checking"
-                item["warm_ttfb_ms"] = None
-                item["cold_ttfb_ms"] = None
-                item["error"] = None
             elif cycle_freshness in {"aborted", "overdue"} or legacy_stale:
                 item["observed_status"] = item.get("status")
                 item["status"] = "stale"
@@ -7575,6 +7576,8 @@ class Store:
             panel["results"].append(row)
         panel_values = []
         for panel in panels.values():
+            panel["freshness_state"] = cycle_freshness
+            panel["checking"] = cycle_freshness == "checking"
             controls = [
                 row for row in panel["results"]
                 if str(row.get("protocol") or "") == "subscription"

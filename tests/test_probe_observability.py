@@ -149,7 +149,7 @@ def test_fresh_heartbeat_cannot_keep_old_subscription_result_green(tmp_path):
     assert panel["results"][0]["warm_ttfb_ms"] is None
 
 
-def test_started_cycle_marks_previous_results_as_checking(tmp_path):
+def test_started_cycle_preserves_previous_results_while_checking(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     store.create_probe_vantage(
         name="Hamrah Aval", vantage_id="hamrah-aval", primary=True,
@@ -179,10 +179,14 @@ def test_started_cycle_marks_previous_results_as_checking(tmp_path):
     })
 
     panel = store.probe_observability()["subscription_panels"][0]
-    assert panel["passing"] == 0
-    assert panel["results"][0]["status"] == "checking"
+    assert panel["passing"] == 1
+    assert panel["monitoring_state"] == "healthy"
+    assert panel["freshness_state"] == "checking"
+    assert panel["checking"] is True
+    assert panel["results"][0]["status"] == "ok"
     assert panel["results"][0]["observed_status"] == "ok"
     assert panel["results"][0]["freshness_state"] == "checking"
+    assert panel["results"][0]["warm_ttfb_ms"] == 120
 
 
 def test_disabled_vantage_is_history_only_not_current_comparison(tmp_path):
