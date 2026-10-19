@@ -264,6 +264,29 @@ def test_runtime_database_url_reads_storage_dsn_from_runtime_env(monkeypatch, tm
     assert blue_green.runtime_database_url() == "postgresql://o3:test@db/o3"
 
 
+def test_public_health_url_uses_tls_valid_runtime_origin(monkeypatch, tmp_path):
+    monkeypatch.setattr(blue_green, "ROOT", tmp_path)
+    monkeypatch.delenv("O3_PUBLIC_HEALTH_URL", raising=False)
+    monkeypatch.delenv("O3_PUBLIC_URL", raising=False)
+    (tmp_path / ".env.o3").write_text(
+        "O3_PUBLIC_URL=https://controller.example.test/app/\n"
+    )
+
+    assert blue_green.public_health_url() == (
+        "https://controller.example.test/app/readyz"
+    )
+
+
+def test_public_health_url_prefers_explicit_drill_endpoint(monkeypatch):
+    monkeypatch.setenv(
+        "O3_PUBLIC_HEALTH_URL", "https://health.example.test/custom-ready"
+    )
+
+    assert blue_green.public_health_url() == (
+        "https://health.example.test/custom-ready"
+    )
+
+
 def test_worker_promotion_warms_contender_before_stopping_leader(monkeypatch):
     calls = []
     monkeypatch.setattr(

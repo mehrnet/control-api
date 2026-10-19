@@ -13,6 +13,7 @@ import tempfile
 import time
 import urllib.request
 import urllib.error
+import urllib.parse
 from pathlib import Path
 from typing import Iterator
 
@@ -64,6 +65,19 @@ def runtime_database_url() -> str:
         or values.get("O3_DATABASE_URL")
         or ""
     ).strip()
+
+
+def public_health_url() -> str:
+    """Return a TLS-valid public readiness URL for the Caddy failover drill."""
+    explicit = str(os.getenv("O3_PUBLIC_HEALTH_URL") or "").strip()
+    if explicit:
+        return explicit
+    values = runtime_environment()
+    base = str(
+        os.getenv("O3_PUBLIC_URL") or values.get("O3_PUBLIC_URL")
+        or "https://o3.w4r.app"
+    ).strip().rstrip("/") + "/"
+    return urllib.parse.urljoin(base, "readyz")
 
 
 def run(*args: str, check: bool = True,
@@ -636,9 +650,7 @@ def failure_drill() -> dict[str, object]:
         smoke_test(standby, build_id)
         drain(active, enabled=True)
         try:
-            public_url = os.getenv(
-                "O3_PUBLIC_HEALTH_URL", "http://127.0.0.1/readyz"
-            )
+            public_url = public_health_url()
             failover = probe_url(public_url, "/readyz", attempts=20)
             if failover.get("build_id") != build_id:
                 raise RuntimeError("Caddy failover served an unexpected build")
