@@ -701,3 +701,10 @@ def test_strict_replacement_rejects_role_change(tmp_path):
         RoutingOrchestrator(store).build_replacement_plan(
             {"relay1": "sv1"}, source_plan_id=int(source["plan"]["id"]),
         )
+
+
+def test_operator_excluded_zone_is_not_routable():
+    assert _zone_is_routable({
+        "enabled": 1, "edge_enabled": 0, "lifecycle_state": "active",
+        "provision_state": "ready", "role": "physical",
+    }) is False

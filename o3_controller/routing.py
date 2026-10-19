@@ -18,6 +18,7 @@ from .store import Store
 from .ports import AGENT_API_PORT
 from .topology import customer_port
 from .edge_lifecycle import EdgeLifecycleService
+from .zone_policy import edge_eligible
 
 
 # Agent heartbeats are frequent. Keeping a generous three-minute window avoids
@@ -39,7 +40,7 @@ def _zone_is_routable(zone: dict[str, Any], now: datetime | None = None) -> bool
     reported, a stale heartbeat is strong evidence that assigning new customer
     traffic to it is unsafe.
     """
-    if str(zone.get("provision_state") or "ready") != "ready":
+    if not edge_eligible(zone):
         return False
     raw = zone.get("last_heartbeat_at")
     if not raw:

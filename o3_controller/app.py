@@ -4025,7 +4025,9 @@ exec sudo "$tmp"
         except RuntimeError as exc:
             release["served_agent_release"] = None
             release["release_error"] = str(exc)
-        probe_health = store.probe_observability(compact=True)
+        # Admin needs per-vantage release and durable report-spool state; the
+        # compact public summary intentionally omits those operator details.
+        probe_health = store.probe_observability(compact=False)
         probe_release: dict[str, Any] = {"desired_version": None, "vantages": []}
         try:
             probe_release.update(json.loads((probe_dist_root / "release.json").read_text()))
@@ -4047,6 +4049,7 @@ exec sudo "$tmp"
                 "error": (row.get("device") or {}).get(
                     "probe_release_state", {},
                 ).get("error"),
+                "spool": row.get("spool") or {},
             }
             for row in probe_health.get("vantage_comparison") or []
         ]
@@ -4800,6 +4803,20 @@ exec sudo "$tmp"
                 value = value[:200]
             if value is None or isinstance(value, (str, int, float, bool)):
                 device[key] = value
+        raw_spool = data.get("probe_spool") if isinstance(
+            data.get("probe_spool"), dict
+        ) else {}
+        spool: dict[str, int | float] = {}
+        for key in (
+            "max_bytes", "queued_reports", "queued_bytes", "usage_percent",
+            "oldest_age_seconds", "replay_pending", "replayed_total",
+            "last_replay_at_ms", "last_replay_batch_total",
+            "last_replay_batch_completed", "evicted_total",
+            "consecutive_delivery_failures", "last_delivery_failure_at_ms",
+        ):
+            value = raw_spool.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                spool[key] = max(0, value)
         stored_payload = {
             "network": data.get("network") or {},
             "classification": classification,
@@ -4812,6 +4829,7 @@ exec sudo "$tmp"
             "xray_probe_workers": data.get("xray_probe_workers"),
             "xray_probe_schedule": data.get("xray_probe_schedule") or {},
             "device": device,
+            "spool": spool,
             "cycle": cycle if cycle_result.get("version") == 3 else {},
             "circuit_breaker": circuit_payload,
         }
@@ -5782,6 +5800,8 @@ exec sudo "$tmp"
                 raise HTTPException(status_code=400, detail=f"{field} is required")
         if data["role"] not in {"physical", "relay", "auto"}:
             raise HTTPException(status_code=400, detail="role must be auto, server, or relay")
+        if "edge_enabled" in data and not isinstance(data["edge_enabled"], bool):
+            raise HTTPException(status_code=400, detail="edge_enabled must be a boolean")
         data["role_mode"] = "auto" if data["role"] == "auto" else "fixed"
         data["provision_state"] = "pending" if data["role"] == "auto" else "ready"
         data["node_number"] = routing_digit(data, data["role"])
@@ -5813,6 +5833,8 @@ exec sudo "$tmp"
     @app.put(prefix + "/api/v1/zones/{zone_id}")
     async def edit_zone(zone_id: str, request: Request) -> dict[str, Any]:
         data = await request.json()
+        if "edge_enabled" in data and not isinstance(data["edge_enabled"], bool):
+            raise HTTPException(status_code=400, detail="edge_enabled must be a boolean")
         old = store.zone_connection(zone_id)
         if old is None:
             raise HTTPException(status_code=404, detail="zone not found")

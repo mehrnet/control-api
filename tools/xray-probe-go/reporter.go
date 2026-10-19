@@ -1221,7 +1221,78 @@ func maybeSelfUpdate(options reporterOptions) map[string]any {
 	return status
 }
 
-func enforceSpoolLimit(directory string, maximumBytes int64) {
+type spoolDeliveryState struct {
+	EvictedTotal                int64 `json:"evicted_total"`
+	ReplayedTotal               int64 `json:"replayed_total"`
+	ConsecutiveDeliveryFailures int64 `json:"consecutive_delivery_failures"`
+	LastReplayAtMS              int64 `json:"last_replay_at_ms"`
+	LastDeliveryFailureAtMS     int64 `json:"last_delivery_failure_at_ms"`
+	LastReplayBatchTotal        int64 `json:"last_replay_batch_total"`
+	LastReplayBatchCompleted    int64 `json:"last_replay_batch_completed"`
+}
+
+func spoolStatePath(options reporterOptions) string {
+	return filepath.Join(options.SpoolDir, ".delivery-state")
+}
+
+func loadSpoolDeliveryState(options reporterOptions) spoolDeliveryState {
+	value := spoolDeliveryState{}
+	payload, err := os.ReadFile(spoolStatePath(options))
+	if err == nil {
+		_ = json.Unmarshal(payload, &value)
+	}
+	return value
+}
+
+func saveSpoolDeliveryState(options reporterOptions, value spoolDeliveryState) {
+	payload, err := json.Marshal(value)
+	if err == nil {
+		_ = atomicWrite(spoolStatePath(options), append(payload, '\n'), 0o600)
+	}
+}
+
+func spoolSnapshot(options reporterOptions) map[string]any {
+	entries, _ := os.ReadDir(options.SpoolDir)
+	var queued, queuedBytes int64
+	var oldest time.Time
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		queued++
+		queuedBytes += info.Size()
+		if oldest.IsZero() || info.ModTime().Before(oldest) {
+			oldest = info.ModTime()
+		}
+	}
+	state := loadSpoolDeliveryState(options)
+	oldestAge := int64(0)
+	if !oldest.IsZero() {
+		oldestAge = max(0, int64(time.Since(oldest).Seconds()))
+	}
+	usage := float64(0)
+	if options.SpoolBytes > 0 {
+		usage = float64(queuedBytes) * 100 / float64(options.SpoolBytes)
+	}
+	return map[string]any{
+		"max_bytes": options.SpoolBytes, "queued_reports": queued,
+		"queued_bytes": queuedBytes, "usage_percent": roundedMS(time.Duration(usage * float64(time.Millisecond))),
+		"oldest_age_seconds": oldestAge, "replay_pending": queued,
+		"replayed_total": state.ReplayedTotal, "last_replay_at_ms": state.LastReplayAtMS,
+		"last_replay_batch_total":       state.LastReplayBatchTotal,
+		"last_replay_batch_completed":   state.LastReplayBatchCompleted,
+		"evicted_total":                 state.EvictedTotal,
+		"consecutive_delivery_failures": state.ConsecutiveDeliveryFailures,
+		"last_delivery_failure_at_ms":   state.LastDeliveryFailureAtMS,
+	}
+}
+
+func enforceSpoolLimit(options reporterOptions) {
+	directory, maximumBytes := options.SpoolDir, options.SpoolBytes
 	entries, err := os.ReadDir(directory)
 	if err != nil {
 		return
@@ -1245,13 +1316,20 @@ func enforceSpoolLimit(directory string, maximumBytes int64) {
 		total += info.Size()
 	}
 	sort.Slice(values, func(i, j int) bool { return values[i].modified.Before(values[j].modified) })
+	removed := int64(0)
 	for _, value := range values {
 		if total <= maximumBytes {
 			break
 		}
 		if os.Remove(value.path) == nil {
 			total -= value.size
+			removed++
 		}
+	}
+	if removed > 0 {
+		state := loadSpoolDeliveryState(options)
+		state.EvictedTotal += removed
+		saveSpoolDeliveryState(options, state)
 	}
 }
 
@@ -1270,22 +1348,30 @@ func spoolReport(options reporterOptions, body map[string]any) (string, error) {
 	if err := atomicWrite(path, append(payload, '\n'), 0o600); err != nil {
 		return "", err
 	}
-	enforceSpoolLimit(options.SpoolDir, options.SpoolBytes)
+	enforceSpoolLimit(options)
 	return path, nil
 }
 
 func postDurably(options reporterOptions, body map[string]any) (map[string]any, error) {
+	body["probe_spool"] = spoolSnapshot(options)
 	path, err := spoolReport(options, body)
 	if err != nil {
 		return nil, fmt.Errorf("spool report: %w", err)
 	}
 	response, err := postReport(options, body)
 	if err != nil {
+		state := loadSpoolDeliveryState(options)
+		state.ConsecutiveDeliveryFailures++
+		state.LastDeliveryFailureAtMS = time.Now().UnixMilli()
+		saveSpoolDeliveryState(options, state)
 		return nil, err
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return response, fmt.Errorf("remove acknowledged report: %w", err)
 	}
+	state := loadSpoolDeliveryState(options)
+	state.ConsecutiveDeliveryFailures = 0
+	saveSpoolDeliveryState(options, state)
 	return response, nil
 }
 
@@ -1298,6 +1384,16 @@ func flushSpool(options reporterOptions) error {
 		return err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	pending := int64(0)
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+			pending++
+		}
+	}
+	state := loadSpoolDeliveryState(options)
+	state.LastReplayBatchTotal = pending
+	state.LastReplayBatchCompleted = 0
+	saveSpoolDeliveryState(options, state)
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
@@ -1315,11 +1411,19 @@ func flushSpool(options reporterOptions) error {
 		body["replayed"] = true
 		body["replayed_at_ms"] = time.Now().UnixMilli()
 		if _, err := postReport(options, body); err != nil {
+			state.ConsecutiveDeliveryFailures++
+			state.LastDeliveryFailureAtMS = time.Now().UnixMilli()
+			saveSpoolDeliveryState(options, state)
 			return err
 		}
 		if err := os.Remove(path); err != nil {
 			return err
 		}
+		state.ReplayedTotal++
+		state.LastReplayBatchCompleted++
+		state.LastReplayAtMS = time.Now().UnixMilli()
+		state.ConsecutiveDeliveryFailures = 0
+		saveSpoolDeliveryState(options, state)
 	}
 	return nil
 }

@@ -18,6 +18,7 @@ from .config import PanelConfig
 from .egress import normalize_egress, resolve_bindings
 from .topology import DEFAULT_CELL_ID, DEFAULT_CLUSTER_ID
 from .postgres_compat import PostgresConnection, create_pool
+from .zone_policy import edge_eligible
 
 
 RECONCILIATION_LANES = ("edge", "node", "panel", "maintenance")
@@ -1573,6 +1574,7 @@ class Store:
                     bedrock_last_seen_at TEXT,
                     bedrock_last_error TEXT,
                     enabled INTEGER NOT NULL DEFAULT 1,
+                    edge_enabled INTEGER NOT NULL DEFAULT 1,
                     machine_id_hash TEXT,
                     instance_id TEXT,
                     boot_id TEXT,
@@ -2515,6 +2517,7 @@ class Store:
                 "bedrock_secret": "TEXT",
                 "bedrock_last_seen_at": "TEXT",
                 "bedrock_last_error": "TEXT",
+                "edge_enabled": "INTEGER NOT NULL DEFAULT 1",
                 "lifecycle_state": "TEXT NOT NULL DEFAULT 'active'",
                 "lifecycle_detail": "TEXT",
                 "drain_started_at": "TEXT",
@@ -5751,7 +5754,7 @@ class Store:
         with self.connect() as db:
             rows = db.execute(
                 "SELECT zone_id,node_number,node_alias,name,role,role_mode,provision_state,"
-                "classification_reason,address,advertised_ipv4,api_url,enabled,"
+                "classification_reason,address,advertised_ipv4,api_url,enabled,edge_enabled,"
                 "lifecycle_state,lifecycle_detail,drain_started_at,drained_at,"
                 "retire_started_at,retired_at,"
                 "identity_state,observed_ipv4,last_heartbeat_at,bedrock_last_seen_at,"
@@ -5876,6 +5879,7 @@ class Store:
             zones = db.execute(
                 """SELECT zone_id,address,advertised_ipv4,observed_ipv4
                    FROM o3_zones WHERE enabled=1
+                     AND coalesce(edge_enabled,1)=1
                      AND coalesce(lifecycle_state,'active')='active'"""
             ).fetchall()
             for zone in zones:
@@ -6426,7 +6430,8 @@ class Store:
                 """SELECT z.*,ep.state AS edge_promotion_state,
                           ep.generation AS edge_promotion_generation
                    FROM o3_zones z LEFT JOIN edge_promotions ep ON ep.zone_id=z.zone_id
-                   WHERE z.enabled=1 AND coalesce(z.lifecycle_state,'active')='active'
+                   WHERE z.enabled=1 AND coalesce(z.edge_enabled,1)=1
+                     AND coalesce(z.lifecycle_state,'active')='active'
                    ORDER BY z.node_number IS NULL,z.node_number,z.zone_id"""
             )]
 
@@ -7759,6 +7764,7 @@ class Store:
                 "duration_ms": (report or {}).get("duration_ms"),
                 "controller_latency_ms": (report or {}).get("controller_latency_ms"),
                 "device": report_payload.get("device") or {},
+                "spool": report_payload.get("spool") or {},
                 "domestic": (report_payload.get("classification") or {}).get(
                     "domestic", {"passing": 0, "total": 0},
                 ),
@@ -8349,6 +8355,10 @@ class Store:
             if not zone_id:
                 continue
             promotion = promotions.get(zone_id) or {}
+            if not edge_eligible({
+                **zone, "edge_promotion_state": promotion.get("state"),
+            }):
+                continue
             if zone_id in active_ingress_zones and not promotion.get("candidate_address"):
                 continue
             address = str(
@@ -8416,7 +8426,7 @@ class Store:
                 db.execute(
                     """UPDATE o3_zones SET node_number=?,name=?,role=?,role_mode=?,
                        provision_state=?,classification_reason=?,address=?,advertised_ipv4=?,api_url=?,
-                       api_token=?,cell_id=?,enabled=1,updated_at=? WHERE zone_id=?""",
+                       api_token=?,cell_id=?,enabled=1,edge_enabled=?,updated_at=? WHERE zone_id=?""",
                     (node_number, data.get("name", old["name"]),
                      data.get("role", old["role"]), data.get("role_mode", old["role_mode"]),
                      data.get("provision_state", old["provision_state"]),
@@ -8424,7 +8434,8 @@ class Store:
                      data.get("address", old["address"]),
                      data.get("advertised_ipv4", old["advertised_ipv4"]),
                      data.get("api_url", old["api_url"]).rstrip("/"),
-                     data.get("api_token", old["api_token"]), cell_id, now, zid),
+                     data.get("api_token", old["api_token"]), cell_id,
+                     int(bool(data.get("edge_enabled", old["edge_enabled"]))), now, zid),
                 )
             else:
                 alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
@@ -8436,14 +8447,15 @@ class Store:
                     """INSERT INTO o3_zones
                        (zone_id,node_number,node_alias,name,role,role_mode,provision_state,
                         classification_reason,address,advertised_ipv4,api_url,api_token,cell_id,
-                        bedrock_id,bedrock_secret,enabled,identity_state,created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,'unseen',?,?)""",
+                        bedrock_id,bedrock_secret,enabled,edge_enabled,identity_state,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,'unseen',?,?)""",
                     (zid, node_number, node_alias, data["name"], data["role"],
                      data.get("role_mode", "fixed"), data.get("provision_state", "ready"),
                      data.get("classification_reason"), data["address"],
                      data.get("advertised_ipv4"), data["api_url"].rstrip("/"),
                      data["api_token"], cell_id,
-                     _new_ulid(), _new_base62_secret(54), now, now),
+                     _new_ulid(), _new_base62_secret(54),
+                     int(bool(data.get("edge_enabled", True))), now, now),
                 )
             row = db.execute(
                 "SELECT * FROM o3_zones WHERE zone_id=?",

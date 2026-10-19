@@ -79,10 +79,13 @@ def test_probe_observability_keeps_vantages_and_histories_separate(tmp_path):
         vantage_id="hamrah-aval", checked_at_ms=now, state="degraded",
         authoritative=False, suppressed_reason="vantage_network_degraded",
         duration_ms=1200, controller_latency_ms=90,
-        payload=report_payload([{
+        payload={**report_payload([{
             "panel_id": "panel-a", "config_id": "config-1",
             "protocol": "vless", "status": "failed",
-        }]),
+        }]), "spool": {
+            "queued_reports": 3, "queued_bytes": 4096,
+            "consecutive_delivery_failures": 2,
+        }},
     )
 
     value = store.probe_observability()
@@ -91,6 +94,7 @@ def test_probe_observability_keeps_vantages_and_histories_separate(tmp_path):
     assert comparisons["m15"]["subscriptions"]["passing"] == 1
     assert comparisons["hamrah-aval"]["subscriptions"]["passing"] == 0
     assert comparisons["hamrah-aval"]["name"] == "Hamrah Aval"
+    assert comparisons["hamrah-aval"]["spool"]["queued_reports"] == 3
     assert {row["vantage_id"] for row in value["history"]} == {
         "m15", "hamrah-aval",
     }
@@ -274,6 +278,37 @@ def test_probe_config_uses_xray_only_for_standby_candidate_ip(tmp_path):
         "panel_id": "panel-a", "host_id": "host-1",
         "endpoint_host": "customer.example", "endpoint_port": 31234,
     }]
+
+
+def test_probe_config_excludes_non_edge_lifecycle_and_operator_zones(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.routing_overview = lambda: {"assignments": [{
+        "panel_id": "panel-a", "host_id": "host-1", "remark": "DE",
+        "addresses": ["customer.example"], "public_port": 31234,
+        "route_host": "n-live.o3.w4r.app", "relay_zone": "live",
+        "physical_zone": "live", "path_mode": "direct",
+    }]}
+    store.endpoint_leases = lambda: []
+    base = {
+        "enabled": 1, "edge_enabled": 1, "lifecycle_state": "active",
+        "provision_state": "ready", "role": "physical",
+    }
+    store.zone_connections = lambda: [
+        {**base, "zone_id": "live", "address": "192.0.2.10"},
+        {**base, "zone_id": "eligible", "address": "192.0.2.20"},
+        {**base, "zone_id": "operator-excluded", "address": "192.0.2.21",
+         "edge_enabled": 0},
+        {**base, "zone_id": "retired", "address": "192.0.2.22",
+         "lifecycle_state": "retired"},
+        {**base, "zone_id": "disabled", "address": "192.0.2.23", "enabled": 0},
+        {**base, "zone_id": "pending", "address": "192.0.2.24",
+         "provision_state": "pending"},
+        {**base, "zone_id": "unclassified", "address": "192.0.2.25", "role": "auto"},
+    ]
+
+    value = store.vantage_probe_config()
+
+    assert [row["zone_id"] for row in value["candidate_xray_tests"]] == ["eligible"]
 
 
 def test_display_rows_sharing_a_connection_are_preserved(tmp_path):
