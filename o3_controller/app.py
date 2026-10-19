@@ -6967,6 +6967,15 @@ exec sudo "$tmp"
                 adapter_resource, query,
             )
             if resource == "routing":
+                managed_states = store.panel_managed_host_states(panel_id)
+                for item in result.get("items") or []:
+                    host_id = str(item.get("host_id") or item.get("id") or "")
+                    item.update(managed_states.get(host_id, {
+                        "o3_managed": False,
+                        "o3_status": "unmanaged",
+                        "o3_error": None,
+                        "o3_updated_at": None,
+                    }))
                 result["resource"] = "routing"
             return result
         except (PanelError, TypeError, ValueError) as exc:

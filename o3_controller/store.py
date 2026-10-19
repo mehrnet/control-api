@@ -10344,6 +10344,24 @@ class Store:
             result.append(item)
         return result
 
+    def panel_managed_host_states(self, panel_id: str) -> dict[str, dict[str, Any]]:
+        """Return compact O3 ownership state without loading retained payloads."""
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT host_id,status,last_error,updated_at FROM managed_hosts
+                   WHERE panel_id=? ORDER BY host_id""",
+                (str(panel_id),),
+            ).fetchall()
+        return {
+            str(row["host_id"]): {
+                "o3_managed": str(row["status"] or "") == "managed",
+                "o3_status": str(row["status"] or "unmanaged"),
+                "o3_error": row["last_error"],
+                "o3_updated_at": row["updated_at"],
+            }
+            for row in rows
+        }
+
     def save_managed_host(self, panel_id: str, host_id: str, plan_id: int,
                           original_payload: dict[str, Any], managed_payload: dict[str, Any],
                           dns_snapshots: list[dict[str, Any]]) -> None:
