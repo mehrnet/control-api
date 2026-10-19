@@ -617,6 +617,46 @@ def test_provider_credentials_require_session_and_explicit_reveal(tmp_path):
     assert b'token_ciphertext' not in body
 
 
+def test_panel_credentials_are_root_only_explicit_and_never_listed(tmp_path):
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    store.upsert_panel({
+        "id": "panel-a", "name": "Panel A",
+        "base_url": "https://panel.example.test", "username": "operator",
+        "password": "panel-password", "api_token": "panel-api-token",
+        "proxy_url": "socks5://proxy-user:proxy-pass@proxy.example:1080",
+        "monitored_subscription_url": "https://sub.example.test/token",
+    })
+    root = root_authorization()
+    list_path = "/app/api/v1/panels"
+    status, _, body = request(app, "GET", list_path, headers=root)
+    assert status == 200
+    assert b"panel-password" not in body
+    assert b"panel-api-token" not in body
+    assert b"proxy-pass" not in body
+    assert b"sub.example.test/token" not in body
+
+    reveal = "/app/api/v1/panels/panel-a/reveal-credentials"
+    assert request(app, "POST", reveal)[0] == 401
+    status, response_headers, body = request(app, "POST", reveal, headers=root)
+    assert status == 200
+    assert header(response_headers, "cache-control") == "no-store"
+    assert json.loads(body) == {
+        "username": "operator", "password": "panel-password",
+        "api_token": "panel-api-token",
+        "proxy_url": "socks5://proxy-user:proxy-pass@proxy.example:1080",
+        "monitored_subscription_url": "https://sub.example.test/token",
+    }
+
+    status, _, created = request(
+        app, "POST", "/app/api/v1/admin/accounts", headers=root,
+        body={"name": "Panel operator", "panel_ids": ["panel-a"]},
+    )
+    assert status == 200
+    scoped = {"authorization": f"Bearer {json.loads(created)['token']}"}
+    assert request(app, "POST", reveal, headers=scoped)[0] == 403
+
+
 def test_server_provider_credentials_require_session_and_explicit_reveal(tmp_path):
     app = create_app(settings(tmp_path))
     path = '/app/api/v1/server-providers'

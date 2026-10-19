@@ -6645,6 +6645,17 @@ exec sudo "$tmp"
             raise HTTPException(status_code=404, detail="panel not found") from exc
         return JSONResponse({"proxy_url": proxy_url}, headers={"Cache-Control": "no-store"})
 
+    @app.post(prefix + "/api/v1/panels/{panel_id}/reveal-credentials")
+    def reveal_panel_credentials(panel_id: str, request: Request) -> JSONResponse:
+        # Assigned accounts may operate panel resources, but upstream panel
+        # credentials remain root-only administrative material.
+        require_root_session(request)
+        try:
+            credentials = store.panel_credentials(panel_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="panel not found") from exc
+        return JSONResponse(credentials, headers={"Cache-Control": "no-store"})
+
     @app.put(prefix + "/api/v1/panels/{panel_id}/version-host")
     async def set_panel_version_host(panel_id: str, request: Request) -> dict[str, Any]:
         data = await request.json()

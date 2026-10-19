@@ -9016,6 +9016,24 @@ class Store:
             raise KeyError(panel_id)
         return str(row["proxy_url"] or "")
 
+    def panel_credentials(self, panel_id: str) -> dict[str, str]:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT username,password,api_token,proxy_url,monitored_subscription_url
+                   FROM panel_registry
+                   WHERE panel_id=? AND enabled=1 AND deleted=0""",
+                (panel_id,),
+            ).fetchone()
+        if not row:
+            raise KeyError(panel_id)
+        return {
+            key: str(row[key] or "")
+            for key in (
+                "username", "password", "api_token", "proxy_url",
+                "monitored_subscription_url",
+            )
+        }
+
     def set_version_host(self, panel_id: str, host_id: str | None) -> dict[str, Any]:
         normalized = str(host_id or "").strip() or None
         with self.connect() as db:
