@@ -641,6 +641,7 @@ class Store:
                     ("zone_reachability", "path_authoritative", "INTEGER NOT NULL DEFAULT 0"),
                     ("zone_reachability", "path_consecutive_successes", "INTEGER NOT NULL DEFAULT 0"),
                     ("zone_reachability", "path_consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
+                    ("probe_vantages", "color", "TEXT NOT NULL DEFAULT ''"),
                 ):
                     if not self._postgres_column_exists(db, table, column):
                         db.execute(
@@ -786,6 +787,7 @@ class Store:
                     """CREATE TABLE IF NOT EXISTS probe_vantages (
                            vantage_id TEXT PRIMARY KEY,
                            name TEXT NOT NULL,
+                           color TEXT NOT NULL DEFAULT '',
                            secret_hash TEXT NOT NULL,
                            primary_authority INTEGER NOT NULL DEFAULT 0,
                            enabled INTEGER NOT NULL DEFAULT 1,
@@ -2010,6 +2012,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS probe_vantages (
                     vantage_id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
+                    color TEXT NOT NULL DEFAULT '',
                     secret_hash TEXT NOT NULL,
                     primary_authority INTEGER NOT NULL DEFAULT 0,
                     enabled INTEGER NOT NULL DEFAULT 1,
@@ -2686,6 +2689,13 @@ class Store:
                     db.execute(
                         f"ALTER TABLE zone_telemetry_samples ADD COLUMN {column} {declaration}"
                     )
+            probe_vantage_columns = {
+                row[1] for row in db.execute("PRAGMA table_info(probe_vantages)")
+            }
+            if "color" not in probe_vantage_columns:
+                db.execute(
+                    "ALTER TABLE probe_vantages ADD COLUMN color TEXT NOT NULL DEFAULT ''"
+                )
             for column in ("dns_provider", "dns_account_id", "dns_api_token"):
                 if column not in panel_columns:
                     db.execute(f"ALTER TABLE panel_registry ADD COLUMN {column} TEXT")
@@ -6779,6 +6789,16 @@ class Store:
     def _probe_secret_hash(value: str) -> str:
         return hashlib.sha256(str(value).encode()).hexdigest()
 
+    @staticmethod
+    def _probe_color(value: str | None, *, default: str = "blue") -> str:
+        color = str(value or default).strip().lower()
+        allowed = {"blue", "yellow", "green", "purple", "pink", "teal"}
+        if color not in allowed:
+            raise ValueError(
+                "probe color must be blue, yellow, green, purple, pink, or teal"
+            )
+        return color
+
     def probe_vantages(self, *, include_disabled: bool = True) -> list[dict[str, Any]]:
         query = "SELECT * FROM probe_vantages"
         if not include_disabled:
@@ -6790,6 +6810,7 @@ class Store:
             {
                 "vantage_id": str(row["vantage_id"]),
                 "name": str(row["name"]),
+                "color": str(row["color"] or "blue"),
                 "primary": bool(row["primary_authority"]),
                 "enabled": bool(row["enabled"]),
                 "created_at_ms": int(row["created_at_ms"]),
@@ -7003,11 +7024,13 @@ class Store:
         return str(row["vantage_id"]) if row else "cellular-primary"
 
     def create_probe_vantage(self, *, name: str, vantage_id: str,
-                             primary: bool = False) -> dict[str, Any]:
+                             primary: bool = False,
+                             color: str = "blue") -> dict[str, Any]:
         normalized_id = self._probe_vantage_id(vantage_id)
         clean_name = str(name or "").strip()[:100]
         if not clean_name:
             raise ValueError("probe vantage name is required")
+        clean_color = self._probe_color(color)
         secret = _new_base62_secret(54)
         now_ms = int(time.time() * 1000)
         with self.connect() as db:
@@ -7018,14 +7041,16 @@ class Store:
                 )
             db.execute(
                 """INSERT INTO probe_vantages
-                   (vantage_id,name,secret_hash,primary_authority,enabled,
+                   (vantage_id,name,color,secret_hash,primary_authority,enabled,
                     created_at_ms,updated_at_ms,last_seen_at_ms)
-                   VALUES (?,?,?,?,1,?,?,NULL)""",
-                (normalized_id, clean_name, self._probe_secret_hash(secret),
+                   VALUES (?,?,?,?,?,1,?,?,NULL)""",
+                (normalized_id, clean_name, clean_color,
+                 self._probe_secret_hash(secret),
                  int(primary), now_ms, now_ms),
             )
         return {
             "vantage_id": normalized_id, "name": clean_name,
+            "color": clean_color,
             "primary": bool(primary), "enabled": True, "secret": secret,
             "created_at_ms": now_ms, "updated_at_ms": now_ms,
             "last_seen_at_ms": None,
@@ -7033,7 +7058,8 @@ class Store:
 
     def update_probe_vantage(self, vantage_id: str, *, name: str | None = None,
                              enabled: bool | None = None,
-                             primary: bool | None = None) -> dict[str, Any]:
+                             primary: bool | None = None,
+                             color: str | None = None) -> dict[str, Any]:
         normalized_id = self._probe_vantage_id(vantage_id)
         now_ms = int(time.time() * 1000)
         with self.connect() as db:
@@ -7045,6 +7071,9 @@ class Store:
             next_name = str(name if name is not None else row["name"]).strip()[:100]
             if not next_name:
                 raise ValueError("probe vantage name is required")
+            next_color = self._probe_color(
+                color if color is not None else row["color"]
+            )
             next_enabled = bool(row["enabled"]) if enabled is None else bool(enabled)
             next_primary = bool(row["primary_authority"]) if primary is None else bool(primary)
             if next_primary and not next_enabled:
@@ -7055,9 +7084,10 @@ class Store:
                     (now_ms,),
                 )
             db.execute(
-                """UPDATE probe_vantages SET name=?,enabled=?,primary_authority=?,updated_at_ms=?
+                """UPDATE probe_vantages SET name=?,color=?,enabled=?,primary_authority=?,updated_at_ms=?
                    WHERE vantage_id=?""",
-                (next_name, int(next_enabled), int(next_primary), now_ms, normalized_id),
+                (next_name, next_color, int(next_enabled), int(next_primary),
+                 now_ms, normalized_id),
             )
         return next(
             row for row in self.probe_vantages()

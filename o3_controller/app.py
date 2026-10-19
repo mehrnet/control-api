@@ -4388,6 +4388,7 @@ exec sudo "$tmp"
                 name=str(data.get("name") or ""),
                 vantage_id=str(data.get("vantage_id") or ""),
                 primary=bool(data.get("primary")),
+                color=str(data.get("color") or "blue"),
             )}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -4406,6 +4407,7 @@ exec sudo "$tmp"
                 name=data.get("name"),
                 enabled=data.get("enabled") if "enabled" in data else None,
                 primary=data.get("primary") if "primary" in data else None,
+                color=data.get("color") if "color" in data else None,
             )}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="probe vantage not found") from exc
