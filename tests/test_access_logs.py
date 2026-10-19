@@ -288,6 +288,27 @@ def test_access_log_status_uses_refreshed_operational_counters(tmp_path: Path) -
     assert status["last_received_at_ms"] == observed + 1_000
 
 
+def test_operational_counter_refresh_precomputes_dashboard_domains(tmp_path: Path) -> None:
+    store = Store(tmp_path / "o3.sqlite3")
+
+    access = store.refresh_operational_counters()
+    counters = store.operational_counters()
+
+    assert access == counters["access_logs"]
+    assert set(counters) >= {
+        "access_logs", "queue", "inventory", "fleet", "routes", "probes", "workers",
+    }
+    assert counters["queue"]["counts"] == {}
+    assert counters["queue"]["panels"] == []
+    assert counters["inventory"]["latest_rows"] == {
+        "panels": 0, "nodes": 0, "inbounds": 0, "hosts": 0,
+    }
+    assert counters["fleet"]["total"] == 0
+    assert counters["routes"]["assignments"] == 0
+    assert counters["probes"]["configurations"] == 0
+    assert counters["workers"]["total"] == 0
+
+
 def test_hop_tuple_storage_preserves_edge_and_relay_ports_with_short_retention(tmp_path: Path) -> None:
     store = Store(tmp_path / "o3.sqlite3")
     for zone_id, address, role, number in (

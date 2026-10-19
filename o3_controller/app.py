@@ -4026,6 +4026,10 @@ exec sudo "$tmp"
     def admin_system(request: Request) -> dict[str, Any]:
         require_root_session(request)
         storage = store.database_storage()
+        operational_counters = store.operational_counters()
+        queue_counter = operational_counters.get("queue") or {}
+        queue_counts = queue_counter.get("counts") or {}
+        inventory_counter = operational_counters.get("inventory") or {}
         release = store.agent_release_overview()
         release["controller_revision"] = settings.build_id
         try:
@@ -4066,9 +4070,21 @@ exec sudo "$tmp"
             "workers": store.worker_health(),
             "operations": store.operations(limit=30, include_events=True),
             "queue": {
-                "summary": store.reconciliation_queue_summary(),
+                "summary": {
+                    **queue_counts,
+                    "failed": int(queue_counts.get("failed", 0))
+                    + int(queue_counts.get("dead", 0))
+                    + int(queue_counts.get("blocked", 0)),
+                    "counts": queue_counts,
+                    "lanes": queue_counter.get("lanes", {}),
+                    "oldest_pending_age_ms": queue_counter.get(
+                        "oldest_pending_age_ms", 0
+                    ),
+                    "measured_at": queue_counter.get("measured_at"),
+                } if queue_counter else store.reconciliation_queue_summary(),
                 "jobs": store.reconciliation_jobs(limit=100),
-                "panels": store.panel_queue_summary(),
+                "panels": queue_counter.get("panels")
+                if queue_counter else store.panel_queue_summary(),
             },
             "panel_api_budget": {
                 "slow_threshold_ms": settings.panel_slow_threshold_ms,
@@ -4080,9 +4096,7 @@ exec sudo "$tmp"
                 ],
             },
             "storage": storage,
-            "operational_counters": {
-                "access_logs": store.operational_counter("access_logs"),
-            },
+            "operational_counters": operational_counters,
             "operational_profiles": store.operational_profiles(),
             "release": release,
             "probe_release": probe_release,
@@ -4098,7 +4112,8 @@ exec sudo "$tmp"
             "operator_route_overrides": store.operator_route_overrides(limit=30),
             "edge_incidents": store.edge_reachability_incidents(limit=30),
             "probe_vantage_incidents": store.probe_vantage_incidents(limit=30),
-            "panel_freshness": store.panel_inventory_freshness(),
+            "panel_freshness": inventory_counter.get("panels")
+            if inventory_counter else store.panel_inventory_freshness(),
         }
 
     @app.get(prefix + "/api/v1/admin/accounts")

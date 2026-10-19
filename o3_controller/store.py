@@ -499,10 +499,10 @@ class Store:
         return "access_log_hourly_dest_v2" if self.is_postgres else "access_log_hourly_dest"
 
     def _access_dest_sources(self) -> str:
-        """SQL source spanning the temporary zero-downtime cutover window."""
+        """Return the authoritative destination-history source."""
         if not self.is_postgres:
             return "access_log_hourly_dest"
-        return "(SELECT * FROM access_log_hourly_dest UNION ALL SELECT * FROM access_log_hourly_dest_v2) AS access_dest"
+        return "access_log_hourly_dest_v2"
 
     def database_storage(self) -> dict[str, Any]:
         """Return backend-aware storage accounting for health and overview APIs."""
@@ -3781,25 +3781,30 @@ class Store:
                     except sqlite3.OperationalError:
                         pass
                 for table_name, time_column in specs:
+                    source_table = (
+                        "access_log_hourly_dest_v2"
+                        if self.is_postgres and table_name == "access_log_hourly_dest"
+                        else table_name
+                    )
                     if time_column:
                         # SQLite's MIN/MAX endpoint optimization applies to
                         # one aggregate at a time. Combining both can scan the
                         # complete multi-million-row index.
                         oldest_row = source.execute(
-                            f"SELECT min({time_column}) FROM {table_name}"
+                            f"SELECT min({time_column}) FROM {source_table}"
                         ).fetchone()
                         newest_row = source.execute(
-                            f"SELECT max({time_column}) FROM {table_name}"
+                            f"SELECT max({time_column}) FROM {source_table}"
                         ).fetchone()
                         oldest = None if oldest_row[0] is None else str(oldest_row[0])
                         newest = None if newest_row[0] is None else str(newest_row[0])
                     else:
                         oldest = newest = None
-                    if table_name in statistics:
-                        row_count, estimated = statistics[table_name], 1
+                    if source_table in statistics:
+                        row_count, estimated = statistics[source_table], 1
                     elif path.exists() and path.stat().st_size <= 64 * 1024 * 1024:
                         row_count = int(source.execute(
-                            f"SELECT count(*) FROM {table_name}"
+                            f"SELECT count(*) FROM {source_table}"
                         ).fetchone()[0])
                         estimated = 0
                     else:
@@ -4374,18 +4379,9 @@ class Store:
             max_hour_keys = max(48, retention_hours + 4)
             for _ in range(max_hour_keys):
                 if self.is_postgres:
-                    # PostgreSQL does not push the MIN/MAX index optimization
-                    # through a UNION ALL subquery. Ask each storage generation
-                    # independently and combine their two scalar results.
                     row = db.execute(
-                        """SELECT greatest(
-                             coalesce((SELECT max(hour_ms)
-                                       FROM access_log_hourly_dest
-                                       WHERE hour_ms<?),-1),
-                             coalesce((SELECT max(hour_ms)
-                                       FROM access_log_hourly_dest_v2
-                                       WHERE hour_ms<?),-1))""",
-                        (cursor, cursor),
+                        "SELECT max(hour_ms) FROM access_log_hourly_dest_v2 WHERE hour_ms<?",
+                        (cursor,),
                     ).fetchone()
                 else:
                     row = db.execute(
@@ -4481,21 +4477,20 @@ class Store:
             # requests appear hung under a busy access-log workload.
             retention = (
                 ("access_log_minute", "minute_ms", "minute_ms,zone_id,panel_id,container_name,user_key,inbound_tag,source_ip,destination,destination_network,destination_port,network,outcome"),
-                ("access_log_hourly_dest", "hour_ms", "hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,source_ip,destination,destination_network,destination_port,network,outcome"),
                 ("access_log_hourly", "hour_ms", "hour_ms,zone_id,panel_id,user_key,inbound_tag"),
                 ("access_log_panel_hourly", "hour_ms", "hour_ms,panel_id"),
                 ("access_log_panel_user_hourly", "hour_ms", "hour_ms,panel_id,user_key"),
                 ("access_log_panel_source_hourly", "hour_ms", "hour_ms,panel_id,source_ip"),
                 ("access_log_daily", "day_ms", "day_ms,zone_id,panel_id,user_key,inbound_tag"),
             )
+            if not self.is_postgres:
+                retention = (
+                    retention[:1]
+                    + (("access_log_hourly_dest", "hour_ms", "hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,source_ip,destination,destination_network,destination_port,network,outcome"),)
+                    + retention[1:]
+                )
             for table, timestamp, keys in retention:
-                if self.is_postgres and table == "access_log_hourly_dest":
-                    # The legacy table is drained in bounded batches while new
-                    # writes use daily partitions. Partition retention itself
-                    # is handled above with metadata-only DROP TABLE.
-                    limit = 20_000
-                else:
-                    limit = 5_000
+                limit = 5_000
                 removed += db.execute(
                     f"DELETE FROM {table} WHERE ({keys}) IN "
                     f"(SELECT {keys} FROM {table} WHERE {timestamp}<? "
@@ -4634,9 +4629,9 @@ class Store:
             "access_log_daily": "day_ms,zone_id,panel_id,user_key,inbound_tag",
         }
         if self.is_postgres:
+            keys.pop("access_log_hourly_dest", None)
             keys = {
                 "access_log_minute": keys.pop("access_log_minute"),
-                "access_log_hourly_dest": keys.pop("access_log_hourly_dest"),
                 "access_log_hourly_dest_v2": (
                     "hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,"
                     "source_ip,destination,destination_network,destination_port,network,outcome"
@@ -4671,8 +4666,13 @@ class Store:
         return removed, current
 
     def refresh_operational_counters(self) -> dict[str, Any]:
-        """Refresh cheap database-derived counters outside request handling."""
+        """Refresh dashboard counters outside request handling.
+
+        This runs from the access compiler worker. Root dashboard requests only
+        deserialize retained snapshots; they never aggregate fleet tables.
+        """
         measured_at = utc_now()
+        now_ms = int(time.time() * 1000)
         tables = (
             "access_log_minute", "access_log_hourly", "access_log_hourly_dest",
             "access_log_daily", "access_log_gaps", "access_log_hop_5s",
@@ -4708,14 +4708,24 @@ class Store:
                            GROUP BY logical_name"""
                     ).fetchall()
                 }
-                estimates["access_log_hourly_dest"] = (
-                    estimates.get("access_log_hourly_dest", 0)
-                    + estimates.get("access_log_hourly_dest_v2", 0)
+                estimates["access_log_hourly_dest"] = estimates.get(
+                    "access_log_hourly_dest_v2", 0
                 )
-                sizes["access_log_hourly_dest"] = (
-                    sizes.get("access_log_hourly_dest", 0)
-                    + sizes.get("access_log_hourly_dest_v2", 0)
+                sizes["access_log_hourly_dest"] = sizes.get(
+                    "access_log_hourly_dest_v2", 0
                 )
+                partition_names = [str(row[0]) for row in db.execute(
+                    """SELECT child.relname FROM pg_inherits inheritance
+                       JOIN pg_class parent ON parent.oid=inheritance.inhparent
+                       JOIN pg_class child ON child.oid=inheritance.inhrelid
+                       WHERE parent.relname='access_log_hourly_dest_v2'
+                       ORDER BY child.relname"""
+                ).fetchall()]
+                legacy_exists = bool(db.execute(
+                    """SELECT 1 FROM information_schema.tables
+                       WHERE table_schema=current_schema()
+                         AND table_name='access_log_hourly_dest'"""
+                ).fetchone())
             else:
                 estimates = {}
                 try:
@@ -4728,6 +4738,8 @@ class Store:
                 except (sqlite3.OperationalError, ValueError, IndexError):
                     pass
                 sizes = {}
+                partition_names = []
+                legacy_exists = False
             latest = db.execute(
                 "SELECT max(last_received_at_ms) FROM access_log_ingest_cursors"
             ).fetchone()[0]
@@ -4735,16 +4747,236 @@ class Store:
                 "rows": {table: estimates.get(table) for table in tables},
                 "bytes": {table: sizes.get(table) for table in tables},
                 "last_received_at_ms": int(latest) if latest is not None else None,
+                "partition_count": len(partition_names),
+                "oldest_partition": partition_names[0] if partition_names else None,
+                "newest_partition": partition_names[-1] if partition_names else None,
+                "legacy_table_present": legacy_exists,
                 "exact": False,
                 "measured_at": measured_at,
             }
-            db.execute(
-                """INSERT INTO operational_counters(counter_key,value_json,updated_at)
-                   VALUES (?,?,?) ON CONFLICT(counter_key) DO UPDATE SET
-                   value_json=excluded.value_json,updated_at=excluded.updated_at""",
-                ("access_logs", json.dumps(value, separators=(",", ":")), measured_at),
-            )
+            queue_rows = db.execute(
+                """SELECT lane,status,count(*) AS total,
+                          min(CASE WHEN status='pending' THEN available_at_ms END)
+                            AS oldest_pending_at_ms
+                   FROM reconciliation_jobs GROUP BY lane,status"""
+            ).fetchall()
+            queue_counts: dict[str, int] = {}
+            queue_lanes: dict[str, dict[str, Any]] = {}
+            oldest_pending_at_ms: int | None = None
+            for row in queue_rows:
+                lane, status, total = str(row["lane"]), str(row["status"]), int(row["total"])
+                queue_counts[status] = queue_counts.get(status, 0) + total
+                lane_value = queue_lanes.setdefault(lane, {"counts": {}})
+                lane_value["counts"][status] = total
+                pending_at = row["oldest_pending_at_ms"]
+                if pending_at is not None:
+                    pending_at = int(pending_at)
+                    oldest_pending_at_ms = (
+                        pending_at if oldest_pending_at_ms is None
+                        else min(oldest_pending_at_ms, pending_at)
+                    )
+            queue_panels = [{
+                "panel_id": str(row["panel_id"]),
+                "pending": int(row["pending"] or 0),
+                "running": int(row["running"] or 0),
+                "failed": int(row["failed"] or 0),
+                "oldest_pending_age_ms": max(
+                    0, now_ms - int(row["oldest_pending_at_ms"])
+                ) if row["oldest_pending_at_ms"] else 0,
+            } for row in db.execute(
+                """SELECT scope_id AS panel_id,
+                          sum(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending,
+                          sum(CASE WHEN status='running' THEN 1 ELSE 0 END) AS running,
+                          sum(CASE WHEN status IN ('dead','blocked') THEN 1 ELSE 0 END) AS failed,
+                          min(CASE WHEN status='pending' THEN available_at_ms END)
+                            AS oldest_pending_at_ms
+                   FROM reconciliation_jobs WHERE scope_type='panel'
+                   GROUP BY scope_id ORDER BY scope_id"""
+            ).fetchall()]
+            queue_value = {
+                "counts": queue_counts,
+                "lanes": queue_lanes,
+                "panels": queue_panels,
+                "oldest_pending_age_ms": max(
+                    0, now_ms - oldest_pending_at_ms
+                ) if oldest_pending_at_ms else 0,
+                "measured_at": measured_at,
+            }
+
+            panel_states: dict[str, int] = {}
+            inventory_panels: list[dict[str, Any]] = []
+            stale_panels = 0
+            for row in db.execute(
+                """SELECT p.panel_id,p.name,p.enabled,p.deleted,
+                          coalesce(h.state,'missing') AS state,
+                          coalesce(h.desired_generation,0) AS desired_generation,
+                          coalesce(h.observed_generation,0) AS observed_generation,
+                          coalesce(h.published_generation,0) AS published_generation,
+                          h.last_good_at,h.last_failed_at,h.next_due_at_ms,
+                          coalesce(h.consecutive_failures,0) AS consecutive_failures,
+                          h.last_error,h.source_scan_id,h.updated_at
+                   FROM panel_registry p LEFT JOIN panel_inventory_heads h
+                     ON h.panel_id=p.panel_id
+                   WHERE p.enabled=1 AND p.deleted=0 ORDER BY p.panel_id"""
+            ).fetchall():
+                item = dict(row)
+                state = str(item["state"])
+                panel_states[state] = panel_states.get(state, 0) + 1
+                due = int(item.get("next_due_at_ms") or 0)
+                item["stale"] = bool(due and now_ms > due)
+                item["age_ms"] = max(0, now_ms - due) if item["stale"] else 0
+                stale_panels += int(item["stale"])
+                inventory_panels.append(item)
+            latest_scan = db.execute(
+                "SELECT id,status,started_at,finished_at FROM scans ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            inventory_rows = {"panels": 0, "nodes": 0, "inbounds": 0, "hosts": 0}
+            if latest_scan:
+                scan_id = int(latest_scan["id"])
+                for table, key in (("panel_snapshots", "panels"), ("nodes", "nodes"),
+                                   ("inbounds", "inbounds"), ("hosts", "hosts")):
+                    inventory_rows[key] = int(db.execute(
+                        f"SELECT count(*) FROM {table} WHERE scan_id=?", (scan_id,)
+                    ).fetchone()[0] or 0)
+            inventory_value = {
+                "active_panels": int(db.execute(
+                    "SELECT count(*) FROM panel_registry WHERE enabled=1 AND deleted=0"
+                ).fetchone()[0] or 0),
+                "states": panel_states,
+                "stale_panels": stale_panels,
+                "panels": inventory_panels,
+                "latest_scan": dict(latest_scan) if latest_scan else None,
+                "latest_rows": inventory_rows,
+                "measured_at": measured_at,
+            }
+
+            zone_rows = db.execute(
+                """SELECT enabled,role,identity_state,count(*) AS total
+                   FROM o3_zones GROUP BY enabled,role,identity_state"""
+            ).fetchall()
+            fleet_value: dict[str, Any] = {
+                "total": 0, "enabled": 0, "disabled": 0,
+                "roles": {}, "identity_states": {}, "measured_at": measured_at,
+            }
+            for row in zone_rows:
+                total = int(row["total"])
+                fleet_value["total"] += total
+                fleet_value["enabled" if row["enabled"] else "disabled"] += total
+                role = str(row["role"] or "unknown")
+                identity = str(row["identity_state"] or "unknown")
+                fleet_value["roles"][role] = fleet_value["roles"].get(role, 0) + total
+                fleet_value["identity_states"][identity] = (
+                    fleet_value["identity_states"].get(identity, 0) + total
+                )
+
+            active_plan = db.execute(
+                """SELECT id,status,scan_id,created_at FROM route_plans
+                   WHERE status='active' ORDER BY id DESC LIMIT 1"""
+            ).fetchone()
+            route_value: dict[str, Any] = {
+                "active_plan": dict(active_plan) if active_plan else None,
+                "assignments": 0, "panels": 0, "relay_zones": 0,
+                "physical_zones": 0, "path_modes": {},
+                "active_incidents": {}, "measured_at": measured_at,
+            }
+            if active_plan:
+                plan_id = int(active_plan["id"])
+                summary = db.execute(
+                    """SELECT count(*) AS assignments,count(DISTINCT panel_id) AS panels,
+                              count(DISTINCT relay_zone) AS relay_zones,
+                              count(DISTINCT physical_zone) AS physical_zones
+                       FROM route_assignments WHERE plan_id=?""", (plan_id,)
+                ).fetchone()
+                route_value.update({key: int(summary[key] or 0) for key in (
+                    "assignments", "panels", "relay_zones", "physical_zones"
+                )})
+                route_value["path_modes"] = {
+                    str(row["path_mode"]): int(row["total"])
+                    for row in db.execute(
+                        """SELECT path_mode,count(*) AS total FROM route_assignments
+                           WHERE plan_id=? GROUP BY path_mode""", (plan_id,)
+                    ).fetchall()
+                }
+            route_value["active_incidents"] = {
+                str(row["state"]): int(row["total"])
+                for row in db.execute(
+                    """SELECT state,count(*) AS total FROM edge_reachability_incidents
+                       WHERE active=1 GROUP BY state"""
+                ).fetchall()
+            }
+
+            probe_row = db.execute(
+                """SELECT count(*) AS total,
+                          sum(CASE WHEN enabled=1 THEN 1 ELSE 0 END) AS enabled,
+                          sum(CASE WHEN primary_authority=1 THEN 1 ELSE 0 END) AS primary_count,
+                          max(last_seen_at_ms) AS latest_seen_at_ms
+                   FROM probe_vantages"""
+            ).fetchone()
+            subscription_row = db.execute(
+                """SELECT count(*) AS configurations,count(DISTINCT panel_id) AS panels,
+                          count(DISTINCT vantage_id) AS vantages,
+                          max(checked_at_ms) AS latest_checked_at_ms
+                   FROM probe_subscription_latest"""
+            ).fetchone()
+            probe_value = {
+                "total": int(probe_row["total"] or 0),
+                "enabled": int(probe_row["enabled"] or 0),
+                "primary_count": int(probe_row["primary_count"] or 0),
+                "latest_seen_at_ms": probe_row["latest_seen_at_ms"],
+                "configurations": int(subscription_row["configurations"] or 0),
+                "panels": int(subscription_row["panels"] or 0),
+                "reporting_vantages": int(subscription_row["vantages"] or 0),
+                "latest_checked_at_ms": subscription_row["latest_checked_at_ms"],
+                "active_incidents": int(db.execute(
+                    "SELECT count(*) FROM probe_vantage_incidents WHERE state='active'"
+                ).fetchone()[0] or 0),
+                "measured_at": measured_at,
+            }
+
+            worker_row = db.execute(
+                """SELECT count(*) AS total,
+                          sum(CASE WHEN last_error IS NOT NULL THEN 1 ELSE 0 END) AS errors,
+                          sum(CASE WHEN consecutive_failures>0 THEN 1 ELSE 0 END) AS failing
+                   FROM worker_health"""
+            ).fetchone()
+            worker_value = {
+                "total": int(worker_row["total"] or 0),
+                "errors": int(worker_row["errors"] or 0),
+                "failing": int(worker_row["failing"] or 0),
+                "measured_at": measured_at,
+            }
+            values = {
+                "access_logs": value, "queue": queue_value,
+                "inventory": inventory_value, "fleet": fleet_value,
+                "routes": route_value, "probes": probe_value,
+                "workers": worker_value,
+            }
+            for key, counter_value in values.items():
+                db.execute(
+                    """INSERT INTO operational_counters(counter_key,value_json,updated_at)
+                       VALUES (?,?,?) ON CONFLICT(counter_key) DO UPDATE SET
+                       value_json=excluded.value_json,updated_at=excluded.updated_at""",
+                    (key, json.dumps(counter_value, separators=(",", ":"), default=str),
+                     measured_at),
+                )
         return value
+
+    def operational_counters(self) -> dict[str, dict[str, Any]]:
+        """Return every retained counter snapshot with one small indexed read."""
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT counter_key,value_json,updated_at FROM operational_counters ORDER BY counter_key"
+            ).fetchall()
+        values: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            try:
+                value = json.loads(row["value_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(value, dict):
+                value.setdefault("measured_at", row["updated_at"])
+                values[str(row["counter_key"])] = value
+        return values
 
     def operational_counter(self, key: str) -> dict[str, Any] | None:
         with self.connect() as db:
