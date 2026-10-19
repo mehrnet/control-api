@@ -657,6 +657,56 @@ def test_panel_credentials_are_root_only_explicit_and_never_listed(tmp_path):
     assert request(app, "POST", reveal, headers=scoped)[0] == 403
 
 
+def test_monitoring_view_templates_are_panel_and_account_scoped(tmp_path):
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    store.upsert_panel({
+        "id": "panel-a", "name": "Panel A",
+        "base_url": "https://panel.example.test",
+        "username": "operator", "password": "secret",
+    })
+    root = root_authorization()
+    path = "/app/api/v1/panels/panel-a/monitoring-template"
+
+    assert request(app, "GET", path)[0] == 401
+    status, headers, body = request(app, "GET", path, headers=root)
+    assert status == 200
+    assert header(headers, "cache-control") == "no-store"
+    assert json.loads(body)["customized"] is False
+
+    root_template = {
+        "html": '<article class="config">{name} {latency_ms}</article>',
+        "css": ".config { color: lime; }",
+    }
+    status, _, body = request(app, "PUT", path, headers=root, body=root_template)
+    assert status == 200
+    assert json.loads(body)["html"] == root_template["html"]
+    assert json.loads(request(app, "GET", path, headers=root)[2])["customized"] is True
+
+    status, _, created = request(
+        app, "POST", "/app/api/v1/admin/accounts", headers=root,
+        body={"name": "Panel operator", "panel_ids": ["panel-a"]},
+    )
+    assert status == 200
+    scoped = {"authorization": f"Bearer {json.loads(created)['token']}"}
+    assert json.loads(request(app, "GET", path, headers=scoped)[2])["customized"] is False
+    status, _, body = request(
+        app, "PUT", path, headers=scoped,
+        body={"html": "<b>{name}</b>", "css": "b { color: orange; }"},
+    )
+    assert status == 200
+    assert json.loads(body)["html"] == "<b>{name}</b>"
+    assert json.loads(request(app, "GET", path, headers=root)[2])["html"] == root_template["html"]
+
+    status, _, body = request(app, "DELETE", path, headers=scoped)
+    assert status == 200
+    assert json.loads(body)["customized"] is False
+    assert request(
+        app, "PUT", path, headers=root,
+        body={"html": "<script>alert(1)</script>", "css": ""},
+    )[0] == 400
+
+
 def test_server_provider_credentials_require_session_and_explicit_reveal(tmp_path):
     app = create_app(settings(tmp_path))
     path = '/app/api/v1/server-providers'

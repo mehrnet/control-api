@@ -3320,6 +3320,13 @@ class Store:
                 (str(key), json.dumps(value, separators=(",", ":")), utc_now()),
             )
 
+    def delete_controller_setting(self, key: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                "DELETE FROM controller_settings WHERE setting_key=?",
+                (str(key),),
+            )
+
     _STORAGE_TABLES = {
         "main": (
             ("scans", "started_at"),

@@ -9,6 +9,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
 import shlex
 import sqlite3
@@ -6377,6 +6378,73 @@ exec sudo "$tmp"
         if store.panel_config(panel_id) is None:
             raise HTTPException(status_code=404, detail="panel not found")
         return panel_monitoring_resource(panel_id, range, compact)
+
+    def monitoring_template_key(account_id: str, panel_id: str) -> str:
+        return f"monitoring_view_template:{account_id}:{panel_id}"
+
+    def monitoring_template_principal(panel_id: str, request: Request) -> dict[str, Any]:
+        principal = require_account_session(request)
+        if store.panel_config(panel_id) is None:
+            raise HTTPException(status_code=404, detail="panel not found")
+        if principal.get("role") != "root" and panel_id not in set(
+            principal.get("panel_ids") or []
+        ):
+            raise HTTPException(status_code=403, detail="account is not authorized for this panel")
+        return principal
+
+    @app.get(prefix + "/api/v1/panels/{panel_id}/monitoring-template")
+    def panel_monitoring_template(panel_id: str, request: Request) -> JSONResponse:
+        principal = monitoring_template_principal(panel_id, request)
+        value = store.controller_setting(
+            monitoring_template_key(str(principal["account_id"]), panel_id), None,
+        )
+        payload = value if isinstance(value, dict) else {}
+        return JSONResponse({
+            "panel_id": panel_id,
+            "customized": bool(payload),
+            "html": str(payload.get("html") or ""),
+            "css": str(payload.get("css") or ""),
+            "updated_at": payload.get("updated_at"),
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.put(prefix + "/api/v1/panels/{panel_id}/monitoring-template")
+    async def save_panel_monitoring_template(panel_id: str, request: Request) -> JSONResponse:
+        principal = monitoring_template_principal(panel_id, request)
+        data = await request.json()
+        html = str(data.get("html") or "")
+        css = str(data.get("css") or "")
+        if not html.strip():
+            raise HTTPException(status_code=400, detail="template HTML is required")
+        if len(html) > 32_768:
+            raise HTTPException(status_code=400, detail="template HTML exceeds 32 KiB")
+        if len(css) > 32_768:
+            raise HTTPException(status_code=400, detail="template CSS exceeds 32 KiB")
+        if re.search(r"<\s*(script|iframe|object|embed|base)\b", html, re.IGNORECASE):
+            raise HTTPException(
+                status_code=400,
+                detail="script, iframe, object, embed, and base elements are not supported",
+            )
+        value = {
+            "html": html, "css": css,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        store.save_controller_setting(
+            monitoring_template_key(str(principal["account_id"]), panel_id), value,
+        )
+        return JSONResponse({
+            "panel_id": panel_id, "customized": True, **value,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.delete(prefix + "/api/v1/panels/{panel_id}/monitoring-template")
+    def reset_panel_monitoring_template(panel_id: str, request: Request) -> JSONResponse:
+        principal = monitoring_template_principal(panel_id, request)
+        store.delete_controller_setting(
+            monitoring_template_key(str(principal["account_id"]), panel_id),
+        )
+        return JSONResponse({
+            "panel_id": panel_id, "customized": False, "html": "", "css": "",
+            "updated_at": None,
+        }, headers={"Cache-Control": "no-store"})
 
     @app.get(prefix + "/api/v1/panels/{panel_id}/resources/{resource}")
     async def panel_resource(panel_id: str, resource: str, request: Request) -> dict[str, Any]:
