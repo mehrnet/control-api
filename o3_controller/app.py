@@ -4671,6 +4671,8 @@ exec sudo "$tmp"
             "signal_strength", "connection_status", "roaming", "connected_devices",
             "error",
         ):
+            if key not in raw_device:
+                continue
             value = raw_device.get(key)
             if isinstance(value, str):
                 value = value[:200]
