@@ -4343,13 +4343,30 @@ class Store:
             cursor = int(closed_hour)
             max_hour_keys = max(48, retention_hours + 4)
             for _ in range(max_hour_keys):
-                row = db.execute(
-                    f"SELECT max(hour_ms) FROM {destination_sources} WHERE hour_ms<?",
-                    (cursor,),
-                ).fetchone()
+                if self.is_postgres:
+                    # PostgreSQL does not push the MIN/MAX index optimization
+                    # through a UNION ALL subquery. Ask each storage generation
+                    # independently and combine their two scalar results.
+                    row = db.execute(
+                        """SELECT greatest(
+                             coalesce((SELECT max(hour_ms)
+                                       FROM access_log_hourly_dest
+                                       WHERE hour_ms<?),-1),
+                             coalesce((SELECT max(hour_ms)
+                                       FROM access_log_hourly_dest_v2
+                                       WHERE hour_ms<?),-1))""",
+                        (cursor, cursor),
+                    ).fetchone()
+                else:
+                    row = db.execute(
+                        "SELECT max(hour_ms) FROM access_log_hourly_dest WHERE hour_ms<?",
+                        (cursor,),
+                    ).fetchone()
                 if not row or row[0] is None:
                     break
                 bucket = int(row[0])
+                if bucket < 0:
+                    break
                 cursor = bucket
                 summarized = db.execute(
                     "SELECT 1 FROM access_log_hourly WHERE hour_ms=? LIMIT 1", (bucket,)
