@@ -34,9 +34,9 @@ func TestAdaptiveProbeScheduleStartsAtThreeAndBacksOff(t *testing.T) {
 	if schedule.Workers != 2 || schedule.Reason != "degraded_controls" {
 		t.Fatalf("degraded controls must reduce concurrency: %#v", schedule)
 	}
-	schedule = scheduleForCycle(3, healthy, probeState{LastFailureRatio: 0.15})
-	if schedule.Workers != 2 || schedule.Reason != "previous_probe_failure_ratio" {
-		t.Fatalf("recent failures must reduce concurrency: %#v", schedule)
+	schedule = scheduleForCycle(3, healthy, probeState{LastFailureRatio: 0.75})
+	if schedule.Workers != 3 || schedule.Reason != "healthy_controls" {
+		t.Fatalf("destination failures must not throttle the probe scheduler: %#v", schedule)
 	}
 }
 
@@ -44,9 +44,33 @@ func TestFailureRatioAndWorkerBounds(t *testing.T) {
 	if boundedWorkers(0) != 1 || boundedWorkers(7) != 4 {
 		t.Fatal("worker bounds were not enforced")
 	}
-	rows := []map[string]any{{"status": "ok"}, {"status": "failed"}, {"status": "unavailable"}}
-	if value := failureRatio(rows); value != 2.0/3.0 {
+	rows := []map[string]any{
+		{"status": "ok"}, {"status": "failed"}, {"status": "unavailable"},
+		{"status": "not_run"}, {"status": "ignored"},
+	}
+	if value := failureRatio(rows); value != 0.5 {
 		t.Fatalf("unexpected failure ratio: %v", value)
+	}
+}
+
+func TestProbeCycleBudgetScalesWithWorkWithoutCompetingWithChildTimeouts(t *testing.T) {
+	schedule := probeSchedule{
+		Workers: 2, BatchSize: 10, BatchPause: time.Second,
+		JitterMax: 300 * time.Millisecond,
+	}
+	if got := probeCycleBudget(10, schedule); got != reporterProbeMinCycleBudget {
+		t.Fatalf("small runs should retain the minimum safety budget: %s", got)
+	}
+	got := probeCycleBudget(100, schedule)
+	if got <= reporterProbeMinCycleBudget {
+		t.Fatalf("large runs must receive a workload-derived budget: %s", got)
+	}
+	minimumWorstCase := 50 * reporterProbeHardTimeout
+	if got <= minimumWorstCase {
+		t.Fatalf("cycle budget must exceed serialized child deadlines: %s", got)
+	}
+	if got := probeCycleBudget(10_000, schedule); got != reporterProbeMaxCycleBudget {
+		t.Fatalf("cycle budget must remain bounded: %s", got)
 	}
 }
 

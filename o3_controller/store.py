@@ -7538,6 +7538,8 @@ class Store:
                 diagnosis = "monitoring_subscription_reachable"
             elif item.get("status") == "ok":
                 diagnosis = "healthy"
+            elif item.get("status") in {"unavailable", "not_run", "stale"}:
+                diagnosis = "probe_not_completed"
             elif vantage_suppressed or item.get("status") == "inconclusive":
                 diagnosis = "inconclusive_vantage"
             elif peer_works:
@@ -7593,8 +7595,15 @@ class Store:
                 if str(row.get("display_state") or "").lower() == "ignored"
                 or str(row.get("status") or "").lower() == "ignored"
             ]
-            probed = [row for row in results if row not in ignored]
-            panel["total"] = len(probed)
+            configured = [row for row in results if row not in ignored]
+            probed = [
+                row for row in configured
+                if str(row.get("status") or "").lower() in {"ok", "failed"}
+            ]
+            pending = [row for row in configured if row not in probed]
+            panel["total"] = len(configured)
+            panel["attempted"] = len(probed)
+            panel["pending"] = len(pending)
             panel["passing"] = sum(row.get("status") == "ok" for row in probed)
             panel["ignored"] = len(ignored)
             endpoint = controls[-1] if controls else None
@@ -7603,14 +7612,16 @@ class Store:
             )
             if endpoint and endpoint.get("status") != "ok":
                 panel["monitoring_state"] = "subscription_unavailable"
-            elif not probed:
+            elif not configured:
                 panel["monitoring_state"] = "no_results"
-            elif panel["passing"] == panel["total"]:
+            elif panel["passing"] == len(configured):
                 panel["monitoring_state"] = "healthy"
             elif panel["passing"]:
                 panel["monitoring_state"] = "partial"
-            else:
+            elif probed:
                 panel["monitoring_state"] = "configs_failed"
+            else:
+                panel["monitoring_state"] = "incomplete"
             values = [
                 float(row["warm_ttfb_ms"]) for row in probed
                 if row.get("status") == "ok" and row.get("warm_ttfb_ms") is not None
@@ -7655,6 +7666,8 @@ class Store:
             },
             "subscriptions": {
                 "passing": len(passing), "total": len(config_results),
+                "attempted": sum(row["attempted"] for row in panel_values),
+                "pending": sum(row["pending"] for row in panel_values),
                 "panels_passing": sum(row["monitoring_state"] == "healthy" for row in panel_values),
                 "panels_total": len(panel_values),
                 "warm_ttfb_p50_ms": self._probe_percentile(warm, 0.50),

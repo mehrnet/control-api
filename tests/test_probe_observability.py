@@ -143,7 +143,7 @@ def test_fresh_heartbeat_cannot_keep_old_subscription_result_green(tmp_path):
     value = store.probe_observability()
     panel = value["subscription_panels"][0]
     assert panel["passing"] == 0
-    assert panel["monitoring_state"] == "configs_failed"
+    assert panel["monitoring_state"] == "incomplete"
     assert panel["results"][0]["status"] == "stale"
     assert panel["results"][0]["observed_status"] == "ok"
     assert panel["results"][0]["warm_ttfb_ms"] is None
@@ -221,6 +221,32 @@ def test_reachable_empty_subscription_is_distinct_from_failed_configs(tmp_path):
     panel = store.probe_observability()["subscription_panels"][0]
     assert panel["monitoring_state"] == "no_results"
     assert panel["subscription_endpoint_ok"] is True
+
+
+def test_unexecuted_probe_is_pending_not_a_failed_configuration(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    now = int(time.time() * 1000)
+    save_report(store, now, [
+        {
+            "panel_id": "panel-a", "config_id": "subscription-fetch",
+            "protocol": "subscription", "status": "ok",
+        },
+        {
+            "panel_id": "panel-a", "config_id": "config-1",
+            "protocol": "shadowsocks", "status": "not_run",
+            "error": "probe cycle ended before execution",
+        },
+    ])
+
+    value = store.probe_observability()
+    panel = value["subscription_panels"][0]
+    assert panel["monitoring_state"] == "incomplete"
+    assert panel["passing"] == 0
+    assert panel["total"] == 1
+    assert panel["attempted"] == 0
+    assert panel["pending"] == 1
+    assert panel["results"][1]["diagnosis"] == "probe_not_completed"
+    assert value["summary"]["subscriptions"]["pending"] == 1
 
 
 def test_probe_config_uses_xray_only_for_standby_candidate_ip(tmp_path):

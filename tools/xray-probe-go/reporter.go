@@ -534,7 +534,7 @@ func controlsHealthy(network map[string]any) bool {
 	return true
 }
 
-func scheduleForCycle(maxWorkers int, network map[string]any, state probeState) probeSchedule {
+func scheduleForCycle(maxWorkers int, network map[string]any, _ probeState) probeSchedule {
 	maxWorkers = boundedWorkers(maxWorkers)
 	workers := maxWorkers
 	if workers > 3 {
@@ -544,9 +544,6 @@ func scheduleForCycle(maxWorkers int, network map[string]any, state probeState) 
 	if !controlsHealthy(network) {
 		workers = min(workers, 2)
 		reason = "degraded_controls"
-	} else if state.LastFailureRatio >= 0.10 {
-		workers = min(workers, 2)
-		reason = "previous_probe_failure_ratio"
 	}
 	return probeSchedule{
 		Workers: workers, BatchSize: 10, BatchPause: time.Second,
@@ -583,16 +580,21 @@ func waitContext(ctx context.Context, delay time.Duration) bool {
 }
 
 func failureRatio(rows []map[string]any) float64 {
-	if len(rows) == 0 {
-		return 0
-	}
+	attempted := 0
 	failed := 0
 	for _, row := range rows {
-		if fmt.Sprint(row["status"]) != "ok" {
+		switch fmt.Sprint(row["status"]) {
+		case "ok":
+			attempted++
+		case "failed":
+			attempted++
 			failed++
 		}
 	}
-	return float64(failed) / float64(len(rows))
+	if attempted == 0 {
+		return 0
+	}
+	return float64(failed) / float64(attempted)
 }
 
 func fetchSubscriptions(config reporterConfig) ([]subscriptionRow, []subscriptionRow) {
@@ -747,8 +749,28 @@ func resultMap(value result, display inputConfig) map[string]any {
 const (
 	reporterProbeRequestTimeout = 6 * time.Second
 	reporterProbeHardTimeout    = 16 * time.Second
-	reporterProbeCycleBudget    = 210 * time.Second
+	reporterProbeMinCycleBudget = 210 * time.Second
+	reporterProbeMaxCycleBudget = 20 * time.Minute
 )
+
+func probeCycleBudget(jobs int, schedule probeSchedule) time.Duration {
+	workers := boundedWorkers(schedule.Workers)
+	waves := (max(0, jobs) + workers - 1) / workers
+	// Every child has its own hard deadline. The cycle deadline is therefore a
+	// workload guard, not a shorter competing timer that silently starves the
+	// tail of a subscription list when several paths time out.
+	budget := time.Duration(waves)*(reporterProbeHardTimeout+schedule.JitterMax) + 20*time.Second
+	if schedule.BatchSize > 0 && jobs > 0 {
+		budget += time.Duration((jobs-1)/schedule.BatchSize) * schedule.BatchPause
+	}
+	if budget < reporterProbeMinCycleBudget {
+		return reporterProbeMinCycleBudget
+	}
+	if budget > reporterProbeMaxCycleBudget {
+		return reporterProbeMaxCycleBudget
+	}
+	return budget
+}
 
 func isolatedProbe(ctx context.Context, row inputConfig, target string) result {
 	answer := result{Status: "unavailable"}
@@ -815,7 +837,9 @@ func probeSubscriptions(rows []subscriptionRow, target string, schedule probeSch
 		row   inputConfig
 		value result
 	}
-	cycleContext, cancelCycle := context.WithTimeout(context.Background(), reporterProbeCycleBudget)
+	cycleContext, cancelCycle := context.WithTimeout(
+		context.Background(), probeCycleBudget(len(canonical), schedule),
+	)
 	defer cancelCycle()
 	// An unbuffered queue makes the batch pause a real launch pause instead of
 	// merely delaying queueing while workers continue to drain a large backlog.
@@ -868,7 +892,7 @@ dispatch:
 	for _, source := range rows {
 		value, found := byConnection[key{source.Config.PanelID, source.Config.ConnectionID}]
 		if !found {
-			value = result{Status: "unavailable", Error: "probe cycle deadline exceeded before execution"}
+			value = result{Status: "not_run", Error: "probe cycle ended before execution"}
 		}
 		output = append(output, resultMap(value, source.Config))
 	}
