@@ -374,7 +374,7 @@ def prepare_probe_release(release: Path, revision: str) -> dict:
             "-e", "CGO_ENABLED=0", "-e", "GOOS=linux", "-e", "GOARCH=arm",
             "-e", "GOARM=7", "-e", "GOCACHE=/tmp/go-build",
             "-e", "GOMODCACHE=/tmp/go-mod", "-v", f"{source}:/src", "-w", "/src",
-            "golang:1.24", "go", "build", "-trimpath",
+            "golang:1.26", "go", "build", "-trimpath",
             "-ldflags", f"-s -w -X main.probeVersion={release_id}",
             "-o", "/src/dist/o3-cellular-probe-linux-armv7", ".",
         )
