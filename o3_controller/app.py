@@ -107,8 +107,12 @@ def _monitoring_edge_details(
             domain = route_host.rstrip(".")
 
     ipv4 = None
+    # Monitoring describes the customer-facing edge address.  A floating or
+    # replacement address can be advertised in DNS while the agent continues
+    # to report its primary interface as observed_ipv4, so advertised_ipv4 is
+    # authoritative here.
     for value in (
-        zone.get("observed_ipv4"), zone.get("advertised_ipv4"), zone.get("address"),
+        zone.get("advertised_ipv4"), zone.get("observed_ipv4"), zone.get("address"),
     ):
         candidate = str(value or "").strip()
         try:

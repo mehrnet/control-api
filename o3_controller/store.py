@@ -7578,6 +7578,10 @@ class Store:
         for panel in panels.values():
             panel["freshness_state"] = cycle_freshness
             panel["checking"] = cycle_freshness == "checking"
+            panel["checked_at_ms"] = max(
+                (int(row.get("checked_at_ms") or 0) for row in panel["results"]),
+                default=0,
+            ) or None
             controls = [
                 row for row in panel["results"]
                 if str(row.get("protocol") or "") == "subscription"

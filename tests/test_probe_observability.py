@@ -183,6 +183,7 @@ def test_started_cycle_preserves_previous_results_while_checking(tmp_path):
     assert panel["monitoring_state"] == "healthy"
     assert panel["freshness_state"] == "checking"
     assert panel["checking"] is True
+    assert panel["checked_at_ms"] == now - 1_000
     assert panel["results"][0]["status"] == "ok"
     assert panel["results"][0]["observed_status"] == "ok"
     assert panel["results"][0]["freshness_state"] == "checking"

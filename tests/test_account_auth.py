@@ -236,7 +236,7 @@ def test_root_subscription_history_accepts_short_ranges_and_validation_text(
     )
 
 
-def test_monitoring_edge_details_prefers_relay_metadata_and_public_endpoint_port() -> None:
+def test_monitoring_edge_details_prefers_advertised_relay_address_and_public_port() -> None:
     edge = _monitoring_edge_details({
         "relay_zone": "relay-a", "physical_zone": "server-a",
         "endpoint_port": 33118, "route_host": "route.example.test",
@@ -249,7 +249,7 @@ def test_monitoring_edge_details_prefers_relay_metadata_and_public_endpoint_port
     })
     assert edge == {
         "zone_id": "relay-a", "alias": "ce1g",
-        "domain": "n-ce1g.o3.w4r.app", "ipv4": "198.51.100.8", "port": 33118,
+        "domain": "n-ce1g.o3.w4r.app", "ipv4": "198.51.100.9", "port": 33118,
     }
 
 
