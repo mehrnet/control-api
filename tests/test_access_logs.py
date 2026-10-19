@@ -246,6 +246,10 @@ def test_panel_access_activity_retains_destinations_and_unknown_identity(tmp_pat
 
 def test_access_log_settings_default_to_24_hours_and_validate_bounds(tmp_path: Path) -> None:
     store = Store(tmp_path / "o3.sqlite3")
+    with store.connect() as db:
+        indexes = {row[1] for row in db.execute("PRAGMA index_list(access_log_hourly_dest)")}
+    assert "access_log_hourly_dest_by_panel_user" not in indexes
+    assert "access_log_hourly_dest_by_panel_time" in indexes
     assert store.access_log_settings()["retention_hours"] == 24
     assert store.access_log_settings()["flush_interval_seconds"] == 5
     assert store.access_log_settings()["batch_events"] == 1000

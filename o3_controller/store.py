@@ -2402,8 +2402,6 @@ class Store:
                 ) WITHOUT ROWID;
                 CREATE INDEX IF NOT EXISTS access_log_hourly_dest_by_time
                     ON access_log_hourly_dest(hour_ms);
-                CREATE INDEX IF NOT EXISTS access_log_hourly_dest_by_panel_user
-                    ON access_log_hourly_dest(panel_id,user_key,hour_ms);
                 CREATE INDEX IF NOT EXISTS access_log_hourly_dest_by_panel_time
                     ON access_log_hourly_dest(panel_id,hour_ms,first_seen_ms);
                 CREATE TABLE IF NOT EXISTS access_log_panel_hourly (
@@ -2466,6 +2464,10 @@ class Store:
                     ON traffic_meter_totals(panel_id,zone_id,backend_id);
                 """
             )
+            if not self.is_postgres:
+                # Superseded by the panel/time index used by the only detail
+                # query. Keeping both duplicates high-cardinality user keys.
+                db.execute("DROP INDEX IF EXISTS access_log_hourly_dest_by_panel_user")
             zone_columns = {row[1]: row for row in db.execute("PRAGMA table_info(o3_zones)")}
             if zone_columns.get("node_number") and zone_columns["node_number"][3]:
                 # Physical server nodes consume one of the ten routing digits.
