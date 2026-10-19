@@ -6371,14 +6371,6 @@ exec sudo "$tmp"
             "limit": len(rows),
         }
 
-    @app.get(prefix + "/api/v1/panels/{panel_id}/monitoring")
-    def panel_monitoring(panel_id: str, request: Request, range: str = "7d",
-                         compact: bool = True) -> dict[str, Any]:
-        require_account_session(request)
-        if store.panel_config(panel_id) is None:
-            raise HTTPException(status_code=404, detail="panel not found")
-        return panel_monitoring_resource(panel_id, range, compact)
-
     def monitoring_template_key(account_id: str, panel_id: str) -> str:
         return f"monitoring_view_template:{account_id}:{panel_id}"
 
@@ -6392,6 +6384,12 @@ exec sudo "$tmp"
             raise HTTPException(status_code=403, detail="account is not authorized for this panel")
         return principal
 
+    @app.get(prefix + "/api/v1/panels/{panel_id}/monitoring")
+    def panel_monitoring(panel_id: str, request: Request, range: str = "7d",
+                         compact: bool = True) -> dict[str, Any]:
+        monitoring_template_principal(panel_id, request)
+        return panel_monitoring_resource(panel_id, range, compact)
+
     @app.get(prefix + "/api/v1/panels/{panel_id}/monitoring-template")
     def panel_monitoring_template(panel_id: str, request: Request) -> JSONResponse:
         principal = monitoring_template_principal(panel_id, request)
@@ -6399,11 +6397,19 @@ exec sudo "$tmp"
             monitoring_template_key(str(principal["account_id"]), panel_id), None,
         )
         payload = value if isinstance(value, dict) else {}
+        document = (
+            str(payload.get("template") or "")
+            if payload.get("format") == "document-v1" else ""
+        )
+        legacy_html = "" if document else str(payload.get("html") or "")
+        legacy_css = "" if document else str(payload.get("css") or "")
         return JSONResponse({
             "panel_id": panel_id,
             "customized": bool(payload),
-            "html": str(payload.get("html") or ""),
-            "css": str(payload.get("css") or ""),
+            "format": "document-v1" if document else "card-v0",
+            "template": document,
+            "html": legacy_html,
+            "css": legacy_css,
             "updated_at": payload.get("updated_at"),
         }, headers={"Cache-Control": "no-store"})
 
@@ -6411,28 +6417,72 @@ exec sudo "$tmp"
     async def save_panel_monitoring_template(panel_id: str, request: Request) -> JSONResponse:
         principal = monitoring_template_principal(panel_id, request)
         data = await request.json()
-        html = str(data.get("html") or "")
-        css = str(data.get("css") or "")
-        if not html.strip():
-            raise HTTPException(status_code=400, detail="template HTML is required")
-        if len(html) > 32_768:
-            raise HTTPException(status_code=400, detail="template HTML exceeds 32 KiB")
-        if len(css) > 32_768:
-            raise HTTPException(status_code=400, detail="template CSS exceeds 32 KiB")
-        if re.search(r"<\s*(script|iframe|object|embed|base)\b", html, re.IGNORECASE):
-            raise HTTPException(
-                status_code=400,
-                detail="script, iframe, object, embed, and base elements are not supported",
-            )
-        value = {
-            "html": html, "css": css,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
+        setting_key = monitoring_template_key(str(principal["account_id"]), panel_id)
+        requested_format = str(data.get("format") or "").strip().lower()
+        document = str(data.get("template") or "")
+        if requested_format == "document-v1" or document:
+            if requested_format not in {"", "document-v1"}:
+                raise HTTPException(status_code=400, detail="unsupported monitoring template format")
+            if not document.strip():
+                raise HTTPException(status_code=400, detail="monitoring HTML is required")
+            if len(document.encode("utf-8")) > 65_536:
+                raise HTTPException(status_code=400, detail="monitoring HTML exceeds 64 KiB")
+            if "{{#items}}" not in document or "{{/items}}" not in document:
+                raise HTTPException(
+                    status_code=400,
+                    detail="monitoring HTML requires an {{#items}}…{{/items}} block",
+                )
+            if re.search(
+                r"<\s*(script|iframe|frame|object|embed|base|form|link)\b",
+                document, re.IGNORECASE,
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="active or externally loaded HTML elements are not supported",
+                )
+            if re.search(r"\s(?:on[a-z]+|srcdoc|action|formaction)\s*=", document, re.IGNORECASE):
+                raise HTTPException(status_code=400, detail="active HTML attributes are not supported")
+            if re.search(
+                r"@import|url\s*\(\s*['\"]?(?:https?:|//)|(?:src|href)\s*=\s*['\"]\s*(?:https?:|//)",
+                document, re.IGNORECASE,
+            ):
+                raise HTTPException(status_code=400, detail="external template resources are not supported")
+            value = {
+                "format": "document-v1", "template": document,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        else:
+            # Keep old clients functional during rolling deployment. Once an
+            # account upgrades a template to document-v1, an old client may
+            # not silently downgrade and overwrite the complete file.
+            existing = store.controller_setting(setting_key, {})
+            if isinstance(existing, dict) and existing.get("format") == "document-v1":
+                raise HTTPException(status_code=409, detail="monitoring template uses document-v1")
+            html = str(data.get("html") or "")
+            css = str(data.get("css") or "")
+            if not html.strip():
+                raise HTTPException(status_code=400, detail="template HTML is required")
+            if len(html.encode("utf-8")) > 32_768:
+                raise HTTPException(status_code=400, detail="template HTML exceeds 32 KiB")
+            if len(css.encode("utf-8")) > 32_768:
+                raise HTTPException(status_code=400, detail="template CSS exceeds 32 KiB")
+            if re.search(r"<\s*(script|iframe|object|embed|base)\b", html, re.IGNORECASE):
+                raise HTTPException(
+                    status_code=400,
+                    detail="script, iframe, object, embed, and base elements are not supported",
+                )
+            value = {
+                "format": "card-v0", "html": html, "css": css,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
         store.save_controller_setting(
-            monitoring_template_key(str(principal["account_id"]), panel_id), value,
+            setting_key, value,
         )
         return JSONResponse({
-            "panel_id": panel_id, "customized": True, **value,
+            "panel_id": panel_id, "customized": True,
+            "html": "" if value["format"] == "document-v1" else value["html"],
+            "css": "" if value["format"] == "document-v1" else value["css"],
+            **value,
         }, headers={"Cache-Control": "no-store"})
 
     @app.delete(prefix + "/api/v1/panels/{panel_id}/monitoring-template")
@@ -6442,7 +6492,8 @@ exec sudo "$tmp"
             monitoring_template_key(str(principal["account_id"]), panel_id),
         )
         return JSONResponse({
-            "panel_id": panel_id, "customized": False, "html": "", "css": "",
+            "panel_id": panel_id, "customized": False, "format": "card-v0",
+            "template": "", "html": "", "css": "",
             "updated_at": None,
         }, headers={"Cache-Control": "no-store"})
 

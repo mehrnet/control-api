@@ -673,6 +673,8 @@ def test_monitoring_view_templates_are_panel_and_account_scoped(tmp_path):
     assert status == 200
     assert header(headers, "cache-control") == "no-store"
     assert json.loads(body)["customized"] is False
+    assert json.loads(body)["format"] == "card-v0"
+    assert json.loads(body)["template"] == ""
 
     root_template = {
         "html": '<article class="config">{name} {latency_ms}</article>',
@@ -681,7 +683,25 @@ def test_monitoring_view_templates_are_panel_and_account_scoped(tmp_path):
     status, _, body = request(app, "PUT", path, headers=root, body=root_template)
     assert status == 200
     assert json.loads(body)["html"] == root_template["html"]
-    assert json.loads(request(app, "GET", path, headers=root)[2])["customized"] is True
+    legacy = json.loads(request(app, "GET", path, headers=root)[2])
+    assert legacy["customized"] is True
+    assert legacy["format"] == "card-v0"
+
+    document = (
+        "<!doctype html><html><body><main>{{#items}}"
+        "<b>{{name}}</b>{{/items}}</main></body></html>"
+    )
+    status, _, body = request(
+        app, "PUT", path, headers=root,
+        body={"format": "document-v1", "template": document},
+    )
+    assert status == 200
+    upgraded = json.loads(body)
+    assert upgraded["format"] == "document-v1"
+    assert upgraded["template"] == document
+    assert upgraded["html"] == ""
+    assert upgraded["css"] == ""
+    assert request(app, "PUT", path, headers=root, body=root_template)[0] == 409
 
     status, _, created = request(
         app, "POST", "/app/api/v1/admin/accounts", headers=root,
@@ -692,19 +712,40 @@ def test_monitoring_view_templates_are_panel_and_account_scoped(tmp_path):
     assert json.loads(request(app, "GET", path, headers=scoped)[2])["customized"] is False
     status, _, body = request(
         app, "PUT", path, headers=scoped,
-        body={"html": "<b>{name}</b>", "css": "b { color: orange; }"},
+        body={"format": "document-v1", "template": document.replace("<b>", "<strong>").replace("</b>", "</strong>")},
     )
     assert status == 200
-    assert json.loads(body)["html"] == "<b>{name}</b>"
-    assert json.loads(request(app, "GET", path, headers=root)[2])["html"] == root_template["html"]
+    assert json.loads(body)["format"] == "document-v1"
+    assert "<strong>" in json.loads(body)["template"]
+    assert json.loads(request(app, "GET", path, headers=root)[2])["template"] == document
 
     status, _, body = request(app, "DELETE", path, headers=scoped)
     assert status == 200
     assert json.loads(body)["customized"] is False
     assert request(
         app, "PUT", path, headers=root,
-        body={"html": "<script>alert(1)</script>", "css": ""},
+        body={
+            "format": "document-v1",
+            "template": "<html><body>{{#items}}<script>alert(1)</script>{{/items}}</body></html>",
+        },
     )[0] == 400
+    assert request(
+        app, "PUT", path, headers=root,
+        body={
+            "format": "document-v1",
+            "template": '<html><body>{{#items}}<b onclick="bad()">{{name}}</b>{{/items}}</body></html>',
+        },
+    )[0] == 400
+
+    # Direct secret-prefix bearer access must enforce the same panel scope as
+    # the account-facing alias middleware.
+    store.upsert_panel({
+        "id": "panel-b", "name": "Panel B", "base_url": "https://b.example.test",
+        "username": "operator", "password": "secret",
+    })
+    assert request(
+        app, "GET", f"/{ROOT_UUID}/api/v1/panels/panel-b/monitoring", headers=scoped,
+    )[0] == 403
 
 
 def test_server_provider_credentials_require_session_and_explicit_reveal(tmp_path):
