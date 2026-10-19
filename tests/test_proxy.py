@@ -1,8 +1,11 @@
+import socket
+import threading
 import urllib.request
 
 import pytest
 
 from o3_controller.proxy import (
+    _create_socks_connection,
     _socks_options,
     build_proxy_opener,
     normalize_proxy_url,
@@ -57,3 +60,34 @@ def test_socks_opener_does_not_expose_credentials_in_handler_repr():
 @pytest.mark.parametrize("scheme", ["socks5", "socks5h"])
 def test_socks_provider_connections_always_use_remote_dns(scheme):
     assert _socks_options(f"{scheme}://proxy.example:1080")["proxy_rdns"] is True
+
+
+def test_authenticated_socks_offers_only_password_authentication():
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    greeting = []
+
+    def serve():
+        connection, _ = listener.accept()
+        with connection:
+            greeting.append(connection.recv(3))
+            connection.sendall(b"\x05\x02")
+            auth = connection.recv(512)
+            assert auth.startswith(b"\x01\x04user\x06secret")
+            connection.sendall(b"\x01\x00")
+            request = connection.recv(512)
+            assert request.startswith(b"\x05\x01\x00\x03")
+            connection.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+
+    worker = threading.Thread(target=serve)
+    worker.start()
+    port = listener.getsockname()[1]
+    connection = _create_socks_connection(
+        ("example.test", 443), timeout=2,
+        proxy_url=f"socks5h://user:secret@127.0.0.1:{port}",
+    )
+    connection.close()
+    worker.join(2)
+    listener.close()
+    assert greeting == [b"\x05\x01\x02"]

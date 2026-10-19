@@ -4,6 +4,7 @@ from __future__ import annotations
 import functools
 import http.client
 import http.cookiejar
+import socket
 import ssl
 import urllib.parse
 import urllib.request
@@ -75,14 +76,77 @@ def _socks_options(proxy_url: str) -> dict[str, Any]:
     }
 
 
+class _CredentialOnlySocksSocket(socks.socksocket):
+    """Offer only username/password when credentials were configured.
+
+    Some residential SOCKS gateways incorrectly hang when a client offers
+    both no-auth and username/password. Offering no-auth is also undesirable
+    when an operator explicitly configured credentials.
+    """
+    def _SOCKS5_request(self, conn, cmd, dst):
+        proxy_type, _addr, _port, _rdns, username, password = self.proxy
+        if proxy_type != socks.SOCKS5 or not (username and password):
+            return super()._SOCKS5_request(conn, cmd, dst)
+        writer = conn.makefile("wb")
+        reader = conn.makefile("rb", 0)
+        try:
+            writer.write(b"\x05\x01\x02")
+            writer.flush()
+            chosen = self._readall(reader, 2)
+            if chosen != b"\x05\x02":
+                raise socks.SOCKS5AuthError(
+                    "SOCKS5 proxy rejected username/password authentication"
+                )
+            writer.write(
+                b"\x01" + bytes((len(username),)) + username
+                + bytes((len(password),)) + password
+            )
+            writer.flush()
+            if self._readall(reader, 2) != b"\x01\x00":
+                raise socks.SOCKS5AuthError("SOCKS5 authentication failed")
+            writer.write(b"\x05" + cmd + b"\x00")
+            resolved = self._write_SOCKS5_address(dst, writer)
+            writer.flush()
+            response = self._readall(reader, 3)
+            if response[0:1] != b"\x05":
+                raise socks.GeneralProxyError("SOCKS5 proxy server sent invalid data")
+            status = int(response[1])
+            if status != 0:
+                error = socks.SOCKS5_ERRORS.get(status, "Unknown error")
+                raise socks.SOCKS5Error(f"{status:#04x}: {error}")
+            bound = self._read_SOCKS5_address(reader)
+            socket.socket.settimeout(self, self._timeout)
+            return resolved, bound
+        finally:
+            reader.close()
+            writer.close()
+
+
+def _create_socks_connection(destination: tuple[str, int], *, timeout: float | None,
+                             proxy_url: str):
+    options = _socks_options(proxy_url)
+    sock = _CredentialOnlySocksSocket()
+    sock.set_proxy(
+        options["proxy_type"], options["proxy_addr"], options["proxy_port"],
+        options["proxy_rdns"], options["proxy_username"], options["proxy_password"],
+    )
+    sock.settimeout(timeout)
+    try:
+        sock.connect(destination)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
 class _SocksHTTPConnection(http.client.HTTPConnection):
     def __init__(self, host: str, *, proxy_url: str, **kwargs: Any):
         self._o3_proxy_url = proxy_url
         super().__init__(host, **kwargs)
 
     def connect(self) -> None:
-        self.sock = socks.create_connection(
-            (self.host, self.port), timeout=self.timeout, **_socks_options(self._o3_proxy_url)
+        self.sock = _create_socks_connection(
+            (self.host, self.port), timeout=self.timeout, proxy_url=self._o3_proxy_url,
         )
         if self._tunnel_host:
             self._tunnel()
@@ -94,8 +158,8 @@ class _SocksHTTPSConnection(http.client.HTTPSConnection):
         super().__init__(host, **kwargs)
 
     def connect(self) -> None:
-        self.sock = socks.create_connection(
-            (self.host, self.port), timeout=self.timeout, **_socks_options(self._o3_proxy_url)
+        self.sock = _create_socks_connection(
+            (self.host, self.port), timeout=self.timeout, proxy_url=self._o3_proxy_url,
         )
         if self._tunnel_host:
             self._tunnel()
