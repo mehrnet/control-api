@@ -79,10 +79,19 @@ def test_overview_annotates_inbounds_with_effective_profile(tmp_path):
     })
     store.finish_scan(scan, "ok")
 
-    rows = {item["tag"]: item for item in store.overview()["inbounds"]}
+    overview = store.overview()
+    rows = {item["tag"]: item for item in overview["inbounds"]}
     assert rows["DE Tunnel"]["profile_name"] == "Tunnel"
     assert rows["DE Tunnel"]["usage_coefficient"] == 1.5
     assert rows["DE Tunnel"]["profile_explicit"] is True
     assert rows["SS DE"]["profile_name"] == "Reality"
     assert rows["SS DE"]["profile_is_default"] is True
     assert rows["SS DE"]["profile_explicit"] is False
+    profile = store.operational_profiles()[0]
+    assert profile["profile_key"] == "inventory.overview"
+    assert profile["sample_count"] == 1
+    assert profile["last_payload_bytes"] > 0
+    assert profile["details"]["rows"]["inbounds"] == 3
+    assert set(profile["details"]["phase_ms"]) == {
+        "inventory_load", "enrichment", "hosts", "auxiliary",
+    }

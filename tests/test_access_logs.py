@@ -272,6 +272,22 @@ def test_access_log_settings_default_to_24_hours_and_validate_bounds(tmp_path: P
         raise AssertionError("invalid flush interval was accepted")
 
 
+def test_access_log_status_uses_refreshed_operational_counters(tmp_path: Path) -> None:
+    store = Store(tmp_path / "o3.sqlite3")
+    observed = 10 * 3_600_000
+    store.ingest_access_log_batch(
+        "zone-a", "instance-a", "boot-a", [event(1, observed)],
+        1, 1, observed + 1_000,
+    )
+
+    refreshed = store.refresh_operational_counters()
+    status = store.access_log_status()
+
+    assert refreshed["measured_at"] == status["counter_measured_at"]
+    assert "access_log_hourly_dest" in status["rows"]
+    assert status["last_received_at_ms"] == observed + 1_000
+
+
 def test_hop_tuple_storage_preserves_edge_and_relay_ports_with_short_retention(tmp_path: Path) -> None:
     store = Store(tmp_path / "o3.sqlite3")
     for zone_id, address, role, number in (

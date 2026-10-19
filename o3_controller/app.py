@@ -4080,6 +4080,10 @@ exec sudo "$tmp"
                 ],
             },
             "storage": storage,
+            "operational_counters": {
+                "access_logs": store.operational_counter("access_logs"),
+            },
+            "operational_profiles": store.operational_profiles(),
             "release": release,
             "probe_release": probe_release,
             "edge_promotions": store.edge_promotions(),

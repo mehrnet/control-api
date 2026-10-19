@@ -324,6 +324,8 @@ class Store:
         self.expected_traffic_interval_ms = max(1, int(expected_traffic_interval_ms))
         self.traffic_max_bytes_per_second = max(1, int(traffic_max_bytes_per_second))
         self.traffic_max_packets_per_second = max(1, int(traffic_max_packets_per_second))
+        self._last_inventory_profile_flush = 0.0
+        self._access_partition_day: int | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.init()
         self.init_hop()
@@ -377,6 +379,100 @@ class Store:
                  AND table_name=? AND column_name=?""",
             (table, column),
         ).fetchone())
+
+    @staticmethod
+    def _access_dest_partition_name(day_number: int) -> str:
+        return f"access_log_hourly_dest_v2_p{day_number}"
+
+    def _ensure_access_dest_partitions(self, db: Any, *, now_ms: int | None = None) -> None:
+        """Keep bounded daily partitions ready before access events arrive.
+
+        The legacy destination table remains readable during the online
+        cutover. New PostgreSQL writes enter this partitioned table, allowing
+        complete expired days to be dropped without a multi-million-row
+        DELETE or a table rewrite.
+        """
+        if not self.is_postgres:
+            return
+        day_ms = 86_400_000
+        current_day = int(now_ms if now_ms is not None else time.time() * 1000) // day_ms
+        if self._access_partition_day == current_day:
+            return
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS access_log_hourly_dest_v2 (
+                   hour_ms BIGINT NOT NULL,
+                   zone_id TEXT NOT NULL,
+                   panel_id TEXT NOT NULL,
+                   container_name TEXT NOT NULL,
+                   user_key TEXT NOT NULL,
+                   inbound_tag TEXT NOT NULL,
+                   source_ip TEXT NOT NULL,
+                   destination TEXT NOT NULL,
+                   destination_network TEXT NOT NULL,
+                   destination_port INTEGER NOT NULL,
+                   network TEXT NOT NULL,
+                   outcome TEXT NOT NULL,
+                   connection_count BIGINT NOT NULL,
+                   first_seen_ms BIGINT NOT NULL,
+                   last_seen_ms BIGINT NOT NULL,
+                   PRIMARY KEY (
+                     hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                     source_ip,destination,destination_network,destination_port,
+                     network,outcome
+                   )
+               ) PARTITION BY RANGE (hour_ms)"""
+        )
+        # Seven retained days are configurable. Keep an additional week ahead
+        # so clock skew or a missed maintenance pass cannot reject ingestion.
+        for day_number in range(current_day - 8, current_day + 8):
+            lower = day_number * day_ms
+            upper = lower + day_ms
+            name = self._access_dest_partition_name(day_number)
+            db.execute(
+                f"CREATE TABLE IF NOT EXISTS {name} PARTITION OF "
+                "access_log_hourly_dest_v2 "
+                f"FOR VALUES FROM ({lower}) TO ({upper})"
+            )
+        db.execute(
+            """CREATE INDEX IF NOT EXISTS access_log_hourly_dest_v2_by_time
+               ON access_log_hourly_dest_v2(hour_ms)"""
+        )
+        db.execute(
+            """CREATE INDEX IF NOT EXISTS access_log_hourly_dest_v2_by_panel_time
+               ON access_log_hourly_dest_v2(panel_id,hour_ms,first_seen_ms)"""
+        )
+        self._access_partition_day = current_day
+
+    def _drop_expired_access_dest_partitions(self, db: Any, cutoff_ms: int) -> int:
+        if not self.is_postgres:
+            return 0
+        day_ms = 86_400_000
+        rows = db.execute(
+            """SELECT child.relname
+               FROM pg_inherits inheritance
+               JOIN pg_class parent ON parent.oid=inheritance.inhparent
+               JOIN pg_class child ON child.oid=inheritance.inhrelid
+               WHERE parent.relname='access_log_hourly_dest_v2'"""
+        ).fetchall()
+        dropped = 0
+        for row in rows:
+            name = str(row[0])
+            match = re.fullmatch(r"access_log_hourly_dest_v2_p(-?\d+)", name)
+            if not match:
+                continue
+            if (int(match.group(1)) + 1) * day_ms <= int(cutoff_ms):
+                db.execute(f"DROP TABLE IF EXISTS {name}")
+                dropped += 1
+        return dropped
+
+    def _access_dest_table(self) -> str:
+        return "access_log_hourly_dest_v2" if self.is_postgres else "access_log_hourly_dest"
+
+    def _access_dest_sources(self) -> str:
+        """SQL source spanning the temporary zero-downtime cutover window."""
+        if not self.is_postgres:
+            return "access_log_hourly_dest"
+        return "(SELECT * FROM access_log_hourly_dest UNION ALL SELECT * FROM access_log_hourly_dest_v2) AS access_dest"
 
     def database_storage(self) -> dict[str, Any]:
         """Return backend-aware storage accounting for health and overview APIs."""
@@ -532,6 +628,27 @@ class Store:
                     """CREATE INDEX IF NOT EXISTS control_account_panels_by_panel
                        ON control_account_panels(panel_id,account_id)"""
                 )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS operational_counters (
+                           counter_key TEXT PRIMARY KEY,
+                           value_json TEXT NOT NULL,
+                           updated_at TEXT NOT NULL
+                       )"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS operational_profiles (
+                           profile_key TEXT PRIMARY KEY,
+                           sample_count BIGINT NOT NULL DEFAULT 0,
+                           total_duration_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+                           max_duration_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+                           last_duration_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+                           last_payload_bytes BIGINT NOT NULL DEFAULT 0,
+                           max_payload_bytes BIGINT NOT NULL DEFAULT 0,
+                           details_json TEXT NOT NULL DEFAULT '{}',
+                           updated_at TEXT NOT NULL
+                       )"""
+                )
+                self._ensure_access_dest_partitions(db)
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS panel_inventory_heads (
                            panel_id TEXT PRIMARY KEY,
@@ -2450,6 +2567,22 @@ class Store:
                 ) WITHOUT ROWID;
                 CREATE INDEX IF NOT EXISTS access_log_daily_by_time
                     ON access_log_daily(day_ms);
+                CREATE TABLE IF NOT EXISTS operational_counters (
+                    counter_key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS operational_profiles (
+                    profile_key TEXT PRIMARY KEY,
+                    sample_count INTEGER NOT NULL DEFAULT 0,
+                    total_duration_ms REAL NOT NULL DEFAULT 0,
+                    max_duration_ms REAL NOT NULL DEFAULT 0,
+                    last_duration_ms REAL NOT NULL DEFAULT 0,
+                    last_payload_bytes INTEGER NOT NULL DEFAULT 0,
+                    max_payload_bytes INTEGER NOT NULL DEFAULT 0,
+                    details_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL
+                ) WITHOUT ROWID;
                 CREATE INDEX IF NOT EXISTS changes_by_scan_kind
                     ON changes(scan_id,kind);
                 CREATE INDEX IF NOT EXISTS changes_by_panel_scan_kind
@@ -4029,8 +4162,9 @@ class Store:
                     hop_value[0] += max(1, int(event.get("count") or 1))
                     hop_value[1] = min(hop_value[1], observed)
                     hop_value[2] = max(hop_value[2], observed)
+            destination_table = self._access_dest_table()
             db.executemany(
-                """INSERT INTO access_log_hourly_dest
+                f"""INSERT INTO {destination_table}
                    (hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
                     source_ip,destination,destination_network,destination_port,network,outcome,
                     connection_count,first_seen_ms,last_seen_ms)
@@ -4038,9 +4172,9 @@ class Store:
                    ON CONFLICT(hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
                      source_ip,destination,destination_network,destination_port,network,outcome)
                    DO UPDATE SET
-                     connection_count=access_log_hourly_dest.connection_count+excluded.connection_count,
-                     first_seen_ms=min(access_log_hourly_dest.first_seen_ms,excluded.first_seen_ms),
-                     last_seen_ms=max(access_log_hourly_dest.last_seen_ms,excluded.last_seen_ms)""",
+                     connection_count={destination_table}.connection_count+excluded.connection_count,
+                     first_seen_ms=min({destination_table}.first_seen_ms,excluded.first_seen_ms),
+                     last_seen_ms=max({destination_table}.last_seen_ms,excluded.last_seen_ms)""",
                 [key + tuple(value) for key, value in counters.items()],
             )
             panel_counters: dict[tuple[int, str], list[int]] = {}
@@ -4135,6 +4269,12 @@ class Store:
         hop_cutoff = now_ms - int(settings["hop_raw_minutes"]) * minute_ms
         compiled_minutes = compiled_hours = compiled_days = removed = quota_removed = 0
         processed_rows = 0
+        destination_table = self._access_dest_table()
+        destination_sources = self._access_dest_sources()
+
+        if self.is_postgres:
+            with self.connect() as db:
+                self._ensure_access_dest_partitions(db, now_ms=now_ms)
 
         # Fold a small number of closed minute buckets at a time. At steady
         # state this is one bucket per pass, avoiding the former top-of-hour
@@ -4151,7 +4291,7 @@ class Store:
             hour = (bucket // hour_ms) * hour_ms
             with self.connect() as db:
                 db.execute(
-                    """INSERT INTO access_log_hourly_dest
+                    f"""INSERT INTO {destination_table}
                        (hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
                         source_ip,destination,destination_network,destination_port,network,outcome,
                         connection_count,first_seen_ms,last_seen_ms)
@@ -4166,9 +4306,9 @@ class Store:
                        ON CONFLICT(hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
                          source_ip,destination,destination_network,destination_port,network,outcome)
                        DO UPDATE SET
-                         connection_count=access_log_hourly_dest.connection_count+excluded.connection_count,
-                         first_seen_ms=min(access_log_hourly_dest.first_seen_ms,excluded.first_seen_ms),
-                         last_seen_ms=max(access_log_hourly_dest.last_seen_ms,excluded.last_seen_ms)""",
+                         connection_count={destination_table}.connection_count+excluded.connection_count,
+                         first_seen_ms=min({destination_table}.first_seen_ms,excluded.first_seen_ms),
+                         last_seen_ms=max({destination_table}.last_seen_ms,excluded.last_seen_ms)""",
                     (hour, bucket),
                 )
                 chunk_removed = db.execute(
@@ -4204,7 +4344,7 @@ class Store:
             max_hour_keys = max(48, retention_hours + 4)
             for _ in range(max_hour_keys):
                 row = db.execute(
-                    "SELECT max(hour_ms) FROM access_log_hourly_dest WHERE hour_ms<?",
+                    f"SELECT max(hour_ms) FROM {destination_sources} WHERE hour_ms<?",
                     (cursor,),
                 ).fetchone()
                 if not row or row[0] is None:
@@ -4227,7 +4367,7 @@ class Store:
         for bucket in hours:
             with self.connect() as db:
                 db.execute(
-                    """INSERT INTO access_log_hourly
+                    f"""INSERT INTO access_log_hourly
                        (hour_ms,zone_id,panel_id,user_key,inbound_tag,connection_count,
                         unique_client_ips,unique_destinations,unique_destination_networks,
                         accepted_count,rejected_count,first_seen_ms,last_seen_ms)
@@ -4237,7 +4377,7 @@ class Store:
                               sum(CASE WHEN outcome='accepted' THEN connection_count ELSE 0 END),
                               sum(CASE WHEN outcome='rejected' THEN connection_count ELSE 0 END),
                               min(first_seen_ms),max(last_seen_ms)
-                       FROM access_log_hourly_dest
+                       FROM {destination_sources}
                        WHERE hour_ms=?
                        GROUP BY zone_id,panel_id,user_key,inbound_tag""",
                     (bucket, bucket),
@@ -4288,6 +4428,7 @@ class Store:
                        ORDER BY bucket_ms LIMIT 1000)""", (hop_cutoff,)
             ).rowcount
         with self.connect() as db:
+            dropped_partitions = self._drop_expired_access_dest_partitions(db, cutoff)
             # Retention is intentionally incremental. Large, unbounded DELETEs
             # monopolize SQLite's only writer and used to make unrelated API
             # requests appear hung under a busy access-log workload.
@@ -4301,10 +4442,27 @@ class Store:
                 ("access_log_daily", "day_ms", "day_ms,zone_id,panel_id,user_key,inbound_tag"),
             )
             for table, timestamp, keys in retention:
+                if self.is_postgres and table == "access_log_hourly_dest":
+                    # The legacy table is drained in bounded batches while new
+                    # writes use daily partitions. Partition retention itself
+                    # is handled above with metadata-only DROP TABLE.
+                    limit = 20_000
+                else:
+                    limit = 5_000
                 removed += db.execute(
                     f"DELETE FROM {table} WHERE ({keys}) IN "
                     f"(SELECT {keys} FROM {table} WHERE {timestamp}<? "
-                    f"ORDER BY {timestamp} LIMIT 5000)", (cutoff,),
+                    f"ORDER BY {timestamp} LIMIT {limit})", (cutoff,),
+                ).rowcount
+            if self.is_postgres:
+                # The oldest retained partition can straddle the exact cutoff;
+                # trim only that small boundary while complete days disappear
+                # through the metadata-only drop above.
+                removed += db.execute(
+                    """DELETE FROM access_log_hourly_dest_v2 WHERE hour_ms<? AND ctid IN
+                       (SELECT ctid FROM access_log_hourly_dest_v2
+                        WHERE hour_ms<? ORDER BY hour_ms LIMIT 20000)""",
+                    (cutoff, cutoff),
                 ).rowcount
             removed += db.execute(
                 """DELETE FROM access_log_gaps WHERE id IN
@@ -4340,11 +4498,14 @@ class Store:
             except (TypeError, ValueError, json.JSONDecodeError):
                 storage_bytes = 0
             database_bytes = int(self.database_storage()["database_bytes"])
+        counters = self.refresh_operational_counters()
         return {"processed_rows": processed_rows, "compiled_minutes": compiled_minutes,
                 "compiled_hours": compiled_hours, "compiled_days": compiled_days,
                 "removed_rows": int(removed), "quota_removed_rows": int(quota_removed),
                 "storage_bytes": int(storage_bytes), "database_bytes": int(database_bytes),
-                "quota_checked": bool(check_quota)}
+                "quota_checked": bool(check_quota),
+                "dropped_partitions": int(dropped_partitions),
+                "estimated_rows": counters.get("rows", {})}
 
     def _cached_access_log_storage_bytes(
         self, db: sqlite3.Connection,
@@ -4398,15 +4559,14 @@ class Store:
         )
         return sum(int(db.execute(query).fetchone()[0] or 0) for query in queries)
 
-    @classmethod
-    def _enforce_access_log_quota(cls, db: sqlite3.Connection, quota_bytes: int,
+    def _enforce_access_log_quota(self, db: sqlite3.Connection, quota_bytes: int,
                                   storage_bytes: int | None = None) -> tuple[int, int]:
         """Bound access-log b-trees without vacuuming the shared controller DB.
 
         Freed pages remain reusable by SQLite, avoiding disruptive VACUUM runs.
         Minute detail is discarded first, followed by hourly and daily summaries.
         """
-        current = (cls._access_log_storage_bytes(db)
+        current = (self._access_log_storage_bytes(db)
                    if storage_bytes is None else int(storage_bytes))
         if quota_bytes <= 0 or current <= quota_bytes:
             return 0, current
@@ -4426,10 +4586,21 @@ class Store:
             "access_log_panel_source_hourly": "hour_ms,panel_id,source_ip",
             "access_log_daily": "day_ms,zone_id,panel_id,user_key,inbound_tag",
         }
+        if self.is_postgres:
+            keys = {
+                "access_log_minute": keys.pop("access_log_minute"),
+                "access_log_hourly_dest": keys.pop("access_log_hourly_dest"),
+                "access_log_hourly_dest_v2": (
+                    "hour_ms,zone_id,panel_id,container_name,user_key,inbound_tag,"
+                    "source_ip,destination,destination_network,destination_port,network,outcome"
+                ),
+                **keys,
+            }
         removed = 0
         estimated_row_bytes = {
             "access_log_minute": 512,
             "access_log_hourly_dest": 512,
+            "access_log_hourly_dest_v2": 512,
             "access_log_hourly": 256,
             "access_log_panel_hourly": 128,
             "access_log_panel_user_hourly": 128,
@@ -4452,20 +4623,113 @@ class Store:
                 return count, max(0, current - count * estimated_row_bytes[table])
         return removed, current
 
+    def refresh_operational_counters(self) -> dict[str, Any]:
+        """Refresh cheap database-derived counters outside request handling."""
+        measured_at = utc_now()
+        tables = (
+            "access_log_minute", "access_log_hourly", "access_log_hourly_dest",
+            "access_log_daily", "access_log_gaps", "access_log_hop_5s",
+        )
+        with self.connect() as db:
+            if self.is_postgres:
+                estimates = {
+                    str(row[0]): max(0, int(row[1] or 0))
+                    for row in db.execute(
+                        """SELECT CASE
+                                 WHEN relname LIKE 'access_log_hourly_dest_v2_p%'
+                                   THEN 'access_log_hourly_dest_v2'
+                                 ELSE relname END AS logical_name,
+                               sum(n_live_tup)::bigint
+                           FROM pg_stat_user_tables
+                           WHERE relname LIKE 'access_log_%'
+                           GROUP BY logical_name"""
+                    ).fetchall()
+                }
+                sizes = {
+                    str(row[0]): int(row[1] or 0)
+                    for row in db.execute(
+                        """SELECT CASE
+                                 WHEN child.relname LIKE 'access_log_hourly_dest_v2_p%'
+                                   THEN 'access_log_hourly_dest_v2'
+                                 ELSE child.relname END AS logical_name,
+                               sum(pg_total_relation_size(child.oid))::bigint
+                           FROM pg_class child
+                           JOIN pg_namespace namespace ON namespace.oid=child.relnamespace
+                           WHERE namespace.nspname=current_schema()
+                             AND child.relname LIKE 'access_log_%'
+                             AND child.relkind IN ('r','p')
+                           GROUP BY logical_name"""
+                    ).fetchall()
+                }
+                estimates["access_log_hourly_dest"] = (
+                    estimates.get("access_log_hourly_dest", 0)
+                    + estimates.get("access_log_hourly_dest_v2", 0)
+                )
+                sizes["access_log_hourly_dest"] = (
+                    sizes.get("access_log_hourly_dest", 0)
+                    + sizes.get("access_log_hourly_dest_v2", 0)
+                )
+            else:
+                estimates = {}
+                try:
+                    estimates = {
+                        str(row[0]): max(0, int(str(row[1]).split()[0]))
+                        for row in db.execute(
+                            "SELECT tbl,stat FROM sqlite_stat1 WHERE tbl LIKE 'access_log_%'"
+                        ).fetchall()
+                    }
+                except (sqlite3.OperationalError, ValueError, IndexError):
+                    pass
+                sizes = {}
+            latest = db.execute(
+                "SELECT max(last_received_at_ms) FROM access_log_ingest_cursors"
+            ).fetchone()[0]
+            value = {
+                "rows": {table: estimates.get(table) for table in tables},
+                "bytes": {table: sizes.get(table) for table in tables},
+                "last_received_at_ms": int(latest) if latest is not None else None,
+                "exact": False,
+                "measured_at": measured_at,
+            }
+            db.execute(
+                """INSERT INTO operational_counters(counter_key,value_json,updated_at)
+                   VALUES (?,?,?) ON CONFLICT(counter_key) DO UPDATE SET
+                   value_json=excluded.value_json,updated_at=excluded.updated_at""",
+                ("access_logs", json.dumps(value, separators=(",", ":")), measured_at),
+            )
+        return value
+
+    def operational_counter(self, key: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT value_json FROM operational_counters WHERE counter_key=?", (key,)
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            value = json.loads(row[0])
+        except (TypeError, json.JSONDecodeError):
+            return None
+        return value if isinstance(value, dict) else None
+
     def access_log_status(self) -> dict[str, Any]:
         settings = self.access_log_settings()
+        retained = self.operational_counter("access_logs")
         with self.connect() as db:
             # The destination table is intentionally high-cardinality and
             # WITHOUT ROWID; COUNT(*) walks its entire b-tree (tens of seconds
             # at production scale). Status must remain an O(1)/small-table
             # operation, so expose that count as unavailable until incremental
             # cardinality counters are introduced.
-            counts = {
-                table: int(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
-                for table in ("access_log_minute", "access_log_hourly",
-                              "access_log_daily", "access_log_gaps")
-            }
-            counts["access_log_hourly_dest"] = None
+            if retained:
+                counts = dict(retained.get("rows") or {})
+            else:
+                counts = {
+                    table: int(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+                    for table in ("access_log_minute", "access_log_hourly",
+                                  "access_log_daily", "access_log_gaps")
+                }
+                counts["access_log_hourly_dest"] = None
             latest = db.execute(
                 "SELECT max(last_received_at_ms) FROM access_log_ingest_cursors"
             ).fetchone()[0]
@@ -4488,6 +4752,8 @@ class Store:
         )
         return {"settings": settings, "rows": counts,
                 "row_counts_exact": False,
+                "counter_measured_at": (retained or {}).get("measured_at"),
+                "table_bytes": (retained or {}).get("bytes", {}),
                 "storage_bytes": storage_bytes + hop_storage_bytes,
                 "hop_storage_bytes": hop_storage_bytes,
                 "last_received_at_ms": int(latest) if latest is not None else None}
@@ -4499,6 +4765,7 @@ class Store:
         hour_ms = 3_600_000
         hourly_since = (int(since_ms) // hour_ms) * hour_ms
         fetch_limit = min(2000, max(400, limit * 4))
+        destination_sources = self._access_dest_sources()
         with self.connect() as db:
             zone_rows = [dict(row) for row in db.execute(
                 """SELECT zone_id,address,observed_ipv4 FROM o3_zones
@@ -4525,11 +4792,11 @@ class Store:
                 (panel_id, hourly_since),
             ).fetchone()[0]
             recent_rows = [dict(row) for row in db.execute(
-                """SELECT user_key AS identity_key,user_key='' AS is_unknown,
+                f"""SELECT user_key AS identity_key,user_key='' AS is_unknown,
                           inbound_tag,source_ip,destination,destination_network,
                           destination_port,network,outcome,connection_count,
                           first_seen_ms,last_seen_ms,zone_id
-                   FROM access_log_hourly_dest
+                   FROM {destination_sources}
                    WHERE panel_id=? AND hour_ms>=? AND first_seen_ms>=?
                      AND (user_key<>'' OR outcome NOT IN ('edge_attempt','nat_mapping'))
                    ORDER BY hour_ms DESC,first_seen_ms DESC LIMIT ?""",
@@ -12752,6 +13019,7 @@ class Store:
             ]
 
     def overview(self) -> dict[str, Any]:
+        profile_started = time.monotonic()
         with self.connect() as db:
             # Inventory rows are written panel-by-panel while a scan is running.
             # Serving that generation makes the dashboard temporarily lose every
@@ -12769,6 +13037,7 @@ class Store:
             for panel in panels:
                 panel["panel_number"] = json.loads(panel["payload"]).get("panel_number")
             inbounds = [dict(row) for row in db.execute("SELECT * FROM inbounds WHERE scan_id=?", (sid,))]
+            inventory_loaded_at = time.monotonic()
             panel_o3 = {
                 row["panel_id"]: {
                     "enabled": bool(row["o3_enabled"]),
@@ -12848,16 +13117,83 @@ class Store:
                     "core_o3_state": core_scope["state"],
                     "o3_state": inbound_scope["state"],
                 })
-            return {
+            enrichment_finished_at = time.monotonic()
+            nodes = [dict(row) for row in db.execute(
+                "SELECT * FROM nodes WHERE scan_id=?", (sid,)
+            )]
+            hosts = self._hosts_with_management(db, sid)
+            auxiliary_started_at = time.monotonic()
+            result = {
                 "last_scan": dict(scan),
                 "panels": panels,
-                "nodes": [dict(row) for row in db.execute("SELECT * FROM nodes WHERE scan_id=?", (sid,))],
+                "nodes": nodes,
                 "inbounds": inbounds,
-                "hosts": self._hosts_with_management(db, sid),
+                "hosts": hosts,
                 "changes": self.changes(),
                 "scan_history": self.history(),
                 "zones": self.zones(),
             }
+            finished_at = time.monotonic()
+            if finished_at - self._last_inventory_profile_flush >= 30:
+                payload_bytes = len(json.dumps(
+                    result, separators=(",", ":"), default=str,
+                ).encode())
+                duration_ms = (finished_at - profile_started) * 1000
+                details = {
+                    "scan_id": int(sid),
+                    "phase_ms": {
+                        "inventory_load": round((inventory_loaded_at - profile_started) * 1000, 2),
+                        "enrichment": round((enrichment_finished_at - inventory_loaded_at) * 1000, 2),
+                        "hosts": round((auxiliary_started_at - enrichment_finished_at) * 1000, 2),
+                        "auxiliary": round((finished_at - auxiliary_started_at) * 1000, 2),
+                    },
+                    "rows": {
+                        "panels": len(panels), "nodes": len(nodes),
+                        "inbounds": len(inbounds), "hosts": len(hosts),
+                        "changes": len(result["changes"]),
+                        "scan_history": len(result["scan_history"]),
+                        "zones": len(result["zones"]),
+                    },
+                }
+                now = utc_now()
+                db.execute(
+                    """INSERT INTO operational_profiles
+                       (profile_key,sample_count,total_duration_ms,max_duration_ms,
+                        last_duration_ms,last_payload_bytes,max_payload_bytes,
+                        details_json,updated_at)
+                       VALUES ('inventory.overview',1,?,?,?,?,?,?,?)
+                       ON CONFLICT(profile_key) DO UPDATE SET
+                         sample_count=operational_profiles.sample_count+1,
+                         total_duration_ms=operational_profiles.total_duration_ms+excluded.last_duration_ms,
+                         max_duration_ms=max(operational_profiles.max_duration_ms,excluded.last_duration_ms),
+                         last_duration_ms=excluded.last_duration_ms,
+                         last_payload_bytes=excluded.last_payload_bytes,
+                         max_payload_bytes=max(operational_profiles.max_payload_bytes,excluded.last_payload_bytes),
+                         details_json=excluded.details_json,updated_at=excluded.updated_at""",
+                    (duration_ms, duration_ms, duration_ms, payload_bytes,
+                     payload_bytes, json.dumps(details, separators=(",", ":")), now),
+                )
+                self._last_inventory_profile_flush = finished_at
+            return result
+
+    def operational_profiles(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM operational_profiles ORDER BY profile_key"
+            ).fetchall()
+        values = []
+        for row in rows:
+            item = dict(row)
+            item["average_duration_ms"] = round(
+                float(item["total_duration_ms"] or 0)
+                / max(1, int(item["sample_count"] or 0)), 2,
+            )
+            try:
+                item["details"] = json.loads(item.pop("details_json") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                item["details"] = {}
+            values.append(item)
+        return values
 
     def _hosts_with_management(self, db: sqlite3.Connection, scan_id: int) -> list[dict[str, Any]]:
         managed = {
