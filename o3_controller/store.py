@@ -23,6 +23,13 @@ from .postgres_compat import PostgresConnection, create_pool
 RECONCILIATION_LANES = ("edge", "node", "panel", "maintenance")
 
 PROBE_VANTAGE_STALE_MS = 5 * 60 * 1000
+# Full subscription checks intentionally run in small batches and currently take
+# several minutes on constrained OpenWrt probes.  Keep data-plane evidence
+# contiguous across two normal cycles, while still breaking a series after a
+# genuinely missing cycle.  SSH/agent checks retain their short 90-second
+# continuity window below.
+PROBE_PATH_EVIDENCE_CONTIGUITY_MS = 15 * 60 * 1000
+PROBE_SUBSCRIPTION_STALE_MS = 15 * 60 * 1000
 
 
 def next_probe_vantage_notification_ms(outage_started_at_ms: int,
@@ -6365,11 +6372,19 @@ class Store:
                        FROM zone_reachability WHERE vantage_id=? AND zone_id=?""",
                     (vantage_id, zone_id),
                 ).fetchone()
-                contiguous = bool(
+                control_contiguous = bool(
                     old and 0 < int(checked_at_ms) - int(old[8] or 0) <= 90_000
                 )
-                successes = (int(old[2]) + 1) if contiguous and ssh_ok else int(ssh_ok)
-                failures = (int(old[3]) + 1) if contiguous and not ssh_ok else int(not ssh_ok)
+                path_contiguous = bool(
+                    old and 0 < int(checked_at_ms) - int(old[8] or 0)
+                    <= PROBE_PATH_EVIDENCE_CONTIGUITY_MS
+                )
+                successes = (
+                    int(old[2]) + 1 if control_contiguous and ssh_ok else int(ssh_ok)
+                )
+                failures = (
+                    int(old[3]) + 1 if control_contiguous and not ssh_ok else int(not ssh_ok)
+                )
                 icmp_ok_raw = item.get("icmp_ok")
                 icmp_ok = None if icmp_ok_raw is None else int(bool(icmp_ok_raw))
                 icmp_authoritative = int(bool(item.get("icmp_authoritative")))
@@ -6397,10 +6412,12 @@ class Store:
                 )
                 if path_authoritative and path_ok is not None:
                     path_successes = (
-                        old_path_successes + 1 if contiguous and path_ok else int(path_ok)
+                        old_path_successes + 1
+                        if path_contiguous and path_ok else int(path_ok)
                     )
                     path_failures = (
-                        old_path_failures + 1 if contiguous and not path_ok else int(not path_ok)
+                        old_path_failures + 1
+                        if path_contiguous and not path_ok else int(not path_ok)
                     )
                     # Candidate state is deliberately symmetric: three
                     # authoritative failures quarantine it, and three
@@ -7288,7 +7305,10 @@ class Store:
         identities = self.probe_vantages()
         identity_by_id = {row["vantage_id"]: row for row in identities}
         primary_vantage_id = self.primary_probe_vantage_id()
-        primary = latest.get(primary_vantage_id) or next(iter(latest.values()), None)
+        # A disabled vantage may retain useful historical rows, but it must
+        # never become the current source of truth merely because its old
+        # report is still present.
+        primary = latest.get(primary_vantage_id)
         with self.connect() as db:
             subscription_rows = db.execute(
                 """SELECT * FROM probe_subscription_latest
@@ -7307,6 +7327,12 @@ class Store:
             except (TypeError, json.JSONDecodeError):
                 continue
             item["checked_at_ms"] = int(row["checked_at_ms"])
+            if now_ms - item["checked_at_ms"] > PROBE_SUBSCRIPTION_STALE_MS:
+                item["observed_status"] = item.get("status")
+                item["status"] = "stale"
+                item["warm_ttfb_ms"] = None
+                item["cold_ttfb_ms"] = None
+                item["error"] = "probe result is stale"
             subscriptions_by_vantage.setdefault(str(row["vantage_id"]), []).append(item)
         selected_vantage = str(primary.get("vantage_id")) if primary else primary_vantage_id
         subscriptions = subscriptions_by_vantage.get(selected_vantage, [])
@@ -7485,9 +7511,13 @@ class Store:
         website_controls = (
             network.get("websites") if isinstance(network.get("websites"), list) else []
         )
-        comparison_ids = list(identity_by_id)
+        comparison_ids = [
+            vantage_id for vantage_id, identity in identity_by_id.items()
+            if identity.get("enabled")
+        ]
         comparison_ids.extend(
-            vantage_id for vantage_id in latest if vantage_id not in identity_by_id
+            vantage_id for vantage_id in latest
+            if vantage_id not in identity_by_id
         )
         if not comparison_ids and primary:
             comparison_ids.append(selected_vantage)

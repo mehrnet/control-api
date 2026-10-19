@@ -411,6 +411,37 @@ def test_reachability_only_emits_confirmed_block_and_recovery_transitions(tmp_pa
     assert [row["state"] for row in blocked_again] == ["blocked"]
 
 
+def test_data_plane_failures_remain_consecutive_across_full_probe_cycles(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    failed = [{
+        "zone_id": "edge-1", "ssh_ok": False, "agent_ok": True,
+        "path_ok": False, "path_authoritative": True, "error": "timeout",
+    }]
+
+    # OpenWrt subscription checks take roughly six minutes.  Three complete
+    # failed rounds must therefore confirm an incident instead of resetting
+    # the path counter on every report.
+    assert store.save_reachability("hamrah-aval", 1_000, failed) == []
+    assert store.save_reachability("hamrah-aval", 361_000, failed) == []
+    blocked = store.save_reachability("hamrah-aval", 721_000, failed)
+    assert [row["state"] for row in blocked] == ["blocked"]
+    assert blocked[0]["path_consecutive_failures"] == 3
+
+
+def test_data_plane_failure_series_breaks_after_missing_probe_window(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    failed = [{
+        "zone_id": "edge-1", "ssh_ok": False, "agent_ok": True,
+        "path_ok": False, "path_authoritative": True,
+    }]
+    assert store.save_reachability("hamrah-aval", 1_000, failed) == []
+    assert store.save_reachability("hamrah-aval", 361_000, failed) == []
+    assert store.save_reachability("hamrah-aval", 1_262_000, failed) == []
+    assert store.reachability("hamrah-aval")["edge-1"][
+        "path_consecutive_failures"
+    ] == 1
+
+
 def test_edge_incident_timeline_debounces_and_waits_for_stable_recovery(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     store.upsert_zone({

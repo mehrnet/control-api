@@ -116,6 +116,59 @@ def test_probe_observability_marks_old_vantage_report_stale(tmp_path):
     assert comparison["suppressed_reason"] == "report_stale"
 
 
+def test_fresh_heartbeat_cannot_keep_old_subscription_result_green(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.create_probe_vantage(
+        name="Hamrah Aval", vantage_id="hamrah-aval", primary=True,
+    )
+    now = int(time.time() * 1000)
+    store.save_probe_vantage_report(
+        vantage_id="hamrah-aval", checked_at_ms=now - 16 * 60 * 1000,
+        state="healthy", authoritative=True, suppressed_reason=None,
+        duration_ms=1000, controller_latency_ms=40,
+        payload=report_payload([{
+            "panel_id": "panel-a", "config_id": "config-1",
+            "protocol": "vless", "status": "ok", "warm_ttfb_ms": 120,
+        }]),
+    )
+    # Control/device heartbeats are more frequent than full Xray cycles and
+    # intentionally contain no subscription results.
+    store.save_probe_vantage_report(
+        vantage_id="hamrah-aval", checked_at_ms=now,
+        state="healthy", authoritative=True, suppressed_reason=None,
+        duration_ms=1000, controller_latency_ms=40,
+        payload=report_payload([]),
+    )
+
+    value = store.probe_observability()
+    panel = value["subscription_panels"][0]
+    assert panel["passing"] == 0
+    assert panel["monitoring_state"] == "configs_failed"
+    assert panel["results"][0]["status"] == "stale"
+    assert panel["results"][0]["observed_status"] == "ok"
+    assert panel["results"][0]["warm_ttfb_ms"] is None
+
+
+def test_disabled_vantage_is_history_only_not_current_comparison(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.create_probe_vantage(name="m15", vantage_id="m15", primary=False)
+    store.create_probe_vantage(
+        name="Hamrah Aval", vantage_id="hamrah-aval", primary=True,
+    )
+    store.update_probe_vantage("m15", enabled=False)
+    now = int(time.time() * 1000)
+    store.save_probe_vantage_report(
+        vantage_id="hamrah-aval", checked_at_ms=now, state="healthy",
+        authoritative=True, suppressed_reason=None, duration_ms=1000,
+        controller_latency_ms=40, payload=report_payload([]),
+    )
+
+    value = store.probe_observability()
+    assert [row["vantage_id"] for row in value["vantage_comparison"]] == [
+        "hamrah-aval"
+    ]
+
+
 def test_reachable_empty_subscription_is_distinct_from_failed_configs(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     now = int(time.time() * 1000)
