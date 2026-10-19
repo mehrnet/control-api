@@ -3467,6 +3467,11 @@ class Store:
             last_completed = int(previous.get("last_completed_sequence") or 0) if same_boot else 0
             last_processed = int(previous.get("last_processed_sequence") or 0) if same_boot else 0
             if state != "completed" and sequence <= last_completed:
+                if state == "idle":
+                    return {"version": 3, "accepted": True,
+                            "reason": "heartbeat_after_completion",
+                            "path_series_contiguous": False,
+                            "process_evidence": False, "state": previous}
                 return {"version": 3, "accepted": False,
                         "reason": "cycle_already_completed",
                         "path_series_contiguous": False, "process_evidence": False}

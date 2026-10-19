@@ -4471,6 +4471,16 @@ exec sudo "$tmp"
         if not path.is_file():
             raise HTTPException(status_code=503, detail="probe release is unavailable")
         value = json.loads(path.read_text())
+        authorization = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        probe_secret = authorization.partition(":")[2]
+        arm_digest = str((value.get("binaries") or {}).get("armv7") or "")
+        signed_payload = f'{value.get("release") or ""}\narmv7\n{arm_digest}'
+        value["signature_algorithm"] = "hmac-sha256-v1"
+        value["signatures"] = {
+            "armv7": hmac.new(
+                probe_secret.encode(), signed_payload.encode(), hashlib.sha256,
+            ).hexdigest(),
+        }
         value["current_reports"] = {
             row["vantage_id"]: (row.get("device") or {}).get("probe_version")
             for row in store.probe_observability().get("vantage_comparison") or []

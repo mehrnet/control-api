@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -119,8 +121,10 @@ type reporterOptions struct {
 }
 
 type probeRelease struct {
-	Release  string            `json:"release"`
-	Binaries map[string]string `json:"binaries"`
+	Release            string            `json:"release"`
+	Binaries           map[string]string `json:"binaries"`
+	SignatureAlgorithm string            `json:"signature_algorithm"`
+	Signatures         map[string]string `json:"signatures"`
 }
 
 // probeState is deliberately local to the vantage.  It is scheduling advice,
@@ -1128,9 +1132,6 @@ func maybeSelfUpdate(options reporterOptions) map[string]any {
 		return status
 	}
 	status["desired"] = release.Release
-	if release.Release == probeVersion {
-		return status
-	}
 	architecture := runtime.GOARCH
 	if architecture == "arm" {
 		architecture = "armv7"
@@ -1140,6 +1141,26 @@ func maybeSelfUpdate(options reporterOptions) map[string]any {
 		status["state"] = "deferred"
 		status["error"] = "architecture unavailable"
 		return status
+	}
+	if release.SignatureAlgorithm != "hmac-sha256-v1" {
+		status["state"] = "failed"
+		status["error"] = "unsupported release signature"
+		return status
+	}
+	signedPayload := release.Release + "\n" + architecture + "\n" + expected
+	mac := hmac.New(sha256.New, []byte(options.ProbeSecret))
+	_, _ = mac.Write([]byte(signedPayload))
+	providedSignature, decodeErr := hex.DecodeString(release.Signatures[architecture])
+	if decodeErr != nil || !hmac.Equal(mac.Sum(nil), providedSignature) {
+		status["state"] = "failed"
+		status["error"] = "release signature verification failed"
+		return status
+	}
+	if executable, executableErr := os.Executable(); executableErr == nil {
+		if currentPayload, readErr := os.ReadFile(executable); readErr == nil &&
+			fmt.Sprintf("%x", sha256.Sum256(currentPayload)) == expected {
+			return status
+		}
 	}
 	binaryRequest, _ := http.NewRequest(http.MethodGet,
 		options.Root+"/api/v1/probe-release/"+architecture, nil)
