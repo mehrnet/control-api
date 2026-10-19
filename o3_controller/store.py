@@ -439,9 +439,11 @@ class Store:
                    WHERE parent.relname='access_log_hourly_dest_v2'"""
             ).fetchall()
         }
-        # Seven retained days are configurable. Keep an additional week ahead
-        # so clock skew or a missed maintenance pass cannot reject ingestion.
-        for day_number in range(current_day - 8, current_day + 8):
+        # Create yesterday for clock-skewed uploads and one week ahead. Older
+        # retained partitions were created while they were current; recreating
+        # expired empty partitions on every process restart defeats metadata-
+        # only retention and needlessly takes DDL locks.
+        for day_number in range(current_day - 1, current_day + 8):
             lower = day_number * day_ms
             upper = lower + day_ms
             name = self._access_dest_partition_name(day_number)
