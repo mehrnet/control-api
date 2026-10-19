@@ -200,7 +200,7 @@ func NewWithKernelBootID(nodeID, instanceID, bootID, kernelBootID, token, stateD
 		nodeID: nodeID, instanceID: instanceID, bootID: bootID, kernelBootID: kernelBootID, token: token,
 		stateDir: stateDir, provider: provider, client: &http.Client{Timeout: 15 * time.Second},
 		config: Config{
-			RetentionHours: 24, MaxSpoolBytes: 128 << 20, BatchEvents: 500,
+			RetentionHours: 24, MaxSpoolBytes: 128 << 20, BatchEvents: 1000,
 			FlushIntervalSeconds: 5,
 		},
 		cursors: map[string]cursor{}, tails: map[string]*tail{}, edgeCounters: map[string]uint64{},

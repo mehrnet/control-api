@@ -3841,7 +3841,7 @@ class Store:
             "retention_hours": 24,
             "controller_quota_bytes": 768 * 1024 * 1024,
             "agent_spool_bytes": 128 * 1024 * 1024,
-            "batch_events": 500,
+            "batch_events": 1000,
             "flush_interval_seconds": 5,
             # Exact per-connection NAT tuples are a transient correlation
             # buffer, not historical telemetry.  Aggregated access records

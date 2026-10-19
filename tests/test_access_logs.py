@@ -248,6 +248,7 @@ def test_access_log_settings_default_to_24_hours_and_validate_bounds(tmp_path: P
     store = Store(tmp_path / "o3.sqlite3")
     assert store.access_log_settings()["retention_hours"] == 24
     assert store.access_log_settings()["flush_interval_seconds"] == 5
+    assert store.access_log_settings()["batch_events"] == 1000
     saved = store.save_access_log_settings({"retention_hours": 12, "enabled": False})
     assert saved["retention_hours"] == 12
     assert saved["enabled"] is False
