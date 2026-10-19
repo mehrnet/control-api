@@ -247,16 +247,24 @@ def test_panel_access_activity_retains_destinations_and_unknown_identity(tmp_pat
 def test_access_log_settings_default_to_24_hours_and_validate_bounds(tmp_path: Path) -> None:
     store = Store(tmp_path / "o3.sqlite3")
     assert store.access_log_settings()["retention_hours"] == 24
+    assert store.access_log_settings()["flush_interval_seconds"] == 5
     saved = store.save_access_log_settings({"retention_hours": 12, "enabled": False})
     assert saved["retention_hours"] == 12
     assert saved["enabled"] is False
     assert saved["hop_raw_minutes"] == 10
+    assert saved["flush_interval_seconds"] == 5
     try:
         store.save_access_log_settings({"retention_hours": 0})
     except ValueError as exc:
         assert "retention_hours" in str(exc)
     else:
         raise AssertionError("invalid retention was accepted")
+    try:
+        store.save_access_log_settings({"flush_interval_seconds": 31})
+    except ValueError as exc:
+        assert "flush_interval_seconds" in str(exc)
+    else:
+        raise AssertionError("invalid flush interval was accepted")
 
 
 def test_hop_tuple_storage_preserves_edge_and_relay_ports_with_short_retention(tmp_path: Path) -> None:

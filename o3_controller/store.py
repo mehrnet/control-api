@@ -3842,6 +3842,7 @@ class Store:
             "controller_quota_bytes": 768 * 1024 * 1024,
             "agent_spool_bytes": 128 * 1024 * 1024,
             "batch_events": 500,
+            "flush_interval_seconds": 5,
             # Exact per-connection NAT tuples are a transient correlation
             # buffer, not historical telemetry.  Aggregated access records
             # continue to follow retention_hours.
@@ -3879,6 +3880,9 @@ class Store:
                 "agent_spool_bytes", current["agent_spool_bytes"]
             )),
             "batch_events": int(data.get("batch_events", current["batch_events"])),
+            "flush_interval_seconds": int(data.get(
+                "flush_interval_seconds", current["flush_interval_seconds"]
+            )),
             "hop_raw_minutes": int(data.get(
                 "hop_raw_minutes", current["hop_raw_minutes"]
             )),
@@ -3891,6 +3895,8 @@ class Store:
             raise ValueError("agent_spool_bytes must be between 16 MiB and 512 MiB")
         if not 50 <= value["batch_events"] <= 2000:
             raise ValueError("batch_events must be between 50 and 2000")
+        if not 1 <= value["flush_interval_seconds"] <= 30:
+            raise ValueError("flush_interval_seconds must be between 1 and 30")
         if not 5 <= value["hop_raw_minutes"] <= 120:
             raise ValueError("hop_raw_minutes must be between 5 and 120")
         now = utc_now()

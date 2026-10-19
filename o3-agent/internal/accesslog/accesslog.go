@@ -25,11 +25,12 @@ import (
 )
 
 type Config struct {
-	Enabled        bool   `json:"enabled"`
-	RetentionHours int    `json:"retention_hours"`
-	MaxSpoolBytes  int64  `json:"max_spool_bytes"`
-	BatchEvents    int    `json:"batch_events"`
-	UploadURL      string `json:"upload_url"`
+	Enabled              bool   `json:"enabled"`
+	RetentionHours       int    `json:"retention_hours"`
+	MaxSpoolBytes        int64  `json:"max_spool_bytes"`
+	BatchEvents          int    `json:"batch_events"`
+	FlushIntervalSeconds int    `json:"flush_interval_seconds"`
+	UploadURL            string `json:"upload_url"`
 }
 
 type Source struct {
@@ -198,7 +199,10 @@ func NewWithKernelBootID(nodeID, instanceID, bootID, kernelBootID, token, stateD
 	collector := &Collector{
 		nodeID: nodeID, instanceID: instanceID, bootID: bootID, kernelBootID: kernelBootID, token: token,
 		stateDir: stateDir, provider: provider, client: &http.Client{Timeout: 15 * time.Second},
-		config:  Config{RetentionHours: 24, MaxSpoolBytes: 128 << 20, BatchEvents: 500},
+		config: Config{
+			RetentionHours: 24, MaxSpoolBytes: 128 << 20, BatchEvents: 500,
+			FlushIntervalSeconds: 5,
+		},
 		cursors: map[string]cursor{}, tails: map[string]*tail{}, edgeCounters: map[string]uint64{},
 		done:       make(chan struct{}),
 		spoolLimit: filesystemSpoolLimit,
@@ -243,6 +247,12 @@ func normalizeConfig(config Config) Config {
 	if config.BatchEvents > 2000 {
 		config.BatchEvents = 2000
 	}
+	if config.FlushIntervalSeconds < 1 {
+		config.FlushIntervalSeconds = 5
+	}
+	if config.FlushIntervalSeconds > 30 {
+		config.FlushIntervalSeconds = 30
+	}
 	return config
 }
 
@@ -281,9 +291,10 @@ func (c *Collector) run(ctx context.Context) {
 	discover := time.NewTicker(10 * time.Second)
 	poll := time.NewTicker(250 * time.Millisecond)
 	flush := time.NewTicker(time.Second)
-	// A batch is sealed once per second. Uploading slower than that creates a
-	// permanent backlog even on a healthy controller, so keep two drain slots
-	// per flush interval while retaining durable disk spooling on failure.
+	// Sealing every second creates one controller request and transaction per
+	// active node even when only a handful of events arrived. Evaluate once per
+	// second, seal on the configured cadence, and still seal immediately when a
+	// batch fills. Keep two upload slots per second so recovery drains quickly.
 	upload := time.NewTicker(500 * time.Millisecond)
 	edge := time.NewTicker(15 * time.Second)
 	defer discover.Stop()
@@ -296,6 +307,7 @@ func (c *Collector) run(ctx context.Context) {
 	// the still-persisted nftables/conntrack state immediately on startup.
 	c.readSources()
 	c.readEdge(ctx)
+	lastFlush := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
@@ -311,9 +323,16 @@ func (c *Collector) run(ctx context.Context) {
 			c.refreshSources(ctx)
 		case <-poll.C:
 			c.readSources()
+			if c.batchFull() {
+				c.flush(spool)
+				lastFlush = time.Now()
+			}
 		case <-flush.C:
 			if c.isEnabled() {
-				c.flush(spool)
+				if c.flushDue(lastFlush, time.Now()) {
+					c.flush(spool)
+					lastFlush = time.Now()
+				}
 			} else {
 				c.discardDisabled(spool)
 			}
@@ -324,6 +343,21 @@ func (c *Collector) run(ctx context.Context) {
 			c.readEdge(ctx)
 		}
 	}
+}
+
+func (c *Collector) batchFull() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.pending) >= c.config.BatchEvents
+}
+
+func (c *Collector) flushDue(lastFlush, now time.Time) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.pending) == 0 {
+		return false
+	}
+	return now.Sub(lastFlush) >= time.Duration(c.config.FlushIntervalSeconds)*time.Second
 }
 
 // Wait blocks until Run has sealed its final batch and durably persisted its

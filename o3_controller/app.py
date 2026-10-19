@@ -6246,6 +6246,7 @@ exec sudo "$tmp"
                     "retention_hours": int(access["retention_hours"]),
                     "max_spool_bytes": int(access["agent_spool_bytes"]),
                     "batch_events": int(access["batch_events"]),
+                    "flush_interval_seconds": int(access["flush_interval_seconds"]),
                     "upload_url": (
                         f"{settings.public_url}{prefix}/agent/access-logs/{zone_id}"
                     ),

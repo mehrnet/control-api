@@ -145,13 +145,37 @@ func TestCollectorRestoresPersistedConfigAfterRestart(t *testing.T) {
 	first := New("zone-a", "instance-a", "boot-a", "token", stateDir, nil)
 	first.UpdateConfig(Config{
 		Enabled: true, RetentionHours: 12, MaxSpoolBytes: 32 << 20,
-		BatchEvents: 250, UploadURL: "https://o3.example/access",
+		BatchEvents: 250, FlushIntervalSeconds: 7,
+		UploadURL: "https://o3.example/access",
 	})
 	restarted := New("zone-a", "instance-a", "boot-a", "token", stateDir, nil)
 	if !restarted.config.Enabled || !restarted.status.Enabled ||
 		restarted.config.BatchEvents != 250 || restarted.config.RetentionHours != 12 ||
+		restarted.config.FlushIntervalSeconds != 7 ||
 		restarted.config.UploadURL != "https://o3.example/access" {
 		t.Fatalf("persisted access config was not restored: %+v", restarted.config)
+	}
+}
+
+func TestCollectorFlushesOnIntervalOrFullBatch(t *testing.T) {
+	collector := New("zone-a", "instance-a", "boot-a", "token", t.TempDir(), nil)
+	collector.UpdateConfig(Config{
+		Enabled: true, RetentionHours: 24, MaxSpoolBytes: 16 << 20,
+		BatchEvents: 50, FlushIntervalSeconds: 5,
+	})
+	collector.pending = append(collector.pending, Event{Sequence: 1})
+	now := time.Now()
+	if collector.flushDue(now, now.Add(4*time.Second)) {
+		t.Fatal("partial batch became due before its configured interval")
+	}
+	if !collector.flushDue(now, now.Add(5*time.Second)) {
+		t.Fatal("partial batch did not become due at its configured interval")
+	}
+	for len(collector.pending) < collector.config.BatchEvents {
+		collector.pending = append(collector.pending, Event{Sequence: uint64(len(collector.pending) + 1)})
+	}
+	if !collector.batchFull() {
+		t.Fatal("full batch was not recognized")
 	}
 }
 
