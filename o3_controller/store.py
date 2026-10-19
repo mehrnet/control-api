@@ -484,6 +484,13 @@ class Store:
                         "ALTER TABLE zone_telemetry_samples "
                         "ADD COLUMN uptime_seconds DOUBLE PRECISION"
                     )
+                if not self._postgres_column_exists(
+                    db, "o3_zones", "edge_enabled"
+                ):
+                    db.execute(
+                        "ALTER TABLE o3_zones "
+                        "ADD COLUMN edge_enabled INTEGER NOT NULL DEFAULT 1"
+                    )
                 # PostgreSQL is authoritative after cutover, but Store.init()
                 # historically only validated its bootstrap tables. Keep
                 # additive online migrations here so a blue/green promotion

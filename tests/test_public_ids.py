@@ -64,3 +64,11 @@ def test_postgres_init_path_runs_reconciliation_job_migrations():
     assert RECONCILIATION_JOB_MIGRATIONS["lane"] == (
         "TEXT NOT NULL DEFAULT 'maintenance'"
     )
+
+
+def test_postgres_init_migrates_edge_candidate_eligibility_before_return():
+    source = inspect.getsource(Store.init)
+    migration = source.index('db, "o3_zones", "edge_enabled"')
+    add_column = source.index("ADD COLUMN edge_enabled INTEGER NOT NULL DEFAULT 1")
+    postgres_return = source.index("\n            return")
+    assert migration < add_column < postgres_return
