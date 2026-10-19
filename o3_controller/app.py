@@ -365,12 +365,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     maintenance_lock = threading.Lock()
     system_remediation_lock = threading.Lock()
     certificate_worker_lock = threading.Lock()
-    # SQLite has one durable access-log writer. Queue uploads on the event loop
-    # so requests waiting for that writer do not occupy every shared AnyIO
-    # worker thread and starve the rest of the API. Only the active write uses
-    # a worker via run_in_threadpool below.
+    # SQLite has one durable writer and therefore retains a fleet-wide gate.
+    # PostgreSQL can safely ingest different nodes concurrently; use a small
+    # per-node gate there so retries for one cursor stay ordered without a busy
+    # edge blocking every other node's access logs and telemetry.
     access_ingest_lock = asyncio.Lock()
     telemetry_ingest_lock = asyncio.Lock()
+    access_ingest_locks: dict[str, asyncio.Lock] = {}
+    telemetry_ingest_locks: dict[str, asyncio.Lock] = {}
+
+    def node_ingest_lock(*, zone_id: str, telemetry: bool) -> asyncio.Lock:
+        if not store.is_postgres:
+            return telemetry_ingest_lock if telemetry else access_ingest_lock
+        locks = telemetry_ingest_locks if telemetry else access_ingest_locks
+        return locks.setdefault(zone_id, asyncio.Lock())
     stop_event = threading.Event()
     background_workers: list[threading.Thread] = []
     worker_supervisor: threading.Thread | None = None
@@ -6457,7 +6465,7 @@ exec sudo "$tmp"
                               "destination_port": destination_port})
             first_sequence = int(payload.get("first_sequence") or 0)
             last_sequence = int(payload.get("last_sequence") or 0)
-            async with access_ingest_lock:
+            async with node_ingest_lock(zone_id=zone_id, telemetry=False):
                 result = await run_in_threadpool(
                     store.ingest_access_log_batch,
                     zone_id, instance_id, boot_id, clean,
@@ -6567,7 +6575,7 @@ exec sudo "$tmp"
             raise
         except (TypeError, ValueError, json.JSONDecodeError, gzip.BadGzipFile) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        async with telemetry_ingest_lock:
+        async with node_ingest_lock(zone_id=zone_id, telemetry=True):
             result = await run_in_threadpool(
                 store.ingest_agent_telemetry,
                 zone_id=zone_id, instance_id=instance_id, boot_id=boot_id,

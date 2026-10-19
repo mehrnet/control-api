@@ -3289,6 +3289,11 @@ class Store:
             "conntrack_percent", "warning_score",
         )
         with self.connect() as db:
+            if self.is_postgres:
+                db.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(?))",
+                    (f"o3-telemetry:{zone_id}:{instance_id}:{boot_id}",),
+                )
             prior = db.execute(
                 """SELECT last_sequence FROM agent_telemetry_ingest_cursors
                    WHERE zone_id=? AND instance_id=? AND boot_id=?""",
@@ -3926,6 +3931,14 @@ class Store:
         if not events or first_sequence <= 0 or last_sequence < first_sequence:
             raise ValueError("invalid or empty access-log batch")
         with self.connect() as db:
+            if self.is_postgres:
+                # Blue/green replicas can briefly receive retries at the same
+                # time. Serialize only this node's cursor across processes;
+                # unrelated nodes remain fully concurrent.
+                db.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(?))",
+                    (f"o3-access:{zone_id}:{instance_id}:{boot_id}",),
+                )
             row = db.execute(
                 """SELECT last_sequence FROM access_log_ingest_cursors
                    WHERE zone_id=? AND instance_id=? AND boot_id=?""",
