@@ -7940,6 +7940,7 @@ class Store:
                 item = series.setdefault(key, {
                     "vantage_id": row_vantage_id,
                     "vantage_name": identity.get("name") or row_vantage_id,
+                    "color": identity.get("color") or "blue",
                     "primary": bool(identity.get("primary")),
                     "panel_id": key[1], "config_id": key[2], "remark": row.get("remark"),
                     "protocol": row.get("protocol"), "endpoint_host": row.get("endpoint_host"),
@@ -7992,6 +7993,7 @@ class Store:
             vantage_series.append({
                 "vantage_id": identity_id,
                 "name": identity.get("name") or identity_id,
+                "color": identity.get("color") or "blue",
                 "primary": bool(identity.get("primary")),
                 "enabled": True,
                 "last_seen_at_ms": identity.get("last_seen_at_ms"),
@@ -8006,6 +8008,7 @@ class Store:
             "vantages": [
                 {
                     "vantage_id": row["vantage_id"], "name": row.get("name") or row["vantage_id"],
+                    "color": row.get("color") or "blue",
                     "primary": bool(row.get("primary")), "enabled": True,
                     "last_seen_at_ms": row.get("last_seen_at_ms"),
                 }
