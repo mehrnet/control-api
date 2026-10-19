@@ -4449,6 +4449,46 @@ exec sudo "$tmp"
             checked_at_ms - MASS_CONFIRMATION_WINDOW_MS
         )
         classification = classify_vantage(data)
+        cycle = {
+            key: data.get(key) for key in (
+                "probe_contract_version", "boot_id", "cycle_id", "cycle_sequence",
+                "cycle_state", "cycle_started_wall_ms", "cycle_started_uptime_ms",
+                "reported_wall_ms", "reported_uptime_ms", "completed_wall_ms",
+                "completed_uptime_ms", "configs_expected", "configs_completed",
+                "next_cycle_due_uptime_ms",
+            )
+        }
+        cycle_result = store.record_probe_cycle(vantage_id, cycle)
+        cycle_state = str(cycle.get("cycle_state") or "")
+        if cycle_result.get("version") == 3 and (
+            cycle_state != "completed" or not cycle_result.get("process_evidence")
+        ):
+            # Lifecycle reports make an in-progress cycle visible but can never
+            # mutate path counters. Only one accepted completed cycle carries
+            # authoritative customer-path evidence.
+            store.save_probe_vantage_report(
+                vantage_id=vantage_id, checked_at_ms=checked_at_ms,
+                state=str(classification["state"]), authoritative=False,
+                suppressed_reason=(
+                    "probe_cycle_in_progress" if cycle_state in {"started", "running"}
+                    else "probe_cycle_aborted" if cycle_state == "aborted" else None
+                ),
+                duration_ms=classification.get("duration_ms"),
+                controller_latency_ms=classification.get("controller_latency_ms"),
+                payload={
+                    "network": data.get("network") or {}, "cycle": cycle,
+                    "xray_results": [], "results": [],
+                },
+            )
+            return {
+                "accepted": bool(cycle_result.get("accepted")),
+                "vantage_id": vantage_id, "cycle_state": cycle_state,
+                "cycle_sequence": cycle.get("cycle_sequence"),
+                "evidence_processed": False,
+                "reason": cycle_result.get("reason") or (
+                    "duplicate" if cycle_result.get("duplicate") else None
+                ),
+            }
         zone_rows = store.zone_connections()
         known = {str(zone["zone_id"]) for zone in zone_rows}
         zone_names = {
@@ -4692,6 +4732,7 @@ exec sudo "$tmp"
             "xray_probe_workers": data.get("xray_probe_workers"),
             "xray_probe_schedule": data.get("xray_probe_schedule") or {},
             "device": device,
+            "cycle": cycle if cycle_result.get("version") == 3 else {},
             "circuit_breaker": circuit_payload,
         }
         store.save_probe_vantage_report(
@@ -4762,7 +4803,10 @@ exec sudo "$tmp"
             else vantage_id == PRIMARY_VANTAGE_ID
         )
         if is_primary_vantage:
-            transitions = store.save_reachability(vantage_id, checked_at_ms, clean)
+            transitions = store.save_reachability(
+                vantage_id, checked_at_ms, clean,
+                path_series_contiguous=cycle_result.get("path_series_contiguous"),
+            )
         active_transitions, candidate_transitions = partition_reachability_transitions(
             transitions, active_zones,
         )

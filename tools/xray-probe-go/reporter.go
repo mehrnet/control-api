@@ -95,6 +95,13 @@ type reporterOptions struct {
 // without causing the controller to conclude anything about an O3 edge.
 type probeState struct {
 	CompletedAt          float64 `json:"completed_at"`
+	BootID               string  `json:"boot_id"`
+	CycleSequence        int64   `json:"cycle_sequence"`
+	CycleState           string  `json:"cycle_state"`
+	CycleStartedWallMS   int64   `json:"cycle_started_wall_ms"`
+	CycleStartedUptimeMS int64   `json:"cycle_started_uptime_ms"`
+	CompletedWallMS      int64   `json:"completed_wall_ms"`
+	CompletedUptimeMS    int64   `json:"completed_uptime_ms"`
 	LastFailureRatio     float64 `json:"last_failure_ratio"`
 	ConsecutiveStableRun int     `json:"consecutive_stable_runs"`
 	LastWorkers          int     `json:"last_workers"`
@@ -405,13 +412,79 @@ func loadProbeState(path string) probeState {
 }
 
 func xrayDue(state probeState, interval int) bool {
+	bootID := systemBootID()
+	uptimeMS := systemUptimeMS()
+	if state.BootID == bootID && state.CompletedUptimeMS > 0 && uptimeMS >= state.CompletedUptimeMS {
+		return uptimeMS-state.CompletedUptimeMS >= int64(interval)*1000
+	}
 	return float64(time.Now().UnixNano())/1e9-state.CompletedAt >= float64(interval)
 }
 
-func markXrayComplete(path string, state probeState) {
-	state.CompletedAt = float64(time.Now().UnixNano()) / 1e9
+func saveProbeState(path string, state probeState) {
 	payload, _ := json.Marshal(state)
 	_ = atomicWrite(path, payload, 0o600)
+}
+
+func markXrayComplete(path string, state *probeState) {
+	state.CompletedAt = float64(time.Now().UnixNano()) / 1e9
+	state.CycleState = "completed"
+	state.CompletedWallMS = time.Now().UnixMilli()
+	state.CompletedUptimeMS = systemUptimeMS()
+	saveProbeState(path, *state)
+}
+
+func systemBootID() string {
+	payload, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "unknown"
+	}
+	return strings.TrimSpace(string(payload))
+}
+
+func systemUptimeMS() int64 {
+	payload, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0
+	}
+	fields := strings.Fields(string(payload))
+	if len(fields) == 0 {
+		return 0
+	}
+	seconds, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || seconds < 0 {
+		return 0
+	}
+	return int64(seconds * 1000)
+
+}
+
+func cycleMetadata(state probeState, interval int, cycleState string,
+	reportedWallMS, reportedUptimeMS int64, expected, completed int) map[string]any {
+	bootID := state.BootID
+	if bootID == "" {
+		bootID = systemBootID()
+	}
+	sequence := state.CycleSequence
+	nextDueBase := state.CompletedUptimeMS
+	if nextDueBase <= 0 {
+		nextDueBase = state.CycleStartedUptimeMS
+	}
+	return map[string]any{
+		"probe_contract_version":   3,
+		"boot_id":                  bootID,
+		"cycle_id":                 fmt.Sprintf("%s:%d", bootID, sequence),
+		"cycle_sequence":           sequence,
+		"cycle_state":              cycleState,
+		"cycle_started_wall_ms":    state.CycleStartedWallMS,
+		"cycle_started_uptime_ms":  state.CycleStartedUptimeMS,
+		"reported_wall_ms":         reportedWallMS,
+		"reported_uptime_ms":       reportedUptimeMS,
+		"completed_wall_ms":        state.CompletedWallMS,
+		"completed_uptime_ms":      state.CompletedUptimeMS,
+		"configs_expected":         expected,
+		"configs_completed":        completed,
+		"next_cycle_due_uptime_ms": nextDueBase + int64(interval)*1000,
+	}
 }
 
 func boundedWorkers(value int) int {
@@ -969,8 +1042,43 @@ func runReporter(arguments []string) error {
 	}
 	state := loadProbeState(options.StatePath)
 	schedule := scheduleForCycle(options.Workers, network, state)
+	cycleState := "idle"
+	expectedConfigs := 0
+	completedConfigs := 0
 	if xrayDue(state, interval) {
+		nowWallMS := time.Now().UnixMilli()
+		nowUptimeMS := systemUptimeMS()
+		bootID := systemBootID()
+		if state.BootID != bootID {
+			state.CycleSequence = 0
+			state.CompletedUptimeMS = 0
+		}
+		state.BootID = bootID
+		state.CycleSequence++
+		state.CycleState = "started"
+		state.CycleStartedWallMS = nowWallMS
+		state.CycleStartedUptimeMS = nowUptimeMS
+		state.CompletedWallMS = 0
+		state.CompletedUptimeMS = 0
+		saveProbeState(options.StatePath, state)
+		if !options.NoPost {
+			startedBody := map[string]any{
+				"vantage_id": options.VantageID, "checked_at_ms": nowWallMS,
+				"address_family": "ipv4", "duration_ms": roundedMS(time.Since(cycleStarted)),
+				"network": network, "results": zoneRows, "xray_results": xrayRows,
+				"candidate_xray_results": candidateRows,
+			}
+			for key, value := range cycleMetadata(
+				state, interval, "started", nowWallMS, nowUptimeMS, 0, 0,
+			) {
+				startedBody[key] = value
+			}
+			// A lost start acknowledgement must not prevent the authoritative
+			// completion from being collected and delivered later in this run.
+			_, _ = postReport(options, startedBody)
+		}
 		executable, controls := fetchSubscriptions(config)
+		expectedConfigs = len(executable) + len(controls)
 		for _, row := range controls {
 			xrayRows = append(xrayRows, rowMap(row))
 		}
@@ -989,9 +1097,12 @@ func runReporter(arguments []string) error {
 		} else {
 			state.ConsecutiveStableRun = 0
 		}
-		markXrayComplete(options.StatePath, state)
+		completedConfigs = len(xrayRows)
+		markXrayComplete(options.StatePath, &state)
+		cycleState = "completed"
 	}
 	checkedAt := time.Now().UnixMilli()
+	reportedUptimeMS := systemUptimeMS()
 	canaryOK := false
 	for _, row := range network["canaries"].([]map[string]any) {
 		canaryOK = canaryOK || row["ok"] == true
@@ -1005,6 +1116,12 @@ func runReporter(arguments []string) error {
 		"vantage_canary_ok":   canaryOK, "vantage_canaries": network["canaries"],
 		"network": network, "results": zoneRows, "xray_results": xrayRows,
 		"candidate_xray_results": candidateRows,
+	}
+	for key, value := range cycleMetadata(
+		state, interval, cycleState, checkedAt, reportedUptimeMS,
+		expectedConfigs, completedConfigs,
+	) {
+		body[key] = value
 	}
 	if device := collectAlcatelModemStatus(options.ModemURL, options.ModemKey); device != nil {
 		body["device"] = device

@@ -23,13 +23,10 @@ from .postgres_compat import PostgresConnection, create_pool
 RECONCILIATION_LANES = ("edge", "node", "panel", "maintenance")
 
 PROBE_VANTAGE_STALE_MS = 5 * 60 * 1000
-# Full subscription checks intentionally run in small batches and currently take
-# several minutes on constrained OpenWrt probes.  Keep data-plane evidence
-# contiguous across two normal cycles, while still breaking a series after a
-# genuinely missing cycle.  SSH/agent checks retain their short 90-second
-# continuity window below.
-PROBE_PATH_EVIDENCE_CONTIGUITY_MS = 15 * 60 * 1000
-PROBE_SUBSCRIPTION_STALE_MS = 15 * 60 * 1000
+# Compatibility windows apply only to reporters that predate cycle sequence,
+# boot identity, and monotonic uptime. Contract-v3 reporters never use them.
+LEGACY_PROBE_PATH_EVIDENCE_CONTIGUITY_MS = 15 * 60 * 1000
+LEGACY_PROBE_SUBSCRIPTION_STALE_MS = 15 * 60 * 1000
 
 
 def next_probe_vantage_notification_ms(outage_started_at_ms: int,
@@ -3429,6 +3426,87 @@ class Store:
                 (str(key),),
             )
 
+    def record_probe_cycle(self, vantage_id: str,
+                           cycle: dict[str, Any]) -> dict[str, Any]:
+        """Persist reporter lifecycle and derive evidence continuity.
+
+        The reporter's monotonic uptime and sequence are authoritative inside
+        one kernel boot. Wall-clock duration is retained only for display and
+        legacy compatibility; it never decides whether failures are consecutive.
+        """
+        key = f"probe_cycle_state:{vantage_id}"
+        previous = self.controller_setting(key, {})
+        boot_id = str(cycle.get("boot_id") or "")[:128]
+        state = str(cycle.get("cycle_state") or "")[:16]
+        sequence = int(cycle.get("cycle_sequence") or 0)
+        if not boot_id or sequence < 1 or state not in {
+            "started", "running", "completed", "aborted", "idle",
+        }:
+            return {"version": 0, "accepted": True, "legacy": True,
+                    "path_series_contiguous": None}
+
+        same_boot = str(previous.get("boot_id") or "") == boot_id
+        latest_sequence = int(previous.get("latest_sequence") or 0) if same_boot else 0
+        last_completed = int(previous.get("last_completed_sequence") or 0) if same_boot else 0
+        last_processed = int(previous.get("last_processed_sequence") or 0) if same_boot else 0
+        if sequence < latest_sequence:
+            return {"version": 3, "accepted": False, "reason": "out_of_order",
+                    "path_series_contiguous": False, "process_evidence": False}
+
+        duplicate_completion = state == "completed" and sequence <= last_processed
+        contiguous = bool(state == "completed" and last_completed > 0
+                          and sequence == last_completed + 1)
+        durations = list(previous.get("durations_ms") or []) if same_boot else []
+        cadences = list(previous.get("cadences_ms") or []) if same_boot else []
+        completed_uptime = int(cycle.get("completed_uptime_ms") or 0)
+        started_uptime = int(cycle.get("cycle_started_uptime_ms") or 0)
+        previous_completed_uptime = (
+            int(previous.get("last_completed_uptime_ms") or 0) if same_boot else 0
+        )
+        if state == "completed" and not duplicate_completion:
+            if completed_uptime >= started_uptime > 0:
+                durations.append(completed_uptime - started_uptime)
+            if completed_uptime > previous_completed_uptime > 0:
+                cadences.append(completed_uptime - previous_completed_uptime)
+            durations = durations[-32:]
+            cadences = cadences[-32:]
+            last_completed = sequence
+            last_processed = sequence
+            previous_completed_uptime = completed_uptime
+
+        value = {
+            "contract_version": 3, "boot_id": boot_id,
+            "latest_sequence": max(latest_sequence, sequence),
+            "latest_state": state,
+            "cycle_id": str(cycle.get("cycle_id") or f"{boot_id}:{sequence}")[:200],
+            "cycle_started_wall_ms": int(cycle.get("cycle_started_wall_ms") or 0),
+            "cycle_started_uptime_ms": started_uptime,
+            "reported_wall_ms": int(cycle.get("reported_wall_ms") or 0),
+            "reported_uptime_ms": int(cycle.get("reported_uptime_ms") or 0),
+            "completed_wall_ms": int(cycle.get("completed_wall_ms") or 0),
+            "completed_uptime_ms": completed_uptime,
+            "next_cycle_due_uptime_ms": int(cycle.get("next_cycle_due_uptime_ms") or 0),
+            "configs_expected": int(cycle.get("configs_expected") or 0),
+            "configs_completed": int(cycle.get("configs_completed") or 0),
+            "last_completed_sequence": last_completed,
+            "last_processed_sequence": last_processed,
+            "last_completed_uptime_ms": previous_completed_uptime,
+            "durations_ms": durations, "cadences_ms": cadences,
+            "received_at_ms": int(time.time() * 1000),
+        }
+        self.save_controller_setting(key, value)
+        return {
+            "version": 3, "accepted": not duplicate_completion,
+            "duplicate": duplicate_completion,
+            "path_series_contiguous": contiguous,
+            "process_evidence": state == "completed" and not duplicate_completion,
+            "state": value,
+        }
+
+    def probe_cycle_state(self, vantage_id: str) -> dict[str, Any]:
+        value = self.controller_setting(f"probe_cycle_state:{vantage_id}", {})
+        return value if isinstance(value, dict) else {}
+
     _STORAGE_TABLES = {
         "main": (
             ("scans", "started_at"),
@@ -6356,7 +6434,8 @@ class Store:
         return dict(row) if row else None
 
     def save_reachability(self, vantage_id: str, checked_at_ms: int,
-                          results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                          results: list[dict[str, Any]], *,
+                          path_series_contiguous: bool | None = None) -> list[dict[str, Any]]:
         transitions: list[dict[str, Any]] = []
         with self.connect() as db:
             for item in results:
@@ -6376,8 +6455,12 @@ class Store:
                     old and 0 < int(checked_at_ms) - int(old[8] or 0) <= 90_000
                 )
                 path_contiguous = bool(
-                    old and 0 < int(checked_at_ms) - int(old[8] or 0)
-                    <= PROBE_PATH_EVIDENCE_CONTIGUITY_MS
+                    old and (
+                        path_series_contiguous is True
+                        if path_series_contiguous is not None else
+                        0 < int(checked_at_ms) - int(old[8] or 0)
+                        <= LEGACY_PROBE_PATH_EVIDENCE_CONTIGUITY_MS
+                    )
                 )
                 successes = (
                     int(old[2]) + 1 if control_contiguous and ssh_ok else int(ssh_ok)
@@ -7309,6 +7392,36 @@ class Store:
         # never become the current source of truth merely because its old
         # report is still present.
         primary = latest.get(primary_vantage_id)
+        primary_cycle = self.probe_cycle_state(primary_vantage_id)
+        cycle_freshness = "legacy"
+        cycle_overdue = False
+        if int(primary_cycle.get("contract_version") or 0) >= 3:
+            latest_state = str(primary_cycle.get("latest_state") or "")
+            latest_sequence = int(primary_cycle.get("latest_sequence") or 0)
+            completed_sequence = int(primary_cycle.get("last_completed_sequence") or 0)
+            if latest_state in {"started", "running"} and latest_sequence > completed_sequence:
+                cycle_freshness = "checking"
+            elif latest_state == "aborted" and latest_sequence > completed_sequence:
+                cycle_freshness = "aborted"
+            else:
+                cycle_freshness = "current"
+            reported_uptime = int(primary_cycle.get("reported_uptime_ms") or 0)
+            received_at = int(primary_cycle.get("received_at_ms") or 0)
+            next_due = int(primary_cycle.get("next_cycle_due_uptime_ms") or 0)
+            durations = [
+                float(value) for value in primary_cycle.get("durations_ms") or []
+                if isinstance(value, (int, float)) and value >= 0
+            ]
+            expected_duration = self._probe_percentile(durations, 0.95) or 0
+            estimated_uptime = reported_uptime + max(0, now_ms - received_at)
+            # Runtime is learned from successful cycles. The controller does
+            # not impose a fixed full-cycle timeout on constrained probes.
+            cycle_overdue = bool(
+                next_due > 0 and expected_duration > 0
+                and estimated_uptime > next_due + expected_duration * 1.5
+            )
+            if cycle_overdue:
+                cycle_freshness = "overdue"
         with self.connect() as db:
             subscription_rows = db.execute(
                 """SELECT * FROM probe_subscription_latest
@@ -7327,12 +7440,30 @@ class Store:
             except (TypeError, json.JSONDecodeError):
                 continue
             item["checked_at_ms"] = int(row["checked_at_ms"])
-            if now_ms - item["checked_at_ms"] > PROBE_SUBSCRIPTION_STALE_MS:
+            legacy_stale = bool(
+                not primary_cycle
+                and now_ms - item["checked_at_ms"] > LEGACY_PROBE_SUBSCRIPTION_STALE_MS
+            )
+            if cycle_freshness == "checking":
                 item["observed_status"] = item.get("status")
-                item["status"] = "stale"
+                item["status"] = "checking"
+                item["freshness_state"] = "checking"
                 item["warm_ttfb_ms"] = None
                 item["cold_ttfb_ms"] = None
-                item["error"] = "probe result is stale"
+                item["error"] = None
+            elif cycle_freshness in {"aborted", "overdue"} or legacy_stale:
+                item["observed_status"] = item.get("status")
+                item["status"] = "stale"
+                item["freshness_state"] = cycle_freshness
+                item["warm_ttfb_ms"] = None
+                item["cold_ttfb_ms"] = None
+                item["error"] = (
+                    "probe cycle aborted" if cycle_freshness == "aborted"
+                    else "probe cycle is overdue"
+                    if cycle_freshness == "overdue" else "probe result is stale"
+                )
+            else:
+                item["freshness_state"] = cycle_freshness
             subscriptions_by_vantage.setdefault(str(row["vantage_id"]), []).append(item)
         selected_vantage = str(primary.get("vantage_id")) if primary else primary_vantage_id
         subscriptions = subscriptions_by_vantage.get(selected_vantage, [])
@@ -7504,6 +7635,7 @@ class Store:
                 "open": False, "reason": None, "required_vantages": 2,
                 "confirming_vantages": 0,
             },
+            "probe_cycle": {**primary_cycle, "freshness_state": cycle_freshness},
         }
         if compact:
             return summary

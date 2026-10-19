@@ -442,6 +442,69 @@ def test_data_plane_failure_series_breaks_after_missing_probe_window(tmp_path):
     ] == 1
 
 
+def test_cycle_sequence_not_wall_time_controls_path_continuity(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    failed = [{
+        "zone_id": "edge-1", "ssh_ok": False, "agent_ok": True,
+        "path_ok": False, "path_authoritative": True,
+    }]
+
+    def cycle(sequence, state="completed", boot="boot-a", uptime=1_000):
+        return {
+            "probe_contract_version": 3, "boot_id": boot,
+            "cycle_id": f"{boot}:{sequence}", "cycle_sequence": sequence,
+            "cycle_state": state, "cycle_started_uptime_ms": uptime - 500,
+            "completed_uptime_ms": uptime if state == "completed" else 0,
+            "reported_uptime_ms": uptime,
+            "next_cycle_due_uptime_ms": uptime + 120_000,
+        }
+
+    first = store.record_probe_cycle("hamrah-aval", cycle(1, uptime=1_000))
+    assert first["path_series_contiguous"] is False
+    assert store.save_reachability(
+        "hamrah-aval", 1_000, failed,
+        path_series_contiguous=first["path_series_contiguous"],
+    ) == []
+
+    # A valid next cycle remains contiguous even hours later.
+    second = store.record_probe_cycle("hamrah-aval", cycle(2, uptime=20_000_000))
+    assert second["path_series_contiguous"] is True
+    assert store.save_reachability(
+        "hamrah-aval", 20_000_000, failed,
+        path_series_contiguous=second["path_series_contiguous"],
+    ) == []
+
+    duplicate = store.record_probe_cycle("hamrah-aval", cycle(2, uptime=20_000_000))
+    assert duplicate["process_evidence"] is False
+
+    third = store.record_probe_cycle("hamrah-aval", cycle(3, uptime=40_000_000))
+    blocked = store.save_reachability(
+        "hamrah-aval", 40_000_000, failed,
+        path_series_contiguous=third["path_series_contiguous"],
+    )
+    assert [row["state"] for row in blocked] == ["blocked"]
+
+
+def test_cycle_gap_or_reboot_breaks_path_continuity(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    base = {
+        "probe_contract_version": 3, "cycle_state": "completed",
+        "cycle_started_uptime_ms": 500, "completed_uptime_ms": 1_000,
+        "reported_uptime_ms": 1_000,
+    }
+    store.record_probe_cycle("hamrah-aval", {
+        **base, "boot_id": "boot-a", "cycle_sequence": 1,
+    })
+    gap = store.record_probe_cycle("hamrah-aval", {
+        **base, "boot_id": "boot-a", "cycle_sequence": 3,
+    })
+    assert gap["path_series_contiguous"] is False
+    reboot = store.record_probe_cycle("hamrah-aval", {
+        **base, "boot_id": "boot-b", "cycle_sequence": 1,
+    })
+    assert reboot["path_series_contiguous"] is False
+
+
 def test_edge_incident_timeline_debounces_and_waits_for_stable_recovery(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     store.upsert_zone({

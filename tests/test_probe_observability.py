@@ -149,6 +149,42 @@ def test_fresh_heartbeat_cannot_keep_old_subscription_result_green(tmp_path):
     assert panel["results"][0]["warm_ttfb_ms"] is None
 
 
+def test_started_cycle_marks_previous_results_as_checking(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.create_probe_vantage(
+        name="Hamrah Aval", vantage_id="hamrah-aval", primary=True,
+    )
+    now = int(time.time() * 1000)
+    store.save_probe_vantage_report(
+        vantage_id="hamrah-aval", checked_at_ms=now - 1_000,
+        state="healthy", authoritative=True, suppressed_reason=None,
+        duration_ms=1000, controller_latency_ms=40,
+        payload=report_payload([{
+            "panel_id": "panel-a", "config_id": "config-1",
+            "protocol": "vless", "status": "ok", "warm_ttfb_ms": 120,
+        }]),
+    )
+    store.record_probe_cycle("hamrah-aval", {
+        "probe_contract_version": 3, "boot_id": "boot-a",
+        "cycle_id": "boot-a:1", "cycle_sequence": 1,
+        "cycle_state": "completed", "cycle_started_uptime_ms": 1_000,
+        "completed_uptime_ms": 2_000, "reported_uptime_ms": 2_000,
+        "next_cycle_due_uptime_ms": 122_000,
+    })
+    store.record_probe_cycle("hamrah-aval", {
+        "probe_contract_version": 3, "boot_id": "boot-a",
+        "cycle_id": "boot-a:2", "cycle_sequence": 2,
+        "cycle_state": "started", "cycle_started_uptime_ms": 123_000,
+        "reported_uptime_ms": 123_000,
+    })
+
+    panel = store.probe_observability()["subscription_panels"][0]
+    assert panel["passing"] == 0
+    assert panel["results"][0]["status"] == "checking"
+    assert panel["results"][0]["observed_status"] == "ok"
+    assert panel["results"][0]["freshness_state"] == "checking"
+
+
 def test_disabled_vantage_is_history_only_not_current_comparison(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     store.create_probe_vantage(name="m15", vantage_id="m15", primary=False)

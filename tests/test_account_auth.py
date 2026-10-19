@@ -330,6 +330,35 @@ def test_probe_vantage_secret_rotation_invalidates_the_previous_secret(
     assert store.authenticate_probe_vantage("hamrah-aval", rotated["secret"])
 
 
+def test_probe_cycle_start_is_acknowledged_without_processing_evidence(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    credentials = app.state.o3_store.create_probe_vantage(
+        name="Hamrah Aval", vantage_id="hamrah-aval", primary=True,
+    )
+    now = int(time.time() * 1000)
+    report = {
+        "vantage_id": "hamrah-aval", "checked_at_ms": now,
+        "address_family": "ipv4", "network": {}, "results": [],
+        "xray_results": [], "probe_contract_version": 3,
+        "boot_id": "boot-a", "cycle_id": "boot-a:1",
+        "cycle_sequence": 1, "cycle_state": "started",
+        "cycle_started_wall_ms": now, "cycle_started_uptime_ms": 10_000,
+        "reported_wall_ms": now, "reported_uptime_ms": 10_000,
+    }
+    status, _, body = request(
+        app, "POST", f"/{ROOT_UUID}/api/v1/reachability/report", body=report,
+        headers={
+            "authorization": f"Bearer hamrah-aval:{credentials['secret']}"
+        },
+    )
+    assert status == 200
+    value = json.loads(body)
+    assert value["accepted"] is True
+    assert value["cycle_state"] == "started"
+    assert value["evidence_processed"] is False
+    assert app.state.o3_store.reachability("hamrah-aval") == {}
+
+
 def test_panel_connection_test_checks_credentials(tmp_path: Path, monkeypatch) -> None:
     app = create_app(settings(tmp_path))
     app.state.o3_store.upsert_panel({

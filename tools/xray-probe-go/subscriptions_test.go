@@ -50,6 +50,24 @@ func TestFailureRatioAndWorkerBounds(t *testing.T) {
 	}
 }
 
+func TestCycleMetadataCarriesMonotonicIdentity(t *testing.T) {
+	state := probeState{
+		BootID: "boot-a", CycleSequence: 7, CycleState: "completed",
+		CycleStartedWallMS: 10_000, CycleStartedUptimeMS: 2_000,
+		CompletedWallMS: 14_000, CompletedUptimeMS: 6_000,
+	}
+	value := cycleMetadata(state, 120, "completed", 14_100, 6_100, 84, 84)
+	if value["probe_contract_version"] != 3 || value["cycle_id"] != "boot-a:7" {
+		t.Fatalf("unexpected cycle identity: %#v", value)
+	}
+	if value["next_cycle_due_uptime_ms"] != int64(126_000) {
+		t.Fatalf("unexpected monotonic deadline: %#v", value)
+	}
+	if value["configs_expected"] != 84 || value["configs_completed"] != 84 {
+		t.Fatalf("unexpected progress: %#v", value)
+	}
+}
+
 func TestDecodeSubscriptionAndParseVLESSReality(t *testing.T) {
 	uri := "vless://11bfc336-a0cc-4fd4-95be-831579465d3d@example.com:443?encryption=none&security=reality&sni=www.example.com&fp=chrome&pbk=public-key&sid=01234567&type=tcp#Reality"
 	encoded := base64.RawURLEncoding.EncodeToString([]byte(uri))
