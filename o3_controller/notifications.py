@@ -9,6 +9,7 @@ from html import escape
 from html.parser import HTMLParser
 from typing import Any, Callable
 
+from .proxy import build_proxy_opener, normalize_proxy_url
 from .store import Store
 
 
@@ -286,8 +287,11 @@ def render_telegram_template(template: str, payload: dict[str, Any]) -> tuple[st
 
 class TelegramClient:
     def __init__(self, token: str,
-                 transport: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None):
+                 transport: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+                 *, proxy_url: str | None = None):
         self.token = token
+        self.proxy_url = normalize_proxy_url(proxy_url)
+        self.opener = build_proxy_opener(self.proxy_url)
         self.transport = transport or self._request
 
     def _request(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -298,7 +302,7 @@ class TelegramClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=15) as response:
+            with self.opener.open(request, timeout=15) as response:
                 value = json.load(response)
         except urllib.error.HTTPError as exc:
             try:

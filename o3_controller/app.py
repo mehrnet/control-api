@@ -37,7 +37,8 @@ from .management import HostManagementError, ManagedHostService
 from .maintenance import cleanup_orphan_panel_nodes
 from .web import static_file, web_root
 from .notifications import (
-    SYSTEM_PANEL_ID, NotificationError, NotificationService, validate_destination,
+    SYSTEM_PANEL_ID, NotificationError, NotificationService, TelegramClient,
+    validate_destination,
 )
 from .reconcile import (
     _node_connect_ipv4, ensure_fleet_manifest_current, reconcile_zone, refresh_fleet_manifest,
@@ -331,7 +332,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"physical_staging": physical_ms, "relay_staging": relay_ms}
 
     managed_hosts = ManagedHostService(store, prepare_routes=prepare_host_routes)
-    notification_service = NotificationService(store)
+    notification_service = NotificationService(
+        store,
+        telegram_factory=lambda token: TelegramClient(
+            token, proxy_url=settings.telegram_proxy_url
+        ),
+    )
     versioning = VersionBumpService(store, notifier=notification_service)
     backend_versioning = BackendVersionService(store, notifier=notification_service)
     certificates = CertificateService(store, settings.database_path.parent)
@@ -3320,6 +3326,107 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             if stop_event.wait(30):
                 return
 
+    def _human_elapsed(milliseconds: int) -> str:
+        seconds = max(0, int(milliseconds) // 1000)
+        if seconds < 60:
+            return f"{seconds} seconds"
+        minutes = seconds // 60
+        if minutes < 60:
+            return f"{minutes} minute{'s' if minutes != 1 else ''}"
+        hours = minutes // 60
+        if hours < 48:
+            return f"{hours} hour{'s' if hours != 1 else ''}"
+        days = hours // 24
+        return f"{days} day{'s' if days != 1 else ''}"
+
+    def probe_availability_loop() -> None:
+        """Publish durable, rate-shaped probe outage and recovery notices."""
+        while not stop_event.is_set():
+            started = time.monotonic()
+            failures: list[dict[str, str]] = []
+            actions = []
+            try:
+                actions = store.claim_probe_vantage_notifications()
+                for action in actions:
+                    now_ms = int(time.time() * 1000)
+                    elapsed = _human_elapsed(
+                        now_ms - int(action["outage_started_at_ms"])
+                    )
+                    name = str(action["vantage_name"])
+                    recovered = action["action"] == "recovered"
+                    if recovered:
+                        title = "Probe reporting restored"
+                        status = "healthy"
+                        icon = "🟢"
+                        details = (
+                            f"{name} is reporting again after {elapsed}.\n"
+                            "Its new evidence will be evaluated normally; no route change "
+                            "is implied by recovery alone."
+                        )
+                        event_type = "system.probe.reporting.recovered"
+                    elif action["action"] == "offline":
+                        title = "Probe stopped reporting"
+                        status = "offline"
+                        icon = "🔴"
+                        details = (
+                            f"No report has arrived from {name} for {elapsed}.\n"
+                            "Evidence from this vantage is unavailable. Active routes remain "
+                            "unchanged and this probe cannot authorize remediation while offline."
+                        )
+                        event_type = "system.probe.reporting.missing"
+                    else:
+                        title = "Probe is still offline"
+                        status = "offline"
+                        icon = "🟠"
+                        details = (
+                            f"{name} has shown no signs of life for {elapsed}.\n"
+                            "Evidence remains suppressed; active routes remain unchanged."
+                        )
+                        event_type = "system.probe.reporting.reminder"
+                    try:
+                        report = publish_system_step(
+                            event_type, title=title, step="probe availability",
+                            status=status, details=details, icon=icon,
+                        )
+                        deliveries = report.get("deliveries") or []
+                        delivered = any(row.get("status") == "success" for row in deliveries)
+                        error = None if delivered else (
+                            str((deliveries[0] if deliveries else {}).get("error")
+                                or "no enabled system notification destination")
+                        )
+                        store.acknowledge_probe_vantage_notification(
+                            str(action["incident_id"]), str(action["action"]),
+                            delivered=delivered, error=error,
+                        )
+                        if not delivered:
+                            failures.append({
+                                "vantage_id": str(action["vantage_id"]),
+                                "error": error,
+                            })
+                    except Exception as exc:
+                        store.acknowledge_probe_vantage_notification(
+                            str(action["incident_id"]), str(action["action"]),
+                            delivered=False, error=str(exc),
+                        )
+                        failures.append({
+                            "vantage_id": str(action["vantage_id"]),
+                            "error": str(exc),
+                        })
+                store.record_worker_health(
+                    "probe-availability", success=not failures,
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                    error=failures[0]["error"] if failures else None,
+                    details={"actions": len(actions), "failures": failures},
+                )
+            except Exception as exc:
+                store.record_worker_health(
+                    "probe-availability", success=False,
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                    error=str(exc),
+                )
+            if stop_event.wait(30):
+                return
+
     def version_loop() -> None:
         # Durable claims in SQLite make this safe across controller restarts.
         next_backend_observation = 0.0
@@ -3484,6 +3591,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         app.state.o3_reconciliation = reconciliation_workers
         worker = start_worker("server-provider-cache", server_provider_cache_loop)
         app.state.o3_server_provider_cache = worker
+        worker = start_worker("probe-availability", probe_availability_loop)
+        app.state.o3_probe_availability = worker
         if settings.scan_interval_seconds > 0:
             worker = start_worker("scanner", scan_loop)
             app.state.o3_scanner = worker
@@ -3940,6 +4049,7 @@ exec sudo "$tmp"
             "edge_promotion_decisions": store.edge_promotion_decisions(limit=30),
             "operator_route_overrides": store.operator_route_overrides(limit=30),
             "edge_incidents": store.edge_reachability_incidents(limit=30),
+            "probe_vantage_incidents": store.probe_vantage_incidents(limit=30),
             "panel_freshness": store.panel_inventory_freshness(),
         }
 
@@ -4002,6 +4112,24 @@ exec sudo "$tmp"
                 "suspected": sum(row.get("state") == "suspected" for row in incidents),
                 "open": sum(row.get("state") == "open" for row in incidents),
                 "recovering": sum(row.get("state") == "recovering" for row in incidents),
+            },
+        }
+
+    @app.get(prefix + "/api/v1/admin/probe-incidents")
+    def admin_probe_incidents(request: Request, limit: int = 100,
+                              active_only: bool = False) -> dict[str, Any]:
+        require_root_session(request)
+        if limit < 1 or limit > 500:
+            raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
+        incidents = store.probe_vantage_incidents(
+            limit=limit, active_only=active_only,
+        )
+        return {
+            "incidents": incidents,
+            "summary": {
+                "visible": len(incidents),
+                "active": sum(bool(row.get("active")) for row in incidents),
+                "resolved": sum(row.get("state") == "resolved" for row in incidents),
             },
         }
 
@@ -4535,6 +4663,19 @@ exec sudo "$tmp"
             "confirming_vantages": 1 + len(confirmations) if circuit["open"] else 0,
             "confirmed_by": confirmations,
         }
+        raw_device = data.get("device") if isinstance(data.get("device"), dict) else {}
+        device: dict[str, Any] = {}
+        for key in (
+            "kind", "available", "collected_at_ms", "latency_ms", "battery_percent",
+            "battery_level", "charging_state", "network_type", "operator",
+            "signal_strength", "connection_status", "roaming", "connected_devices",
+            "error",
+        ):
+            value = raw_device.get(key)
+            if isinstance(value, str):
+                value = value[:200]
+            if value is None or isinstance(value, (str, int, float, bool)):
+                device[key] = value
         stored_payload = {
             "network": data.get("network") or {},
             "classification": classification,
@@ -4546,6 +4687,7 @@ exec sudo "$tmp"
             # scheduling decision visible without treating it as route health.
             "xray_probe_workers": data.get("xray_probe_workers"),
             "xray_probe_schedule": data.get("xray_probe_schedule") or {},
+            "device": device,
             "circuit_breaker": circuit_payload,
         }
         store.save_probe_vantage_report(

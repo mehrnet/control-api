@@ -57,6 +57,7 @@ class Settings:
     edge_promotion_mode: str = "dry-run"
     panel_slow_threshold_ms: int = 5_000
     panel_slow_cooldown_seconds: int = 120
+    telegram_proxy_url: str = ""
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
@@ -194,4 +195,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
         panel_slow_cooldown_seconds=max(0, int(os.getenv(
             "O3_PANEL_SLOW_COOLDOWN_SECONDS", raw.get("panel_slow_cooldown_seconds", 120)
         ))),
+        telegram_proxy_url=str(os.getenv(
+            "O3_TELEGRAM_PROXY_URL", raw.get("telegram_proxy_url", "")
+        )).strip(),
     )

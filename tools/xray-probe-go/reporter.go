@@ -86,6 +86,8 @@ type reporterOptions struct {
 	NoPost      bool
 	OutputPath  string
 	Workers     int
+	ModemURL    string
+	ModemKey    string
 }
 
 // probeState is deliberately local to the vantage.  It is scheduling advice,
@@ -943,6 +945,8 @@ func runReporter(arguments []string) error {
 	flags.BoolVar(&options.NoPost, "no-post", false, "build the report but do not submit it")
 	flags.StringVar(&options.OutputPath, "output", "", "optional local report output path")
 	flags.IntVar(&options.Workers, "workers", 3, "concurrent per-config Xray probes (1-4)")
+	flags.StringVar(&options.ModemURL, "modem-url", envOr("O3_MODEM_URL", ""), "optional local Alcatel modem URL")
+	flags.StringVar(&options.ModemKey, "modem-request-key", envOr("O3_MODEM_REQUEST_KEY", ""), "optional Alcatel request verification key")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
@@ -1001,6 +1005,9 @@ func runReporter(arguments []string) error {
 		"vantage_canary_ok":   canaryOK, "vantage_canaries": network["canaries"],
 		"network": network, "results": zoneRows, "xray_results": xrayRows,
 		"candidate_xray_results": candidateRows,
+	}
+	if device := collectAlcatelModemStatus(options.ModemURL, options.ModemKey); device != nil {
+		body["device"] = device
 	}
 	if options.OutputPath != "" {
 		payload, _ := json.MarshalIndent(body, "", "  ")

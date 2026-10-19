@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import time
 import os
+import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,6 +21,22 @@ from .postgres_compat import PostgresConnection, create_pool
 
 
 RECONCILIATION_LANES = ("edge", "node", "panel", "maintenance")
+
+PROBE_VANTAGE_STALE_MS = 5 * 60 * 1000
+
+
+def next_probe_vantage_notification_ms(outage_started_at_ms: int,
+                                       notified_at_ms: int) -> int:
+    """Return the next reminder boundary for an unresolved probe outage."""
+    hour = 60 * 60 * 1000
+    age = max(0, int(notified_at_ms) - int(outage_started_at_ms))
+    if age < 3 * hour:
+        return int(outage_started_at_ms) + 3 * hour
+    if age < 24 * hour:
+        return int(outage_started_at_ms) + (age // hour + 1) * hour
+    if age < 7 * 24 * hour:
+        return int(outage_started_at_ms) + (age // (12 * hour) + 1) * 12 * hour
+    return int(outage_started_at_ms) + (age // (24 * hour) + 1) * 24 * hour
 
 RECONCILIATION_JOB_MIGRATIONS = {
     "lane": "TEXT NOT NULL DEFAULT 'maintenance'",
@@ -781,6 +798,45 @@ class Store:
                     """CREATE UNIQUE INDEX IF NOT EXISTS probe_vantages_one_primary
                        ON probe_vantages(primary_authority)
                        WHERE primary_authority=1"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS probe_vantage_incidents (
+                           id TEXT PRIMARY KEY,
+                           vantage_id TEXT NOT NULL,
+                           state TEXT NOT NULL,
+                           outage_started_at_ms BIGINT NOT NULL,
+                           detected_at_ms BIGINT NOT NULL,
+                           last_report_at_ms BIGINT,
+                           last_notified_at_ms BIGINT,
+                           next_notification_at_ms BIGINT NOT NULL,
+                           notification_claimed_until_ms BIGINT,
+                           reminder_count INTEGER NOT NULL DEFAULT 0,
+                           resolved_at_ms BIGINT,
+                           created_at TEXT NOT NULL,
+                           updated_at TEXT NOT NULL
+                       )"""
+                )
+                db.execute(
+                    """CREATE UNIQUE INDEX IF NOT EXISTS probe_vantage_one_active_incident
+                       ON probe_vantage_incidents(vantage_id) WHERE state='active'"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS probe_vantage_incidents_recent
+                       ON probe_vantage_incidents(updated_at DESC)"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS probe_vantage_incident_events (
+                           id BIGSERIAL PRIMARY KEY,
+                           incident_id TEXT NOT NULL,
+                           event_type TEXT NOT NULL,
+                           observed_at_ms BIGINT NOT NULL,
+                           detail_json TEXT NOT NULL DEFAULT '{}',
+                           created_at TEXT NOT NULL
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS probe_vantage_incident_events_recent
+                       ON probe_vantage_incident_events(incident_id,observed_at_ms DESC,id DESC)"""
                 )
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS probe_vantage_reports (
@@ -1964,6 +2020,35 @@ class Store:
                 CREATE UNIQUE INDEX IF NOT EXISTS probe_vantages_one_primary
                     ON probe_vantages(primary_authority)
                     WHERE primary_authority=1;
+                CREATE TABLE IF NOT EXISTS probe_vantage_incidents (
+                    id TEXT PRIMARY KEY,
+                    vantage_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    outage_started_at_ms INTEGER NOT NULL,
+                    detected_at_ms INTEGER NOT NULL,
+                    last_report_at_ms INTEGER,
+                    last_notified_at_ms INTEGER,
+                    next_notification_at_ms INTEGER NOT NULL,
+                    notification_claimed_until_ms INTEGER,
+                    reminder_count INTEGER NOT NULL DEFAULT 0,
+                    resolved_at_ms INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS probe_vantage_one_active_incident
+                    ON probe_vantage_incidents(vantage_id) WHERE state='active';
+                CREATE INDEX IF NOT EXISTS probe_vantage_incidents_recent
+                    ON probe_vantage_incidents(updated_at DESC);
+                CREATE TABLE IF NOT EXISTS probe_vantage_incident_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    incident_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    observed_at_ms INTEGER NOT NULL,
+                    detail_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS probe_vantage_incident_events_recent
+                    ON probe_vantage_incident_events(incident_id,observed_at_ms DESC,id DESC);
                 CREATE TABLE IF NOT EXISTS probe_subscription_results (
                     report_id INTEGER NOT NULL,
                     vantage_id TEXT NOT NULL,
@@ -6717,6 +6802,193 @@ class Store:
             for row in rows
         ]
 
+    def claim_probe_vantage_notifications(
+        self, *, now_ms: int | None = None,
+        stale_after_ms: int = PROBE_VANTAGE_STALE_MS,
+        claim_ms: int = 120_000,
+    ) -> list[dict[str, Any]]:
+        """Claim durable outage/recovery notices for enabled probe vantages.
+
+        Notification delivery is acknowledged separately. This keeps a failed
+        Telegram request from advancing the human reminder schedule.
+        """
+        current_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        now = utc_now()
+        actions: list[dict[str, Any]] = []
+        with self.connect() as db:
+            vantages = [dict(row) for row in db.execute(
+                "SELECT * FROM probe_vantages ORDER BY vantage_id"
+            ).fetchall()]
+            active_rows = {
+                str(row["vantage_id"]): dict(row) for row in db.execute(
+                    "SELECT * FROM probe_vantage_incidents WHERE state='active'"
+                ).fetchall()
+            }
+            for vantage in vantages:
+                vantage_id = str(vantage["vantage_id"])
+                incident = active_rows.get(vantage_id)
+                if not bool(vantage["enabled"]):
+                    if incident:
+                        db.execute(
+                            """UPDATE probe_vantage_incidents
+                               SET state='disabled',resolved_at_ms=?,updated_at=? WHERE id=?""",
+                            (current_ms, now, incident["id"]),
+                        )
+                    continue
+                last_seen = (
+                    int(vantage["last_seen_at_ms"])
+                    if vantage["last_seen_at_ms"] is not None
+                    else int(vantage["created_at_ms"])
+                )
+                stale = current_ms - last_seen >= max(1, int(stale_after_ms))
+                if stale and incident is None:
+                    incident_id = str(uuid.uuid4())
+                    due_at = last_seen + max(1, int(stale_after_ms))
+                    db.execute(
+                        """INSERT INTO probe_vantage_incidents
+                           (id,vantage_id,state,outage_started_at_ms,detected_at_ms,
+                            last_report_at_ms,last_notified_at_ms,next_notification_at_ms,
+                            notification_claimed_until_ms,reminder_count,resolved_at_ms,
+                            created_at,updated_at)
+                           VALUES (?,?, 'active', ?,?,?,?,?,NULL,0,NULL,?,?)""",
+                        (incident_id, vantage_id, last_seen, current_ms, last_seen,
+                         None, due_at, now, now),
+                    )
+                    db.execute(
+                        """INSERT INTO probe_vantage_incident_events
+                           (incident_id,event_type,observed_at_ms,detail_json,created_at)
+                           VALUES (?,?,?,?,?)""",
+                        (incident_id, "detected", current_ms, json.dumps({
+                            "last_report_at_ms": last_seen,
+                            "stale_after_ms": int(stale_after_ms),
+                        }), now),
+                    )
+                    incident = {
+                        "id": incident_id, "vantage_id": vantage_id,
+                        "outage_started_at_ms": last_seen,
+                        "last_report_at_ms": last_seen,
+                        "last_notified_at_ms": None,
+                        "next_notification_at_ms": due_at,
+                        "notification_claimed_until_ms": None,
+                        "reminder_count": 0,
+                    }
+                if incident is None:
+                    continue
+                claimed_until = int(incident.get("notification_claimed_until_ms") or 0)
+                if claimed_until > current_ms:
+                    continue
+                if stale:
+                    if int(incident["next_notification_at_ms"]) > current_ms:
+                        continue
+                    action = "offline" if incident.get("last_notified_at_ms") is None else "reminder"
+                else:
+                    action = "recovered"
+                cursor = db.execute(
+                    """UPDATE probe_vantage_incidents
+                       SET notification_claimed_until_ms=?,updated_at=?
+                       WHERE id=? AND state='active'
+                         AND (notification_claimed_until_ms IS NULL
+                              OR notification_claimed_until_ms<=?)""",
+                    (current_ms + max(1, int(claim_ms)), now, incident["id"], current_ms),
+                )
+                if not cursor.rowcount:
+                    continue
+                actions.append({
+                    "incident_id": str(incident["id"]),
+                    "vantage_id": vantage_id,
+                    "vantage_name": str(vantage["name"]),
+                    "primary": bool(vantage["primary_authority"]),
+                    "action": action,
+                    "outage_started_at_ms": int(incident["outage_started_at_ms"]),
+                    "last_report_at_ms": int(incident.get("last_report_at_ms") or last_seen),
+                    "reminder_count": int(incident.get("reminder_count") or 0),
+                    "observed_at_ms": current_ms,
+                })
+        return actions
+
+    def acknowledge_probe_vantage_notification(
+        self, incident_id: str, action: str, *, delivered: bool,
+        now_ms: int | None = None, error: str | None = None,
+    ) -> None:
+        current_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        now = utc_now()
+        with self.connect() as db:
+            raw = db.execute(
+                "SELECT * FROM probe_vantage_incidents WHERE id=?", (incident_id,)
+            ).fetchone()
+            if not raw or str(raw["state"]) != "active":
+                return
+            row = dict(raw)
+            details = {"action": action, "delivered": bool(delivered)}
+            if error:
+                details["error"] = str(error)[:500]
+            if not delivered:
+                db.execute(
+                    """UPDATE probe_vantage_incidents
+                       SET notification_claimed_until_ms=?,updated_at=? WHERE id=?""",
+                    (current_ms + 5 * 60 * 1000, now, incident_id),
+                )
+                event_type = "notification_failed"
+            elif action == "recovered":
+                db.execute(
+                    """UPDATE probe_vantage_incidents
+                       SET state='resolved',resolved_at_ms=?,notification_claimed_until_ms=NULL,
+                           updated_at=? WHERE id=?""",
+                    (current_ms, now, incident_id),
+                )
+                event_type = "recovered"
+            else:
+                next_at = next_probe_vantage_notification_ms(
+                    int(row["outage_started_at_ms"]), current_ms
+                )
+                db.execute(
+                    """UPDATE probe_vantage_incidents
+                       SET last_notified_at_ms=?,next_notification_at_ms=?,
+                           notification_claimed_until_ms=NULL,reminder_count=reminder_count+1,
+                           updated_at=? WHERE id=?""",
+                    (current_ms, next_at, now, incident_id),
+                )
+                details["next_notification_at_ms"] = next_at
+                event_type = "notified"
+            db.execute(
+                """INSERT INTO probe_vantage_incident_events
+                   (incident_id,event_type,observed_at_ms,detail_json,created_at)
+                   VALUES (?,?,?,?,?)""",
+                (incident_id, event_type, current_ms,
+                 json.dumps(details, separators=(",", ":")), now),
+            )
+
+    def probe_vantage_incidents(self, *, limit: int = 100,
+                                active_only: bool = False) -> list[dict[str, Any]]:
+        clauses = "WHERE i.state='active'" if active_only else ""
+        with self.connect() as db:
+            rows = db.execute(
+                f"""SELECT i.*,v.name AS vantage_name,v.primary_authority
+                    FROM probe_vantage_incidents i
+                    LEFT JOIN probe_vantages v ON v.vantage_id=i.vantage_id
+                    {clauses} ORDER BY i.detected_at_ms DESC LIMIT ?""",
+                (max(1, min(int(limit), 500)),),
+            ).fetchall()
+            result = []
+            for raw in rows:
+                item = dict(raw)
+                item["primary"] = bool(item.pop("primary_authority") or 0)
+                item["active"] = item["state"] == "active"
+                events = db.execute(
+                    """SELECT event_type,observed_at_ms,detail_json,created_at
+                       FROM probe_vantage_incident_events WHERE incident_id=?
+                       ORDER BY observed_at_ms,id""",
+                    (item["id"],),
+                ).fetchall()
+                item["events"] = [{
+                    "event_type": event["event_type"],
+                    "observed_at_ms": int(event["observed_at_ms"]),
+                    "details": json.loads(event["detail_json"] or "{}"),
+                    "created_at": event["created_at"],
+                } for event in events]
+                result.append(item)
+        return result
+
     def probe_vantage_count(self) -> int:
         with self.connect() as db:
             row = db.execute("SELECT count(*) AS count FROM probe_vantages").fetchone()
@@ -7154,6 +7426,7 @@ class Store:
             "checked_at_ms": base.get("checked_at_ms"),
             "duration_ms": base.get("duration_ms"),
             "controller_latency_ms": base.get("controller_latency_ms"),
+            "device": payload.get("device") or {},
             "domestic": (payload.get("classification") or {}).get("domestic", {
                 "passing": 0, "total": 0,
             }),
@@ -7237,6 +7510,7 @@ class Store:
                 "checked_at_ms": (report or {}).get("checked_at_ms"),
                 "duration_ms": (report or {}).get("duration_ms"),
                 "controller_latency_ms": (report or {}).get("controller_latency_ms"),
+                "device": report_payload.get("device") or {},
                 "domestic": (report_payload.get("classification") or {}).get(
                     "domestic", {"passing": 0, "total": 0},
                 ),
