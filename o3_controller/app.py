@@ -80,6 +80,55 @@ from .edge_lifecycle import EdgeLifecycleService
 logger = logging.getLogger("o3.controller")
 
 
+def _monitoring_edge_details(
+        row: dict[str, Any], zones: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """Describe the ingress edge attributed by a retained probe result.
+
+    This deliberately uses only retained route and zone metadata.  Monitoring
+    reads must stay local and must never turn into DNS or provider lookups.
+    """
+    zone_id = str(row.get("relay_zone") or row.get("physical_zone") or "").strip()
+    if not zone_id:
+        return None
+    zone = zones.get(zone_id) or {}
+    node_alias = str(zone.get("node_alias") or "").strip()
+    alias = node_alias or str(zone.get("name") or "").strip() or zone_id
+    domain = str(zone.get("node_fqdn") or "").strip().rstrip(".")
+    if domain.lower() in {"n-none.o3.w4r.app", "n-null.o3.w4r.app"}:
+        domain = ""
+    if not domain and node_alias:
+        domain = f"n-{node_alias}.o3.w4r.app"
+    if not domain:
+        route_host = str(row.get("route_host") or row.get("backend_alias") or "").strip()
+        try:
+            ipaddress.ip_address(route_host)
+        except ValueError:
+            domain = route_host.rstrip(".")
+
+    ipv4 = None
+    for value in (
+        zone.get("observed_ipv4"), zone.get("advertised_ipv4"), zone.get("address"),
+    ):
+        candidate = str(value or "").strip()
+        try:
+            if ipaddress.ip_address(candidate).version == 4:
+                ipv4 = candidate
+                break
+        except ValueError:
+            continue
+
+    port = row.get("endpoint_port")
+    if port in (None, ""):
+        port = row.get("public_port")
+    return {
+        "zone_id": zone_id,
+        "alias": alias,
+        "domain": domain or None,
+        "ipv4": ipv4,
+        "port": port if port not in (None, "") else None,
+    }
+
+
 def evaluate_worker_freshness(
     worker_rows: list[dict[str, Any]], *, required_workers: set[str],
     cadence: dict[str, int], now: datetime,
@@ -6363,7 +6412,15 @@ exec sudo "$tmp"
         history = store.probe_subscription_history(
             range_ms=ranges[range_name], panel_id=panel_id, compact=compact,
         )
-        rows = list((current or {}).get("results") or [])
+        zones = {
+            str(zone.get("zone_id") or ""): zone for zone in store.zones()
+            if zone.get("zone_id")
+        }
+        rows = []
+        for retained in (current or {}).get("results") or []:
+            row = dict(retained)
+            row["edge"] = _monitoring_edge_details(row, zones)
+            rows.append(row)
         return {
             "resource": "monitoring", "panel_id": panel_id,
             "current": current, "history": history,

@@ -4,7 +4,7 @@ import time
 from http.cookies import SimpleCookie
 from pathlib import Path
 
-from o3_controller.app import create_app
+from o3_controller.app import _monitoring_edge_details, create_app
 from o3_controller.client import PanelError
 from o3_controller.config import Settings
 
@@ -123,6 +123,50 @@ def test_panel_monitoring_resource_is_local_and_never_calls_panel_adapter(
         assert payload["items"] == []
         assert payload["history"]["granularity"] == "hour"
         assert payload["history"]["start_ms"] < payload["history"]["end_ms"]
+
+
+def test_monitoring_edge_details_prefers_relay_metadata_and_public_endpoint_port() -> None:
+    edge = _monitoring_edge_details({
+        "relay_zone": "relay-a", "physical_zone": "server-a",
+        "endpoint_port": 33118, "route_host": "route.example.test",
+    }, {
+        "relay-a": {
+            "zone_id": "relay-a", "node_alias": "ce1g", "name": "Relay A",
+            "observed_ipv4": "198.51.100.8", "advertised_ipv4": "198.51.100.9",
+        },
+        "server-a": {"zone_id": "server-a", "node_alias": "sv1"},
+    })
+    assert edge == {
+        "zone_id": "relay-a", "alias": "ce1g",
+        "domain": "n-ce1g.o3.w4r.app", "ipv4": "198.51.100.8", "port": 33118,
+    }
+
+
+def test_monitoring_edge_details_supports_direct_partial_and_ipv4_only() -> None:
+    direct = _monitoring_edge_details({
+        "physical_zone": "server-a", "public_port": 30101,
+    }, {"server-a": {
+        "zone_id": "server-a", "name": "Physical one",
+        "advertised_ipv4": "203.0.113.9", "address": "2001:db8::9",
+    }})
+    assert direct == {
+        "zone_id": "server-a", "alias": "Physical one", "domain": None,
+        "ipv4": "203.0.113.9", "port": 30101,
+    }
+    partial = _monitoring_edge_details({
+        "relay_zone": "missing", "endpoint_port": 443,
+        "route_host": "edge.example.test",
+    }, {})
+    assert partial == {
+        "zone_id": "missing", "alias": "missing", "domain": "edge.example.test",
+        "ipv4": None, "port": 443,
+    }
+    ipv6_only = _monitoring_edge_details({
+        "physical_zone": "v6", "endpoint_port": 443,
+    }, {"v6": {"zone_id": "v6", "node_alias": "v6edge", "observed_ipv4": "2001:db8::2"}})
+    assert ipv6_only["ipv4"] is None
+    assert "2001:" not in json.dumps(ipv6_only)
+    assert _monitoring_edge_details({}, {}) is None
 
 
 def test_probe_vantages_require_individual_credentials_after_enrollment(
