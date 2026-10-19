@@ -4724,13 +4724,16 @@ exec sudo "$tmp"
                                    vantage_id: str | None = None,
                                    compact: bool = False) -> dict[str, Any]:
         ranges = {
+            "1h": 3_600_000, "3h": 3 * 3_600_000,
+            "6h": 6 * 3_600_000, "12h": 12 * 3_600_000,
             "24h": 86_400_000, "7d": 7 * 86_400_000,
             "30d": 30 * 86_400_000, "90d": 90 * 86_400_000,
             "365d": 365 * 86_400_000,
         }
         if range not in ranges:
             raise HTTPException(
-                status_code=400, detail="range must be 24h, 7d, 30d, 90d, or 365d"
+                status_code=400,
+                detail="range must be 1h, 3h, 6h, 12h, 24h, 7d, 30d, 90d, or 365d",
             )
         return store.probe_subscription_history(
             range_ms=ranges[range], panel_id=panel_id, config_id=config_id,
@@ -6397,6 +6400,8 @@ exec sudo "$tmp"
                                   compact: bool = True,
                                   config_id: str | None = None) -> dict[str, Any]:
         ranges = {
+            "1h": 3_600_000, "3h": 3 * 3_600_000,
+            "6h": 6 * 3_600_000, "12h": 12 * 3_600_000,
             "24h": 86_400_000, "7d": 7 * 86_400_000,
             "30d": 30 * 86_400_000, "90d": 90 * 86_400_000,
             "365d": 365 * 86_400_000,
@@ -6404,7 +6409,7 @@ exec sudo "$tmp"
         if range_name not in ranges:
             raise HTTPException(
                 status_code=400,
-                detail="range must be 24h, 7d, 30d, 90d, or 365d",
+                detail="range must be 1h, 3h, 6h, 12h, 24h, 7d, 30d, 90d, or 365d",
             )
         current = next((
             row for row in store.probe_observability().get("subscription_panels", [])

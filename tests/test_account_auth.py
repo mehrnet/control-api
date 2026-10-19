@@ -161,6 +161,81 @@ def test_panel_monitoring_history_scopes_configuration_and_validates_id(
     assert json.loads(body)["detail"] == "invalid configuration id"
 
 
+def test_panel_monitoring_history_accepts_short_ranges_and_bulk_response(
+        tmp_path: Path, monkeypatch) -> None:
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    store.upsert_panel({
+        "id": "panel-a", "name": "Panel A", "base_url": "https://panel.example",
+        "username": "admin", "password": "secret",
+    })
+    observed = []
+
+    def bulk_history(**kwargs):
+        observed.append(kwargs)
+        return {"series": [
+            {"config_id": "config-a", "vantage_id": "m15", "points": []},
+            {"config_id": "config-b", "vantage_id": "m15", "points": []},
+        ], "vantage_series": [], "vantages": []}
+
+    monkeypatch.setattr(store, "probe_subscription_history", bulk_history)
+    expected = {
+        "1h": 3_600_000, "3h": 3 * 3_600_000,
+        "6h": 6 * 3_600_000, "12h": 12 * 3_600_000,
+    }
+    for range_name, range_ms in expected.items():
+        status, _, body = request(
+            app, "GET",
+            f"/app/api/v1/panels/panel-a/monitoring?range={range_name}&compact=false",
+            headers=root_authorization(),
+        )
+        assert status == 200
+        assert {row["config_id"] for row in json.loads(body)["history"]["series"]} == {
+            "config-a", "config-b",
+        }
+        assert observed[-1] == {
+            "range_ms": range_ms, "panel_id": "panel-a",
+            "config_id": None, "compact": False,
+        }
+
+    status, _, body = request(
+        app, "GET", "/app/api/v1/panels/panel-a/monitoring?range=2h",
+        headers=root_authorization(),
+    )
+    assert status == 400
+    assert json.loads(body)["detail"] == (
+        "range must be 1h, 3h, 6h, 12h, 24h, 7d, 30d, 90d, or 365d"
+    )
+
+
+def test_root_subscription_history_accepts_short_ranges_and_validation_text(
+        tmp_path: Path, monkeypatch) -> None:
+    app = create_app(settings(tmp_path))
+    observed = []
+    monkeypatch.setattr(
+        app.state.o3_store, "probe_subscription_history",
+        lambda **kwargs: observed.append(kwargs) or {"series": []},
+    )
+    for range_name in ("1h", "3h", "6h", "12h"):
+        status, _, _ = request(
+            app, "GET",
+            f"/{ROOT_UUID}/api/v1/probe-observability/subscriptions/history?range={range_name}",
+        )
+        assert status == 200
+    assert [row["range_ms"] for row in observed] == [
+        3_600_000, 3 * 3_600_000, 6 * 3_600_000, 12 * 3_600_000,
+    ]
+
+    status, _, body = request(
+        app, "GET",
+        f"/{ROOT_UUID}/api/v1/probe-observability/subscriptions/history?range=2h",
+    )
+    assert status == 400
+    assert json.loads(body)["detail"] == (
+        "range must be 1h, 3h, 6h, 12h, 24h, 7d, 30d, 90d, or 365d"
+    )
+
+
 def test_monitoring_edge_details_prefers_relay_metadata_and_public_endpoint_port() -> None:
     edge = _monitoring_edge_details({
         "relay_zone": "relay-a", "physical_zone": "server-a",

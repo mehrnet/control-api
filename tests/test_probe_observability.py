@@ -357,3 +357,33 @@ def test_subscription_history_without_explicit_vantage_reads_primary_raw_bucket(
 
     assert history["vantage_series"][0]["vantage_id"] == "m15"
     assert history["vantage_series"][0]["points"][0]["samples"] == 1
+
+
+def test_subscription_history_short_ranges_use_sub_hour_raw_buckets(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.create_probe_vantage(name="m15", vantage_id="m15", primary=True)
+    now = int(time.time() * 1000)
+    for age_minutes, latency in ((42, 110), (31, 120), (18, 130), (4, 140)):
+        store.save_probe_vantage_report(
+            vantage_id="m15", checked_at_ms=now - age_minutes * 60_000,
+            state="healthy", authoritative=True, suppressed_reason=None,
+            duration_ms=800, controller_latency_ms=40,
+            payload=report_payload([{
+                "panel_id": "panel-a", "config_id": "config-1",
+                "protocol": "vless", "status": "ok", "warm_ttfb_ms": latency,
+            }]),
+        )
+
+    one_hour = store.probe_subscription_history(
+        range_ms=3_600_000, panel_id="panel-a", compact=False,
+    )
+    assert one_hour["granularity"] == "5m"
+    assert one_hour["bucket_ms"] == 5 * 60_000
+    assert len(one_hour["series"][0]["points"]) >= 3
+
+    six_hours = store.probe_subscription_history(
+        range_ms=6 * 3_600_000, panel_id="panel-a", compact=False,
+    )
+    assert six_hours["granularity"] == "15m"
+    assert six_hours["bucket_ms"] == 15 * 60_000
+    assert len(six_hours["series"][0]["points"]) >= 2

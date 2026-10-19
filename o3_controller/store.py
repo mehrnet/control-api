@@ -7438,8 +7438,14 @@ class Store:
         selected_vantage = str(vantage_id).strip() if vantage_id else None
         now_ms = int(time.time() * 1000)
         start_ms = now_ms - max(3_600_000, int(range_ms))
-        granularity = "day" if range_ms >= 90 * 86_400_000 else "hour"
-        bucket_ms = 86_400_000 if granularity == "day" else 3_600_000
+        if range_ms <= 3 * 3_600_000:
+            granularity, bucket_ms = "5m", 5 * 60_000
+        elif range_ms <= 12 * 3_600_000:
+            granularity, bucket_ms = "15m", 15 * 60_000
+        elif range_ms >= 90 * 86_400_000:
+            granularity, bucket_ms = "day", 86_400_000
+        else:
+            granularity, bucket_ms = "hour", 3_600_000
         first_bucket_ms = start_ms // bucket_ms * bucket_ms
         clauses = ["granularity=?", "bucket_ms>=?"]
         args: list[Any] = [granularity, first_bucket_ms]
@@ -7474,7 +7480,11 @@ class Store:
                     + " ORDER BY bucket_ms,panel_id,config_id", tuple(args)
                 ).fetchall()]
             raw_clauses = ["checked_at_ms>=?"]
-            raw_args: list[Any] = [max(start_ms, now_ms // bucket_ms * bucket_ms)]
+            raw_start_ms = (
+                start_ms if granularity in {"5m", "15m"}
+                else max(start_ms, now_ms // bucket_ms * bucket_ms)
+            )
+            raw_args: list[Any] = [raw_start_ms]
             if selected_vantage:
                 raw_clauses.append("vantage_id=?")
                 raw_args.append(selected_vantage)
