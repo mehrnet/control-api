@@ -479,6 +479,31 @@ class Store:
                        )"""
                 )
                 db.execute(
+                    """CREATE TABLE IF NOT EXISTS control_accounts (
+                           account_id TEXT PRIMARY KEY,
+                           name TEXT NOT NULL,
+                           role TEXT NOT NULL DEFAULT 'operator',
+                           secret_hash TEXT NOT NULL,
+                           enabled INTEGER NOT NULL DEFAULT 1,
+                           created_at TEXT NOT NULL,
+                           updated_at TEXT NOT NULL,
+                           last_login_at TEXT
+                       )"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS control_account_panels (
+                           account_id TEXT NOT NULL,
+                           panel_id TEXT NOT NULL,
+                           access_level TEXT NOT NULL DEFAULT 'write',
+                           created_at TEXT NOT NULL,
+                           PRIMARY KEY(account_id,panel_id)
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS control_account_panels_by_panel
+                       ON control_account_panels(panel_id,account_id)"""
+                )
+                db.execute(
                     """CREATE TABLE IF NOT EXISTS panel_inventory_heads (
                            panel_id TEXT PRIMARY KEY,
                            desired_generation BIGINT NOT NULL DEFAULT 0,
@@ -1148,6 +1173,25 @@ class Store:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS control_accounts (
+                    account_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'operator',
+                    secret_hash TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    last_login_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS control_account_panels (
+                    account_id TEXT NOT NULL,
+                    panel_id TEXT NOT NULL,
+                    access_level TEXT NOT NULL DEFAULT 'write',
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(account_id,panel_id)
+                );
+                CREATE INDEX IF NOT EXISTS control_account_panels_by_panel
+                    ON control_account_panels(panel_id,account_id);
                 CREATE TABLE IF NOT EXISTS panel_inventory_heads (
                     panel_id TEXT PRIMARY KEY,
                     desired_generation INTEGER NOT NULL DEFAULT 0,
@@ -7912,6 +7956,84 @@ class Store:
                     (priority, utc_now(), cell_id, cluster_id),
                 )
         return self.topology_cells()
+
+    def create_control_account(self, *, account_id: str, name: str, role: str,
+                               secret_hash: str,
+                               panel_ids: list[str]) -> dict[str, Any]:
+        """Create a scoped control-plane principal without retaining its secret."""
+        normalized_panels = sorted({str(value).strip() for value in panel_ids if str(value).strip()})
+        if role != "operator":
+            raise ValueError("non-root control accounts must use the operator role")
+        if not normalized_panels:
+            raise ValueError("at least one panel assignment is required")
+        now = utc_now()
+        with self.connect() as db:
+            existing = {
+                str(row["panel_id"])
+                for row in db.execute(
+                    "SELECT panel_id FROM panel_registry WHERE panel_id IN ("
+                    + ",".join("?" for _ in normalized_panels) + ") AND deleted=0",
+                    tuple(normalized_panels),
+                )
+            }
+            missing = sorted(set(normalized_panels) - existing)
+            if missing:
+                raise ValueError("unknown panel assignment(s): " + ", ".join(missing))
+            db.execute(
+                """INSERT INTO control_accounts
+                   (account_id,name,role,secret_hash,enabled,created_at,updated_at)
+                   VALUES (?,?,?,?,1,?,?)""",
+                (account_id, name, role, secret_hash, now, now),
+            )
+            db.executemany(
+                """INSERT INTO control_account_panels
+                   (account_id,panel_id,access_level,created_at)
+                   VALUES (?,?,?,?)""",
+                [(account_id, panel_id, "write", now) for panel_id in normalized_panels],
+            )
+        return self.control_account(account_id) or {}
+
+    def control_account(self, account_id: str, *, include_secret_hash: bool = False,
+                        touch_login: bool = False) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM control_accounts WHERE account_id=? AND enabled=1",
+                (account_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            if touch_login:
+                db.execute(
+                    "UPDATE control_accounts SET last_login_at=?,updated_at=? WHERE account_id=?",
+                    (utc_now(), utc_now(), account_id),
+                )
+            panels = [
+                str(item["panel_id"])
+                for item in db.execute(
+                    """SELECT panel_id FROM control_account_panels
+                       WHERE account_id=? ORDER BY panel_id""",
+                    (account_id,),
+                )
+            ]
+        result = dict(row)
+        result["enabled"] = bool(result["enabled"])
+        result["panel_ids"] = panels
+        if not include_secret_hash:
+            result.pop("secret_hash", None)
+        return result
+
+    def control_accounts(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            account_ids = [
+                str(row["account_id"])
+                for row in db.execute(
+                    "SELECT account_id FROM control_accounts ORDER BY created_at,account_id"
+                )
+            ]
+        return [
+            account for account_id in account_ids
+            if (account := self.control_account(account_id)) is not None
+        ]
 
     def issue_enrollment_grant(self, account_id: str, ttl_seconds: int = 600) -> str:
         token = secrets.token_urlsafe(32)

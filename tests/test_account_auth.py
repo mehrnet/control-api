@@ -385,6 +385,57 @@ def test_invalid_account_bearer_is_rejected_by_session_and_app_alias(tmp_path: P
     assert status == 303
 
 
+def test_non_root_account_is_limited_to_assigned_panels(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    for panel_id in ("fardad", "premium", "sanly"):
+        store.upsert_panel({
+            "id": panel_id, "name": panel_id.title(),
+            "base_url": f"https://{panel_id}.example.test",
+            "username": "admin", "password": "secret",
+        })
+    root = {"authorization": f"Bearer {ACCOUNT_ID}:{ACCOUNT_SECRET}"}
+    status, headers, body = request(
+        app, "POST", "/app/api/v1/admin/accounts", headers=root,
+        body={"name": "Fardad Premium", "panel_ids": ["fardad", "premium"]},
+    )
+    assert status == 200
+    assert header(headers, "cache-control") == "no-store"
+    created = json.loads(body)
+    token = created["token"]
+    account_id, account_secret = token.split(":", 1)
+    assert len(account_id) == 8
+    assert len(account_secret) == 43
+    assert created["account"]["panel_ids"] == ["fardad", "premium"]
+    with store.connect() as db:
+        persisted = db.execute(
+            "SELECT secret_hash FROM control_accounts WHERE account_id=?", (account_id,)
+        ).fetchone()
+    assert persisted["secret_hash"] != account_secret
+
+    scoped = {"authorization": f"Bearer {token}"}
+    status, _, body = request(app, "GET", "/auth/session", headers=scoped)
+    assert status == 200
+    assert json.loads(body) == {
+        "authenticated": True, "account_id": account_id,
+        "account_name": "Fardad Premium", "role": "operator",
+        "capabilities": ["panels"], "panel_ids": ["fardad", "premium"],
+    }
+    status, _, body = request(app, "GET", "/app/api/v1/panels", headers=scoped)
+    assert status == 200
+    assert {row["panel_id"] for row in json.loads(body)["panels"]} == {
+        "fardad", "premium",
+    }
+    assert request(
+        app, "GET", "/app/api/v1/panels/fardad/contract", headers=scoped,
+    )[0] == 200
+    assert request(
+        app, "GET", "/app/api/v1/panels/sanly/contract", headers=scoped,
+    )[0] == 403
+    assert request(app, "GET", "/app/api/v1/admin/system", headers=scoped)[0] == 403
+    assert request(app, "POST", "/agent/enroll", headers=scoped)[0] == 401
+
+
 def test_general_overview_omits_root_only_controller_state(tmp_path: Path) -> None:
     app = create_app(settings(tmp_path))
     status, _, body = request(app, "GET", f"/{ROOT_UUID}/api/v1/overview")

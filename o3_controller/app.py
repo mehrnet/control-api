@@ -366,7 +366,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         0, int(app.state.o3_active_requests) - 1
                     )
 
-    def account_credentials_valid(account_id: str, account_secret: str) -> bool:
+    def root_credentials_valid(account_id: str, account_secret: str) -> bool:
         if not settings.account_id or not settings.account_secret:
             return False
         id_ok = len(account_id) == len(settings.account_id) and secrets.compare_digest(
@@ -377,28 +377,117 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return id_ok and secret_ok
 
-    def create_session_cookie() -> str:
+    def scoped_secret_hash(account_id: str, account_secret: str) -> str:
+        return hmac.new(
+            settings.account_secret.encode(),
+            f"{account_id}:{account_secret}".encode(), hashlib.sha256,
+        ).hexdigest()
+
+    def root_principal() -> dict[str, Any]:
+        return {
+            "authenticated": True, "account_id": settings.account_id,
+            "account_name": "Root", "role": "root",
+            "capabilities": ["admin"], "panel_ids": None,
+        }
+
+    def authenticate_account(account_id: str, account_secret: str,
+                             *, touch_login: bool = False) -> dict[str, Any] | None:
+        if root_credentials_valid(account_id, account_secret):
+            return root_principal()
+        if not account_id or not account_secret or not settings.account_secret:
+            return None
+        account = store.control_account(account_id, include_secret_hash=True)
+        if account is None:
+            return None
+        supplied = scoped_secret_hash(account_id, account_secret)
+        expected = str(account.get("secret_hash") or "")
+        if len(supplied) != len(expected) or not secrets.compare_digest(supplied, expected):
+            return None
+        if touch_login:
+            store.control_account(account_id, touch_login=True)
+        return {
+            "authenticated": True, "account_id": account_id,
+            "account_name": account.get("name"), "role": account.get("role"),
+            "capabilities": ["panels"],
+            "panel_ids": list(account.get("panel_ids") or []),
+        }
+
+    def create_session_cookie(account_id: str) -> str:
         expires = int(time.time()) + session_ttl_seconds
-        payload = f"{settings.account_id}.{expires}".encode()
+        payload = f"{account_id}.{expires}".encode()
         encoded = base64.urlsafe_b64encode(payload).rstrip(b"=").decode()
         signature = hmac.new(settings.account_secret.encode(), encoded.encode(), hashlib.sha256).hexdigest()
         return f"{encoded}.{signature}"
 
-    def valid_session_cookie(value: str | None) -> bool:
+    def session_account_id(value: str | None) -> str | None:
         if not value or not settings.account_secret:
-            return False
+            return None
         try:
             encoded, signature = value.rsplit(".", 1)
             expected = hmac.new(
                 settings.account_secret.encode(), encoded.encode(), hashlib.sha256
             ).hexdigest()
             if len(signature) != len(expected) or not secrets.compare_digest(signature, expected):
-                return False
+                return None
             padded = encoded + "=" * (-len(encoded) % 4)
             account_id, expires = base64.urlsafe_b64decode(padded).decode().rsplit(".", 1)
-            return secrets.compare_digest(account_id, settings.account_id) and int(expires) >= int(time.time())
+            return account_id if int(expires) >= int(time.time()) else None
         except (ValueError, UnicodeDecodeError):
-            return False
+            return None
+
+    def session_principal(value: str | None) -> dict[str, Any] | None:
+        account_id = session_account_id(value)
+        if not account_id:
+            return None
+        if settings.account_id and secrets.compare_digest(account_id, settings.account_id):
+            return root_principal()
+        account = store.control_account(account_id)
+        if account is None:
+            return None
+        return {
+            "authenticated": True, "account_id": account_id,
+            "account_name": account.get("name"), "role": account.get("role"),
+            "capabilities": ["panels"],
+            "panel_ids": list(account.get("panel_ids") or []),
+        }
+
+    def bearer_principal(request: Request) -> dict[str, Any] | None:
+        supplied = request.headers.get("authorization", "")
+        if not supplied.startswith("Bearer "):
+            return None
+        token = supplied.removeprefix("Bearer ").strip()
+        if ":" not in token:
+            return None
+        account_id, account_secret = token.split(":", 1)
+        return authenticate_account(account_id, account_secret)
+
+    def request_principal(request: Request) -> dict[str, Any] | None:
+        cached = getattr(request.state, "o3_principal", None)
+        if cached:
+            return cached
+        return (
+            session_principal(request.cookies.get(session_cookie))
+            or bearer_principal(request)
+        )
+
+    def valid_session_cookie(value: str | None) -> bool:
+        return session_principal(value) is not None
+
+    def authorize_app_path(path: str, principal: dict[str, Any]) -> None:
+        if principal.get("role") == "root" or path == "/app/":
+            return
+        allowed_panels = set(principal.get("panel_ids") or [])
+        if path in {
+            "/app/api/v1/overview", "/app/api/v1/panels",
+            "/app/api/v1/routing", "/app/api/v1/traffic/live",
+        }:
+            return
+        marker = "/app/api/v1/panels/"
+        if path.startswith(marker):
+            panel_id = path[len(marker):].split("/", 1)[0]
+            if panel_id in allowed_panels:
+                return
+        raise HTTPException(status_code=403, detail="account is not authorized for this resource")
 
     def login_client_key(request: Request) -> str:
         forwarded = request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
@@ -410,13 +499,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if path == "/app":
             return RedirectResponse("/app/", status_code=307)
         if path.startswith("/app/"):
-            if not (
-                valid_session_cookie(request.cookies.get(session_cookie))
-                or account_token_valid(request)
-            ):
+            principal = request_principal(request)
+            if not principal:
                 if path == "/app/" or "text/html" in request.headers.get("accept", ""):
                     return RedirectResponse("/", status_code=303)
                 return JSONResponse({"detail": "authentication required"}, status_code=401)
+            try:
+                authorize_app_path(path, principal)
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+            request.state.o3_principal = principal
             rewritten = prefix + path[4:]
             request.scope["path"] = rewritten
             request.scope["raw_path"] = rewritten.encode()
@@ -3425,16 +3517,19 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
 
     @app.get("/auth/session")
     def account_session(request: Request) -> dict[str, Any]:
-        authenticated = (
-            valid_session_cookie(request.cookies.get(session_cookie))
-            or account_token_valid(request)
-        )
-        return {
-            "authenticated": authenticated,
-            "account_id": settings.account_id if authenticated else None,
-            "role": "root" if authenticated else None,
-            "capabilities": ["admin"] if authenticated else [],
-        }
+        principal = request_principal(request)
+        if principal:
+            public = {
+                "authenticated": True, "account_id": principal["account_id"],
+                "role": principal["role"],
+                "capabilities": principal["capabilities"],
+            }
+            if principal.get("role") != "root":
+                public["account_name"] = principal.get("account_name")
+                public["panel_ids"] = list(principal.get("panel_ids") or [])
+            return public
+        return {"authenticated": False, "account_id": None,
+                "role": None, "capabilities": []}
 
     @app.post("/auth/login")
     async def account_login_submit(request: Request):
@@ -3453,15 +3548,19 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             raise HTTPException(status_code=400, detail="invalid login request") from exc
         account_id = str(data.get("account_id") or "").strip().lower()[:64]
         account_secret = str(data.get("account_secret") or "")[:256]
-        if not account_credentials_valid(account_id, account_secret):
+        principal = authenticate_account(account_id, account_secret, touch_login=True)
+        if not principal:
             with login_attempt_guard:
                 login_attempts.setdefault(client, []).append(now)
             raise HTTPException(status_code=401, detail="invalid account credentials")
         with login_attempt_guard:
             login_attempts.pop(client, None)
-        response = JSONResponse({"authenticated": True, "redirect": "/"})
+        response = JSONResponse({
+            "authenticated": True, "account_id": account_id,
+            "role": principal["role"], "redirect": "/",
+        })
         response.set_cookie(
-            session_cookie, create_session_cookie(), max_age=session_ttl_seconds,
+            session_cookie, create_session_cookie(account_id), max_age=session_ttl_seconds,
             httponly=True, secure=settings.public_url.startswith("https://"),
             samesite="strict", path="/",
         )
@@ -3709,11 +3808,44 @@ exec sudo "$tmp"
     def dashboard():
         return static_file('index.html')
 
+    def scoped_panel_ids(request: Request | None) -> set[str] | None:
+        if request is None:
+            return None
+        principal = getattr(request.state, "o3_principal", None)
+        if not principal or principal.get("role") == "root":
+            return None
+        return set(principal.get("panel_ids") or [])
+
+    def filter_panel_rows(rows: Any, allowed: set[str]) -> list[dict[str, Any]]:
+        return [
+            row for row in (rows or [])
+            if str(row.get("panel_id") or "") in allowed
+        ]
+
     @app.get(prefix + "/api/v1/overview")
-    def overview(detail: bool = False) -> dict[str, Any]:
+    def overview(request: Request, detail: bool = False) -> dict[str, Any]:
         value = store.overview()
         value["probe_health"] = store.probe_observability(compact=True)
         value["zones"] = telemetry.public_zones(detail=detail)
+        allowed = scoped_panel_ids(request)
+        if allowed is not None:
+            for key in ("panels", "nodes", "inbounds", "hosts", "changes"):
+                value[key] = filter_panel_rows(value.get(key), allowed)
+            routing_value = routing.store.routing_overview()
+            assignments = filter_panel_rows(routing_value.get("assignments"), allowed)
+            zone_ids = {
+                str(zone_id) for row in assignments
+                for zone_id in (
+                    row.get("edge_zone"), row.get("backend_zone"),
+                    row.get("relay_zone"), row.get("physical_zone"),
+                ) if zone_id
+            }
+            value["zones"] = [
+                row for row in value.get("zones", [])
+                if str(row.get("zone_id") or row.get("id") or "") in zone_ids
+            ]
+            value["probe_health"] = {}
+            value["scan_history"] = []
         return value
 
     @app.get(prefix + "/api/v1/admin/system")
@@ -3760,6 +3892,48 @@ exec sudo "$tmp"
             "edge_incidents": store.edge_reachability_incidents(limit=30),
             "panel_freshness": store.panel_inventory_freshness(),
         }
+
+    @app.get(prefix + "/api/v1/admin/accounts")
+    def admin_accounts(request: Request) -> dict[str, Any]:
+        require_root_session(request)
+        return {"accounts": store.control_accounts()}
+
+    @app.post(prefix + "/api/v1/admin/accounts")
+    async def create_admin_account(request: Request) -> JSONResponse:
+        require_root_session(request)
+        try:
+            data = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="invalid account request") from exc
+        name = str(data.get("name") or "").strip()
+        panel_ids = data.get("panel_ids")
+        if not name:
+            raise HTTPException(status_code=400, detail="name is required")
+        if not isinstance(panel_ids, list):
+            raise HTTPException(status_code=400, detail="panel_ids must be a list")
+        alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+        for _ in range(10):
+            account_id = "".join(secrets.choice(alphabet) for _ in range(8))
+            if store.control_account(account_id) is None:
+                break
+        else:
+            raise HTTPException(status_code=503, detail="could not allocate an account id")
+        account_secret = "".join(
+            secrets.choice("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+            for _ in range(43)
+        )
+        try:
+            account = store.create_control_account(
+                account_id=account_id, name=name, role="operator",
+                secret_hash=scoped_secret_hash(account_id, account_secret),
+                panel_ids=[str(value) for value in panel_ids],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(
+            {"account": account, "token": f"{account_id}:{account_secret}"},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get(prefix + "/api/v1/admin/edge-incidents")
     def admin_edge_incidents(request: Request, limit: int = 100,
@@ -4597,7 +4771,7 @@ exec sudo "$tmp"
         return value
 
     @app.get(prefix + "/api/v1/traffic/live")
-    def live_traffic() -> dict[str, Any]:
+    def live_traffic(request: Request = None) -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
         value = store.live_traffic(
             now_ms,
@@ -4616,11 +4790,29 @@ exec sudo "$tmp"
                 "tx": "backend_to_client_download",
             },
         })
+        allowed = scoped_panel_ids(request)
+        if allowed is not None:
+            value["samples"] = filter_panel_rows(value.get("samples"), allowed)
+            value["stale_sample_count"] = sum(
+                bool(row.get("stale")) for row in value["samples"]
+            )
+            value["anomalies"] = {"last_24h": 0, "latest_at_ms": None}
         return value
 
     @app.get(prefix + "/api/v1/routing")
-    def routing_overview() -> dict[str, Any]:
-        return routing.store.routing_overview()
+    def routing_overview(request: Request) -> dict[str, Any]:
+        value = routing.store.routing_overview()
+        allowed = scoped_panel_ids(request)
+        if allowed is not None:
+            value["assignments"] = filter_panel_rows(value.get("assignments"), allowed)
+            value["probe_runs"] = []
+            value["probe_results"] = []
+            plan = value.get("plan")
+            if isinstance(plan, dict):
+                plan = dict(plan)
+                plan["summary"] = {"assignments": len(value["assignments"])}
+                value["plan"] = plan
+        return value
 
     @app.get(prefix + "/api/v1/routing/plans")
     def route_plan_history(request: Request, limit: int = 100,
@@ -4706,15 +4898,15 @@ exec sudo "$tmp"
         )
         return {"status": "queued", "job": job, "payload": payload}
 
-    def require_account_session(request: Request) -> None:
-        if not (
-            valid_session_cookie(request.cookies.get(session_cookie))
-            or account_token_valid(request)
-        ):
+    def require_account_session(request: Request) -> dict[str, Any]:
+        principal = request_principal(request)
+        if not principal:
             raise HTTPException(status_code=401, detail="authentication required")
+        return principal
 
     def require_root_session(request: Request) -> None:
-        require_account_session(request)
+        if require_account_session(request).get("role") != "root":
+            raise HTTPException(status_code=403, detail="root account required")
 
     @app.get(prefix + "/api/v1/settings/access-logs")
     def access_log_settings(request: Request) -> dict[str, Any]:
@@ -6136,8 +6328,12 @@ exec sudo "$tmp"
         return maintenance_once(force_deep=True)
 
     @app.get(prefix + "/api/v1/panels")
-    def panels() -> dict[str, Any]:
-        return {"panels": store.panel_registry()}
+    def panels(request: Request) -> dict[str, Any]:
+        rows = store.panel_registry()
+        allowed = scoped_panel_ids(request)
+        if allowed is not None:
+            rows = filter_panel_rows(rows, allowed)
+        return {"panels": rows}
 
     @app.get(prefix + "/api/v1/panels/{panel_id}/contract")
     def panel_contract(panel_id: str, request: Request) -> dict[str, Any]:
