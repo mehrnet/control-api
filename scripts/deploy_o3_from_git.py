@@ -38,6 +38,7 @@ REQUIRE_DIGEST = os.getenv("O3_DEPLOY_REQUIRE_DIGEST", "").lower() in {
     "1", "true", "yes", "on",
 }
 AGENT_BUILDS = DEPLOY_HOME / "agent-builds"
+PROBE_BUILDS = DEPLOY_HOME / "probe-builds"
 SYSTEMD_DIR = Path(os.getenv("O3_SYSTEMD_DIR", "/etc/systemd/system"))
 HANDOFF_ENV = "O3_GIT_DEPLOY_HANDOFF"
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -339,6 +340,47 @@ def prepare_agent_release(release: Path, revision: str) -> dict:
                     "o3-zram.service", "docker-o3.conf", "99-o3-network.conf",
                 )
             },
+        }
+        atomic_json(destination / "release.json", manifest)
+        cache.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            shutil.copy2(destination / name, cache / name)
+    else:
+        for name in names:
+            shutil.copy2(cache / name, destination / name)
+    return json.loads((destination / "release.json").read_text())
+
+
+def prepare_probe_release(release: Path, revision: str) -> dict:
+    source = release / "tools/xray-probe-go"
+    if not (source / "go.mod").is_file():
+        return {"schema": 1, "release": "unavailable", "binaries": {}}
+    release_id = hashlib.sha256(
+        "\n".join(
+            f"{path.relative_to(source)}:{sha256_file(path)}"
+            for path in sorted(source.rglob("*"))
+            if path.is_file() and "dist" not in path.parts
+        ).encode()
+    ).hexdigest()
+    cache = PROBE_BUILDS / release_id
+    destination = source / "dist"
+    destination.mkdir(parents=True, exist_ok=True)
+    names = ("o3-cellular-probe-linux-armv7", "release.json")
+    if not all((cache / name).is_file() for name in names):
+        if cache.exists():
+            shutil.rmtree(cache)
+        run(
+            "docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
+            "-e", "CGO_ENABLED=0", "-e", "GOOS=linux", "-e", "GOARCH=arm",
+            "-e", "GOARM=7", "-e", "GOCACHE=/tmp/go-build",
+            "-e", "GOMODCACHE=/tmp/go-mod", "-v", f"{source}:/src", "-w", "/src",
+            "golang:1.24", "go", "build", "-trimpath",
+            "-ldflags", f"-s -w -X main.probeVersion={release_id}",
+            "-o", "/src/dist/o3-cellular-probe-linux-armv7", ".",
+        )
+        manifest = {
+            "schema": 1, "release": release_id, "git_revision": revision,
+            "binaries": {"armv7": sha256_file(destination / names[0])},
         }
         atomic_json(destination / "release.json", manifest)
         cache.mkdir(parents=True, exist_ok=True)
@@ -669,6 +711,8 @@ def sync(*, revision: str | None = None, retry_failed: bool = False,
             validate_release(release, target)
         gate = "agent-artifacts"
         agent_release = prepare_agent_release(release, target)
+        gate = "probe-artifacts"
+        probe_release = prepare_probe_release(release, target)
         gate = "blue-green-promotion"
         deploy_release(release, target, dry_run=dry_run)
         if dry_run:
@@ -684,6 +728,7 @@ def sync(*, revision: str | None = None, retry_failed: bool = False,
                 "branch": BRANCH, "started_at": started,
                 "finished_at": int(time.time()), "release": str(release),
                 "agent_release": agent_release["release"],
+                "probe_release": probe_release["release"],
             }
         atomic_json(STATE, result)
         report_deployment(result, telegram=not dry_run)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +31,30 @@ const (
 	defaultVantageID = "cellular-primary"
 	defaultDelayURL  = "https://www.gstatic.com/generate_204"
 )
+
+func defaultConnectivityTargets() []string {
+	return []string{
+		"https://www.gstatic.com/generate_204",
+		"https://cp.cloudflare.com/generate_204",
+		"https://www.youtube.com/generate_204",
+	}
+}
+
+func splitTargets(value string) []string {
+	seen := map[string]bool{}
+	result := []string{}
+	for _, item := range strings.Split(value, ",") {
+		item = strings.TrimSpace(item)
+		if item != "" && !seen[item] {
+			seen[item] = true
+			result = append(result, item)
+		}
+	}
+	if len(result) == 0 {
+		return defaultConnectivityTargets()
+	}
+	return result
+}
 
 var (
 	iranCanaries = []string{"khamenei.ir", "217.218.127.127", "2.189.44.44"}
@@ -88,6 +114,13 @@ type reporterOptions struct {
 	Workers     int
 	ModemURL    string
 	ModemKey    string
+	SpoolDir    string
+	SpoolBytes  int64
+}
+
+type probeRelease struct {
+	Release  string            `json:"release"`
+	Binaries map[string]string `json:"binaries"`
 }
 
 // probeState is deliberately local to the vantage.  It is scheduling advice,
@@ -205,10 +238,21 @@ func atomicWrite(path string, payload []byte, mode os.FileMode) error {
 		temporary.Close()
 		return err
 	}
+	if err := temporary.Sync(); err != nil {
+		temporary.Close()
+		return err
+	}
 	if err := temporary.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	if directory, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = directory.Sync()
+		_ = directory.Close()
+	}
+	return nil
 }
 
 func loadReporterConfig(options reporterOptions) (reporterConfig, map[string]any, error) {
@@ -737,6 +781,9 @@ func resultMap(value result, display inputConfig) map[string]any {
 	if value.Error != "" {
 		row["error"] = value.Error
 	}
+	if value.FailureScope != "" {
+		row["failure_scope"] = value.FailureScope
+	}
 	if value.LatencySemantics != "" {
 		row["latency_semantics"] = value.LatencySemantics
 	}
@@ -748,9 +795,9 @@ func resultMap(value result, display inputConfig) map[string]any {
 
 const (
 	reporterProbeRequestTimeout = 6 * time.Second
-	reporterProbeHardTimeout    = 16 * time.Second
+	reporterProbeHardTimeout    = 30 * time.Second
 	reporterProbeMinCycleBudget = 210 * time.Second
-	reporterProbeMaxCycleBudget = 20 * time.Minute
+	reporterProbeMaxCycleBudget = 30 * time.Minute
 )
 
 func probeCycleBudget(jobs int, schedule probeSchedule) time.Duration {
@@ -772,7 +819,7 @@ func probeCycleBudget(jobs int, schedule probeSchedule) time.Duration {
 	return budget
 }
 
-func isolatedProbe(ctx context.Context, row inputConfig, target string) result {
+func isolatedProbe(ctx context.Context, row inputConfig, targets []string) result {
 	answer := result{Status: "unavailable"}
 	executable, err := os.Executable()
 	if err != nil {
@@ -787,7 +834,7 @@ func isolatedProbe(ctx context.Context, row inputConfig, target string) result {
 	probeContext, cancel := context.WithTimeout(ctx, reporterProbeHardTimeout)
 	defer cancel()
 	command := exec.CommandContext(
-		probeContext, executable, "probe-one", "--target", target,
+		probeContext, executable, "probe-one", "--targets", strings.Join(targets, ","),
 		"--timeout", reporterProbeRequestTimeout.String(),
 	)
 	command.Stdin = bytes.NewReader(payload)
@@ -814,7 +861,7 @@ func isolatedProbe(ctx context.Context, row inputConfig, target string) result {
 	return answer
 }
 
-func probeSubscriptions(rows []subscriptionRow, target string, schedule probeSchedule) []map[string]any {
+func probeSubscriptions(rows []subscriptionRow, targets []string, schedule probeSchedule) []map[string]any {
 	// Match the legacy reporter's safety bound. Subscription controls remain
 	// visible, while no cycle can execute more than 500 proxy configurations.
 	if len(rows) > 500 {
@@ -863,7 +910,7 @@ func probeSubscriptions(rows []subscriptionRow, target string, schedule probeSch
 						return
 					}
 					row := canonical[index]
-					results <- outcome{row, isolatedProbe(cycleContext, row, target)}
+					results <- outcome{row, isolatedProbe(cycleContext, row, targets)}
 				}
 			}
 		}()
@@ -934,7 +981,7 @@ func rewriteOutboundAddress(row inputConfig, address string) (inputConfig, error
 }
 
 func probeCandidates(tests []candidateXrayTest, rows []subscriptionRow,
-	controls []map[string]any, target string, schedule probeSchedule) []map[string]any {
+	controls []map[string]any, targets []string, schedule probeSchedule) []map[string]any {
 	type connectionKey struct{ panel, connection string }
 	controlStatus := map[connectionKey]string{}
 	for _, value := range controls {
@@ -981,13 +1028,35 @@ func probeCandidates(tests []candidateXrayTest, rows []subscriptionRow,
 			}
 		}
 	}
-	results := probeSubscriptions(candidates, target, schedule)
+	results := probeSubscriptions(candidates, targets, schedule)
 	for _, value := range results {
 		for key, detail := range metadata[fmt.Sprint(value["config_id"])] {
 			value[key] = detail
 		}
 	}
 	return results
+}
+
+func candidateControlSubscriptions(tests []candidateXrayTest, rows []subscriptionRow) []subscriptionRow {
+	wanted := map[string]bool{}
+	for _, test := range tests {
+		for _, selector := range test.Selectors {
+			wanted[fmt.Sprintf("%s\x00%s\x00%d", selector.PanelID,
+				strings.ToLower(selector.EndpointHost), selector.EndpointPort)] = true
+		}
+	}
+	seen := map[string]bool{}
+	result := []subscriptionRow{}
+	for _, row := range rows {
+		key := fmt.Sprintf("%s\x00%s\x00%d", row.Config.PanelID,
+			strings.ToLower(row.Config.EndpointHost), row.Config.EndpointPort)
+		connectionKey := row.Config.PanelID + "\x00" + row.Config.ConnectionID
+		if wanted[key] && !seen[connectionKey] {
+			seen[connectionKey] = true
+			result = append(result, row)
+		}
+	}
+	return result
 }
 
 func unavailableRows(rows []subscriptionRow, message string) []map[string]any {
@@ -1031,6 +1100,221 @@ func postReport(options reporterOptions, body map[string]any) (map[string]any, e
 	return result, nil
 }
 
+func maybeSelfUpdate(options reporterOptions) map[string]any {
+	status := map[string]any{"current": probeVersion, "state": "current"}
+	request, err := http.NewRequest(http.MethodGet, options.Root+"/api/v1/probe-release", nil)
+	if err != nil {
+		status["state"] = "failed"
+		status["error"] = err.Error()
+		return status
+	}
+	request.Header.Set("Authorization", options.authorization())
+	response, err := controlHTTPClient(30 * time.Second).Do(request)
+	if err != nil {
+		status["state"] = "deferred"
+		status["error"] = err.Error()
+		return status
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		status["state"] = "deferred"
+		status["error"] = fmt.Sprintf("manifest HTTP %d", response.StatusCode)
+		return status
+	}
+	var release probeRelease
+	if json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&release) != nil || release.Release == "" {
+		status["state"] = "failed"
+		status["error"] = "invalid release manifest"
+		return status
+	}
+	status["desired"] = release.Release
+	if release.Release == probeVersion {
+		return status
+	}
+	architecture := runtime.GOARCH
+	if architecture == "arm" {
+		architecture = "armv7"
+	}
+	expected := release.Binaries[architecture]
+	if expected == "" {
+		status["state"] = "deferred"
+		status["error"] = "architecture unavailable"
+		return status
+	}
+	binaryRequest, _ := http.NewRequest(http.MethodGet,
+		options.Root+"/api/v1/probe-release/"+architecture, nil)
+	binaryRequest.Header.Set("Authorization", options.authorization())
+	binaryResponse, err := controlHTTPClient(90 * time.Second).Do(binaryRequest)
+	if err != nil {
+		status["state"] = "deferred"
+		status["error"] = err.Error()
+		return status
+	}
+	defer binaryResponse.Body.Close()
+	if binaryResponse.StatusCode != http.StatusOK {
+		status["state"] = "failed"
+		status["error"] = fmt.Sprintf("binary HTTP %d", binaryResponse.StatusCode)
+		return status
+	}
+	payload, err := io.ReadAll(io.LimitReader(binaryResponse.Body, 64<<20))
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(payload)) != expected {
+		status["state"] = "failed"
+		status["error"] = "release digest mismatch"
+		return status
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		status["state"] = "failed"
+		status["error"] = err.Error()
+		return status
+	}
+	candidate := executable + ".candidate"
+	if err := atomicWrite(candidate, payload, 0o755); err != nil {
+		status["state"] = "failed"
+		status["error"] = err.Error()
+		return status
+	}
+	check := exec.Command(candidate, "version")
+	output, err := check.Output()
+	if err != nil || strings.TrimSpace(string(output)) != release.Release {
+		_ = os.Remove(candidate)
+		status["state"] = "failed"
+		status["error"] = "candidate health verification failed"
+		return status
+	}
+	previous := executable + ".previous"
+	_ = os.Remove(previous)
+	if err := os.Rename(executable, previous); err != nil {
+		_ = os.Remove(candidate)
+		status["state"] = "failed"
+		status["error"] = err.Error()
+		return status
+	}
+	if err := os.Rename(candidate, executable); err != nil {
+		_ = os.Rename(previous, executable)
+		status["state"] = "rolled_back"
+		status["error"] = err.Error()
+		return status
+	}
+	status["state"] = "promoted"
+	return status
+}
+
+func enforceSpoolLimit(directory string, maximumBytes int64) {
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return
+	}
+	type spoolEntry struct {
+		path     string
+		modified time.Time
+		size     int64
+	}
+	values := []spoolEntry{}
+	var total int64
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		values = append(values, spoolEntry{filepath.Join(directory, entry.Name()), info.ModTime(), info.Size()})
+		total += info.Size()
+	}
+	sort.Slice(values, func(i, j int) bool { return values[i].modified.Before(values[j].modified) })
+	for _, value := range values {
+		if total <= maximumBytes {
+			break
+		}
+		if os.Remove(value.path) == nil {
+			total -= value.size
+		}
+	}
+}
+
+func spoolReport(options reporterOptions, body map[string]any) (string, error) {
+	if err := os.MkdirAll(options.SpoolDir, 0o700); err != nil {
+		return "", err
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return "", err
+	}
+	random := make([]byte, 4)
+	_, _ = rand.Read(random)
+	name := fmt.Sprintf("%020d-%x.json", time.Now().UnixNano(), random)
+	path := filepath.Join(options.SpoolDir, name)
+	if err := atomicWrite(path, append(payload, '\n'), 0o600); err != nil {
+		return "", err
+	}
+	enforceSpoolLimit(options.SpoolDir, options.SpoolBytes)
+	return path, nil
+}
+
+func postDurably(options reporterOptions, body map[string]any) (map[string]any, error) {
+	path, err := spoolReport(options, body)
+	if err != nil {
+		return nil, fmt.Errorf("spool report: %w", err)
+	}
+	response, err := postReport(options, body)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return response, fmt.Errorf("remove acknowledged report: %w", err)
+	}
+	return response, nil
+}
+
+func flushSpool(options reporterOptions) error {
+	entries, err := os.ReadDir(options.SpoolDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(options.SpoolDir, entry.Name())
+		payload, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		var body map[string]any
+		if err := json.Unmarshal(payload, &body); err != nil {
+			_ = os.Rename(path, path+".invalid")
+			continue
+		}
+		body["replayed"] = true
+		body["replayed_at_ms"] = time.Now().UnixMilli()
+		if _, err := postReport(options, body); err != nil {
+			return err
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func probeReleaseState(options reporterOptions) map[string]any {
+	payload, err := os.ReadFile(options.StatePath + ".release")
+	if err != nil {
+		return nil
+	}
+	var value map[string]any
+	if json.Unmarshal(payload, &value) != nil {
+		return nil
+	}
+	return value
+}
+
 func runReporter(arguments []string) error {
 	flags := flag.NewFlagSet("report", flag.ContinueOnError)
 	options := reporterOptions{}
@@ -1044,10 +1328,15 @@ func runReporter(arguments []string) error {
 	flags.IntVar(&options.Workers, "workers", 3, "concurrent per-config Xray probes (1-4)")
 	flags.StringVar(&options.ModemURL, "modem-url", envOr("O3_MODEM_URL", ""), "optional local Alcatel modem URL")
 	flags.StringVar(&options.ModemKey, "modem-request-key", envOr("O3_MODEM_REQUEST_KEY", ""), "optional Alcatel request verification key")
+	flags.StringVar(&options.SpoolDir, "spool-dir", envOr("O3_PROBE_SPOOL_DIR", "/var/lib/o3-probe/spool"), "durable report spool")
+	flags.Int64Var(&options.SpoolBytes, "spool-bytes", 16<<20, "maximum durable spool bytes")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
 	options.Root = strings.TrimSuffix(options.Root, "/")
+	if !options.NoPost {
+		_ = flushSpool(options)
+	}
 	cycleStarted := time.Now()
 	config, controller, err := loadReporterConfig(options)
 	if err != nil {
@@ -1099,21 +1388,64 @@ func runReporter(arguments []string) error {
 			}
 			// A lost start acknowledgement must not prevent the authoritative
 			// completion from being collected and delivered later in this run.
-			_, _ = postReport(options, startedBody)
+			_, _ = postDurably(options, startedBody)
 		}
 		executable, controls := fetchSubscriptions(config)
 		expectedConfigs = len(executable) + len(controls)
 		for _, row := range controls {
 			xrayRows = append(xrayRows, rowMap(row))
 		}
-		target := strings.TrimSpace(config.XrayDelayTestURL)
-		if target == "" {
-			target = defaultDelayURL
+		targets := append([]string{}, config.XrayTargets...)
+		if len(targets) == 0 && strings.TrimSpace(config.XrayDelayTestURL) != "" {
+			targets = append(targets, strings.TrimSpace(config.XrayDelayTestURL))
 		}
-		xrayRows = append(xrayRows, probeSubscriptions(executable, target, schedule)...)
-		candidateRows = probeCandidates(
-			config.CandidateXrayTests, executable, xrayRows, target, schedule,
+		for _, fallback := range defaultConnectivityTargets() {
+			targets = append(targets, fallback)
+		}
+		targets = splitTargets(strings.Join(targets, ","))
+		// Candidate readiness is the priority lane: complete it before the full
+		// subscription fleet so an urgent promotion never waits behind minutes
+		// of ordinary monitoring work.
+		candidateControls := probeSubscriptions(
+			candidateControlSubscriptions(config.CandidateXrayTests, executable), targets, schedule,
 		)
+		candidateRows = probeCandidates(
+			config.CandidateXrayTests, executable, candidateControls, targets, schedule,
+		)
+		if !options.NoPost && len(candidateRows) > 0 {
+			// Candidate evidence has its own priority lane and is intentionally
+			// independent of the long full-subscription lifecycle. It contains no
+			// active-route rows, so it can advance promotion readiness without
+			// changing current path counters or replacing the current snapshot.
+			candidateCheckedAt := time.Now().UnixMilli()
+			_, _ = postDurably(options, map[string]any{
+				"vantage_id": options.VantageID, "checked_at_ms": candidateCheckedAt,
+				"address_family": "ipv4", "duration_ms": roundedMS(time.Since(cycleStarted)),
+				"network": network, "results": zoneRows, "xray_results": []map[string]any{},
+				"candidate_xray_results": candidateRows, "xray_results_mode": "delta",
+				"probe_version": probeVersion,
+			})
+		}
+		const checkpointSize = 24
+		for start := 0; start < len(executable); start += checkpointSize {
+			end := min(len(executable), start+checkpointSize)
+			batch := probeSubscriptions(executable[start:end], targets, schedule)
+			xrayRows = append(xrayRows, batch...)
+			if !options.NoPost {
+				now := time.Now().UnixMilli()
+				checkpoint := map[string]any{
+					"vantage_id": options.VantageID, "checked_at_ms": now,
+					"address_family": "ipv4", "duration_ms": roundedMS(time.Since(cycleStarted)),
+					"network": network, "results": zoneRows, "xray_results": batch,
+					"candidate_xray_results": candidateRows, "xray_results_mode": "delta",
+				}
+				for key, value := range cycleMetadata(state, interval, "running", now,
+					systemUptimeMS(), expectedConfigs, len(xrayRows)) {
+					checkpoint[key] = value
+				}
+				_, _ = postDurably(options, checkpoint)
+			}
+		}
 		state.LastFailureRatio = failureRatio(xrayRows)
 		state.LastWorkers = schedule.Workers
 		if controlsHealthy(network) && state.LastFailureRatio < 0.10 {
@@ -1140,6 +1472,8 @@ func runReporter(arguments []string) error {
 		"vantage_canary_ok":   canaryOK, "vantage_canaries": network["canaries"],
 		"network": network, "results": zoneRows, "xray_results": xrayRows,
 		"candidate_xray_results": candidateRows,
+		"probe_version":          probeVersion,
+		"probe_release_state":    probeReleaseState(options),
 	}
 	for key, value := range cycleMetadata(
 		state, interval, cycleState, checkedAt, reportedUptimeMS,
@@ -1163,7 +1497,7 @@ func runReporter(arguments []string) error {
 			"status":                 "dry-run", "posted_to_o3": false, "output": options.OutputPath,
 		})
 	}
-	response, err := postReport(options, body)
+	response, err := postDurably(options, body)
 	if err != nil {
 		return err
 	}
@@ -1171,5 +1505,9 @@ func runReporter(arguments []string) error {
 	response["zones"] = len(zoneRows)
 	response["xray_results"] = len(xrayRows)
 	response["candidate_xray_results"] = len(candidateRows)
+	response["release"] = maybeSelfUpdate(options)
+	if payload, encodeErr := json.Marshal(response["release"]); encodeErr == nil {
+		_ = atomicWrite(options.StatePath+".release", append(payload, '\n'), 0o600)
+	}
 	return json.NewEncoder(os.Stdout).Encode(response)
 }

@@ -376,6 +376,26 @@ def test_subscription_probe_history_rolls_raw_samples_into_hourly_and_daily_rows
         ).fetchone()[0] == 1
 
 
+def test_subscription_history_does_not_count_unexecuted_work_as_failure(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    now = int(time.time() * 1000)
+    checked = ((now - 2 * 3_600_000) // 3_600_000) * 3_600_000 + 60_000
+    for offset, status in enumerate(("unavailable", "not_run", "stale", "failed", "ok")):
+        save_report(store, checked + offset * 1000, [{
+            "panel_id": "panel-a", "config_id": "config-1",
+            "protocol": "vless", "status": status,
+        }])
+
+    store.rollup_probe_observability(now)
+    history = store.probe_subscription_history(
+        range_ms=24 * 3_600_000, panel_id="panel-a", config_id="config-1",
+    )
+    point = history["series"][0]["points"][0]
+    assert point["passing"] == 1
+    assert point["failing"] == 1
+    assert point["success_percent"] == 50.0
+
+
 def test_subscription_history_groups_all_enabled_vantages_with_weighted_points(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     store.create_probe_vantage(name="m15", vantage_id="m15", primary=True)

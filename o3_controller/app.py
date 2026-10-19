@@ -178,6 +178,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     agent_dist_root = Path(os.getenv("O3_AGENT_DIST", "/app/agent_dist"))
     agent_install_root = Path(os.getenv("O3_AGENT_INSTALL", "/app/agent_install"))
     bedrock_root = Path(os.getenv("O3_BEDROCK_ROOT", "/app/source/o3-bedrock"))
+    probe_dist_root = Path(os.getenv(
+        "O3_PROBE_DIST", "/app/source/tools/xray-probe-go/dist",
+    ))
     store = Store(
         settings.database_path,
         expected_traffic_interval_ms=settings.telemetry_interval_seconds * 1000,
@@ -4022,6 +4025,31 @@ exec sudo "$tmp"
         except RuntimeError as exc:
             release["served_agent_release"] = None
             release["release_error"] = str(exc)
+        probe_health = store.probe_observability(compact=True)
+        probe_release: dict[str, Any] = {"desired_version": None, "vantages": []}
+        try:
+            probe_release.update(json.loads((probe_dist_root / "release.json").read_text()))
+            probe_release["desired_version"] = probe_release.get("release")
+        except (OSError, ValueError) as exc:
+            probe_release["error"] = str(exc)
+        probe_release["vantages"] = [
+            {
+                "vantage_id": row.get("vantage_id"), "name": row.get("name"),
+                "current_version": (row.get("device") or {}).get("probe_version"),
+                "desired_version": probe_release.get("desired_version"),
+                "last_seen_at_ms": row.get("checked_at_ms"),
+                "state": row.get("state"),
+                "rollout_state": (
+                    (row.get("device") or {}).get("probe_release_state", {}).get("state")
+                    or ("current" if (row.get("device") or {}).get("probe_version")
+                        == probe_release.get("desired_version") else "pending")
+                ),
+                "error": (row.get("device") or {}).get(
+                    "probe_release_state", {},
+                ).get("error"),
+            }
+            for row in probe_health.get("vantage_comparison") or []
+        ]
         return {
             "controller_host": controller_host.sample(),
             "workers": store.worker_health(),
@@ -4042,6 +4070,7 @@ exec sudo "$tmp"
             },
             "storage": storage,
             "release": release,
+            "probe_release": probe_release,
             "edge_promotions": store.edge_promotions(),
             "edge_promotion_policy": {
                 "mode": edge_lifecycle.mode(),
@@ -4435,6 +4464,28 @@ exec sudo "$tmp"
             value["vantage"] = identity
         return value
 
+    @app.get(prefix + "/api/v1/probe-release")
+    def probe_release_manifest(request: Request) -> dict[str, Any]:
+        require_probe_vantage(request)
+        path = probe_dist_root / "release.json"
+        if not path.is_file():
+            raise HTTPException(status_code=503, detail="probe release is unavailable")
+        value = json.loads(path.read_text())
+        value["current_reports"] = {
+            row["vantage_id"]: (row.get("device") or {}).get("probe_version")
+            for row in store.probe_observability().get("vantage_comparison") or []
+        }
+        return value
+
+    @app.get(prefix + "/api/v1/probe-release/{architecture}")
+    def probe_release_binary(architecture: str, request: Request) -> FileResponse:
+        require_probe_vantage(request)
+        allowed = {"armv7": probe_dist_root / "o3-cellular-probe-linux-armv7"}
+        path = allowed.get(architecture)
+        if path is None or not path.is_file():
+            raise HTTPException(status_code=404, detail="probe architecture unavailable")
+        return FileResponse(path, filename=path.name, media_type="application/octet-stream")
+
     @app.post(prefix + "/api/v1/reachability/report")
     async def reachability_report(request: Request) -> dict[str, Any]:
         identity = require_probe_vantage(request)
@@ -4446,7 +4497,7 @@ exec sudo "$tmp"
         if not vantage_id or not isinstance(results, list) or len(results) > 64:
             raise HTTPException(status_code=400, detail="invalid reachability report")
         checked_at_ms = int(data.get("checked_at_ms") or 0)
-        age_error = report_age_error(checked_at_ms)
+        age_error = report_age_error(checked_at_ms, replayed=data.get("replayed") is True)
         if age_error:
             raise HTTPException(status_code=409, detail=age_error)
         recent = store.recent_probe_vantage_reports(
@@ -4470,6 +4521,7 @@ exec sudo "$tmp"
             # Lifecycle reports make an in-progress cycle visible but can never
             # mutate path counters. Only one accepted completed cycle carries
             # authoritative customer-path evidence.
+            progress_rows = data.get("xray_results") or []
             store.save_probe_vantage_report(
                 vantage_id=vantage_id, checked_at_ms=checked_at_ms,
                 state=str(classification["state"]), authoritative=False,
@@ -4483,8 +4535,11 @@ exec sudo "$tmp"
                     "network": data.get("network") or {},
                     "classification": classification, "cycle": cycle,
                     "device": data.get("device") or {},
-                    "xray_results": [], "results": [],
+                    "xray_results": progress_rows, "results": [],
+                    "xray_results_mode": str(data.get("xray_results_mode") or "delta"),
                 },
+                replace_snapshot=False,
+                record_history=False,
             )
             return {
                 "accepted": bool(cycle_result.get("accepted")),
@@ -4713,6 +4768,15 @@ exec sudo "$tmp"
         }
         raw_device = data.get("device") if isinstance(data.get("device"), dict) else {}
         device: dict[str, Any] = {}
+        if data.get("probe_version"):
+            device["probe_version"] = str(data.get("probe_version"))[:128]
+        release_state = data.get("probe_release_state")
+        if isinstance(release_state, dict):
+            device["probe_release_state"] = {
+                key: (str(value)[:300] if value is not None else None)
+                for key, value in release_state.items()
+                if key in {"current", "desired", "state", "error"}
+            }
         for key in (
             "kind", "available", "collected_at_ms", "latency_ms", "battery_percent",
             "battery_level", "charging_state", "network_type", "operator",
@@ -4749,6 +4813,8 @@ exec sudo "$tmp"
             duration_ms=classification.get("duration_ms"),
             controller_latency_ms=classification.get("controller_latency_ms"),
             payload=stored_payload,
+            replace_snapshot=str(data.get("xray_results_mode") or "snapshot") != "delta",
+            record_history=str(data.get("xray_results_mode") or "snapshot") != "delta",
         )
         if classification["authoritative"] and not suppression_reason:
             # Three 120-second rounds from both vantages need a window longer
@@ -6592,29 +6658,12 @@ exec sudo "$tmp"
             raise HTTPException(status_code=404, detail="panel not found")
         return build_panel_contract(config, store.latest_panel_snapshot(panel_id))
 
-    def panel_monitoring_resource(panel_id: str, range_name: str = "7d",
-                                  compact: bool = True,
-                                  config_id: str | None = None) -> dict[str, Any]:
-        ranges = {
-            "1h": 3_600_000, "3h": 3 * 3_600_000,
-            "6h": 6 * 3_600_000, "12h": 12 * 3_600_000,
-            "24h": 86_400_000, "7d": 7 * 86_400_000,
-            "30d": 30 * 86_400_000, "90d": 90 * 86_400_000,
-            "365d": 365 * 86_400_000,
-        }
-        if range_name not in ranges:
-            raise HTTPException(
-                status_code=400,
-                detail="range must be 1h, 3h, 6h, 12h, 24h, 7d, 30d, 90d, or 365d",
-            )
+    def panel_monitoring_current_resource(panel_id: str,
+                                          config_id: str | None = None) -> dict[str, Any]:
         current = next((
             row for row in store.probe_observability().get("subscription_panels", [])
             if str(row.get("panel_id") or "") == panel_id
         ), None)
-        history = store.probe_subscription_history(
-            range_ms=ranges[range_name], panel_id=panel_id,
-            config_id=config_id, compact=compact,
-        )
         zones = {
             str(zone.get("zone_id") or ""): zone for zone in store.zones()
             if zone.get("zone_id")
@@ -6628,10 +6677,45 @@ exec sudo "$tmp"
             rows.append(row)
         return {
             "resource": "monitoring", "panel_id": panel_id,
-            "current": current, "history": history,
-            "items": rows, "total": len(rows), "offset": 0,
-            "limit": len(rows),
+            "current": current, "items": rows, "total": len(rows),
+            "offset": 0, "limit": len(rows),
         }
+
+    def panel_monitoring_history_resource(panel_id: str, range_name: str = "7d",
+                                          compact: bool = False,
+                                          config_id: str | None = None) -> dict[str, Any]:
+        ranges = {
+            "1h": 3_600_000, "3h": 3 * 3_600_000,
+            "6h": 6 * 3_600_000, "12h": 12 * 3_600_000,
+            "24h": 86_400_000, "7d": 7 * 86_400_000,
+            "30d": 30 * 86_400_000, "90d": 90 * 86_400_000,
+            "365d": 365 * 86_400_000,
+        }
+        if range_name not in ranges:
+            raise HTTPException(
+                status_code=400,
+                detail="range must be 1h, 3h, 6h, 12h, 24h, 7d, 30d, 90d, or 365d",
+            )
+        history = store.probe_subscription_history(
+            range_ms=ranges[range_name], panel_id=panel_id,
+            config_id=config_id, compact=compact,
+        )
+        return {
+            "resource": "monitoring-history", "panel_id": panel_id,
+            "history": history,
+        }
+
+    def panel_monitoring_resource(panel_id: str, range_name: str = "7d",
+                                  compact: bool = True,
+                                  config_id: str | None = None) -> dict[str, Any]:
+        # Compatibility response for older control clients. New clients use
+        # the independently cacheable current/history endpoints below.
+        value = panel_monitoring_current_resource(panel_id, config_id)
+        value.update(panel_monitoring_history_resource(
+            panel_id, range_name, compact, config_id,
+        ))
+        value["resource"] = "monitoring"
+        return value
 
     def monitoring_template_key(account_id: str, panel_id: str) -> str:
         return f"monitoring_view_template:{account_id}:{panel_id}"
@@ -6658,6 +6742,19 @@ exec sudo "$tmp"
                         for character in config_id)):
                 raise HTTPException(status_code=400, detail="invalid configuration id")
         return panel_monitoring_resource(panel_id, range, compact, config_id)
+
+    @app.get(prefix + "/api/v1/panels/{panel_id}/monitoring/current")
+    def panel_monitoring_current(panel_id: str, request: Request,
+                                 config_id: str | None = None) -> dict[str, Any]:
+        monitoring_template_principal(panel_id, request)
+        return panel_monitoring_current_resource(panel_id, config_id)
+
+    @app.get(prefix + "/api/v1/panels/{panel_id}/monitoring/history")
+    def panel_monitoring_history(panel_id: str, request: Request, range: str = "24h",
+                                 compact: bool = False,
+                                 config_id: str | None = None) -> dict[str, Any]:
+        monitoring_template_principal(panel_id, request)
+        return panel_monitoring_history_resource(panel_id, range, compact, config_id)
 
     @app.get(prefix + "/api/v1/panels/{panel_id}/monitoring-template")
     def panel_monitoring_template(panel_id: str, request: Request) -> JSONResponse:

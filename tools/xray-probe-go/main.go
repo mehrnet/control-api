@@ -23,6 +23,8 @@ import (
 	_ "github.com/xtls/xray-core/main/distro/all"
 )
 
+var probeVersion = "development"
+
 type inputConfig struct {
 	PanelID           string          `json:"panel_id"`
 	ConfigID          string          `json:"config_id"`
@@ -71,6 +73,7 @@ type result struct {
 	ReusedSamples     int       `json:"reused_samples,omitempty"`
 	LatencySemantics  string    `json:"latency_semantics,omitempty"`
 	Error             string    `json:"error,omitempty"`
+	FailureScope      string    `json:"failure_scope,omitempty"`
 	TargetAttempts    []attempt `json:"target_attempts,omitempty"`
 }
 
@@ -248,28 +251,58 @@ func probe(instance *core.Instance, outboundTag string, row inputConfig, targets
 		Security: row.Security, EndpointHost: row.EndpointHost, EndpointPort: row.EndpointPort,
 		SubscriptionIndex: row.SubscriptionIndex, Status: "failed",
 	}
+	// Exercise every control through the same embedded Xray runtime. Different
+	// HTTPS origins cannot share a TCP/TLS connection, but they do share the
+	// exact same tunnel lifecycle and Xray state. A target-specific outage must
+	// not make a healthy tunnel look unavailable.
+	type measuredTarget struct {
+		target string
+		value  delayMeasurement
+		err    error
+	}
+	measurements := make(chan measuredTarget, len(targets))
 	for _, target := range targets {
-		measurement, err := measureTarget(instance, outboundTag, target, timeout)
-		entry := attempt{TargetURL: target, SamplesMS: measurement.nativeSamplesMS}
-		if err != nil {
-			entry.Error = err.Error()
+		target := target
+		go func() {
+			value, err := measureTarget(instance, outboundTag, target, timeout)
+			measurements <- measuredTarget{target: target, value: value, err: err}
+		}()
+	}
+	for range targets {
+		measured := <-measurements
+		entry := attempt{TargetURL: measured.target, SamplesMS: measured.value.nativeSamplesMS}
+		if measured.err != nil {
+			entry.Error = measured.err.Error()
 			answer.TargetAttempts = append(answer.TargetAttempts, entry)
 			continue
 		}
+		answer.TargetAttempts = append(answer.TargetAttempts, entry)
+		if answer.Status == "ok" && answer.NativeDelayMS <= measured.value.nativeDelayMS {
+			continue
+		}
 		answer.Status = "ok"
-		answer.TargetURL = target
-		answer.ColdTTFBMS = measurement.coldTTFBMS
-		answer.NativeDelayMS = measurement.nativeDelayMS
-		answer.NativeSamplesMS = measurement.nativeSamplesMS
-		answer.WarmMinTTFBMS = measurement.warmMinTTFBMS
-		answer.WarmSamplesMS = measurement.warmSamplesMS
-		// Compatibility alias for existing controller/UI consumers. New code
-		// should prefer native_delay_ms explicitly.
-		answer.WarmTTFBMS = measurement.nativeDelayMS
-		answer.ReusedSamples = measurement.reusedSamples
-		answer.LatencySemantics = "v2rayng_native_measure_outbound_delay_minimum_of_two"
+		answer.TargetURL = measured.target
+		answer.ColdTTFBMS = measured.value.coldTTFBMS
+		answer.NativeDelayMS = measured.value.nativeDelayMS
+		answer.NativeSamplesMS = measured.value.nativeSamplesMS
+		answer.WarmMinTTFBMS = measured.value.warmMinTTFBMS
+		answer.WarmSamplesMS = measured.value.warmSamplesMS
+		answer.WarmTTFBMS = measured.value.nativeDelayMS
+		answer.ReusedSamples = measured.value.reusedSamples
+	}
+	if answer.Status == "ok" {
+		answer.LatencySemantics = "minimum_v2rayng_delay_across_connectivity_targets"
+		if len(answer.TargetAttempts) > 1 {
+			for _, entry := range answer.TargetAttempts {
+				if entry.Error != "" {
+					answer.FailureScope = "target_specific_partial"
+					break
+				}
+			}
+		}
 		return answer
 	}
+	answer.FailureScope = "tunnel_or_all_targets_failed"
 	if len(answer.TargetAttempts) > 0 {
 		answer.Error = answer.TargetAttempts[len(answer.TargetAttempts)-1].Error
 	} else {
@@ -279,6 +312,10 @@ func probe(instance *core.Instance, outboundTag string, row inputConfig, targets
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "version" {
+		fmt.Println(probeVersion)
+		return
+	}
 	// Embedded Xray otherwise emits protocol deprecation warnings directly to
 	// stdout before our structured reporter result. Keep genuine errors while
 	// preserving one clean JSON line per systemd invocation.
@@ -393,7 +430,8 @@ func main() {
 // complete monitoring cycle or retain a wedged Xray runtime in the reporter.
 func runProbeOne(arguments []string) error {
 	flags := flag.NewFlagSet("probe-one", flag.ContinueOnError)
-	target := flags.String("target", defaultDelayURL, "delay-test URL")
+	targetsValue := flags.String("targets", strings.Join(defaultConnectivityTargets(), ","), "comma-separated delay-test URLs")
+	legacyTarget := flags.String("target", "", "legacy single delay-test URL")
 	timeout := flags.Duration("timeout", 6*time.Second, "timeout per HTTPS request")
 	if err := flags.Parse(arguments); err != nil {
 		return err
@@ -414,7 +452,11 @@ func runProbeOne(arguments []string) error {
 	if err != nil {
 		return fmt.Errorf("start Xray: %w", err)
 	}
-	value := probe(instance, tags[0], row, []string{*target}, *timeout)
+	targets := splitTargets(*targetsValue)
+	if strings.TrimSpace(*legacyTarget) != "" {
+		targets = []string{strings.TrimSpace(*legacyTarget)}
+	}
+	value := probe(instance, tags[0], row, targets, *timeout)
 	// The process itself is the lifecycle boundary. Do not call Instance.Close:
 	// some transports can block there after a perfectly valid measurement and
 	// make the parent discard a successful result at its hard deadline. Process

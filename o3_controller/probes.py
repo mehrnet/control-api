@@ -7,6 +7,7 @@ from typing import Any
 
 MAX_REPORT_AGE_MS = 90_000
 MAX_REPORT_FUTURE_SKEW_MS = 15_000
+MAX_REPLAYED_REPORT_AGE_MS = 24 * 60 * 60 * 1000
 MAX_HEALTHY_DURATION_MS = 25_000
 MAX_CONTROLLER_LATENCY_MS = 5_000
 MASS_FAILURE_MIN_ZONES = 3
@@ -35,9 +36,11 @@ def advance_notice_state(
     return {"announced": observed, "pending": "", "count": 0}, True
 
 
-def report_age_error(checked_at_ms: int, now_ms: int | None = None) -> str | None:
+def report_age_error(checked_at_ms: int, now_ms: int | None = None,
+                     *, replayed: bool = False) -> str | None:
     current = int(now_ms if now_ms is not None else time.time() * 1000)
-    if checked_at_ms < current - MAX_REPORT_AGE_MS:
+    maximum_age = MAX_REPLAYED_REPORT_AGE_MS if replayed else MAX_REPORT_AGE_MS
+    if checked_at_ms < current - maximum_age:
         return "stale reachability report"
     if checked_at_ms > current + MAX_REPORT_FUTURE_SKEW_MS:
         return "reachability report timestamp is in the future"

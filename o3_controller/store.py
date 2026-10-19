@@ -3466,6 +3466,10 @@ class Store:
             latest_sequence = int(previous.get("latest_sequence") or 0) if same_boot else 0
             last_completed = int(previous.get("last_completed_sequence") or 0) if same_boot else 0
             last_processed = int(previous.get("last_processed_sequence") or 0) if same_boot else 0
+            if state != "completed" and sequence <= last_completed:
+                return {"version": 3, "accepted": False,
+                        "reason": "cycle_already_completed",
+                        "path_series_contiguous": False, "process_evidence": False}
             if sequence < latest_sequence:
                 return {"version": 3, "accepted": False, "reason": "out_of_order",
                         "path_series_contiguous": False, "process_evidence": False}
@@ -7258,7 +7262,9 @@ class Store:
                                   suppressed_reason: str | None,
                                   duration_ms: float | None,
                                   controller_latency_ms: float | None,
-                                  payload: dict[str, Any]) -> int:
+                                  payload: dict[str, Any],
+                                  replace_snapshot: bool = True,
+                                  record_history: bool = True) -> int:
         received_at_ms = int(time.time() * 1000)
         raw_subscriptions = payload.get("xray_results") or []
         deduplicated: dict[tuple[str, str], dict[str, Any]] = {}
@@ -7319,21 +7325,23 @@ class Store:
                 (vantage_id, int(checked_at_ms)),
             ).fetchone()
             report_id = int(report["id"] if report else cursor.lastrowid)
-            db.execute(
-                "DELETE FROM probe_subscription_results WHERE report_id=?",
-                (report_id,),
-            )
+            if record_history:
+                db.execute(
+                    "DELETE FROM probe_subscription_results WHERE report_id=?",
+                    (report_id,),
+                )
             # A probe run is an atomic view of each included subscription.
             # Remove stale configs before inserting the new view; otherwise a
             # previous successful run can hide a newly paused/deleted monitor.
-            for panel_id, config_ids in observed_configs.items():
-                placeholders = ",".join("?" for _ in config_ids)
-                db.execute(
-                    f"""DELETE FROM probe_subscription_latest
-                        WHERE vantage_id=? AND panel_id=?
-                          AND config_id NOT IN ({placeholders})""",
-                    (vantage_id, panel_id, *sorted(config_ids)),
-                )
+            if replace_snapshot:
+                for panel_id, config_ids in observed_configs.items():
+                    placeholders = ",".join("?" for _ in config_ids)
+                    db.execute(
+                        f"""DELETE FROM probe_subscription_latest
+                            WHERE vantage_id=? AND panel_id=?
+                              AND config_id NOT IN ({placeholders})""",
+                        (vantage_id, panel_id, *sorted(config_ids)),
+                    )
             for item in subscriptions:
                 if not isinstance(item, dict):
                     continue
@@ -7358,14 +7366,15 @@ class Store:
                     str(item.get("target_url") or "")[:500] or None,
                     str(item.get("error") or "")[:500] or None, result_payload,
                 )
-                db.execute(
-                    """INSERT INTO probe_subscription_results
-                       (report_id,vantage_id,checked_at_ms,panel_id,config_id,remark,
-                        protocol,endpoint_host,endpoint_port,backend_alias,relay_zone,
-                        physical_zone,status,cold_ttfb_ms,warm_ttfb_ms,target_url,error,
-                        payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    values,
-                )
+                if record_history:
+                    db.execute(
+                        """INSERT INTO probe_subscription_results
+                           (report_id,vantage_id,checked_at_ms,panel_id,config_id,remark,
+                            protocol,endpoint_host,endpoint_port,backend_alias,relay_zone,
+                            physical_zone,status,cold_ttfb_ms,warm_ttfb_ms,target_url,error,
+                            payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        values,
+                    )
                 db.execute(
                     """INSERT INTO probe_subscription_latest
                        (vantage_id,panel_id,config_id,checked_at_ms,payload_json)
@@ -7860,7 +7869,10 @@ class Store:
                 item["sample_count"] += 1
                 item["ok_count"] += int(status == "ok")
                 item["ignored_count"] += int(status == "ignored")
-                item["failed_count"] += int(status not in {"ok", "ignored"})
+                # Scheduler/lifecycle states describe missing evidence, not a
+                # failed customer path. Only an executed failed Xray request
+                # contributes to availability failure accounting.
+                item["failed_count"] += int(status == "failed")
                 for stem in ("cold", "warm"):
                     value = source.get(f"{stem}_ttfb_ms")
                     if value is None:
@@ -7924,6 +7936,20 @@ class Store:
         current_hour = now_ms // hour_ms * hour_ms
         current_day = now_ms // day_ms * day_ms
         with self.connect() as db:
+            correction = db.execute(
+                "SELECT value_json FROM controller_settings WHERE setting_key=?",
+                ("probe_rollup_status_semantics_v2",),
+            ).fetchone()
+            if not correction:
+                # Old rollups counted unavailable/not_run/stale as failures.
+                # They cannot be repaired losslessly after raw retention, so
+                # discard them and rebuild every recoverable bucket from raw.
+                db.execute("DELETE FROM probe_subscription_rollups")
+                db.execute(
+                    """INSERT INTO controller_settings(setting_key,value_json,updated_at)
+                       VALUES (?,?,?)""",
+                    ("probe_rollup_status_semantics_v2", "true", utc_now()),
+                )
             raw = [dict(row) for row in db.execute(
                 """SELECT * FROM probe_subscription_results
                    WHERE checked_at_ms<? ORDER BY checked_at_ms""", (current_hour,)
@@ -8353,13 +8379,12 @@ class Store:
             "zone_targets": {},
             "candidate_xray_tests": candidate_xray_tests[:64],
             "xray_targets": [
-                "https://www.google.com/generate_204",
+                "https://www.gstatic.com/generate_204",
+                "https://cp.cloudflare.com/generate_204",
                 "https://www.youtube.com/generate_204",
-                "https://www.ytimg.com/generate_204",
-                "https://abs.twimg.com/favicons/favicon.ico",
             ],
-            # Match v2rayNG's AppConfig.DELAY_TEST_URL exactly. The Go probe
-            # uses this single URL for its native-compatible delay result.
+            # Kept for old reporters. New reporters test all xray_targets in
+            # one Xray runtime and retain the minimum successful native delay.
             "xray_delay_test_url": "https://www.gstatic.com/generate_204",
             "required_vantages": 2,
             "xray_interval_seconds": 120,
