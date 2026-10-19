@@ -3435,66 +3435,88 @@ class Store:
         legacy compatibility; it never decides whether failures are consecutive.
         """
         key = f"probe_cycle_state:{vantage_id}"
-        previous = self.controller_setting(key, {})
+        def cycle_int(name: str) -> int:
+            try:
+                return int(cycle.get(name) or 0)
+            except (TypeError, ValueError, OverflowError):
+                return 0
+
         boot_id = str(cycle.get("boot_id") or "")[:128]
         state = str(cycle.get("cycle_state") or "")[:16]
-        sequence = int(cycle.get("cycle_sequence") or 0)
+        sequence = cycle_int("cycle_sequence")
         if not boot_id or sequence < 1 or state not in {
             "started", "running", "completed", "aborted", "idle",
         }:
             return {"version": 0, "accepted": True, "legacy": True,
                     "path_series_contiguous": None}
+        with self.connect() as db:
+            # Serialize the read/decide/write section across API replicas.
+            # PostgreSQL translates this into a transaction-scoped advisory
+            # lock; SQLite acquires its immediate writer lock.
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT value_json FROM controller_settings WHERE setting_key=?",
+                (key,),
+            ).fetchone()
+            try:
+                previous = json.loads(row["value_json"]) if row else {}
+            except (TypeError, json.JSONDecodeError):
+                previous = {}
+            same_boot = str(previous.get("boot_id") or "") == boot_id
+            latest_sequence = int(previous.get("latest_sequence") or 0) if same_boot else 0
+            last_completed = int(previous.get("last_completed_sequence") or 0) if same_boot else 0
+            last_processed = int(previous.get("last_processed_sequence") or 0) if same_boot else 0
+            if sequence < latest_sequence:
+                return {"version": 3, "accepted": False, "reason": "out_of_order",
+                        "path_series_contiguous": False, "process_evidence": False}
 
-        same_boot = str(previous.get("boot_id") or "") == boot_id
-        latest_sequence = int(previous.get("latest_sequence") or 0) if same_boot else 0
-        last_completed = int(previous.get("last_completed_sequence") or 0) if same_boot else 0
-        last_processed = int(previous.get("last_processed_sequence") or 0) if same_boot else 0
-        if sequence < latest_sequence:
-            return {"version": 3, "accepted": False, "reason": "out_of_order",
-                    "path_series_contiguous": False, "process_evidence": False}
+            duplicate_completion = state == "completed" and sequence <= last_processed
+            contiguous = bool(state == "completed" and last_completed > 0
+                              and sequence == last_completed + 1)
+            durations = list(previous.get("durations_ms") or []) if same_boot else []
+            cadences = list(previous.get("cadences_ms") or []) if same_boot else []
+            completed_uptime = cycle_int("completed_uptime_ms")
+            started_uptime = cycle_int("cycle_started_uptime_ms")
+            previous_completed_uptime = (
+                int(previous.get("last_completed_uptime_ms") or 0) if same_boot else 0
+            )
+            if state == "completed" and not duplicate_completion:
+                if completed_uptime >= started_uptime > 0:
+                    durations.append(completed_uptime - started_uptime)
+                if completed_uptime > previous_completed_uptime > 0:
+                    cadences.append(completed_uptime - previous_completed_uptime)
+                durations = durations[-32:]
+                cadences = cadences[-32:]
+                last_completed = sequence
+                last_processed = sequence
+                previous_completed_uptime = completed_uptime
 
-        duplicate_completion = state == "completed" and sequence <= last_processed
-        contiguous = bool(state == "completed" and last_completed > 0
-                          and sequence == last_completed + 1)
-        durations = list(previous.get("durations_ms") or []) if same_boot else []
-        cadences = list(previous.get("cadences_ms") or []) if same_boot else []
-        completed_uptime = int(cycle.get("completed_uptime_ms") or 0)
-        started_uptime = int(cycle.get("cycle_started_uptime_ms") or 0)
-        previous_completed_uptime = (
-            int(previous.get("last_completed_uptime_ms") or 0) if same_boot else 0
-        )
-        if state == "completed" and not duplicate_completion:
-            if completed_uptime >= started_uptime > 0:
-                durations.append(completed_uptime - started_uptime)
-            if completed_uptime > previous_completed_uptime > 0:
-                cadences.append(completed_uptime - previous_completed_uptime)
-            durations = durations[-32:]
-            cadences = cadences[-32:]
-            last_completed = sequence
-            last_processed = sequence
-            previous_completed_uptime = completed_uptime
-
-        value = {
-            "contract_version": 3, "boot_id": boot_id,
-            "latest_sequence": max(latest_sequence, sequence),
-            "latest_state": state,
-            "cycle_id": str(cycle.get("cycle_id") or f"{boot_id}:{sequence}")[:200],
-            "cycle_started_wall_ms": int(cycle.get("cycle_started_wall_ms") or 0),
-            "cycle_started_uptime_ms": started_uptime,
-            "reported_wall_ms": int(cycle.get("reported_wall_ms") or 0),
-            "reported_uptime_ms": int(cycle.get("reported_uptime_ms") or 0),
-            "completed_wall_ms": int(cycle.get("completed_wall_ms") or 0),
-            "completed_uptime_ms": completed_uptime,
-            "next_cycle_due_uptime_ms": int(cycle.get("next_cycle_due_uptime_ms") or 0),
-            "configs_expected": int(cycle.get("configs_expected") or 0),
-            "configs_completed": int(cycle.get("configs_completed") or 0),
-            "last_completed_sequence": last_completed,
-            "last_processed_sequence": last_processed,
-            "last_completed_uptime_ms": previous_completed_uptime,
-            "durations_ms": durations, "cadences_ms": cadences,
-            "received_at_ms": int(time.time() * 1000),
-        }
-        self.save_controller_setting(key, value)
+            value = {
+                "contract_version": 3, "boot_id": boot_id,
+                "latest_sequence": max(latest_sequence, sequence),
+                "latest_state": state,
+                "cycle_id": str(cycle.get("cycle_id") or f"{boot_id}:{sequence}")[:200],
+                "cycle_started_wall_ms": cycle_int("cycle_started_wall_ms"),
+                "cycle_started_uptime_ms": started_uptime,
+                "reported_wall_ms": cycle_int("reported_wall_ms"),
+                "reported_uptime_ms": cycle_int("reported_uptime_ms"),
+                "completed_wall_ms": cycle_int("completed_wall_ms"),
+                "completed_uptime_ms": completed_uptime,
+                "next_cycle_due_uptime_ms": cycle_int("next_cycle_due_uptime_ms"),
+                "configs_expected": cycle_int("configs_expected"),
+                "configs_completed": cycle_int("configs_completed"),
+                "last_completed_sequence": last_completed,
+                "last_processed_sequence": last_processed,
+                "last_completed_uptime_ms": previous_completed_uptime,
+                "durations_ms": durations, "cadences_ms": cadences,
+                "received_at_ms": int(time.time() * 1000),
+            }
+            db.execute(
+                """INSERT INTO controller_settings(setting_key,value_json,updated_at)
+                   VALUES (?,?,?) ON CONFLICT(setting_key) DO UPDATE SET
+                   value_json=excluded.value_json,updated_at=excluded.updated_at""",
+                (key, json.dumps(value, separators=(",", ":")), utc_now()),
+            )
         return {
             "version": 3, "accepted": not duplicate_completion,
             "duplicate": duplicate_completion,

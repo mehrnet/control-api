@@ -4476,7 +4476,9 @@ exec sudo "$tmp"
                 duration_ms=classification.get("duration_ms"),
                 controller_latency_ms=classification.get("controller_latency_ms"),
                 payload={
-                    "network": data.get("network") or {}, "cycle": cycle,
+                    "network": data.get("network") or {},
+                    "classification": classification, "cycle": cycle,
+                    "device": data.get("device") or {},
                     "xray_results": [], "results": [],
                 },
             )
