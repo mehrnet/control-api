@@ -6394,7 +6394,8 @@ exec sudo "$tmp"
         return build_panel_contract(config, store.latest_panel_snapshot(panel_id))
 
     def panel_monitoring_resource(panel_id: str, range_name: str = "7d",
-                                  compact: bool = True) -> dict[str, Any]:
+                                  compact: bool = True,
+                                  config_id: str | None = None) -> dict[str, Any]:
         ranges = {
             "24h": 86_400_000, "7d": 7 * 86_400_000,
             "30d": 30 * 86_400_000, "90d": 90 * 86_400_000,
@@ -6410,7 +6411,8 @@ exec sudo "$tmp"
             if str(row.get("panel_id") or "") == panel_id
         ), None)
         history = store.probe_subscription_history(
-            range_ms=ranges[range_name], panel_id=panel_id, compact=compact,
+            range_ms=ranges[range_name], panel_id=panel_id,
+            config_id=config_id, compact=compact,
         )
         zones = {
             str(zone.get("zone_id") or ""): zone for zone in store.zones()
@@ -6418,6 +6420,8 @@ exec sudo "$tmp"
         }
         rows = []
         for retained in (current or {}).get("results") or []:
+            if config_id and str(retained.get("config_id") or "") != config_id:
+                continue
             row = dict(retained)
             row["edge"] = _monitoring_edge_details(row, zones)
             rows.append(row)
@@ -6443,9 +6447,16 @@ exec sudo "$tmp"
 
     @app.get(prefix + "/api/v1/panels/{panel_id}/monitoring")
     def panel_monitoring(panel_id: str, request: Request, range: str = "7d",
-                         compact: bool = True) -> dict[str, Any]:
+                         compact: bool = True,
+                         config_id: str | None = None) -> dict[str, Any]:
         monitoring_template_principal(panel_id, request)
-        return panel_monitoring_resource(panel_id, range, compact)
+        if config_id is not None:
+            config_id = config_id.strip()
+            if (not config_id or len(config_id) > 128 or
+                    any(ord(character) < 32 or ord(character) == 127
+                        for character in config_id)):
+                raise HTTPException(status_code=400, detail="invalid configuration id")
+        return panel_monitoring_resource(panel_id, range, compact, config_id)
 
     @app.get(prefix + "/api/v1/panels/{panel_id}/monitoring-template")
     def panel_monitoring_template(panel_id: str, request: Request) -> JSONResponse:

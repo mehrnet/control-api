@@ -125,6 +125,42 @@ def test_panel_monitoring_resource_is_local_and_never_calls_panel_adapter(
         assert payload["history"]["start_ms"] < payload["history"]["end_ms"]
 
 
+def test_panel_monitoring_history_scopes_configuration_and_validates_id(
+        tmp_path: Path, monkeypatch) -> None:
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    store.upsert_panel({
+        "id": "panel-a", "name": "Panel A", "base_url": "https://panel.example",
+        "username": "admin", "password": "secret",
+    })
+    observed = {}
+
+    def scoped_history(**kwargs):
+        observed.update(kwargs)
+        return {"series": [], "vantage_series": [], "vantages": []}
+
+    monkeypatch.setattr(store, "probe_subscription_history", scoped_history)
+    status, _, body = request(
+        app, "GET",
+        "/app/api/v1/panels/panel-a/monitoring?range=30d&compact=false&config_id=config%2Fone",
+        headers=root_authorization(),
+    )
+    assert status == 200
+    assert json.loads(body)["items"] == []
+    assert observed == {
+        "range_ms": 30 * 86_400_000, "panel_id": "panel-a",
+        "config_id": "config/one", "compact": False,
+    }
+
+    status, _, body = request(
+        app, "GET",
+        "/app/api/v1/panels/panel-a/monitoring?config_id=%20%20",
+        headers=root_authorization(),
+    )
+    assert status == 400
+    assert json.loads(body)["detail"] == "invalid configuration id"
+
+
 def test_monitoring_edge_details_prefers_relay_metadata_and_public_endpoint_port() -> None:
     edge = _monitoring_edge_details({
         "relay_zone": "relay-a", "physical_zone": "server-a",
