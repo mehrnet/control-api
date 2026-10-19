@@ -6343,6 +6343,41 @@ exec sudo "$tmp"
             raise HTTPException(status_code=404, detail="panel not found")
         return build_panel_contract(config, store.latest_panel_snapshot(panel_id))
 
+    def panel_monitoring_resource(panel_id: str, range_name: str = "7d",
+                                  compact: bool = True) -> dict[str, Any]:
+        ranges = {
+            "24h": 86_400_000, "7d": 7 * 86_400_000,
+            "30d": 30 * 86_400_000, "90d": 90 * 86_400_000,
+            "365d": 365 * 86_400_000,
+        }
+        if range_name not in ranges:
+            raise HTTPException(
+                status_code=400,
+                detail="range must be 24h, 7d, 30d, 90d, or 365d",
+            )
+        current = next((
+            row for row in store.probe_observability().get("subscription_panels", [])
+            if str(row.get("panel_id") or "") == panel_id
+        ), None)
+        history = store.probe_subscription_history(
+            range_ms=ranges[range_name], panel_id=panel_id, compact=compact,
+        )
+        rows = list((current or {}).get("results") or [])
+        return {
+            "resource": "monitoring", "panel_id": panel_id,
+            "current": current, "history": history,
+            "items": rows, "total": len(rows), "offset": 0,
+            "limit": len(rows),
+        }
+
+    @app.get(prefix + "/api/v1/panels/{panel_id}/monitoring")
+    def panel_monitoring(panel_id: str, request: Request, range: str = "7d",
+                         compact: bool = True) -> dict[str, Any]:
+        require_account_session(request)
+        if store.panel_config(panel_id) is None:
+            raise HTTPException(status_code=404, detail="panel not found")
+        return panel_monitoring_resource(panel_id, range, compact)
+
     @app.get(prefix + "/api/v1/panels/{panel_id}/resources/{resource}")
     async def panel_resource(panel_id: str, resource: str, request: Request) -> dict[str, Any]:
         require_account_session(request)
@@ -6358,6 +6393,15 @@ exec sudo "$tmp"
             raise HTTPException(
                 status_code=403,
                 detail=(resource_contract or {}).get("reason") or "resource is unavailable",
+            )
+        # Monitoring is controller-owned probe data. Never forward this
+        # resource to an upstream panel adapter: those APIs do not implement
+        # it, and a slow panel must not delay health visibility.
+        if resource == "monitoring":
+            return panel_monitoring_resource(
+                panel_id, request.query_params.get("range", "7d"),
+                request.query_params.get("compact", "true").lower()
+                not in {"0", "false", "no"},
             )
         if resource == "inbounds" and contract.get("adapter") != "xui":
             rows = [

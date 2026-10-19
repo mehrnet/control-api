@@ -83,6 +83,10 @@ def sign_in(app) -> str:
     return cookie["o3_session"].value
 
 
+def root_authorization() -> dict[str, str]:
+    return {"authorization": f"Bearer {ACCOUNT_ID}:{ACCOUNT_SECRET}"}
+
+
 def test_root_renders_login_without_embedding_credentials(tmp_path: Path) -> None:
     app = create_app(settings(tmp_path))
     status, headers, body = request(app, "GET", "/", headers={"accept": "text/html"})
@@ -90,6 +94,35 @@ def test_root_renders_login_without_embedding_credentials(tmp_path: Path) -> Non
     assert b"Sign in to O\xc2\xb3" in body
     assert ACCOUNT_SECRET.encode() not in body
     assert header(headers, "cache-control") == "no-store"
+
+
+def test_panel_monitoring_resource_is_local_and_never_calls_panel_adapter(
+        tmp_path: Path, monkeypatch) -> None:
+    app = create_app(settings(tmp_path))
+    app.state.o3_store.upsert_panel({
+        "id": "panel-a", "name": "Panel A",
+        "base_url": "https://unavailable-panel.example",
+        "username": "admin", "password": "secret",
+    })
+
+    def unexpected_panel_client(_config):
+        raise AssertionError("monitoring must not call the upstream panel")
+
+    monkeypatch.setattr("o3_controller.app.panel_client", unexpected_panel_client)
+    for path in (
+        "/app/api/v1/panels/panel-a/monitoring?range=7d&compact=true",
+        "/app/api/v1/panels/panel-a/resources/monitoring?range=7d&compact=true",
+    ):
+        status, _, body = request(
+            app, "GET", path, headers=root_authorization(),
+        )
+        assert status == 200
+        payload = json.loads(body)
+        assert payload["resource"] == "monitoring"
+        assert payload["panel_id"] == "panel-a"
+        assert payload["items"] == []
+        assert payload["history"]["granularity"] == "hour"
+        assert payload["history"]["start_ms"] < payload["history"]["end_ms"]
 
 
 def test_probe_vantages_require_individual_credentials_after_enrollment(
