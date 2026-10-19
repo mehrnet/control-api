@@ -398,8 +398,16 @@ class Store:
         current_day = int(now_ms if now_ms is not None else time.time() * 1000) // day_ms
         if self._access_partition_day == current_day:
             return
-        db.execute(
-            """CREATE TABLE IF NOT EXISTS access_log_hourly_dest_v2 (
+        parent_exists = db.execute(
+            """SELECT 1 FROM pg_class relation
+               JOIN pg_namespace namespace ON namespace.oid=relation.relnamespace
+               WHERE namespace.nspname=current_schema()
+                 AND relation.relname='access_log_hourly_dest_v2'
+                 AND relation.relkind='p'"""
+        ).fetchone()
+        if not parent_exists:
+            db.execute(
+                """CREATE TABLE access_log_hourly_dest_v2 (
                    hour_ms BIGINT NOT NULL,
                    zone_id TEXT NOT NULL,
                    panel_id TEXT NOT NULL,
@@ -420,27 +428,47 @@ class Store:
                      source_ip,destination,destination_network,destination_port,
                      network,outcome
                    )
-               ) PARTITION BY RANGE (hour_ms)"""
-        )
+                   ) PARTITION BY RANGE (hour_ms)"""
+            )
+        existing_partitions = {
+            str(row[0]) for row in db.execute(
+                """SELECT child.relname
+                   FROM pg_inherits inheritance
+                   JOIN pg_class parent ON parent.oid=inheritance.inhparent
+                   JOIN pg_class child ON child.oid=inheritance.inhrelid
+                   WHERE parent.relname='access_log_hourly_dest_v2'"""
+            ).fetchall()
+        }
         # Seven retained days are configurable. Keep an additional week ahead
         # so clock skew or a missed maintenance pass cannot reject ingestion.
         for day_number in range(current_day - 8, current_day + 8):
             lower = day_number * day_ms
             upper = lower + day_ms
             name = self._access_dest_partition_name(day_number)
+            if name in existing_partitions:
+                continue
             db.execute(
-                f"CREATE TABLE IF NOT EXISTS {name} PARTITION OF "
+                f"CREATE TABLE {name} PARTITION OF "
                 "access_log_hourly_dest_v2 "
                 f"FOR VALUES FROM ({lower}) TO ({upper})"
             )
-        db.execute(
-            """CREATE INDEX IF NOT EXISTS access_log_hourly_dest_v2_by_time
-               ON access_log_hourly_dest_v2(hour_ms)"""
-        )
-        db.execute(
-            """CREATE INDEX IF NOT EXISTS access_log_hourly_dest_v2_by_panel_time
-               ON access_log_hourly_dest_v2(panel_id,hour_ms,first_seen_ms)"""
-        )
+        indexes = {
+            str(row[0]) for row in db.execute(
+                """SELECT indexname FROM pg_indexes
+                   WHERE schemaname=current_schema()
+                     AND tablename='access_log_hourly_dest_v2'"""
+            ).fetchall()
+        }
+        if "access_log_hourly_dest_v2_by_time" not in indexes:
+            db.execute(
+                """CREATE INDEX access_log_hourly_dest_v2_by_time
+                   ON access_log_hourly_dest_v2(hour_ms)"""
+            )
+        if "access_log_hourly_dest_v2_by_panel_time" not in indexes:
+            db.execute(
+                """CREATE INDEX access_log_hourly_dest_v2_by_panel_time
+                   ON access_log_hourly_dest_v2(panel_id,hour_ms,first_seen_ms)"""
+            )
         self._access_partition_day = current_day
 
     def _drop_expired_access_dest_partitions(self, db: Any, cutoff_ms: int) -> int:
