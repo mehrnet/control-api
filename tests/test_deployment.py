@@ -34,6 +34,12 @@ def test_control_plane_drill_bootstraps_repository_import_path():
     )
 
 
+def test_scheduled_control_plane_drill_runs_in_the_runtime_container():
+    unit = (Path(__file__).parents[1] / "deploy/o3-failure-drill.service").read_text()
+    assert "docker exec o3-web-blue python" in unit
+    assert "--history /app/data/control-plane-drills.jsonl" in unit
+
+
 def test_candidate_failure_never_switches_live_slot(monkeypatch):
     calls = []
     monkeypatch.setattr(blue_green, "preflight", lambda: {"database_ok": True})

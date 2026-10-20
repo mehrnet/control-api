@@ -115,7 +115,7 @@ def drill() -> dict[str, object]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--history", type=Path,
-                        default=Path("/opt/o3-controller/data/control-plane-drills.jsonl"))
+                        default=Path("/app/data/control-plane-drills.jsonl"))
     parser.add_argument("--no-record", action="store_true")
     args = parser.parse_args()
     result = drill()
