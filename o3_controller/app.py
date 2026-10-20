@@ -186,7 +186,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     probe_dist_root = Path(os.getenv(
         "O3_PROBE_DIST", "/app/source/tools/xray-probe-go/dist",
     ))
-    deploy_data_root = Path(os.getenv("O3_DEPLOY_DATA", "/opt/o3-deploy/data"))
+    drill_data_root = Path(os.getenv(
+        "O3_DRILL_DATA", str(settings.database_path.parent),
+    ))
     store = Store(
         settings.database_path,
         expected_traffic_interval_ms=settings.telemetry_interval_seconds * 1000,
@@ -4035,8 +4037,8 @@ exec sudo "$tmp"
             "panel_freshness": inventory_counter.get("panels")
             if inventory_counter else store.panel_inventory_freshness(),
             "recovery_drills": load_recovery_drills({
-                "api_failover": deploy_data_root / "failure-drills.jsonl",
-                "control_plane": deploy_data_root / "control-plane-drills.jsonl",
+                "api_failover": drill_data_root / "failure-drills.jsonl",
+                "control_plane": drill_data_root / "control-plane-drills.jsonl",
             }),
         }
 
