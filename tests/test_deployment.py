@@ -26,6 +26,14 @@ def test_synthetic_control_plane_drill_never_mutates_customer_resources():
     assert result["cleanup"] == "passed"
 
 
+def test_control_plane_drill_bootstraps_repository_import_path():
+    source = Path(control_recovery.__file__).read_text()
+    assert 'Path(__file__).resolve().parents[1]' in source
+    assert source.index('sys.path.insert') < source.index(
+        'from o3_controller.store import Store'
+    )
+
+
 def test_candidate_failure_never_switches_live_slot(monkeypatch):
     calls = []
     monkeypatch.setattr(blue_green, "preflight", lambda: {"database_ok": True})
