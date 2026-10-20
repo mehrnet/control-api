@@ -26,6 +26,10 @@ ROOT = Path(os.getenv("O3_DEPLOY_ROOT", "/opt/o3-controller"))
 STATE = ROOT / "data/deployment-state.json"
 LOCK = ROOT / "data/deployment.lock"
 FRAGMENT = Path(os.getenv("O3_CADDY_FRAGMENT", "/etc/caddy/o3-active.caddy"))
+SITE_FRAGMENT = Path(os.getenv(
+    "O3_CADDY_SITE_FRAGMENT", "/etc/caddy/o3-api-sites.caddy"
+))
+SITE_FRAGMENT_SOURCE = SOURCE / "deploy/o3-api-sites.caddy"
 COMPOSE = SOURCE / "docker-compose.o3.yml"
 DATABASE = Path(os.getenv("O3_DATABASE", ROOT / "data/o3.sqlite3"))
 BACKUP_DIR = Path(os.getenv("O3_BACKUP_DIR", "/var/backups/o3-controller"))
@@ -75,7 +79,7 @@ def public_health_url() -> str:
     values = runtime_environment()
     base = str(
         os.getenv("O3_PUBLIC_URL") or values.get("O3_PUBLIC_URL")
-        or "https://o3.w4r.app"
+        or "https://control-api.mehrnet.com"
     ).strip().rstrip("/") + "/"
     return urllib.parse.urljoin(base, "readyz")
 
@@ -115,6 +119,20 @@ def atomic_write(path: Path, value: str) -> None:
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
+
+
+def synchronize_caddy_site_fragment() -> None:
+    """Keep API hostnames deployment-managed without owning the full Caddyfile."""
+    if not SITE_FRAGMENT_SOURCE.is_file():
+        raise RuntimeError(f"missing Caddy site fragment: {SITE_FRAGMENT_SOURCE}")
+    # Unit tests and developer workstations intentionally have no system Caddy
+    # directory. Production preflight validates Caddy immediately afterwards.
+    if not SITE_FRAGMENT.parent.is_dir():
+        return
+    desired = SITE_FRAGMENT_SOURCE.read_text(encoding="utf-8")
+    current = SITE_FRAGMENT.read_text(encoding="utf-8") if SITE_FRAGMENT.exists() else ""
+    if current != desired:
+        atomic_write(SITE_FRAGMENT, desired)
 
 
 def latest_verified_backup(pattern: str) -> Path | None:
@@ -307,6 +325,7 @@ def discover_worker_active(current: dict[str, object]) -> str:
 
 
 def preflight(*, require_runtime: bool = True) -> dict[str, object]:
+    synchronize_caddy_site_fragment()
     missing = [str(item) for item in (
         COMPOSE, SOURCE / "Dockerfile.o3", ROOT / ".env.o3",
         ROOT / "config/o3.yaml", ROOT / "data",

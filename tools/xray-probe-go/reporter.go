@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	defaultProbeRoot = "https://o3.w4r.app/466f203e-97b0-4452-bf3e-8bfeeb8d24c7"
+	defaultProbeRoot = "https://control-api.mehrnet.com/466f203e-97b0-4452-bf3e-8bfeeb8d24c7"
 	defaultVantageID = "cellular-primary"
 	defaultDelayURL  = "https://www.gstatic.com/generate_204"
 )

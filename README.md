@@ -104,9 +104,9 @@ The durable token is accepted only when issuing a short-lived, single-use
 enrollment grant; it is never persisted on an agent.
 
 ```bash
-curl -fsSL https://o3.w4r.app/agent/install \
+curl -fsSL https://control-api.mehrnet.com/agent/install \
   | sh -s -- --auto-provision \
-      --api-url https://o3.w4r.app \
+      --api-url https://control-api.mehrnet.com \
       --api-token '<account-id>:<account-secret>' \
       --role auto
 ```

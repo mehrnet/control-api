@@ -520,6 +520,7 @@ def test_root_session_exposes_admin_capability_and_protects_admin_apis(tmp_path:
     app = create_app(settings(tmp_path))
     for path in (
         "/app/api/v1/admin/system",
+        "/app/api/v1/admin/intent-divergence",
         "/app/api/v1/admin/runs",
         f"/{ROOT_UUID}/api/v1/admin/system",
         f"/{ROOT_UUID}/api/v1/admin/runs",
@@ -543,6 +544,7 @@ def test_root_session_exposes_admin_capability_and_protects_admin_apis(tmp_path:
 
     for path in (
         "/app/api/v1/admin/system",
+        "/app/api/v1/admin/intent-divergence",
         "/app/api/v1/admin/runs",
         f"/{ROOT_UUID}/api/v1/admin/system",
         "/app/api/v1/admin/telemetry?range=1h",
@@ -650,7 +652,22 @@ def test_non_root_account_is_limited_to_assigned_panels(tmp_path: Path) -> None:
         app, "GET", "/app/api/v1/panels/sanly/contract", headers=scoped,
     )[0] == 403
     assert request(app, "GET", "/app/api/v1/admin/system", headers=scoped)[0] == 403
+    assert request(
+        app, "GET", "/app/api/v1/admin/intent-divergence", headers=scoped,
+    )[0] == 403
     assert request(app, "POST", "/agent/enroll", headers=scoped)[0] == 401
+
+
+def test_public_compatibility_routes_return_json_without_authentication(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    for path in ("/health", "/public/health", "/public/plans", "/public/panels"):
+        status, headers, body = request(app, "GET", path)
+        assert status in {200, 503}
+        assert "application/json" in header(headers, "content-type")
+        assert isinstance(json.loads(body), dict)
+    status, _, body = request(app, "POST", "/public/discover/challenge")
+    assert status == 404
+    assert json.loads(body)["error"] == "unsupported_public_endpoint"
 
 
 def test_general_overview_omits_root_only_controller_state(tmp_path: Path) -> None:

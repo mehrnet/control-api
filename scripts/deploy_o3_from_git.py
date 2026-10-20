@@ -107,7 +107,9 @@ def report_deployment(value: dict, *, telegram: bool = False) -> None:
                 f"https://api.github.com/repos/{repository}/statuses/{revision}",
                 {"state": github_state, "context": "o3/production-host",
                  "description": description,
-                 "target_url": os.getenv("O3_PUBLIC_URL", "https://o3.w4r.app")},
+                 "target_url": os.getenv(
+                     "O3_PUBLIC_URL", "https://control-api.mehrnet.com"
+                 )},
                 {"Authorization": f"Bearer {token}",
                  "Accept": "application/vnd.github+json",
                  "X-GitHub-Api-Version": "2022-11-28"},

@@ -10678,6 +10678,33 @@ class Store:
             for row in rows
         }
 
+    def managed_host_intent_rows(self) -> list[dict[str, Any]]:
+        """Return the fleet desired/applied host-state projection.
+
+        This deliberately excludes retained host payloads and DNS snapshots;
+        the Admin divergence view only needs lifecycle and generation state.
+        """
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT coalesce(i.panel_id,m.panel_id) AS panel_id,
+                          coalesce(i.host_id,m.host_id) AS host_id,
+                          coalesce(i.desired_managed,1) AS desired_managed,
+                          i.state AS lifecycle_state,i.generation,
+                          i.applied_generation,i.operation_id,i.last_error,
+                          i.requested_at,i.started_at,i.finished_at,
+                          coalesce(i.updated_at,m.updated_at) AS updated_at,
+                          m.host_id IS NOT NULL AS applied_managed,
+                          m.status AS applied_status,
+                          m.last_error AS applied_error
+                   FROM managed_host_intents i
+                   FULL OUTER JOIN managed_hosts m
+                     ON m.panel_id=i.panel_id AND m.host_id=i.host_id
+                   ORDER BY coalesce(i.updated_at,m.updated_at),
+                            coalesce(i.panel_id,m.panel_id),
+                            coalesce(i.host_id,m.host_id)"""
+            ).fetchall()
+        return [self._public_managed_host_intent(row) for row in rows]
+
     def save_managed_host(self, panel_id: str, host_id: str, plan_id: int,
                           original_payload: dict[str, Any], managed_payload: dict[str, Any],
                           dns_snapshots: list[dict[str, Any]]) -> None:

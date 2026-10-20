@@ -52,7 +52,7 @@ install -d -m 0700 /var/lib/o3-agent /var/lib/o3
 if [ -n "${O3_AGENT_BINARY:-}" ]; then
   install -m 0755 "$O3_AGENT_BINARY" /usr/local/bin/o3-agent
 else
-  url="${O3_AGENT_URL:-https://o3.w4r.app/agent/o3-agent-linux-$arch}"
+  url="${O3_AGENT_URL:-https://control-api.mehrnet.com/agent/o3-agent-linux-$arch}"
   tmp=$(mktemp)
   trap 'rm -f "$tmp"' EXIT
   curl -fL --retry 3 --connect-timeout 10 "$url" -o "$tmp"

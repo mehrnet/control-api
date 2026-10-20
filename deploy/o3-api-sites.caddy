@@ -1,0 +1,5 @@
+o3.w4r.app,
+control-api.mehrnet.com {
+	encode zstd gzip
+	import /etc/caddy/o3-active.caddy
+}

@@ -30,7 +30,7 @@ from o3_xray_probe import (
 
 ROOT = os.getenv(
     "O3_PROBE_URL",
-    "https://o3.w4r.app/466f203e-97b0-4452-bf3e-8bfeeb8d24c7",
+    "https://control-api.mehrnet.com/466f203e-97b0-4452-bf3e-8bfeeb8d24c7",
 ).rstrip("/")
 VANTAGE_ID = os.getenv("O3_VANTAGE_ID", "cellular-primary").strip()
 XRAY_BIN = os.getenv("O3_XRAY_BIN", "/var/lib/o3/bin/xray-26.3.27")

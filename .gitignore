@@ -29,3 +29,25 @@ o3_controller.pre-*/
 o3-agent.pre-*/
 .probe-comparisons/
 tools/xray-probe-go/o3-xray-probe-go
+
+# Host-specific emergency, migration, and runtime artifacts. These files may
+# contain production topology or credentials. Reusable, sanitized tooling
+# belongs under scripts/ or deploy/ instead of the repository root.
+/Caddyfile.remote
+/add-nodes.sql
+/create_ss_hosts.py
+/docker-compose.yml
+/fi-node-compose.yml
+/fi-node-sysctl.conf
+/fi-node-zram.service
+/fi-node-zram.sh
+/mehr-core.json
+/pg-node-compose.yml
+/rename_hosts.py
+/sanly-iramyusho-compose.yml
+/sanly-node-hardening.sh
+/update_mehr_core.py
+
+# Accidental shell/editor output created in the repository root.
+/base64,hmac,subprocess,time
+/*outboundTag*

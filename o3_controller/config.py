@@ -135,7 +135,10 @@ def load_settings(path: str | Path | None = None) -> Settings:
         database_path=Path(database),
         scan_interval_seconds=int(raw.get("scan_interval_seconds", 300)),
         panels=tuple(panels),
-        public_url=os.getenv("O3_PUBLIC_URL", server.get("public_url", "https://o3.w4r.app")).rstrip("/"),
+        public_url=os.getenv(
+            "O3_PUBLIC_URL",
+            server.get("public_url", "https://control-api.mehrnet.com"),
+        ).rstrip("/"),
         controller_cidrs=os.getenv("O3_CONTROLLER_CIDRS", server.get("controller_cidrs", "195.234.126.201/32")),
         telemetry_interval_seconds=max(1, int(os.getenv(
             "O3_TELEMETRY_INTERVAL_SECONDS", raw.get("telemetry_interval_seconds", 30)

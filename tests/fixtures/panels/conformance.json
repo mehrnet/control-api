@@ -12,5 +12,24 @@
     "password": "must-not-leak",
     "token": "must-not-leak",
     "proxy_settings": {"vless": {"id": "must-not-leak"}}
+  },
+  "mutations": {
+    "marzban": {
+      "users": ["enable", "disable", "reset", "revoke", "delete"],
+      "hosts": ["enable", "disable", "delete"]
+    },
+    "pasarguard": {
+      "users": {"enable": "/api/users/bulk/enable", "disable": "/api/users/bulk/disable", "reset": "/api/users/bulk/reset", "revoke": "/api/users/bulk/revoke_sub", "delete": "/api/users/bulk/delete"},
+      "hosts": {"enable": "/api/hosts/bulk/enable", "disable": "/api/hosts/bulk/disable", "delete": "/api/hosts/bulk/delete"},
+      "nodes": {"enable": "/api/nodes/bulk/enable", "disable": "/api/nodes/bulk/disable", "reset": "/api/nodes/bulk/reset", "reconnect": "/api/nodes/bulk/reconnect", "update": "/api/nodes/bulk/update", "delete": "/api/nodes/bulk/delete"},
+      "cores": {"delete": "/api/cores/bulk/delete"},
+      "groups": {"enable": "/api/groups/bulk/enable", "disable": "/api/groups/bulk/disable", "delete": "/api/groups/bulk/delete"},
+      "admins": {"enable": "/api/admins/bulk/enable", "disable": "/api/admins/bulk/disable", "reset": "/api/admins/bulk/reset", "delete": "/api/admins/bulk/delete"}
+    },
+    "xui": {
+      "users": ["enable", "disable"],
+      "hosts": ["enable", "disable"],
+      "inbounds": ["enable", "disable"]
+    }
   }
 }

@@ -75,12 +75,16 @@ from .incarnations import (
 )
 from .panel_contracts import build_panel_contract
 from .panel_adapters import PanelResourceAdapter
+from .panel_mutations import execute_panel_action
 from .edge_lifecycle import EdgeLifecycleService
 from .retained_inventory import RetainedPanelInventory
 from .host_management_workflow import HostManagementWorkflow
 from .job_runner import execute_claimed_job
 from .operation_api import job_filters, operation_filters
-from .drill_history import load_recovery_drills
+from .public_api import public_health, public_panels, public_plans
+from .admin_read_models import build_intent_divergence
+from .drill_monitor import monitor_recovery_drills
+from .admin_system import build_admin_system
 
 
 logger = logging.getLogger("o3.controller")
@@ -427,7 +431,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         exempt = request.url.path in {
             "/livez", "/readyz", "/healthz", "/leaderz",
             "/internal/deployment/drain",
-        }
+        } or request.url.path == "/health" or request.url.path.startswith("/public/")
         with request_count_guard:
             if app.state.o3_draining and not exempt:
                 return JSONResponse(
@@ -1317,49 +1321,10 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             })
             return result
         if kind == "panel.action":
-            panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
-            resource = str(payload.get("resource") or "").strip()
-            action = str(payload.get("action") or "").strip()
-            ids = payload.get("ids")
-            params = payload.get("params") or {}
-            panel = store.panel_config(panel_id)
-            if panel is None:
-                raise RuntimeError(f"panel {panel_id} no longer exists")
-            if not resource or not action or not isinstance(ids, list) or not isinstance(params, dict):
-                raise ValueError("panel action job is incomplete")
-
-            # Re-evaluate authority at execution time. A queued operation must
-            # not retain permissions that were revoked after it was accepted.
-            contract = build_panel_contract(panel, store.latest_panel_snapshot(panel_id))
-            action_id = f"{resource}.{action}"
-            action_contract = next(
-                (item for item in contract.get("actions", []) if item.get("id") == action_id),
-                None,
+            return execute_panel_action(
+                store=store, job=job, payload=payload, checkpoint=checkpoint,
+                enqueue_panel_scan=enqueue_panel_scan,
             )
-            if (not action_contract
-                    or action_contract.get("authority") != "upstream"
-                    or not action_contract.get("enabled")):
-                raise PermissionError(
-                    (action_contract or {}).get("reason")
-                    or "panel action is no longer authorized"
-                )
-            checkpoint("panel-mutation", {
-                "panel_id": panel_id, "resource": resource, "action": action,
-                "requested": len(ids),
-            })
-            result = PanelResourceAdapter(
-                panel_client(panel), str(contract.get("adapter") or "unknown")
-            ).batch_action(resource, action, ids, params)
-            checkpoint("panel-verify", {
-                "panel_id": panel_id, "resource": resource, "action": action,
-                "affected": result.get("affected"),
-            })
-            scan_job = enqueue_panel_scan(
-                panel_id, trigger="panel.action.completed",
-                reason=f"{resource}.{action} changed upstream panel state",
-                priority=75,
-            )
-            return {**result, "scan_work_key": scan_job["work_key"]}
         if kind == "panel.inventory":
             panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
             if not panel_id:
@@ -3233,6 +3198,42 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             if stop_event.wait(settings.maintenance_interval_seconds):
                 return
 
+    def recovery_drill_monitor_loop() -> None:
+        histories = {
+            "api_failover": drill_data_root / "failure-drills.jsonl",
+            "control_plane": drill_data_root / "control-plane-drills.jsonl",
+        }
+        while not stop_event.is_set():
+            started = time.monotonic()
+            try:
+                report = monitor_recovery_drills(
+                    store, notification_service, histories, now=time.time()
+                )
+                store.record_worker_health(
+                    "recovery-drill-monitor", success=True,
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                    details={
+                        "healthy": report["healthy"],
+                        "notifications_sent": report["notifications_sent"],
+                        "checks": {
+                            key: {
+                                "healthy": value["healthy"],
+                                "reason": value["reason"],
+                                "age_seconds": value["age_seconds"],
+                            }
+                            for key, value in report["checks"].items()
+                        },
+                    },
+                )
+            except Exception as exc:
+                store.record_worker_health(
+                    "recovery-drill-monitor", success=False,
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                    error=str(exc),
+                )
+            if stop_event.wait(15 * 60):
+                return
+
     def server_provider_cache_loop() -> None:
         # Provider catalogs and metrics are never fetched by user-facing
         # requests. Poll due persistent entries; failed refreshes retain the
@@ -3530,6 +3531,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         app.state.o3_server_provider_cache = worker
         worker = start_worker("probe-availability", probe_availability_loop)
         app.state.o3_probe_availability = worker
+        worker = start_worker("recovery-drill-monitor", recovery_drill_monitor_loop)
+        app.state.o3_recovery_drill_monitor = worker
         if settings.scan_interval_seconds > 0:
             worker = start_worker("scanner", scan_loop)
             app.state.o3_scanner = worker
@@ -3697,6 +3700,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "certificates": 180,
             "access-log-compiler": 60,
             "server-provider-cache": 120,
+            "recovery-drill-monitor": 30 * 60,
             "inventory": max(900, settings.scan_interval_seconds * 3),
             "panel-fingerprints": max(300, settings.scan_interval_seconds * 3),
             "maintenance": max(300, settings.maintenance_interval_seconds * 3),
@@ -3706,6 +3710,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "telemetry", "versioning", "certificates",
             "access-log-compiler",
             "server-provider-cache",
+            "recovery-drill-monitor",
             *(f"reconciliation-{lane}" for lane in RECONCILIATION_LANES),
         }
         if settings.scan_interval_seconds > 0:
@@ -3774,6 +3779,46 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
     def healthz() -> JSONResponse:
         value, status = runtime_health(detailed=True)
         return JSONResponse(value, status_code=status)
+
+    @app.get("/health")
+    @app.get("/public/health")
+    def public_compatibility_health() -> JSONResponse:
+        value, status = runtime_health(detailed=False)
+        return JSONResponse(
+            public_health(version=settings.build_id, ready=bool(value["ready"])),
+            status_code=status,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/public/plans")
+    def public_compatibility_plans() -> JSONResponse:
+        return JSONResponse(
+            public_plans(store.controller_setting("public_plans_config", {})),
+            headers={"Cache-Control": "public, max-age=60"},
+        )
+
+    @app.get("/public/panels")
+    def public_compatibility_panels() -> JSONResponse:
+        return JSONResponse(
+            public_panels(), headers={"Cache-Control": "public, max-age=60"}
+        )
+
+    @app.api_route(
+        "/public/{compatibility_path:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    )
+    def unsupported_public_compatibility(compatibility_path: str) -> JSONResponse:
+        # Return structured JSON instead of letting the static frontend's SPA
+        # fallback turn an unsupported API call into a misleading HTML 200.
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": "unsupported_public_endpoint",
+                "path": f"/public/{compatibility_path}",
+            },
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/internal/deployment/drain")
     async def deployment_drain(request: Request, enabled: bool = True,
@@ -3947,105 +3992,24 @@ exec sudo "$tmp"
     @app.get(prefix + "/api/v1/admin/system")
     def admin_system(request: Request) -> dict[str, Any]:
         require_root_session(request)
-        storage = store.database_storage()
-        operational_counters = store.operational_counters()
-        queue_counter = operational_counters.get("queue") or {}
-        queue_counts = queue_counter.get("counts") or {}
-        inventory_counter = operational_counters.get("inventory") or {}
-        release = store.agent_release_overview()
-        release["controller_revision"] = settings.build_id
-        try:
-            release["served_agent_release"] = current_agent_release()["release"]
-        except RuntimeError as exc:
-            release["served_agent_release"] = None
-            release["release_error"] = str(exc)
-        # Admin needs per-vantage release and durable report-spool state; the
-        # compact public summary intentionally omits those operator details.
-        probe_health = store.probe_observability(compact=False)
-        probe_release: dict[str, Any] = {"desired_version": None, "vantages": []}
-        try:
-            probe_release.update(json.loads((probe_dist_root / "release.json").read_text()))
-            probe_release["desired_version"] = probe_release.get("release")
-        except (OSError, ValueError) as exc:
-            probe_release["error"] = str(exc)
-        probe_release["vantages"] = [
-            {
-                "vantage_id": row.get("vantage_id"), "name": row.get("name"),
-                "current_version": (row.get("device") or {}).get("probe_version"),
-                "desired_version": probe_release.get("desired_version"),
-                "last_seen_at_ms": row.get("checked_at_ms"),
-                "state": row.get("state"),
-                "rollout_state": (
-                    (row.get("device") or {}).get("probe_release_state", {}).get("state")
-                    or ("current" if (row.get("device") or {}).get("probe_version")
-                        == probe_release.get("desired_version") else "pending")
-                ),
-                "error": (row.get("device") or {}).get(
-                    "probe_release_state", {},
-                ).get("error"),
-                "spool": row.get("spool") or {},
-            }
-            for row in probe_health.get("vantage_comparison") or []
-        ]
-        return {
-            "controller_host": controller_host.sample(),
-            "workers": store.worker_health(),
-            "operations": store.operations(limit=30, include_events=True),
-            "queue": {
-                "summary": {
-                    **queue_counts,
-                    "failed": int(queue_counts.get("failed", 0))
-                    + int(queue_counts.get("dead", 0))
-                    + int(queue_counts.get("blocked", 0)),
-                    "counts": queue_counts,
-                    "lanes": queue_counter.get("lanes", {}),
-                    "oldest_pending_age_ms": queue_counter.get(
-                        "oldest_pending_age_ms", 0
-                    ),
-                    "measured_at": queue_counter.get("measured_at"),
-                } if queue_counter else store.reconciliation_queue_summary(),
-                "jobs": store.reconciliation_jobs(limit=100),
-                "panels": queue_counter.get("panels")
-                if queue_counter else store.panel_queue_summary(),
-            },
-            "panel_api_budget": {
-                "slow_threshold_ms": settings.panel_slow_threshold_ms,
-                "cooldown_seconds": settings.panel_slow_cooldown_seconds,
-                "panels": [
-                    {"panel_id": panel.id, **panel_budget_state(panel.id),
-                     "cooldown_remaining_ms": panel_nonessential_deferred(panel.id)}
-                    for panel in store.panel_configs()
-                ],
-            },
-            "storage": storage,
-            "operational_counters": operational_counters,
-            "operational_profiles": store.operational_profiles(),
-            "release": release,
-            "probe_release": probe_release,
-            "edge_promotions": store.edge_promotions(),
-            "edge_promotion_policy": {
-                "mode": edge_lifecycle.mode(),
-                "enforced_routing_eligibility": settings.edge_promotion_enforced,
-                "required_vantages": edge_lifecycle.policy.required_vantages,
-                "required_rounds": edge_lifecycle.policy.required_rounds,
-                "soak_seconds": edge_lifecycle.policy.soak_seconds,
-            },
-            "edge_promotion_decisions": store.edge_promotion_decisions(limit=30),
-            "operator_route_overrides": store.operator_route_overrides(limit=30),
-            "edge_incidents": store.edge_reachability_incidents(limit=30),
-            "probe_vantage_incidents": store.probe_vantage_incidents(limit=30),
-            "panel_freshness": inventory_counter.get("panels")
-            if inventory_counter else store.panel_inventory_freshness(),
-            "recovery_drills": load_recovery_drills({
-                "api_failover": drill_data_root / "failure-drills.jsonl",
-                "control_plane": drill_data_root / "control-plane-drills.jsonl",
-            }),
-        }
+        return build_admin_system(
+            store=store, settings=settings, controller_host=controller_host,
+            current_agent_release=current_agent_release,
+            probe_dist_root=probe_dist_root,
+            panel_budget_state=panel_budget_state,
+            panel_nonessential_deferred=panel_nonessential_deferred,
+            edge_lifecycle=edge_lifecycle, drill_data_root=drill_data_root,
+        )
 
     @app.get(prefix + "/api/v1/admin/accounts")
     def admin_accounts(request: Request) -> dict[str, Any]:
         require_root_session(request)
         return {"accounts": store.control_accounts()}
+
+    @app.get(prefix + "/api/v1/admin/intent-divergence")
+    def admin_intent_divergence(request: Request) -> dict[str, Any]:
+        require_root_session(request)
+        return build_intent_divergence(store)
 
     @app.post(prefix + "/api/v1/admin/accounts")
     async def create_admin_account(request: Request) -> JSONResponse:
