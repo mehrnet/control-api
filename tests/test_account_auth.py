@@ -121,6 +121,14 @@ def test_control_frontend_cors_is_explicit_and_preflighted(tmp_path: Path) -> No
     assert "authorization" in (header(headers, "access-control-allow-headers") or "").lower()
     assert header(headers, "access-control-max-age") == "86400"
 
+    status, headers, body = request(app, "GET", "/app/api/v1/panels", headers={
+        "origin": "https://control.mehrnet.com",
+        "authorization": "Bearer invalid:invalid",
+    })
+    assert status == 401
+    assert json.loads(body)["detail"] == "authentication required"
+    assert header(headers, "access-control-allow-origin") == "https://control.mehrnet.com"
+
     status, headers, _ = request(app, "GET", "/", headers={
         "origin": "https://untrusted.example",
     })

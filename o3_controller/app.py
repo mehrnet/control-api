@@ -401,18 +401,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         time.monotonic() - persisted_audit_age if persisted_audit_ms else 0.0
     )
     app = FastAPI(title="O3 Controller", version="0.1.0", docs_url=None, redoc_url=None)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[
-            "https://control.mehrnet.com",
-            "https://control-api.mehrnet.com",
-        ],
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
-        expose_headers=["X-Migrated-Token", "Content-Disposition"],
-        max_age=86400,
-    )
     process_started_at = time.time()
     leadership = WorkerLeadership(
         settings.database_path.parent,
@@ -7646,6 +7634,21 @@ exec sudo "$tmp"
                 app.state.o3_worker_state = "stopped"
 
     app.router.lifespan_context = lifespan_context
+    # Register CORS last so it wraps controller middleware responses as well
+    # as routed responses. Authentication, authorization, and drain failures
+    # must remain readable by the independently deployed frontend.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "https://control.mehrnet.com",
+            "https://control-api.mehrnet.com",
+        ],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["X-Migrated-Token", "Content-Disposition"],
+        max_age=86400,
+    )
     return app
 
 
