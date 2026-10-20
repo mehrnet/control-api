@@ -1,0 +1,79 @@
+from pathlib import Path
+
+import pytest
+
+from o3_controller.store import Store
+
+
+def store(tmp_path: Path) -> Store:
+    value = Store(tmp_path / "o3.db")
+    value.upsert_panel({
+        "id": "p1", "name": "Panel", "base_url": "https://panel.test",
+    })
+    return value
+
+
+def publish(db: Store, address: str = "one.example") -> dict:
+    db.start_panel_inventory("p1")
+    return db.publish_panel_inventory(
+        {"id": "p1", "name": "Panel", "base_url": "https://panel.test"},
+        {"hosts": [{"id": "h1", "remark": "one", "address": address,
+                    "port": 443}], "inbounds": [], "nodes": [], "errors": []},
+        content_hash="content-" + address, routing_hash="routing-" + address,
+        next_due_seconds=60,
+    )
+
+
+def head(db: Store) -> dict:
+    with db.connect() as connection:
+        return dict(connection.execute(
+            "SELECT * FROM panel_inventory_heads WHERE panel_id='p1'"
+        ).fetchone())
+
+
+def test_publication_advances_head_only_after_complete_snapshot(tmp_path):
+    db = store(tmp_path)
+    first = publish(db)
+    current = head(db)
+    assert current["source_scan_id"] == first["scan_id"]
+    assert db.published_panel_host("p1", "h1")["address"] == "one.example"
+
+
+def test_publication_failure_retains_previous_authoritative_generation(tmp_path, monkeypatch):
+    db = store(tmp_path)
+    first = publish(db)
+    original = db.save_panel
+
+    def fail(scan_id, panel, result, *, _db=None):
+        original(scan_id, panel, result, _db=_db)
+        raise RuntimeError("injected publication failure")
+
+    monkeypatch.setattr(db, "save_panel", fail)
+    db.start_panel_inventory("p1")
+    with pytest.raises(RuntimeError, match="injected"):
+        db.publish_panel_inventory(
+            {"id": "p1", "name": "Panel", "base_url": "https://panel.test"},
+            {"hosts": [{"id": "h1", "address": "two.example", "port": 443}],
+             "inbounds": [], "nodes": [], "errors": []},
+            content_hash="content-two", routing_hash="routing-two",
+            next_due_seconds=60,
+        )
+    current = head(db)
+    assert current["source_scan_id"] == first["scan_id"]
+    assert db.published_panel_host("p1", "h1")["address"] == "one.example"
+
+
+def test_unchanged_routing_hash_does_not_signal_route_rebuild(tmp_path):
+    db = store(tmp_path)
+    first = publish(db)
+    db.start_panel_inventory("p1")
+    second = db.publish_panel_inventory(
+        {"id": "p1", "name": "Panel renamed", "base_url": "https://panel.test"},
+        {"hosts": [{"id": "h1", "address": "one.example", "port": 443}],
+         "inbounds": [], "nodes": [], "errors": []},
+        content_hash="different-content", routing_hash="routing-one.example",
+        next_due_seconds=60,
+    )
+    assert second["scan_id"] > first["scan_id"]
+    assert second["content_changed"] is True
+    assert second["routing_changed"] is False

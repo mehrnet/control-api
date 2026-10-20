@@ -81,6 +81,32 @@ _SAFE_FIELDS = {
     },
 }
 
+# Public capability declarations are consumed by contracts and conformance
+# tests. Backend differences stay explicit instead of being inferred from
+# concrete client types throughout orchestration code.
+ADAPTER_CAPABILITIES = {
+    "marzban": {
+        "resources": ("users", "hosts", "nodes", "cores", "groups", "admins"),
+        "host_mutation": "document", "batch_mutation": "adaptive",
+    },
+    "pasarguard": {
+        "resources": ("users", "hosts", "nodes", "cores", "groups", "admins"),
+        "host_mutation": "native", "batch_mutation": "native",
+    },
+    "xui": {
+        "resources": ("users", "hosts", "inbounds"),
+        "host_mutation": "serialized", "batch_mutation": "serialized",
+    },
+}
+
+
+def adapter_capabilities(adapter: str) -> dict[str, Any]:
+    value = ADAPTER_CAPABILITIES.get(str(adapter))
+    if value is None:
+        return {"resources": [], "host_mutation": "unsupported",
+                "batch_mutation": "unsupported"}
+    return {**value, "resources": list(value["resources"])}
+
 
 def _project(resource: str, row: dict[str, Any]) -> dict[str, Any]:
     allowed = _SAFE_FIELDS.get(resource, set())
@@ -109,7 +135,13 @@ class PanelResourceAdapter:
     adapter: str
     max_workers: int = 4
 
+    @property
+    def capabilities(self) -> dict[str, Any]:
+        return adapter_capabilities(self.adapter)
+
     def list_resource(self, resource: str, query: dict[str, Any]) -> dict[str, Any]:
+        if resource not in self.capabilities["resources"]:
+            raise PanelError(f"{self.client.config.id}: unsupported resource {resource}")
         offset = max(0, int(query.get("offset") or 0))
         limit = min(500, max(1, int(query.get("limit") or 100)))
         if isinstance(self.client, XUIClient):

@@ -39,6 +39,31 @@ def test_operation_journal_filters_by_indexed_panel_id(tmp_path):
     assert operations[0]["panel_id"] == "panel-a"
 
 
+def test_operation_page_filters_actor_reason_and_returns_database_counts(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    wanted = store.start_operation(
+        "host.management", panel_id="panel-a", actor_id="root-a",
+        actor_role="root", reason="restore customer route",
+    )
+    store.finish_operation(wanted, "succeeded")
+    store.start_operation(
+        "panel.scan", panel_id="panel-b", actor_id="root-b",
+        actor_role="root", reason="ordinary scan",
+    )
+
+    page = store.operations_page(
+        actor="root-a", reason="customer", status="succeeded", limit=50,
+    )
+
+    assert page["count"] == 1
+    assert page["summary"]["statuses"] == {"succeeded": 1}
+    assert [row["id"] for row in page["operations"]] == [wanted]
+    audit = store.audit_events(actor_id="root-a")
+    assert {row["action"] for row in audit} >= {
+        "operation.accepted", "operation.succeeded",
+    }
+
+
 def test_operation_detail_returns_only_requested_timeline(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     wanted = store.start_operation("route.reconcile", panel_id="panel-a")
@@ -108,3 +133,22 @@ def test_operation_retention_preserves_recent_and_running_work(tmp_path):
     ids = {item["id"] for item in store.operations(limit=500)}
     assert old not in ids
     assert running in ids
+def test_audit_events_are_filtered_and_redact_url_credentials(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.record_audit_event(
+        actor_id="root", actor_role="root", action="secret.reveal",
+        resource_type="server_provider", resource_id="provider-1",
+        reason="operator inspection",
+        details={"endpoint": "socks5://user:password@example.test:1080?token=abc"},
+    )
+    store.record_audit_event(
+        actor_id="operator", actor_role="user", action="host.management.request",
+        resource_type="panel", resource_id="premium",
+    )
+
+    rows = store.audit_events(action="secret.reveal")
+
+    assert len(rows) == 1
+    assert rows[0]["actor_id"] == "root"
+    assert "password" not in rows[0]["details"]["endpoint"]
+    assert "token=abc" not in rows[0]["details"]["endpoint"]

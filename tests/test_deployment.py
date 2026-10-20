@@ -7,6 +7,7 @@ import pytest
 
 from scripts import deploy_o3_blue_green as blue_green
 from scripts import deploy_o3_from_git as git_deploy
+from scripts import verify_control_plane_recovery as control_recovery
 
 
 def _blue_green_state():
@@ -15,6 +16,14 @@ def _blue_green_state():
         "build_id": "old-build", "previous_build_id": "older-build",
         "worker_active_slot": "blue", "worker_standby_slot": "green",
     }
+
+
+def test_synthetic_control_plane_drill_never_mutates_customer_resources():
+    result = control_recovery.drill()
+    assert result["status"] == "passed"
+    assert result["customer_mutations"] == 0
+    assert set(result["checks"].values()) == {"passed"}
+    assert result["cleanup"] == "passed"
 
 
 def test_candidate_failure_never_switches_live_slot(monkeypatch):

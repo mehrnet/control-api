@@ -1,0 +1,16 @@
+{
+  "adapters": {
+    "marzban": {"resources": ["users", "hosts", "nodes", "cores", "groups", "admins"], "batch": "adaptive"},
+    "pasarguard": {"resources": ["users", "hosts", "nodes", "cores", "groups", "admins"], "batch": "native"},
+    "xui": {"resources": ["users", "hosts", "inbounds"], "batch": "serialized"}
+  },
+  "unsafe_user": {
+    "id": 7,
+    "username": "alice",
+    "status": "active",
+    "used_traffic": 42,
+    "password": "must-not-leak",
+    "token": "must-not-leak",
+    "proxy_settings": {"vless": {"id": "must-not-leak"}}
+  }
+}

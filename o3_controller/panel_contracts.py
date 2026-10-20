@@ -238,5 +238,21 @@ def build_panel_contract(config: PanelConfig, snapshot: dict[str, Any] | None = 
                 reason=None if allowed else f"The upstream role requires {permission}.",
                 authority="upstream", batch_mode="native",
             ))
+    retained_columns = {
+        "routing": ["remark", "address", "port", "inbound_tag", "status"],
+        "nodes": ["name", "address", "port", "status", "uplink", "downlink"],
+        "inbounds": ["core_name", "remark", "protocol", "network", "security", "port"],
+    }
+    for resource in resources:
+        resource_id = str(resource["id"])
+        retained = resource_id in retained_columns
+        resource["source"] = "controller_inventory" if retained else "upstream"
+        resource["freshness"] = retained
+        if retained:
+            resource["columns"] = retained_columns[resource_id]
+        resource["status_vocabulary"] = [
+            "pending", "applying", "applied", "degraded", "failed",
+            "retiring", "suspended", "disabled",
+        ]
     return {"version": 2, "panel_id": config.id, "adapter": adapter,
             "permissions": permissions, "resources": resources, "actions": actions}

@@ -44,6 +44,21 @@ def test_resource_icons_are_complete_and_semantically_distinct():
     assert xui_resources == {key: value for key, value in expected.items() if key != "nodes"}
 
 
+def test_retained_resources_declare_source_freshness_columns_and_status_vocabulary():
+    contract = build_panel_contract(config(), {"adapter": "marzban"})
+    resources = {row["id"]: row for row in contract["resources"]}
+    for resource_id in ("routing", "nodes", "inbounds"):
+        resource = resources[resource_id]
+        assert resource["source"] == "controller_inventory"
+        assert resource["freshness"] is True
+        assert resource["columns"]
+        assert {"applied", "degraded", "failed", "suspended"} <= set(
+            resource["status_vocabulary"]
+        )
+    assert resources["users"]["source"] == "upstream"
+    assert resources["users"]["freshness"] is False
+
+
 def test_permission_projection_is_sanitized_and_defaults_to_deny():
     unknown = safe_permissions({"username": "admin", "password": "never-return-this"})
     assert unknown == {

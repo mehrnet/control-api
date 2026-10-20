@@ -46,7 +46,7 @@ from .reconcile import (
     verify_zone_current,
 )
 from .routing import RoutingOrchestrator
-from .store import LostJobLease, RECONCILIATION_LANES, Store
+from .store import RECONCILIATION_LANES, Store
 from .telemetry import (
     TelemetryCollector, _attach_access_log_health, _normalize_observability,
 )
@@ -76,6 +76,11 @@ from .incarnations import (
 from .panel_contracts import build_panel_contract
 from .panel_adapters import PanelResourceAdapter
 from .edge_lifecycle import EdgeLifecycleService
+from .retained_inventory import RetainedPanelInventory
+from .host_management_workflow import HostManagementWorkflow
+from .job_runner import execute_claimed_job
+from .operation_api import job_filters, operation_filters
+from .drill_history import load_recovery_drills
 
 
 logger = logging.getLogger("o3.controller")
@@ -181,6 +186,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     probe_dist_root = Path(os.getenv(
         "O3_PROBE_DIST", "/app/source/tools/xray-probe-go/dist",
     ))
+    deploy_data_root = Path(os.getenv("O3_DEPLOY_DATA", "/opt/o3-deploy/data"))
     store = Store(
         settings.database_path,
         expected_traffic_interval_ms=settings.telemetry_interval_seconds * 1000,
@@ -339,6 +345,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"physical_staging": physical_ms, "relay_staging": relay_ms}
 
     managed_hosts = ManagedHostService(store, prepare_routes=prepare_host_routes)
+    retained_inventory = RetainedPanelInventory(store)
     notification_service = NotificationService(
         store,
         telegram_factory=lambda token: TelegramClient(
@@ -585,72 +592,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             request.scope["raw_path"] = rewritten.encode()
         response = await call_next(request)
         if path == "/" or path.startswith("/auth/") or path.startswith("/app/"):
-            response.headers["Cache-Control"] = "no-store"
+            if "no-store" not in response.headers.get("Cache-Control", ""):
+                response.headers["Cache-Control"] = "no-store"
         return response
-
-    def apply_o3_scope_change(*, enabled: bool) -> dict[str, Any]:
-        # Enabling builds healthy backends before opening ingress. Disabling
-        # closes ingress first, then removes local routes and workloads.
-        plan = routing.build_plan()
-        zones = store.zone_connections()
-        current = {
-            str(row.get("zone_id") or row.get("id")): row
-            for row in store.current_zones()
-        }
-        active_zone_ids = {
-            zone_id for zone_id, row in current.items()
-            if str(row.get("status") or "").lower() == "connected"
-        }
-        skipped = [
-            {"zone_id": str(zone["zone_id"]), "reason": "agent is not active"}
-            for zone in zones if str(zone["zone_id"]) not in active_zone_ids
-        ]
-        zones = [
-            zone for zone in zones if str(zone["zone_id"]) in active_zone_ids
-        ]
-        first_role = "physical" if enabled else "relay"
-        ordered = sorted(
-            zones,
-            key=lambda zone: (0 if zone["role"] == first_role else 1, str(zone["zone_id"])),
-        )
-        if any(zone["role"] == "physical" for zone in ordered):
-            refresh_fleet_manifest(settings)
-        applied = []
-        failures = []
-        if enabled and not any(zone["role"] == "physical" for zone in zones):
-            failures.append({
-                "zone_id": "fleet",
-                "error": "no active physical O3 server is available",
-            })
-        for zone in ordered:
-            try:
-                applied.append(reconcile_zone(settings, store, str(zone["zone_id"])))
-            except Exception as exc:
-                failures.append({"zone_id": zone["zone_id"], "error": str(exc)})
-                # A released slot must mean every old route, registration, and
-                # container is gone. Continue collecting failures but never
-                # report the operation complete when one zone did not ack.
-        cleanup = None
-        if not enabled:
-            # Panel registrations are controller-owned and can be retired even
-            # when their former agent is offline.  A returning agent will then
-            # receive the current desired state and remove its local workload.
-            cleanup = cleanup_orphan_panel_nodes(store, {panel_id})
-            failures.extend(cleanup.get("failures") or [])
-        if not failures:
-            try:
-                managed_hosts.reconcile_diversity(
-                    plan_id=int(plan.get("plan", {}).get("id"))
-                )
-            except Exception as exc:
-                failures.append({"zone_id": "route-promotion", "error": str(exc)})
-        return {
-            "plan_id": plan.get("plan", {}).get("id"),
-            "applied": applied,
-            "skipped": skipped,
-            "cleanup": cleanup,
-            "failures": failures,
-        }
 
     def queue_o3_scope_change(*, enabled: bool, scope_name: str,
                               panel_id: str, core_id: str | None = None,
@@ -1354,6 +1298,22 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             if result.get("errors"):
                 raise RuntimeError("; ".join(map(str, result["errors"])))
             return {"panel_id": panel_id, **result}
+        if kind == "host.manage":
+            panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
+            if not panel_id:
+                raise ValueError("host management job has no panel id")
+            checkpoint("host-intent", {"panel_id": panel_id})
+            operation_event(
+                operation_id, "host.intent.apply",
+                "Applying retained O3 host intent",
+                details={"panel_id": panel_id},
+            )
+            result = host_workflow.run(panel_id, operation_id)
+            checkpoint("host-verify", {
+                "panel_id": panel_id,
+                "hosts": len(result.get("results") or []),
+            })
+            return result
         if kind == "panel.action":
             panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
             resource = str(payload.get("resource") or "").strip()
@@ -1402,9 +1362,31 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
             if not panel_id:
                 raise ValueError("panel inventory job has no panel id")
+            route_job = store.enqueue_reconciliation(
+                "routing:plan", "routing.plan", scope_type="routing",
+                scope_id="global", trigger="panel.inventory", priority=85,
+                payload={
+                    "panel_ids": [panel_id],
+                    "scan_ids": ([int(payload["scan_id"])]
+                                 if payload.get("scan_id") is not None else []),
+                },
+                reason=f"published inventory changed for {panel_id}",
+                lane="edge", exclusion_key="routing:global",
+            )
+            return {
+                "panel_id": panel_id, "status": "published",
+                "routing_work_key": route_job["work_key"],
+                "routing_generation": route_job["generation"],
+            }
+        if kind == "routing.plan":
+            trigger_panels = sorted({
+                str(value) for value in payload.get("panel_ids") or [] if str(value)
+            })
+            panel_id = trigger_panels[0] if trigger_panels else "inventory"
             operation_event(
                 operation_id, "routing.plan", "Rebuilding the route plan",
-                details={"panel_id": panel_id, "scan_id": payload.get("scan_id")},
+                details={"panel_ids": trigger_panels,
+                         "scan_ids": payload.get("scan_ids") or []},
             )
             active_before = store.routing_overview()
             before_rows = active_before.get("assignments") or []
@@ -1432,7 +1414,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 key[0] for key in set(before) | set(after)
                 if before.get(key) != after.get(key)
             }
-            affected_panels.add(panel_id)
+            affected_panels.update(trigger_panels)
             route_changes = {
                 key for key in set(before) | set(after)
                 if before.get(key) != after.get(key)
@@ -1916,46 +1898,64 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         if kind == "scope.change":
             enabled = bool(payload.get("enabled"))
             panel_id = str(payload["panel_id"])
-            core_id = payload.get("core_id")
-            tag = payload.get("tag")
-            checkpoint("fleet-converge", {
-                "panel_id": panel_id, "core_id": core_id, "tag": tag,
-                "enabled": enabled,
-            })
-            try:
-                report = apply_o3_scope_change(enabled=enabled)
-                if store.reconciliation_job_status(job["work_key"]) == "cancelled":
-                    return {"status": "cancelled", "report": report}
-                failed = bool(report.get("failures"))
-                if core_id is None:
-                    store.finish_panel_o3_change(panel_id, enabled, error=failed)
-                elif tag is None:
-                    store.finish_core_o3_change(
-                        panel_id, str(core_id), enabled, error=failed
-                    )
-                else:
-                    store.finish_inbound_o3_change(
-                        panel_id, str(core_id), str(tag), enabled, error=failed
-                    )
-                if failed:
-                    raise RuntimeError(str(report["failures"][0].get("error")))
-                enqueue_panel_scan(
-                    panel_id, trigger="o3.scope.changed",
-                    reason=f"{payload.get('scope_name')} converged", priority=65,
+            active = {str(row.get("zone_id") or row.get("id")) for row in store.current_zones()
+                      if str(row.get("status") or "").lower() == "connected"}
+            zones = [row for row in store.zone_connections()
+                     if str(row["zone_id"]) in active]
+            physical_keys = []
+            all_keys = []
+            for zone in sorted(zones, key=lambda row: row["role"] != "physical"):
+                zone_id = str(zone["zone_id"])
+                dependencies = physical_keys if zone["role"] == "relay" else []
+                child = store.enqueue_reconciliation(
+                    f"zone-reconcile:{zone_id}", "zone.reconcile",
+                    scope_type="zone", scope_id=zone_id,
+                    trigger="o3.scope.changed", priority=100,
+                    payload={"zone_id": zone_id},
+                    reason=f"apply {payload.get('scope_name')} desired state",
+                    depends_on=dependencies,
                 )
-                return report
+                all_keys.append(child["work_key"])
+                if zone["role"] == "physical":
+                    physical_keys.append(child["work_key"])
+            finalizer = store.enqueue_reconciliation(
+                f"scope-finalize:{payload.get('scope_name')}", "scope.finalize",
+                scope_type="panel", scope_id=panel_id,
+                trigger="o3.scope.changed", priority=90, payload=payload,
+                reason=f"verify {payload.get('scope_name')} convergence",
+                depends_on=all_keys,
+            )
+            checkpoint("fleet-queued", {"zones": all_keys, "finalizer": finalizer["work_key"]})
+            return {"status": "queued", "zones": all_keys,
+                    "finalizer": finalizer["work_key"], "enabled": enabled}
+        if kind == "scope.finalize":
+            enabled = bool(payload.get("enabled"))
+            panel_id = str(payload["panel_id"])
+            core_id, tag = payload.get("core_id"), payload.get("tag")
+            try:
+                plan = routing.build_plan()
+                hosts = managed_hosts.reconcile_diversity(
+                    plan_id=int((plan.get("plan") or {})["id"])
+                )
+                cleanup = cleanup_orphan_panel_nodes(store, {panel_id}) if not enabled else None
+                if core_id is None:
+                    store.finish_panel_o3_change(panel_id, enabled, error=False)
+                elif tag is None:
+                    store.finish_core_o3_change(panel_id, str(core_id), enabled, error=False)
+                else:
+                    store.finish_inbound_o3_change(panel_id, str(core_id), str(tag), enabled, error=False)
+                scan = enqueue_panel_scan(panel_id, trigger="o3.scope.changed",
+                                          reason=f"{payload.get('scope_name')} converged",
+                                          priority=65)
+                return {"status": "converged", "hosts": hosts, "cleanup": cleanup,
+                        "scan_work_key": scan["work_key"]}
             except Exception:
-                if store.reconciliation_job_status(job["work_key"]) != "cancelled":
-                    if core_id is None:
-                        store.finish_panel_o3_change(panel_id, enabled, error=True)
-                    elif tag is None:
-                        store.finish_core_o3_change(
-                            panel_id, str(core_id), enabled, error=True
-                        )
-                    else:
-                        store.finish_inbound_o3_change(
-                            panel_id, str(core_id), str(tag), enabled, error=True
-                        )
+                if core_id is None:
+                    store.finish_panel_o3_change(panel_id, enabled, error=True)
+                elif tag is None:
+                    store.finish_core_o3_change(panel_id, str(core_id), enabled, error=True)
+                else:
+                    store.finish_inbound_o3_change(panel_id, str(core_id), str(tag), enabled, error=True)
                 raise
         if kind == "certificate.issue":
             panel_id = str(payload["panel_id"])
@@ -1983,6 +1983,47 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 settings, store, zone_id,
                 force_node_refresh=bool(payload.get("force_node_refresh")),
             )
+        if kind == "zone.role-transition":
+            zone_id = str(payload["zone_id"])
+            role = str(payload["role"])
+            old = store.zone_connection(zone_id)
+            if old is None:
+                raise RuntimeError(f"zone {zone_id} no longer exists")
+            if role == "relay" and not any(
+                zone["role"] == "physical" and zone["zone_id"] != zone_id
+                for zone in store.zone_connections()
+            ):
+                raise RuntimeError("at least one physical backend must remain")
+            number = routing_digit(payload, role, old.get("node_number"))
+            checkpoint("role-registry", {"zone_id": zone_id, "role": role})
+            try:
+                updated = store.upsert_zone({
+                    **old, **payload, "id": zone_id, "role": role,
+                    "node_number": number, "api_token": old["api_token"],
+                    "api_url": payload.get("api_url") or old["api_url"],
+                }, zone_id)
+                zone_dns.sync(updated)
+                runtime = reconcile_zone(
+                    settings, store, zone_id,
+                    force_node_refresh=role == "physical",
+                )
+                route_job = store.enqueue_reconciliation(
+                    "routing:plan", "routing.plan", scope_type="routing",
+                    scope_id="global", trigger="zone.role-transition",
+                    priority=100, payload={"zone_ids": [zone_id]},
+                    reason=f"zone {zone_id} changed role to {role}",
+                    depends_on=[str(job["work_key"])], lane="edge",
+                    exclusion_key="routing:global",
+                )
+                return {"status": "staged", "zone": updated, "runtime": runtime,
+                        "routing_work_key": route_job["work_key"]}
+            except Exception:
+                store.upsert_zone({**old, "id": zone_id}, zone_id)
+                try:
+                    zone_dns.sync(old)
+                except Exception:
+                    pass
+                raise
         if kind == "zone.dns":
             zone_id = str(payload["zone_id"])
             zone = store.zone_connection(zone_id)
@@ -2021,108 +2062,20 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 if stop_event.wait(0.5):
                     return
                 continue
-            started = time.monotonic()
-            operation_id = store.start_operation(
-                "reconciliation." + str(job["kind"]), trigger=str(job["trigger"]),
-                resource_id=str(job["work_key"]),
-            )
-            store.attach_reconciliation_operation(
-                job["work_key"], operation_id,
-                claim_token=str(job["claim_token"]),
-                lease_epoch=int(job["lease_epoch"]),
-            )
-            job_context.claim_token = str(job["claim_token"])
-            job_context.lease_epoch = int(job["lease_epoch"])
-            lease_stop = threading.Event()
-            lease_lost: list[Exception] = []
+            def set_context(claimed: dict[str, Any]) -> None:
+                job_context.claim_token = str(claimed["claim_token"])
+                job_context.lease_epoch = int(claimed["lease_epoch"])
 
-            def renew_lease() -> None:
-                # Renewal is deliberately independent of operation checkpoints:
-                # external calls can block for several minutes.  If ownership
-                # is lost, finishing the job will reject publication and the
-                # next owner can safely converge from durable desired state.
-                while not lease_stop.wait(30):
-                    try:
-                        store.renew_reconciliation_job_lease(
-                            str(job["work_key"]),
-                            claim_token=str(job["claim_token"]),
-                            lease_epoch=int(job["lease_epoch"]),
-                        )
-                    except LostJobLease as exc:
-                        lease_lost.append(exc)
-                        return
-                    except Exception:
-                        # A transient database/network failure must not turn
-                        # an otherwise valid claim into a false lease loss.
-                        # The next heartbeat retries before the 15-minute
-                        # expiry, while the durable completion check remains
-                        # the final ownership fence.
-                        continue
-
-            lease_thread = threading.Thread(
-                target=renew_lease,
-                name=f"o3-lease-{str(job['work_key'])[:32]}", daemon=True,
-            )
-            lease_thread.start()
-            try:
-                result = run_reconciliation_job(job, operation_id)
-                if lease_lost:
-                    raise LostJobLease(str(lease_lost[-1]))
-                queue_status = store.finish_reconciliation_job(
-                    job["work_key"], int(job["claimed_generation"]),
-                    claim_token=str(job["claim_token"]),
-                    lease_epoch=int(job["lease_epoch"]),
-                )
-                final = {"queue_status": queue_status, "result": result,
-                         "work_key": job["work_key"]}
-                store.finish_operation(operation_id, "succeeded", result=final)
-                store.record_worker_health(
-                    f"reconciliation-{lane}", success=True,
-                    duration_ms=round((time.monotonic() - started) * 1000),
-                    details={"work_key": job["work_key"], "queue_status": queue_status,
-                             "lane": lane},
-                )
-                transient_failure = False
-            except LostJobLease as exc:
-                store.finish_operation(
-                    operation_id, "interrupted",
-                    result={"queue_status": "lease-lost", "work_key": job["work_key"]},
-                    error=str(exc),
-                )
-                store.record_worker_health(
-                    f"reconciliation-{lane}", success=False,
-                    duration_ms=round((time.monotonic() - started) * 1000),
-                    error=str(exc),
-                    details={"work_key": job["work_key"], "queue_status": "lease-lost",
-                             "lane": lane},
-                )
-            except Exception as exc:
-                try:
-                    queue_status = store.finish_reconciliation_job(
-                        job["work_key"], int(job["claimed_generation"]),
-                        claim_token=str(job["claim_token"]),
-                        lease_epoch=int(job["lease_epoch"]), error=str(exc),
-                    )
-                except LostJobLease:
-                    queue_status = "lease-lost"
-                store.finish_operation(
-                    operation_id, "failed",
-                    result={"queue_status": queue_status, "work_key": job["work_key"]},
-                    error=str(exc),
-                )
-                store.record_worker_health(
-                    f"reconciliation-{lane}", success=False,
-                    duration_ms=round((time.monotonic() - started) * 1000), error=str(exc),
-                    details={"work_key": job["work_key"], "queue_status": queue_status,
-                             "lane": lane},
-                )
-            finally:
-                lease_stop.set()
-                lease_thread.join(timeout=1)
+            def clear_context() -> None:
                 job_context.work_key = None
                 job_context.phase = None
                 job_context.claim_token = None
                 job_context.lease_epoch = None
+
+            transient_failure = not execute_claimed_job(
+                store, job, lane, run_reconciliation_job,
+                on_claim=set_context, on_release=clear_context,
+            )
 
     def routing_digit(data: dict[str, Any], role: str, fallback: Any = None) -> int | None:
         if role in {"relay", "auto"}:
@@ -2165,6 +2118,28 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         )
         store.request_panel_inventory(panel_id)
         return job
+
+    def host_management_authority(panel_id: str) -> tuple[bool, str | None]:
+        config = store.panel_config(panel_id)
+        if config is None:
+            return False, "panel no longer exists"
+        contract = build_panel_contract(config, store.latest_panel_snapshot(panel_id))
+        action = next(
+            (item for item in contract.get("actions", []) if item.get("id") == "hosts.manage"),
+            None,
+        )
+        permissions = contract.get("permissions") or {}
+        allowed = bool(
+            action and action.get("enabled") is True
+            and action.get("authority") == "upstream"
+            and permissions.get("authoritative") is True
+        )
+        return allowed, ((action or {}).get("reason") if not allowed else None)
+
+    host_workflow = HostManagementWorkflow(
+        store, managed_hosts, authorized=host_management_authority,
+        enqueue_scan=enqueue_panel_scan,
+    )
 
     def enqueue_infrastructure_dns(*, zone_ids: list[str] | None = None,
                                    route_numbers: list[int] | None = None,
@@ -2247,26 +2222,37 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             distributed_acquired = inventory_scan_guard.acquire(timeout=remaining_wait)
             if not distributed_acquired:
                 raise HTTPException(status_code=409, detail="snapshot commit busy")
-            scan_id = store.begin_scan()
-            store.seed_scan_from_latest(scan_id, exclude_panel_id=panel.id)
             config = {
                 "id": panel.id, "name": panel.name, "base_url": panel.base_url,
             }
-            store.save_panel(scan_id, config, result)
             failures = [str(value) for value in result.get("errors") or []]
-            store.finish_scan(
-                scan_id, "degraded" if failures else "ok",
-                "\n".join(failures) or None,
+            canonical = json.dumps(result, sort_keys=True, separators=(",", ":"),
+                                   ensure_ascii=False, default=str)
+            routing_value = {
+                key: result.get(key)
+                for key in ("hosts", "inbounds", "nodes", "egress_outbounds",
+                            "inbound_egress_bindings")
+                if key in result
+            }
+            routing_canonical = json.dumps(
+                routing_value, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False, default=str,
             )
-            if not failures and store.route_plan_needs_refresh(scan_id):
-                for changed_panel_id in store.route_plan_changed_panels(scan_id):
-                    store.enqueue_reconciliation(
-                        f"panel-inventory:{changed_panel_id}", "panel.inventory",
-                        scope_type="panel", scope_id=changed_panel_id,
-                        trigger="inventory.scan", priority=70,
-                        payload={"panel_id": changed_panel_id, "scan_id": scan_id},
-                        reason=f"forwarding inventory changed in scan {scan_id}",
-                    )
+            publication = store.publish_panel_inventory(
+                config, result,
+                content_hash=hashlib.sha256(canonical.encode()).hexdigest(),
+                routing_hash=hashlib.sha256(routing_canonical.encode()).hexdigest(),
+                next_due_seconds=max(60, settings.scan_interval_seconds),
+            )
+            scan_id = int(publication["scan_id"])
+            if not failures and publication["routing_changed"]:
+                store.enqueue_reconciliation(
+                    f"panel-inventory:{panel_id}", "panel.inventory",
+                    scope_type="panel", scope_id=panel_id,
+                    trigger="inventory.scan", priority=70,
+                    payload={"panel_id": panel_id, "scan_id": scan_id},
+                    reason=f"forwarding inventory changed in scan {scan_id}",
+                )
             duration_ms = round((time.monotonic() - started) * 1000)
             store.record_worker_health(
                 f"inventory-{panel.id}", success=not failures,
@@ -2282,28 +2268,25 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 details={"scan_id": scan_id, "panel_id": panel.id,
                          "warnings": len(failures)},
             )
-            canonical = json.dumps(result, sort_keys=True, separators=(",", ":"),
-                                   ensure_ascii=False, default=str)
-            routing_value = {
-                key: result.get(key)
-                for key in ("hosts", "inbounds", "nodes", "egress_outbounds",
-                            "inbound_egress_bindings")
-                if key in result
-            }
-            routing_canonical = json.dumps(
-                routing_value, sort_keys=True, separators=(",", ":"),
-                ensure_ascii=False, default=str,
-            )
-            store.complete_panel_inventory(
-                panel_id, scan_id,
-                content_hash=hashlib.sha256(canonical.encode()).hexdigest(),
-                routing_hash=hashlib.sha256(routing_canonical.encode()).hexdigest(),
-                next_due_seconds=max(60, settings.scan_interval_seconds),
-            )
+            resumable = []
+            for intent in store.managed_host_intents(panel_id, actionable_only=True):
+                host = store.published_panel_host(panel_id, str(intent["host_id"]))
+                if host is None:
+                    continue
+                disabled = bool(host.get("is_disabled") or host.get("isDisabled"))
+                if not bool(intent["desired_managed"]) or not disabled:
+                    resumable.append(str(intent["host_id"]))
+            if resumable:
+                store.enqueue_reconciliation(
+                    f"host-manage:{panel_id}", "host.manage",
+                    scope_type="panel", scope_id=panel_id,
+                    trigger="panel.inventory.published", priority=80,
+                    payload={"panel_id": panel_id},
+                    reason=("published inventory made managed-host intent actionable: "
+                            + ", ".join(resumable[:20])),
+                )
             return scan_id
         except Exception as exc:
-            if scan_id is not None:
-                store.finish_scan(scan_id, "failed", "snapshot commit failed")
             store.fail_panel_inventory(panel_id, str(exc))
             raise
         finally:
@@ -2314,135 +2297,50 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
     def scan_all(*, wait_seconds: float = 0,
                  panel_id: str | None = None,
                  operation_id: str | None = None) -> int:
-        wait_seconds = max(0.0, float(wait_seconds))
-        operation_event(
-            operation_id, "scan.wait", "Waiting for the inventory scanner",
-            details={"scope": panel_id or "all", "wait_seconds": wait_seconds},
-        )
-        wait_started = time.monotonic()
-        acquired = (
-            lock.acquire(timeout=wait_seconds)
-            if wait_seconds
-            else lock.acquire(blocking=False)
-        )
-        if not acquired:
-            operation_event(
-                operation_id, "scan.busy", "Inventory scanner remained busy",
-                level="error",
-            )
-            raise HTTPException(status_code=409, detail="scan already running")
-        remaining_wait = max(0.0, wait_seconds - (time.monotonic() - wait_started))
-        distributed_acquired = False
-        scan_id: int | None = None
+        """Compatibility wrapper over atomic per-panel publication.
+
+        A fleet request is intentionally a sequence of independent retained
+        generations. One unavailable panel cannot roll back or hide successful
+        publications from the others, and no network request runs while the
+        snapshot publication lock is held.
+        """
         started = time.monotonic()
-        try:
-            distributed_acquired = inventory_scan_guard.acquire(timeout=remaining_wait)
-            if not distributed_acquired:
-                operation_event(
-                    operation_id, "scan.busy",
-                    "Inventory scanner is active on another controller replica",
-                    level="error",
-                )
-                raise HTTPException(status_code=409, detail="scan already running")
-            # Scan initialization writes to SQLite and can fail while another
-            # bounded writer is briefly busy.  Keep it inside the protected
-            # region so the process-local lock is always released.  Previously
-            # an exception from begin_scan() leaked the lock permanently and
-            # every subsequent manual revision reported "scan already running".
-            scan_id = store.begin_scan()
-            operation_event(
-                operation_id, "scan.started", "Fresh inventory scan started",
-                details={"scan_id": scan_id, "scope": panel_id or "all"},
-            )
-            if panel_id is not None:
-                store.seed_scan_from_latest(scan_id, exclude_panel_id=panel_id)
-            store.record_worker_health(
-                "inventory", started_at=datetime.now(timezone.utc).isoformat()
-            )
-            failures: list[str] = []
-            panels = store.panel_configs()
-            if panel_id is not None:
-                panels = [panel for panel in panels if panel.id == panel_id]
-                if not panels:
-                    raise KeyError(panel_id)
-            for panel in panels:
-                config = {
-                    "id": panel.id,
-                    "name": panel.name,
-                    "base_url": panel.base_url,
-                }
-                try:
-                    operation_event(
-                        operation_id, "scan.panel", f"Scanning {panel.name}",
-                        details={"scan_id": scan_id, "panel_id": panel.id},
-                    )
-                    result = panel_client(panel).scan()
-                    store.save_panel(scan_id, config, result)
-                    failures.extend(result.get("errors") or [])
-                    operation_event(
-                        operation_id, "scan.panel.complete",
-                        f"Inventory received from {panel.name}",
-                        details={"scan_id": scan_id, "panel_id": panel.id,
-                                 "warnings": len(result.get("errors") or [])},
-                    )
-                except Exception as exc:
-                    failures.append(f"{panel.id}: {exc}")
-                    store.save_panel(scan_id, config, {"errors": [str(exc)]})
-                    operation_event(
-                        operation_id, "scan.panel.failed",
-                        f"Inventory failed for {panel.name}", level="error",
-                        details={"scan_id": scan_id, "panel_id": panel.id,
-                                 "error": str(exc)},
-                    )
-            store.finish_scan(scan_id, "degraded" if failures else "ok", "\n".join(failures) or None)
-            # Keep host management usable after operators add or remove
-            # inbounds. Reuse the latest probe matrix and only create a plan
-            # when forwarding-relevant inventory actually changed. A scan is
-            # still considered successful if no probe matrix exists yet.
-            if not failures and store.route_plan_needs_refresh(scan_id):
-                for changed_panel_id in store.route_plan_changed_panels(scan_id):
-                    store.enqueue_reconciliation(
-                        f"panel-inventory:{changed_panel_id}", "panel.inventory",
-                        scope_type="panel", scope_id=changed_panel_id,
-                        trigger="inventory.scan", priority=70,
-                        payload={"panel_id": changed_panel_id, "scan_id": scan_id},
-                        reason=f"forwarding inventory changed in scan {scan_id}",
-                    )
-            store.record_worker_health(
-                "inventory", success=not failures,
-                duration_ms=round((time.monotonic() - started) * 1000),
-                error="\n".join(failures) or None,
-                details={
-                    "scan_id": scan_id,
-                    "status": "degraded" if failures else "ok",
-                    "scope": panel_id or "all",
-                },
-            )
-            operation_event(
-                operation_id, "scan.complete", "Fresh inventory scan completed",
-                level="warning" if failures else "info",
-                details={"scan_id": scan_id,
-                         "status": "degraded" if failures else "ok",
-                         "failure_count": len(failures)},
-            )
-            return scan_id
-        except Exception as exc:
-            if scan_id is not None:
-                store.finish_scan(scan_id, "failed", str(exc))
-            store.record_worker_health(
-                "inventory", success=False,
-                duration_ms=round((time.monotonic() - started) * 1000), error=str(exc),
-                details={"scan_id": scan_id, "status": "failed"},
-            )
-            operation_event(
-                operation_id, "scan.failed", "Fresh inventory scan failed",
-                level="error", details={"scan_id": scan_id, "error": str(exc)},
-            )
-            raise
-        finally:
-            if distributed_acquired:
-                inventory_scan_guard.release()
-            lock.release()
+        panels = store.panel_configs()
+        if panel_id is not None:
+            panels = [panel for panel in panels if panel.id == panel_id]
+            if not panels:
+                raise KeyError(panel_id)
+        failures: list[str] = []
+        published: list[int] = []
+        for panel in panels:
+            try:
+                published.append(scan_panel_inventory(
+                    panel_id=panel.id, wait_seconds=wait_seconds,
+                    operation_id=operation_id,
+                ))
+            except Exception as exc:
+                failures.append(f"{panel.id}: {exc}")
+                if panel_id is not None:
+                    raise
+        if not published:
+            raise RuntimeError("no panel inventory generation was published")
+        scan_id = published[-1]
+        store.record_worker_health(
+            "inventory", success=not failures,
+            duration_ms=round((time.monotonic() - started) * 1000),
+            error="\n".join(failures) or None,
+            details={"scan_id": scan_id, "published_scan_ids": published,
+                     "status": "degraded" if failures else "ok",
+                     "scope": panel_id or "all"},
+        )
+        operation_event(
+            operation_id, "scan.complete", "Fresh inventory scan completed",
+            level="warning" if failures else "info",
+            details={"scan_id": scan_id, "published_scan_ids": published,
+                     "status": "degraded" if failures else "ok",
+                     "failure_count": len(failures)},
+        )
+        return scan_id
 
     def scan_loop() -> None:
         # Known O3 mutations enqueue panel.scan immediately.  The slower audit
@@ -2755,33 +2653,20 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             )
 
             def reconcile_phase(phase: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                if not phase:
-                    return []
-
-                def apply_zone(zone: dict[str, Any]) -> dict[str, Any]:
-                    zone_id = str(zone["zone_id"])
-                    with reconcile_locks_guard:
-                        zone_lock = reconcile_locks.setdefault(zone_id, threading.Lock())
-                    if not zone_lock.acquire(blocking=False):
-                        raise RuntimeError("already reconciling")
-                    try:
-                        return reconcile_zone(settings, store, zone_id)
-                    finally:
-                        zone_lock.release()
-
                 completed: list[dict[str, Any]] = []
-                with ThreadPoolExecutor(max_workers=min(4, len(phase))) as executor:
-                    futures = {
-                        executor.submit(apply_zone, zone): str(zone["zone_id"])
-                        for zone in phase
-                    }
-                    for future in as_completed(futures):
-                        try:
-                            completed.append(future.result())
-                        except Exception as exc:
-                            report["failures"].append({
-                                "scope": futures[future], "error": str(exc),
-                            })
+                for zone in phase:
+                    zone_id = str(zone["zone_id"])
+                    queued = store.enqueue_reconciliation(
+                        f"zone-reconcile:{zone_id}", "zone.reconcile",
+                        scope_type="zone", scope_id=zone_id,
+                        trigger="maintenance.dirty-zone", priority=45,
+                        payload={"zone_id": zone_id},
+                        reason="maintenance detected local agent drift",
+                    )
+                    completed.append({
+                        "zone_id": zone_id, "status": "queued",
+                        "work_key": queued["work_key"],
+                    })
                 return completed
 
             physical = [
@@ -2946,6 +2831,41 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 report["cleanup"] = {
                     "status": "queued", "work_key": cleanup_job["work_key"]
                 }
+                # Exercise retained rollback eligibility weekly without
+                # staging, promoting, or changing DNS. Coalescing keeps one
+                # drill per source plan even across worker leadership changes.
+                now_ms = int(time.time() * 1000)
+                last_drill_ms = int(store.controller_setting(
+                    "last_route_rollback_drill_ms", 0
+                ) or 0)
+                if now_ms - last_drill_ms >= 7 * 24 * 60 * 60 * 1000:
+                    active_plan_id = store.active_route_plan_id()
+                    source_plan = next((
+                        row for row in store.route_plan_history(limit=20)["plans"]
+                        if int(row["id"]) != int(active_plan_id or 0)
+                        and bool(row.get("healthy"))
+                    ), None)
+                    if source_plan:
+                        drill_job = store.enqueue_reconciliation(
+                            f"routing:rollback-drill:{source_plan['id']}",
+                            "routing.rollback-drill", scope_type="routing",
+                            scope_id=str(source_plan["id"]),
+                            trigger="scheduled.rollback-drill", priority=5,
+                            payload={"source_plan_id": int(source_plan["id"])},
+                            reason="weekly retained route rollback readiness drill",
+                        )
+                        report["rollback_drill"] = {
+                            "status": "queued", "work_key": drill_job["work_key"],
+                            "source_plan_id": int(source_plan["id"]),
+                        }
+                        store.save_controller_setting(
+                            "last_route_rollback_drill_ms", now_ms
+                        )
+                    else:
+                        report["rollback_drill"] = {
+                            "status": "deferred",
+                            "reason": "no healthy retained non-active plan",
+                        }
                 last_deep_audit = time.monotonic()
                 store.save_controller_setting(
                     "last_deep_audit_ms", int(time.time() * 1000)
@@ -4114,6 +4034,10 @@ exec sudo "$tmp"
             "probe_vantage_incidents": store.probe_vantage_incidents(limit=30),
             "panel_freshness": inventory_counter.get("panels")
             if inventory_counter else store.panel_inventory_freshness(),
+            "recovery_drills": load_recovery_drills({
+                "api_failover": deploy_data_root / "failure-drills.jsonl",
+                "control_plane": deploy_data_root / "control-plane-drills.jsonl",
+            }),
         }
 
     @app.get(prefix + "/api/v1/admin/accounts")
@@ -4323,11 +4247,25 @@ exec sudo "$tmp"
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get(prefix + "/api/v1/admin/runs")
-    def admin_runs(request: Request, limit: int = 100) -> dict[str, Any]:
+    def admin_runs(request: Request, limit: int = 100,
+                   status: str | None = None, kind: str | None = None,
+                   panel_id: str | None = None, actor: str | None = None,
+                   reason: str | None = None, since: str | None = None,
+                   until: str | None = None, cursor: str | None = None) -> dict[str, Any]:
         require_root_session(request)
         if limit < 1 or limit > 500:
             raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
-        runs = store.operations(limit=limit, include_events=False)
+        try:
+            filters = operation_filters(
+                status=status, kind=kind, panel_id=panel_id, actor=actor,
+                reason=reason, since=since, until=until, cursor=cursor,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        page = store.operations_page(
+            limit=limit, include_events=False, **filters,
+        )
+        runs = page["operations"]
         terminal_durations = sorted(
             int(item["duration_ms"])
             for item in runs
@@ -4337,20 +4275,17 @@ exec sudo "$tmp"
             len(terminal_durations) - 1,
             (len(terminal_durations) * 95 + 99) // 100 - 1,
         )) if terminal_durations else None
-        statuses: dict[str, int] = {}
-        for item in runs:
-            status = str(item.get("status") or "unknown")
-            statuses[status] = statuses.get(status, 0) + 1
         queue_summary = store.reconciliation_queue_summary()
         return {
             "runs": runs,
             "summary": {
-                "statuses": statuses,
+                "statuses": page["summary"]["statuses"],
                 "p95_duration_ms": (
                     terminal_durations[p95_index] if p95_index is not None else None
                 ),
-                "visible": len(runs),
+                "visible": len(runs), "count": page["count"],
             },
+            "next_cursor": page["next_cursor"],
             "queue": {
                 "summary": queue_summary,
                 "jobs": store.reconciliation_jobs(limit=min(limit, 250)),
@@ -4370,11 +4305,22 @@ exec sudo "$tmp"
         return {"run": operation, "jobs": jobs}
 
     @app.get(prefix + "/api/v1/operations")
-    def operations(request: Request, limit: int = 100) -> dict[str, Any]:
+    def operations(request: Request, limit: int = 100,
+                   status: str | None = None, kind: str | None = None,
+                   panel_id: str | None = None, actor: str | None = None,
+                   reason: str | None = None, since: str | None = None,
+                   until: str | None = None, cursor: str | None = None) -> dict[str, Any]:
         require_account_session(request)
         if limit < 1 or limit > 500:
             raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
-        return {"operations": store.operations(limit=limit, include_events=True)}
+        try:
+            filters = operation_filters(
+                status=status, kind=kind, panel_id=panel_id, actor=actor,
+                reason=reason, since=since, until=until, cursor=cursor,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return store.operations_page(limit=limit, include_events=True, **filters)
 
     @app.get(prefix + "/api/v1/panels/{panel_id}/operations")
     def panel_operations(panel_id: str, request: Request,
@@ -4392,13 +4338,30 @@ exec sudo "$tmp"
         }
 
     @app.get(prefix + "/api/v1/reconciliation-jobs")
-    def reconciliation_jobs(request: Request, limit: int = 100) -> dict[str, Any]:
-        require_account_session(request)
+    def reconciliation_jobs(request: Request, limit: int = 100,
+                            status: str | None = None, kind: str | None = None,
+                            lane: str | None = None,
+                            scope_id: str | None = None,
+                            actor: str | None = None, reason: str | None = None,
+                            since: str | None = None, until: str | None = None,
+                            cursor: str | None = None) -> dict[str, Any]:
+        require_root_session(request)
         if limit < 1 or limit > 500:
             raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
+        try:
+            filters = job_filters(
+                status=status, kind=kind, lane=lane, scope_id=scope_id,
+                actor=actor, reason=reason, since=since, until=until,
+                cursor=cursor,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        page = store.reconciliation_jobs_page(limit=limit, **filters)
         return {
-            "summary": store.reconciliation_queue_summary(),
-            "jobs": store.reconciliation_jobs(limit=limit),
+            **page,
+            "filters": {"status": status, "kind": kind, "lane": lane,
+                        "scope_id": scope_id, "actor": actor, "reason": reason,
+                        "since": since, "until": until, "cursor": cursor},
         }
 
     @app.get(prefix + "/api/v1/releases/current")
@@ -4413,11 +4376,27 @@ exec sudo "$tmp"
             value["release_error"] = str(exc)
         return value
 
+    @app.get(prefix + "/api/v1/reconciliation-jobs/{work_key:path}")
+    def reconciliation_job(work_key: str, request: Request) -> dict[str, Any]:
+        require_root_session(request)
+        job = store.reconciliation_job(work_key)
+        if job is None:
+            raise HTTPException(status_code=404, detail="job not found")
+        return {"job": job}
+
     @app.post(prefix + "/api/v1/reconciliation-jobs/{work_key:path}/retry")
     def retry_reconciliation_job(work_key: str, request: Request) -> dict[str, Any]:
-        require_account_session(request)
+        principal = require_root_session(request)
         try:
-            return {"job": store.retry_reconciliation_job(work_key)}
+            job = store.retry_reconciliation_job(work_key)
+            store.record_audit_event(
+                actor_id=str(principal.get("account_id") or "root"),
+                actor_role="root", action="reconciliation.retry",
+                resource_type="reconciliation_job", resource_id=work_key,
+                reason=request.headers.get("x-o3-reason"),
+                details={"kind": job.get("kind"), "generation": job.get("generation")},
+            )
+            return {"job": job}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="job not found") from exc
         except ValueError as exc:
@@ -4425,13 +4404,32 @@ exec sudo "$tmp"
 
     @app.post(prefix + "/api/v1/reconciliation-jobs/{work_key:path}/cancel")
     def cancel_reconciliation_job(work_key: str, request: Request) -> dict[str, Any]:
-        require_account_session(request)
+        principal = require_root_session(request)
         try:
-            return {"job": store.cancel_reconciliation_job(work_key)}
+            job = store.cancel_reconciliation_job(work_key)
+            store.record_audit_event(
+                actor_id=str(principal.get("account_id") or "root"),
+                actor_role="root", action="reconciliation.cancel",
+                resource_type="reconciliation_job", resource_id=work_key,
+                reason=request.headers.get("x-o3-reason"),
+                details={"kind": job.get("kind"), "generation": job.get("generation")},
+            )
+            return {"job": job}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="job not found") from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get(prefix + "/api/v1/admin/audit-events")
+    def audit_events(request: Request, limit: int = 100,
+                     actor_id: str | None = None, action: str | None = None,
+                     resource_type: str | None = None,
+                     resource_id: str | None = None) -> dict[str, Any]:
+        require_root_session(request)
+        return {"events": store.audit_events(
+            limit=limit, actor_id=actor_id, action=action,
+            resource_type=resource_type, resource_id=resource_id,
+        )}
 
     @app.get(prefix + "/api/v1/zones")
     def zones(detail: bool = False) -> dict[str, Any]:
@@ -5274,9 +5272,11 @@ exec sudo "$tmp"
             raise HTTPException(status_code=401, detail="authentication required")
         return principal
 
-    def require_root_session(request: Request) -> None:
-        if require_account_session(request).get("role") != "root":
+    def require_root_session(request: Request) -> dict[str, Any]:
+        principal = require_account_session(request)
+        if principal.get("role") != "root":
             raise HTTPException(status_code=403, detail="root account required")
+        return principal
 
     @app.get(prefix + "/api/v1/settings/access-logs")
     def access_log_settings(request: Request) -> dict[str, Any]:
@@ -5528,12 +5528,20 @@ exec sudo "$tmp"
 
     @app.post(prefix + "/api/v1/domain-providers/{provider_id}/reveal-token")
     def reveal_provider_token(provider_id: str, request: Request) -> JSONResponse:
-        require_account_session(request)
+        principal = require_root_session(request)
+        reason = str(request.headers.get("x-o3-reason") or "").strip()
+        if not reason:
+            raise HTTPException(status_code=400, detail="a reveal reason is required")
         try:
             secrets = providers.secrets(provider_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail="Provider not found") from exc
-        return JSONResponse(secrets, headers={"Cache-Control": "no-store"})
+        store.record_audit_event(
+            actor_id=str(principal.get("account_id") or "root"), actor_role="root",
+            action="secret.reveal", resource_type="domain_provider",
+            resource_id=provider_id, reason=reason,
+        )
+        return JSONResponse(secrets, headers={"Cache-Control": "no-store, private", "Pragma": "no-cache"})
 
     @app.get(prefix + "/api/v1/domain-providers/{provider_id}/domains")
     def provider_domains(provider_id: str, request: Request) -> dict[str, Any]:
@@ -5603,12 +5611,20 @@ exec sudo "$tmp"
 
     @app.post(prefix + "/api/v1/server-providers/{provider_id}/reveal-token")
     def reveal_server_provider_token(provider_id: str, request: Request) -> JSONResponse:
-        require_account_session(request)
+        principal = require_root_session(request)
+        reason = str(request.headers.get("x-o3-reason") or "").strip()
+        if not reason:
+            raise HTTPException(status_code=400, detail="a reveal reason is required")
         try:
             secrets = server_providers.secrets(provider_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return JSONResponse(secrets, headers={"Cache-Control": "no-store"})
+        store.record_audit_event(
+            actor_id=str(principal.get("account_id") or "root"), actor_role="root",
+            action="secret.reveal", resource_type="server_provider",
+            resource_id=provider_id, reason=reason,
+        )
+        return JSONResponse(secrets, headers={"Cache-Control": "no-store, private", "Pragma": "no-cache"})
 
     @app.post(prefix + "/api/v1/server-providers/{provider_id}/test")
     def test_server_provider(provider_id: str, request: Request) -> dict[str, Any]:
@@ -5663,7 +5679,7 @@ exec sudo "$tmp"
     @app.post(prefix + "/api/v1/server-providers/{provider_id}/actions/{action}")
     def run_server_provider_action(provider_id: str, action: str, data: dict[str, Any],
                                    request: Request) -> dict[str, Any]:
-        require_account_session(request)
+        principal = require_account_session(request)
         idempotency_key = str(request.headers.get("idempotency-key") or "").strip()
         if action in server_providers.IDEMPOTENT_ACTIONS and not idempotency_key:
             raise HTTPException(
@@ -5675,6 +5691,9 @@ exec sudo "$tmp"
         operation_id = store.start_operation(
             "server-provider-action", trigger="api", resource_id=provider_id,
             correlation_id=idempotency_key or None,
+            actor_id=str(principal.get("account_id") or "account"),
+            actor_role=str(principal.get("role") or "user"),
+            reason=str(data.get("reason") or "").strip() or None,
         )
         store.record_operation_event(operation_id, "provider-request", f"Running {action}",
                                      details={"provider_id": provider_id, "action": action,
@@ -5778,46 +5797,110 @@ exec sudo "$tmp"
         except CloudflareError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    @app.put(prefix + "/api/v1/hosts/{panel_id}/{host_id}/managed")
-    async def set_host_managed(panel_id: str, host_id: str, request: Request) -> dict[str, Any]:
-        require_account_session(request)
+    async def accept_host_management(
+        panel_id: str, host_ids: list[str], managed: bool, request: Request,
+        *, reason: str | None = None,
+    ) -> JSONResponse:
+        principal = require_account_session(request)
         config = store.panel_config(panel_id)
         if config is None:
             raise HTTPException(status_code=404, detail="panel not found")
-        contract = build_panel_contract(config, store.latest_panel_snapshot(panel_id))
-        action = next(
-            (item for item in contract.get("actions", []) if item.get("id") == "hosts.manage"),
-            None,
-        )
-        permissions = contract.get("permissions") or {}
-        allowed = bool(
-            action
-            and action.get("enabled") is True
-            and action.get("authority") == "upstream"
-            and permissions.get("authoritative") is True
-        )
+        allowed, denied_reason = host_management_authority(panel_id)
         if not allowed:
-            reason = action.get("reason") if action else None
             raise HTTPException(
                 status_code=403,
-                detail=reason or "host management is not authorized for this panel",
+                detail=denied_reason or "host management is not authorized for this panel",
             )
+        normalized = sorted({str(value).strip() for value in host_ids if str(value).strip()})
+        if not normalized or len(normalized) > 500:
+            raise HTTPException(status_code=400, detail="host_ids must contain 1 to 500 hosts")
+        missing = [
+            host_id for host_id in normalized
+            if store.published_panel_host(panel_id, host_id) is None
+            and store.managed_host(panel_id, host_id) is None
+        ]
+        if missing:
+            raise HTTPException(
+                status_code=409,
+                detail="hosts are absent from retained inventory: " + ", ".join(missing[:20]),
+            )
+        idempotency_key = str(
+            request.headers.get("idempotency-key")
+            or request.headers.get("x-request-id")
+            or secrets.token_hex(16)
+        ).strip()
+        if len(idempotency_key) > 128:
+            raise HTTPException(status_code=400, detail="idempotency key is too long")
+        correlation_id = f"host-manage:{panel_id}:{idempotency_key}"
+        existing = store.operation_by_correlation(correlation_id)
+        if existing is not None:
+            return JSONResponse({
+                "status": "accepted", "duplicate": True,
+                "panel_id": panel_id, "managed": managed,
+                "operation_id": existing["id"],
+                "work_key": existing.get("resource_id") or f"host-manage:{panel_id}",
+            }, status_code=202)
+        operation_id = store.start_operation(
+            "host.management", trigger="operator", panel_id=panel_id,
+            resource_id=f"host-manage:{panel_id}", correlation_id=correlation_id,
+            actor_id=str(principal.get("account_id") or "account"),
+            actor_role=str(principal.get("role") or "user"), reason=reason,
+        )
+        intents = store.request_managed_host_intents(
+            panel_id, normalized, managed,
+            requested_by=str(principal.get("account_id") or principal.get("role") or "account"),
+            reason=reason, idempotency_key=idempotency_key,
+            operation_id=operation_id,
+        )
+        job = store.enqueue_reconciliation(
+            f"host-manage:{panel_id}", "host.manage",
+            scope_type="panel", scope_id=panel_id,
+            trigger="operator.host-management", priority=110,
+            payload={"panel_id": panel_id, "accepted_operation_id": operation_id},
+            reason=reason or f"operator set {len(normalized)} host(s) managed={managed}",
+        )
+        operation_event(
+            operation_id, "host.intent.accepted",
+            f"Accepted {len(normalized)} managed-host intent change(s)",
+            details={"panel_id": panel_id, "managed": managed,
+                     "host_ids": normalized, "work_key": job["work_key"]},
+        )
+        store.record_audit_event(
+            actor_id=str(principal.get("account_id") or principal.get("role") or "account"),
+            actor_role=str(principal.get("role") or "user"),
+            action="host.management.request",
+            resource_type="panel", resource_id=panel_id, reason=reason,
+            details={"managed": managed, "host_ids": normalized,
+                     "operation_id": operation_id, "work_key": job["work_key"]},
+        )
+        return JSONResponse({
+            "status": "accepted", "panel_id": panel_id, "managed": managed,
+            "operation_id": operation_id, "work_key": job["work_key"],
+            "generation": job["generation"], "hosts": intents,
+        }, status_code=202)
+
+    @app.post(prefix + "/api/v1/panels/{panel_id}/hosts/manage")
+    async def set_hosts_managed(panel_id: str, request: Request) -> JSONResponse:
+        data = await request.json()
+        if not isinstance(data, dict) or not isinstance(data.get("host_ids"), list):
+            raise HTTPException(status_code=400, detail="host_ids must be an array")
+        if not isinstance(data.get("managed"), bool):
+            raise HTTPException(status_code=400, detail="managed must be true or false")
+        return await accept_host_management(
+            panel_id, data["host_ids"], data["managed"], request,
+            reason=str(data.get("reason") or "").strip() or None,
+        )
+
+    @app.put(prefix + "/api/v1/hosts/{panel_id}/{host_id}/managed")
+    async def set_host_managed(panel_id: str, host_id: str,
+                               request: Request) -> JSONResponse:
         data = await request.json()
         if not isinstance(data.get("managed"), bool):
             raise HTTPException(status_code=400, detail="managed must be true or false")
-        if not host_management_lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="another host management operation is running")
-        try:
-            host = managed_hosts.set_managed(panel_id, host_id, data["managed"])
-            job = enqueue_panel_scan(
-                panel_id, trigger="host.management.changed",
-                reason=f"host {host_id} management changed", priority=65,
-            )
-            return {"host": host, "scan_job": job["work_key"]}
-        except HostManagementError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        finally:
-            host_management_lock.release()
+        return await accept_host_management(
+            panel_id, [host_id], data["managed"], request,
+            reason=str(data.get("reason") or "").strip() or None,
+        )
 
     @app.post(prefix + "/api/v1/zones")
     async def add_zone(request: Request) -> dict[str, Any]:
@@ -5933,6 +6016,7 @@ exec sudo "$tmp"
     @app.post(prefix + "/api/v1/zones/{zone_id}/transition")
     async def transition_zone_role(zone_id: str, request: Request) -> dict[str, Any]:
         """Atomically prepare a new agent role before moving managed DNS."""
+        principal = require_root_session(request)
         old = store.zone_connection(zone_id)
         if old is None:
             raise HTTPException(status_code=404, detail="zone not found")
@@ -5944,68 +6028,25 @@ exec sudo "$tmp"
             raise HTTPException(status_code=400, detail="role must be server or relay")
         if role == old["role"]:
             return {"status": "unchanged", "zone": old}
-        if not routing_lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="routing job already running")
-        if not host_management_lock.acquire(blocking=False):
-            routing_lock.release()
-            raise HTTPException(status_code=409, detail="host management operation already running")
-        try:
-            if role == "relay":
-                remaining = [
-                    zone for zone in store.zone_connections()
-                    if zone["role"] == "physical" and zone["zone_id"] != zone_id
-                ]
-                if not remaining:
-                    raise ValueError("at least one physical backend must remain")
-            number = routing_digit(data, role, old["node_number"])
-            updated = store.upsert_zone({
-                **old, **data, "id": zone_id, "role": role,
-                "node_number": number,
-                "api_token": old["api_token"],
-                "api_url": data.get("api_url") or old["api_url"],
-            }, zone_id)
-            zone_dns.sync(updated)
-            # A backend promotion must start containers before relays probe it.
-            if role == "physical":
-                reconcile_zone(settings, store, zone_id, force_node_refresh=True)
-            probe = routing.run_probes(
-                int(data.get("samples", 5)), int(data.get("timeout_ms", 1500))
-            )
-            plan = routing.build_plan(int(probe["run_id"]))
-            assignments = plan.get("assignments") or []
-            required = sorted({
-                str(row["physical_zone"]) for row in assignments
-                if row.get("destination_type", "physical") == "physical"
-            }) + sorted({
-                str(row["relay_zone"]) for row in assignments
-                if row.get("path_mode", "relay") == "relay"
-            })
-            applied = []
-            for target in dict.fromkeys(required):
-                applied.append(reconcile_zone(settings, store, target))
-            managed = managed_hosts.reconcile_diversity(
-                plan_id=int((plan.get("plan") or {})["id"])
-            )
-            return {
-                "status": "transitioned", "zone": store.zone_connection(zone_id),
-                "probe": {"run_id": probe["run_id"], "status": probe["status"]},
-                "plan_id": plan.get("plan", {}).get("id"),
-                "applied": applied, "managed": managed,
-            }
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError,
-                HostManagementError, ZoneDNSError) as exc:
-            # Restore the registry role and the former agent workload. DNS host
-            # reconciliation is transactional and performs its own rollback.
-            try:
-                store.upsert_zone({**old, "id": zone_id}, zone_id)
-                zone_dns.sync(old)
-                reconcile_zone(settings, store, zone_id, force_node_refresh=True)
-            except Exception:
-                pass
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        finally:
-            host_management_lock.release()
-            routing_lock.release()
+        reason = str(data.get("reason") or request.headers.get("x-o3-reason") or "").strip()
+        if not reason:
+            raise HTTPException(status_code=400, detail="reason is required")
+        operation_id = store.start_operation(
+            "zone.role-transition", trigger="operator", resource_id=zone_id,
+            actor_id=str(principal.get("account_id") or "root"), actor_role="root",
+            reason=reason,
+        )
+        job = store.enqueue_reconciliation(
+            f"zone-role:{zone_id}", "zone.role-transition",
+            scope_type="zone", scope_id=zone_id,
+            trigger="operator.zone-role", priority=115,
+            payload={**data, "zone_id": zone_id, "role": role,
+                     "accepted_operation_id": operation_id},
+            reason=reason,
+            lane="node", exclusion_key=f"zone:{zone_id}",
+        )
+        return JSONResponse({"status": "accepted", "operation_id": operation_id,
+                             "job": job, "zone": old}, status_code=202)
 
     @app.get(prefix + "/api/v1/zones/{zone_id}/lifecycle")
     def zone_lifecycle(zone_id: str, request: Request) -> dict[str, Any]:
@@ -6948,35 +6989,24 @@ exec sudo "$tmp"
                 request.query_params.get("compact", "true").lower()
                 not in {"0", "false", "no"},
             )
-        if resource == "inbounds" and contract.get("adapter") != "xui":
-            rows = [
-                row for row in store.overview().get("inbounds", [])
-                if str(row.get("panel_id")) == panel_id
-            ]
-            return {
-                "resource": resource, "adapter": contract.get("adapter"),
-                "items": rows, "total": len(rows), "offset": 0, "limit": len(rows),
-            }
+        if resource in {"routing", "nodes", "inbounds"}:
+            try:
+                result = retained_inventory.list_resource(
+                    panel_id, resource,
+                    {key: value for key, value in request.query_params.items()},
+                )
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            result["adapter"] = contract.get("adapter")
+            return result
         query = {key: value for key, value in request.query_params.items()}
-        adapter_resource = "hosts" if resource == "routing" else resource
         try:
             result = await run_in_threadpool(
                 PanelResourceAdapter(
                     panel_client(config), str(contract.get("adapter") or "unknown")
                 ).list_resource,
-                adapter_resource, query,
+                resource, query,
             )
-            if resource == "routing":
-                managed_states = store.panel_managed_host_states(panel_id)
-                for item in result.get("items") or []:
-                    host_id = str(item.get("host_id") or item.get("id") or "")
-                    item.update(managed_states.get(host_id, {
-                        "o3_managed": False,
-                        "o3_status": "unmanaged",
-                        "o3_error": None,
-                        "o3_updated_at": None,
-                    }))
-                result["resource"] = "routing"
             return result
         except (PanelError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -7192,23 +7222,39 @@ exec sudo "$tmp"
 
     @app.post(prefix + "/api/v1/panels/{panel_id}/reveal-proxy")
     def reveal_panel_proxy(panel_id: str, request: Request) -> JSONResponse:
-        require_account_session(request)
+        principal = require_root_session(request)
+        reason = str(request.headers.get("x-o3-reason") or "").strip()
+        if not reason:
+            raise HTTPException(status_code=400, detail="a reveal reason is required")
         try:
             proxy_url = store.panel_proxy_url(panel_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="panel not found") from exc
-        return JSONResponse({"proxy_url": proxy_url}, headers={"Cache-Control": "no-store"})
+        store.record_audit_event(
+            actor_id=str(principal.get("account_id") or "root"), actor_role="root",
+            action="secret.reveal", resource_type="panel_proxy",
+            resource_id=panel_id, reason=reason,
+        )
+        return JSONResponse({"proxy_url": proxy_url}, headers={"Cache-Control": "no-store, private", "Pragma": "no-cache"})
 
     @app.post(prefix + "/api/v1/panels/{panel_id}/reveal-credentials")
     def reveal_panel_credentials(panel_id: str, request: Request) -> JSONResponse:
         # Assigned accounts may operate panel resources, but upstream panel
         # credentials remain root-only administrative material.
-        require_root_session(request)
+        principal = require_root_session(request)
+        reason = str(request.headers.get("x-o3-reason") or "").strip()
+        if not reason:
+            raise HTTPException(status_code=400, detail="a reveal reason is required")
         try:
             credentials = store.panel_credentials(panel_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="panel not found") from exc
-        return JSONResponse(credentials, headers={"Cache-Control": "no-store"})
+        store.record_audit_event(
+            actor_id=str(principal.get("account_id") or "root"), actor_role="root",
+            action="secret.reveal", resource_type="panel_credentials",
+            resource_id=panel_id, reason=reason,
+        )
+        return JSONResponse(credentials, headers={"Cache-Control": "no-store, private", "Pragma": "no-cache"})
 
     @app.put(prefix + "/api/v1/panels/{panel_id}/version-host")
     async def set_panel_version_host(panel_id: str, request: Request) -> dict[str, Any]:

@@ -11,12 +11,94 @@ import time
 import re
 import urllib.error
 import urllib.request
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from .config import Settings
 from .store import Store
+
+
+_AGENT_BUSY_CODES = {"reconciliation_busy", "upgrade_in_progress"}
+_AGENT_BUSY_RETRIES = 3
+_AGENT_BUSY_WAIT_SECONDS = 30.0
+_AGENT_BUSY_POLL_SECONDS = 1.0
+
+
+class AgentRequestError(RuntimeError):
+    """A classified agent HTTP failure safe to expose in controller logs."""
+
+    def __init__(self, *, status: int, code: str, detail: str,
+                 transient: bool = False, retry_after: float | None = None):
+        self.status = int(status)
+        self.code = str(code or f"http_{status}")
+        self.detail = str(detail or "agent request failed")
+        self.transient = bool(transient)
+        self.retry_after = retry_after
+        super().__init__(f"agent returned HTTP {self.status} ({self.code}): {self.detail}")
+
+
+def _redact_agent_detail(detail: str, zone: dict[str, Any]) -> str:
+    value = str(detail or "")[:2000]
+    token = str(zone.get("api_token") or "")
+    if token:
+        value = value.replace(token, "[REDACTED]")
+    value = re.sub(
+        r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;\"']+",
+        r"\1[REDACTED]",
+        value,
+    )
+    return value.strip() or "agent request failed"
+
+
+def _retry_after_seconds(headers: Any) -> float | None:
+    raw = headers.get("Retry-After") if headers is not None else None
+    if raw is None:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        try:
+            return max(0.0, parsedate_to_datetime(str(raw)).timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def _classify_agent_error(status: int, payload: Any, raw_detail: str,
+                          zone: dict[str, Any], headers: Any = None) -> AgentRequestError:
+    code = ""
+    detail = raw_detail
+    if isinstance(payload, dict):
+        code = str(payload.get("code") or payload.get("error_code") or "")
+        detail = str(
+            payload.get("detail") or payload.get("message") or payload.get("error")
+            or raw_detail
+        )
+    detail = _redact_agent_detail(detail, zone)
+    normalized = detail.casefold()
+    transient = status in {408, 429, 502, 503, 504}
+    if status == 409 and (
+        "reconciliation is already running" in normalized
+        or "reconciliation already running" in normalized
+    ):
+        code, transient = "reconciliation_busy", True
+    elif status == 409 and "upgrade" in normalized and "in progress" in normalized:
+        code, transient = "upgrade_in_progress", True
+    elif status == 409 and "generation" in normalized and "not newer" in normalized:
+        code, transient = "stale_generation", False
+    elif status == 409 and (
+        ("node_id" in normalized and "does not match" in normalized)
+        or "identity conflict" in normalized
+        or "incarnation" in normalized
+    ):
+        code, transient = "identity_conflict", False
+    elif not code:
+        code = f"http_{status}"
+    return AgentRequestError(
+        status=status, code=code, detail=detail, transient=transient,
+        retry_after=_retry_after_seconds(headers),
+    )
 
 
 def _run(command: list[str], timeout: int = 900) -> str:
@@ -43,8 +125,14 @@ def _agent_request(zone: dict[str, Any], path: str, method: str = "GET", value=N
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:2000]
-        raise RuntimeError(f"agent returned HTTP {exc.code}: {detail}") from exc
+        raw = exc.read(8192).decode("utf-8", "replace")[:2000]
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            payload = None
+        raise _classify_agent_error(
+            exc.code, payload, raw, zone, headers=exc.headers,
+        ) from exc
 
 
 def desired_state_fingerprint(state: dict[str, Any]) -> str:
@@ -378,6 +466,70 @@ def _wait_for_agent_convergence(zone: dict[str, Any], expected_generation: int,
     )
 
 
+def _wait_for_agent_idle(zone: dict[str, Any], *, timeout: float,
+                         retry_after: float | None = None) -> dict[str, Any]:
+    """Reread agent state after a busy conflict; never infer that it is idle."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    if retry_after:
+        time.sleep(min(float(retry_after), max(0.0, deadline - time.monotonic())))
+    last: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last = _agent_request(zone, "/v1/status", timeout=10)
+        if not bool(last.get("reconciling")):
+            return last
+        time.sleep(min(_AGENT_BUSY_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+    raise AgentRequestError(
+        status=409,
+        code="reconciliation_busy",
+        detail="agent remained busy beyond the bounded reconciliation wait",
+        transient=True,
+        retry_after=_AGENT_BUSY_POLL_SECONDS,
+    )
+
+
+def _apply_agent_state(zone: dict[str, Any], desired: dict[str, Any],
+                       desired_path: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Apply desired state, converging safely across transient agent conflicts.
+
+    A retry is allowed only after a status read proves that the conflicting
+    reconciliation ended. If that work consumed our generation, allocate a
+    fresh generation before retrying. Identity and stale-generation conflicts
+    remain terminal and are never retried here.
+    """
+    busy_retries = 0
+    while True:
+        try:
+            return _agent_request(zone, "/v1/state", "PUT", desired), None
+        except AgentRequestError as exc:
+            if (
+                exc.status != 409
+                or exc.code not in _AGENT_BUSY_CODES
+                or not exc.transient
+                or busy_retries >= _AGENT_BUSY_RETRIES
+            ):
+                raise
+            busy_retries += 1
+            observed = _wait_for_agent_idle(
+                zone, timeout=_AGENT_BUSY_WAIT_SECONDS, retry_after=exc.retry_after,
+            )
+            observed_generation = int(observed.get("generation") or 0)
+            pending_generation = int(observed.get("pending_generation") or 0)
+            requested_generation = int(desired.get("generation") or 0)
+            if (
+                observed_generation == requested_generation
+                and not observed.get("last_error")
+            ):
+                return {"status": "applied-after-busy"}, observed
+            if max(observed_generation, pending_generation) >= requested_generation:
+                desired["generation"] = max(
+                    time.time_ns(), observed_generation + 1, pending_generation + 1,
+                )
+                desired_path.write_text(
+                    json.dumps(desired, ensure_ascii=False, indent=2) + "\n"
+                )
+                desired_path.chmod(0o600)
+
+
 def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
                    force_node_refresh: bool = False,
                    register_nodes: bool = True,
@@ -460,10 +612,12 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
     accepted: dict[str, Any] = {"status": "verified-unchanged"}
     agent_action = "verified"
     if not verified_unchanged:
-        accepted = _agent_request(zone, "/v1/state", "PUT", desired)
+        accepted, recovered_status = _apply_agent_state(zone, desired, desired_path)
         agent_action = str(accepted.get("status") or "accepted")
-        synchronous = agent_action == "unchanged"
-        if synchronous:
+        synchronous = agent_action in {"unchanged", "applied-after-busy"}
+        if recovered_status is not None:
+            status = recovered_status
+        elif synchronous:
             status = _agent_request(zone, "/v1/status")
         else:
             deadline = time.monotonic() + 600

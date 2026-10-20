@@ -791,10 +791,11 @@ def test_provider_credentials_require_session_and_explicit_reveal(tmp_path):
     pid = json.loads(body)['id']
     reveal = f'/{ROOT_UUID}/api/v1/domain-providers/{pid}/reveal-token'
     assert request(app, 'POST', reveal)[0] == 401
-    status, response_headers, revealed = request(app, 'POST', reveal, headers=headers)
+    status, response_headers, revealed = request(app, 'POST', reveal, headers={**headers, 'x-o3-reason': 'edit provider'})
     assert status == 200
     assert json.loads(revealed)['api_token'] == 'secret-test-token'
-    assert header(response_headers, 'cache-control') == 'no-store'
+    assert header(response_headers, 'cache-control') == 'no-store, private'
+    assert header(response_headers, 'pragma') == 'no-cache'
     status, _, body = request(app, 'GET', path, headers=headers)
     assert status == 200
     assert json.loads(body)['routing_integration'] == 'legacy'
@@ -822,9 +823,10 @@ def test_panel_credentials_are_root_only_explicit_and_never_listed(tmp_path):
 
     reveal = "/app/api/v1/panels/panel-a/reveal-credentials"
     assert request(app, "POST", reveal)[0] == 401
-    status, response_headers, body = request(app, "POST", reveal, headers=root)
+    status, response_headers, body = request(app, "POST", reveal, headers={**root, "x-o3-reason": "edit panel"})
     assert status == 200
-    assert header(response_headers, "cache-control") == "no-store"
+    assert header(response_headers, "cache-control") == "no-store, private"
+    assert header(response_headers, "pragma") == "no-cache"
     assert json.loads(body) == {
         "username": "operator", "password": "panel-password",
         "api_token": "panel-api-token",
@@ -945,10 +947,11 @@ def test_server_provider_credentials_require_session_and_explicit_reveal(tmp_pat
     provider_id = json.loads(body)['id']
     reveal = f'/app/api/v1/server-providers/{provider_id}/reveal-token'
     assert request(app, 'POST', reveal)[0] == 401
-    status, response_headers, body = request(app, 'POST', reveal, headers=headers)
+    status, response_headers, body = request(app, 'POST', reveal, headers={**headers, 'x-o3-reason': 'edit provider'})
     assert status == 200
     assert json.loads(body)['api_token'] == 'server-provider-secret'
-    assert header(response_headers, 'cache-control') == 'no-store'
+    assert header(response_headers, 'cache-control') == 'no-store, private'
+    assert header(response_headers, 'pragma') == 'no-cache'
     status, _, body = request(app, 'GET', path, headers=headers)
     assert status == 200
     assert b'server-provider-secret' not in body

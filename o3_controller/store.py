@@ -13,6 +13,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from contextlib import nullcontext
 
 from .config import PanelConfig
 from .egress import normalize_egress, resolve_bindings
@@ -57,6 +58,12 @@ RECONCILIATION_JOB_MIGRATIONS = {
     "exclusion_key": "TEXT",
 }
 
+CONTROLLER_OPERATION_MIGRATIONS = {
+    "actor_id": "TEXT",
+    "actor_role": "TEXT",
+    "reason": "TEXT",
+}
+
 
 class LostJobLease(RuntimeError):
     """Raised when a worker attempts to publish after losing its job lease."""
@@ -67,18 +74,18 @@ def reconciliation_lane(kind: str) -> str:
     value = str(kind or "")
     if value in {
         "routing.health", "routing.rollback", "routing.replan", "routing.replace",
-        "routing.promote", "routing.rollback-drill",
+        "routing.promote", "routing.plan", "routing.rollback-drill",
         "provider.dns", "zone.dns", "route.dns",
     }:
         return "edge"
     if value in {
         "zone.ip-change", "agent.release", "zone.reconcile", "zone.drain",
-        "zone.retire", "zone.classify",
+        "zone.retire", "zone.classify", "zone.role-transition",
     }:
         return "node"
     if value in {
         "panel.scan", "panel.fingerprint", "panel.inventory", "panel.action",
-        "panel.version-bump", "scope.change",
+        "panel.version-bump", "host.manage", "scope.change", "scope.finalize",
     }:
         return "panel"
     return "maintenance"
@@ -146,6 +153,18 @@ def redact(value: Any) -> Any:
         }
     if isinstance(value, list):
         return [redact(item) for item in value]
+    if isinstance(value, str):
+        # Logs, operation payloads and audit details may carry credentials in
+        # URL userinfo or common secret query parameters even when the parent
+        # key itself is innocuous (for example ``endpoint`` or ``detail``).
+        value = re.sub(
+            r"(?i)([a-z][a-z0-9+.-]*://)([^/@\s:]+):([^/@\s]+)@",
+            r"\1<redacted>:<redacted>@", value,
+        )
+        value = re.sub(
+            r"(?i)([?&](?:token|api[_-]?key|secret|password)=)[^&#\s]+",
+            r"\1<redacted>", value,
+        )
     return value
 
 
@@ -634,6 +653,46 @@ class Store:
                        )"""
                 )
                 db.execute(
+                    """CREATE TABLE IF NOT EXISTS managed_host_intents (
+                           panel_id TEXT NOT NULL,
+                           host_id TEXT NOT NULL,
+                           desired_managed INTEGER NOT NULL,
+                           state TEXT NOT NULL,
+                           generation INTEGER NOT NULL DEFAULT 1,
+                           applied_generation INTEGER NOT NULL DEFAULT 0,
+                           requested_by TEXT,
+                           request_reason TEXT,
+                           idempotency_key TEXT,
+                           operation_id TEXT,
+                           source_scan_id BIGINT,
+                           last_error TEXT,
+                           requested_at TEXT NOT NULL,
+                           started_at TEXT,
+                           finished_at TEXT,
+                           updated_at TEXT NOT NULL,
+                           PRIMARY KEY(panel_id,host_id)
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS managed_host_intents_state
+                       ON managed_host_intents(state,updated_at)"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS managed_host_intents_panel_state
+                       ON managed_host_intents(panel_id,state)"""
+                )
+                now = utc_now()
+                db.execute(
+                    """INSERT INTO managed_host_intents
+                       (panel_id,host_id,desired_managed,state,generation,
+                        applied_generation,requested_by,request_reason,
+                        requested_at,finished_at,updated_at)
+                       SELECT panel_id,host_id,1,'applied',1,1,'migration',
+                              'backfilled from applied managed host',created_at,
+                              updated_at,updated_at FROM managed_hosts WHERE 1=1
+                       ON CONFLICT(panel_id,host_id) DO NOTHING"""
+                )
+                db.execute(
                     """CREATE TABLE IF NOT EXISTS control_accounts (
                            account_id TEXT PRIMARY KEY,
                            name TEXT NOT NULL,
@@ -819,6 +878,12 @@ class Store:
                             "ALTER TABLE reconciliation_jobs "
                             f"ADD COLUMN {column} {declaration}"
                         )
+                for column, declaration in CONTROLLER_OPERATION_MIGRATIONS.items():
+                    if not self._postgres_column_exists(db, "controller_operations", column):
+                        db.execute(
+                            "ALTER TABLE controller_operations "
+                            f"ADD COLUMN {column} {declaration}"
+                        )
                 # Early PostgreSQL migrations added this millisecond epoch as
                 # a 32-bit INTEGER. Current Unix milliseconds overflow it and
                 # prevent every reconciliation lane from claiming work. The
@@ -867,14 +932,14 @@ class Store:
                 db.execute(
                     """UPDATE reconciliation_jobs SET lane=CASE
                          WHEN kind IN ('routing.health','routing.rollback','routing.replan',
-                                       'routing.replace','routing.promote','provider.dns',
+                                       'routing.replace','routing.promote','routing.plan','provider.dns',
                                        'zone.dns','route.dns')
                            THEN 'edge'
                          WHEN kind IN ('zone.ip-change','agent.release','zone.reconcile',
                                        'zone.drain','zone.retire')
                            THEN 'node'
                          WHEN kind IN ('panel.scan','panel.fingerprint','panel.inventory',
-                                       'panel.action','scope.change')
+                                       'panel.action','host.manage','scope.change')
                            THEN 'panel'
                          ELSE 'maintenance' END
                        WHERE lane IS NULL OR lane='' OR lane NOT IN
@@ -1636,6 +1701,9 @@ class Store:
                     resource_id TEXT,
                     correlation_id TEXT NOT NULL,
                     parent_id TEXT,
+                    actor_id TEXT,
+                    actor_role TEXT,
+                    reason TEXT,
                     status TEXT NOT NULL,
                     current_stage TEXT,
                     requested_at TEXT NOT NULL,
@@ -1670,6 +1738,21 @@ class Store:
                     ON controller_operation_events(operation_id,id);
                 CREATE INDEX IF NOT EXISTS controller_operation_events_by_created_at
                     ON controller_operation_events(created_at,id);
+                CREATE TABLE IF NOT EXISTS controller_audit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    actor_id TEXT NOT NULL,
+                    actor_role TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    resource_type TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    reason TEXT,
+                    details_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS controller_audit_events_recent
+                    ON controller_audit_events(created_at DESC,id DESC);
+                CREATE INDEX IF NOT EXISTS controller_audit_events_resource
+                    ON controller_audit_events(resource_type,resource_id,created_at DESC);
                 CREATE TABLE IF NOT EXISTS managed_certificates (
                     panel_id TEXT NOT NULL,
                     domain TEXT NOT NULL,
@@ -1996,6 +2079,29 @@ class Store:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (panel_id, host_id)
                 );
+                CREATE TABLE IF NOT EXISTS managed_host_intents (
+                    panel_id TEXT NOT NULL,
+                    host_id TEXT NOT NULL,
+                    desired_managed INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    generation INTEGER NOT NULL DEFAULT 1,
+                    applied_generation INTEGER NOT NULL DEFAULT 0,
+                    requested_by TEXT,
+                    request_reason TEXT,
+                    idempotency_key TEXT,
+                    operation_id TEXT,
+                    source_scan_id INTEGER,
+                    last_error TEXT,
+                    requested_at TEXT NOT NULL,
+                    started_at TEXT,
+                    finished_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(panel_id,host_id)
+                );
+                CREATE INDEX IF NOT EXISTS managed_host_intents_state
+                    ON managed_host_intents(state,updated_at);
+                CREATE INDEX IF NOT EXISTS managed_host_intents_panel_state
+                    ON managed_host_intents(panel_id,state);
                 CREATE TABLE IF NOT EXISTS panel_node_profiles (
                     panel_id TEXT NOT NULL,
                     profile_id TEXT NOT NULL,
@@ -2780,6 +2886,16 @@ class Store:
                      json.dumps(names), port, fingerprint,
                      managed_row["created_at"], managed_row["updated_at"]),
                 )
+            db.execute(
+                """INSERT INTO managed_host_intents
+                   (panel_id,host_id,desired_managed,state,generation,
+                    applied_generation,requested_by,request_reason,
+                    requested_at,finished_at,updated_at)
+                   SELECT panel_id,host_id,1,'applied',1,1,'migration',
+                          'backfilled from applied managed host',created_at,
+                          updated_at,updated_at FROM managed_hosts WHERE 1=1
+                   ON CONFLICT(panel_id,host_id) DO NOTHING"""
+            )
             for plan_row in db.execute("SELECT id FROM route_plans ORDER BY id").fetchall():
                 self._ensure_route_plan_snapshot(db, int(plan_row["id"]))
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_o3_node_alias ON o3_zones(node_alias)")
@@ -2992,6 +3108,11 @@ class Store:
             operation_columns = {
                 row[1] for row in db.execute("PRAGMA table_info(controller_operations)")
             }
+            for column, declaration in CONTROLLER_OPERATION_MIGRATIONS.items():
+                if column not in operation_columns:
+                    db.execute(
+                        f"ALTER TABLE controller_operations ADD COLUMN {column} {declaration}"
+                    )
             if "next_event_sequence" not in operation_columns:
                 db.execute(
                     "ALTER TABLE controller_operations ADD COLUMN "
@@ -3009,14 +3130,14 @@ class Store:
             db.execute(
                 """UPDATE reconciliation_jobs SET lane=CASE
                          WHEN kind IN ('routing.health','routing.rollback','routing.replan',
-                                       'routing.replace','routing.promote','provider.dns',
+                                       'routing.replace','routing.promote','routing.plan','provider.dns',
                                        'zone.dns','route.dns')
                        THEN 'edge'
                      WHEN kind IN ('zone.ip-change','agent.release','zone.reconcile',
                                    'zone.drain','zone.retire')
                        THEN 'node'
                      WHEN kind IN ('panel.scan','panel.fingerprint','panel.inventory',
-                                   'panel.action','scope.change')
+                                   'panel.action','host.manage','scope.change')
                        THEN 'panel'
                      ELSE 'maintenance' END
                    WHERE lane IS NULL OR lane='' OR lane NOT IN
@@ -6900,9 +7021,9 @@ class Store:
 
     def complete_panel_inventory(self, panel_id: str, scan_id: int, *,
                                  content_hash: str, routing_hash: str,
-                                 next_due_seconds: int) -> dict[str, Any]:
+                                 next_due_seconds: int, _db: Any = None) -> dict[str, Any]:
         now, now_ms = utc_now(), int(time.time() * 1000)
-        with self.connect() as db:
+        with (nullcontext(_db) if _db is not None else self.connect()) as db:
             row = db.execute(
                 "SELECT * FROM panel_inventory_heads WHERE panel_id=?",
                 (str(panel_id),),
@@ -6926,6 +7047,46 @@ class Store:
                 (str(panel_id),),
             ).fetchone()
         return dict(updated)
+
+    def publish_panel_inventory(self, panel: dict[str, Any], result: dict[str, Any], *,
+                                content_hash: str, routing_hash: str,
+                                next_due_seconds: int) -> dict[str, Any]:
+        """Atomically publish a targeted inventory generation and its head.
+
+        Readers only discover ``scan_id`` after every normalized row, change
+        record, scan status and freshness field has committed. Any exception
+        rolls the transaction back and leaves the previous head authoritative.
+        """
+        panel_id = str(panel["id"])
+        with self.connect() as db:
+            previous = db.execute(
+                "SELECT * FROM panel_inventory_heads WHERE panel_id=?",
+                (panel_id,),
+            ).fetchone()
+            scan_id = self.begin_scan(_db=db)
+            self.seed_scan_from_latest(
+                scan_id, exclude_panel_id=panel_id, _db=db,
+            )
+            self.save_panel(scan_id, panel, result, _db=db)
+            failures = [str(value) for value in result.get("errors") or []]
+            self.finish_scan(
+                scan_id, "degraded" if failures else "ok",
+                "\n".join(failures) or None, _db=db,
+            )
+            head = self.complete_panel_inventory(
+                panel_id, scan_id, content_hash=content_hash,
+                routing_hash=routing_hash, next_due_seconds=next_due_seconds,
+                _db=db,
+            )
+        return {
+            "scan_id": scan_id,
+            "head": head,
+            "previous_content_hash": str(previous["content_hash"] or "") if previous else "",
+            "previous_routing_hash": str(previous["routing_hash"] or "") if previous else "",
+            "content_changed": not previous or str(previous["content_hash"] or "") != str(content_hash),
+            "routing_changed": not previous or str(previous["routing_hash"] or "") != str(routing_hash),
+            "degraded": bool(result.get("errors") or []),
+        }
 
     def fail_panel_inventory(self, panel_id: str, error: str) -> dict[str, Any]:
         now, now_ms = utc_now(), int(time.time() * 1000)
@@ -10150,6 +10311,25 @@ class Store:
             return {}
         return value if isinstance(value, dict) else {}
 
+    def published_panel_host(self, panel_id: str,
+                             host_id: str) -> dict[str, Any] | None:
+        """Return one host from the panel's last atomically published generation."""
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT h.*,head.source_scan_id FROM panel_inventory_heads head
+                   JOIN hosts h ON h.scan_id=head.source_scan_id
+                     AND h.panel_id=head.panel_id
+                   WHERE head.panel_id=? AND h.host_id=?""",
+                (str(panel_id), str(host_id)),
+            ).fetchone()
+        if row is None:
+            return None
+        result = _decoded_payload(row["payload"])
+        for key in ("host_id", "remark", "address", "port", "inbound_tag", "source_scan_id"):
+            if row[key] is not None:
+                result[key] = row[key]
+        return result
+
     def panel_proxy_url(self, panel_id: str) -> str:
         with self.connect() as db:
             row = db.execute(
@@ -10344,18 +10524,154 @@ class Store:
             result.append(item)
         return result
 
+    @staticmethod
+    def _public_managed_host_intent(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        item = dict(row)
+        item["desired_managed"] = bool(item.get("desired_managed"))
+        item["generation"] = int(item.get("generation") or 0)
+        item["applied_generation"] = int(item.get("applied_generation") or 0)
+        return item
+
+    def managed_host_intent(self, panel_id: str,
+                            host_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT * FROM managed_host_intents
+                   WHERE panel_id=? AND host_id=?""",
+                (str(panel_id), str(host_id)),
+            ).fetchone()
+        return self._public_managed_host_intent(row) if row else None
+
+    def managed_host_intents(self, panel_id: str, *,
+                             actionable_only: bool = False) -> list[dict[str, Any]]:
+        suffix = (
+            " AND state IN ('pending','applying','retiring','failed','degraded','suspended')"
+            if actionable_only else ""
+        )
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM managed_host_intents WHERE panel_id=?" + suffix
+                + " ORDER BY host_id",
+                (str(panel_id),),
+            ).fetchall()
+        return [self._public_managed_host_intent(row) for row in rows]
+
+    def request_managed_host_intents(
+        self, panel_id: str, host_ids: list[str], desired_managed: bool, *,
+        requested_by: str | None = None, reason: str | None = None,
+        idempotency_key: str | None = None, operation_id: str | None = None,
+        source_scan_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Persist latest desired host state with last-write-wins generations."""
+        normalized = sorted({str(value).strip() for value in host_ids if str(value).strip()})
+        if not normalized:
+            raise ValueError("at least one host id is required")
+        now = utc_now()
+        state = "pending" if desired_managed else "retiring"
+        with self.connect() as db:
+            for host_id in normalized:
+                current = db.execute(
+                    """SELECT * FROM managed_host_intents
+                       WHERE panel_id=? AND host_id=?""",
+                    (str(panel_id), host_id),
+                ).fetchone()
+                if (
+                    current is not None
+                    and idempotency_key
+                    and str(current["idempotency_key"] or "") == str(idempotency_key)
+                    and bool(current["desired_managed"]) == bool(desired_managed)
+                ):
+                    continue
+                generation = int(current["generation"] or 0) + 1 if current else 1
+                applied_generation = int(current["applied_generation"] or 0) if current else 0
+                db.execute(
+                    """INSERT INTO managed_host_intents
+                       (panel_id,host_id,desired_managed,state,generation,
+                        applied_generation,requested_by,request_reason,idempotency_key,
+                        operation_id,source_scan_id,last_error,requested_at,started_at,
+                        finished_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,?,NULL,NULL,?)
+                       ON CONFLICT(panel_id,host_id) DO UPDATE SET
+                         desired_managed=excluded.desired_managed,
+                         state=excluded.state,generation=excluded.generation,
+                         requested_by=excluded.requested_by,
+                         request_reason=excluded.request_reason,
+                         idempotency_key=excluded.idempotency_key,
+                         operation_id=excluded.operation_id,
+                         source_scan_id=excluded.source_scan_id,last_error=NULL,
+                         requested_at=excluded.requested_at,started_at=NULL,
+                         finished_at=NULL,updated_at=excluded.updated_at""",
+                    (str(panel_id), host_id, int(bool(desired_managed)), state,
+                     generation, applied_generation, requested_by, reason,
+                     idempotency_key, operation_id, source_scan_id, now, now),
+                )
+            rows = db.execute(
+                """SELECT * FROM managed_host_intents WHERE panel_id=? AND host_id IN (%s)
+                   ORDER BY host_id""" % ",".join("?" for _ in normalized),
+                (str(panel_id), *normalized),
+            ).fetchall()
+        return [self._public_managed_host_intent(row) for row in rows]
+
+    def transition_managed_host_intent(
+        self, panel_id: str, host_id: str, generation: int, state: str, *,
+        error: str | None = None, operation_id: str | None = None,
+    ) -> bool:
+        allowed = {
+            "suspended", "pending", "applying", "applied", "degraded",
+            "failed", "retiring",
+        }
+        if state not in allowed:
+            raise ValueError(f"invalid managed-host lifecycle state: {state}")
+        now = utc_now()
+        started_at = now if state in {"applying", "retiring"} else None
+        finished_at = now if state in {"applied", "degraded", "failed", "suspended"} else None
+        with self.connect() as db:
+            cursor = db.execute(
+                """UPDATE managed_host_intents SET state=?,last_error=?,
+                   operation_id=coalesce(?,operation_id),
+                   started_at=coalesce(?,started_at),finished_at=?,
+                   applied_generation=CASE WHEN ?='applied' THEN ?
+                     ELSE applied_generation END,updated_at=?
+                   WHERE panel_id=? AND host_id=? AND generation=?""",
+                (state, str(error)[:2000] if error else None, operation_id,
+                 started_at, finished_at, state, int(generation), now,
+                 str(panel_id), str(host_id), int(generation)),
+            )
+        return bool(cursor.rowcount)
+
     def panel_managed_host_states(self, panel_id: str) -> dict[str, dict[str, Any]]:
         """Return compact O3 ownership state without loading retained payloads."""
         with self.connect() as db:
             rows = db.execute(
-                """SELECT host_id,status,last_error,updated_at FROM managed_hosts
-                   WHERE panel_id=? ORDER BY host_id""",
+                """SELECT coalesce(i.host_id,m.host_id) AS host_id,
+                          i.desired_managed,i.state AS lifecycle_state,
+                          i.generation,i.applied_generation,i.operation_id,
+                          coalesce(i.last_error,m.last_error) AS last_error,
+                          coalesce(i.updated_at,m.updated_at) AS updated_at,
+                          m.host_id IS NOT NULL AS applied_managed
+                   FROM managed_host_intents i
+                   FULL OUTER JOIN managed_hosts m
+                     ON m.panel_id=i.panel_id AND m.host_id=i.host_id
+                   WHERE coalesce(i.panel_id,m.panel_id)=?
+                   ORDER BY coalesce(i.host_id,m.host_id)""",
                 (str(panel_id),),
             ).fetchall()
         return {
             str(row["host_id"]): {
-                "o3_managed": str(row["status"] or "") == "managed",
-                "o3_status": str(row["status"] or "unmanaged"),
+                "desired_managed": bool(row["desired_managed"])
+                    if row["desired_managed"] is not None else True,
+                "applied_managed": bool(row["applied_managed"]),
+                "lifecycle_state": str(row["lifecycle_state"] or "applied"),
+                "operation_id": row["operation_id"],
+                "generation": int(row["generation"] or 0),
+                "applied_generation": int(row["applied_generation"] or 0),
+                "o3_managed": bool(row["desired_managed"])
+                    if row["desired_managed"] is not None else True,
+                "o3_status": (
+                    "managed" if str(row["lifecycle_state"] or "applied") == "applied"
+                    and bool(row["applied_managed"])
+                    else str(row["lifecycle_state"] or "unmanaged")
+                ),
                 "o3_error": row["last_error"],
                 "o3_updated_at": row["updated_at"],
             }
@@ -10391,6 +10707,26 @@ class Store:
                     updated_at=excluded.updated_at""",
                 (panel_id, str(host_id), plan_id, json.dumps(original_payload),
                  json.dumps(managed_payload), json.dumps(dns_snapshots), now, now),
+            )
+            db.execute(
+                """INSERT INTO managed_host_intents
+                   (panel_id,host_id,desired_managed,state,generation,
+                    applied_generation,requested_by,request_reason,
+                    requested_at,finished_at,updated_at)
+                   VALUES (?,?,1,'applied',1,1,'compatibility',
+                           'applied managed host persisted',?,?,?)
+                   ON CONFLICT(panel_id,host_id) DO UPDATE SET
+                     state=CASE WHEN managed_host_intents.desired_managed=1
+                       THEN 'applied' ELSE managed_host_intents.state END,
+                     applied_generation=CASE WHEN managed_host_intents.desired_managed=1
+                       THEN managed_host_intents.generation
+                       ELSE managed_host_intents.applied_generation END,
+                     last_error=CASE WHEN managed_host_intents.desired_managed=1
+                       THEN NULL ELSE managed_host_intents.last_error END,
+                     finished_at=CASE WHEN managed_host_intents.desired_managed=1
+                       THEN excluded.finished_at ELSE managed_host_intents.finished_at END,
+                     updated_at=excluded.updated_at""",
+                (panel_id, str(host_id), now, now, now),
             )
             if public_names and public_port:
                 db.execute(
@@ -10435,6 +10771,12 @@ class Store:
             db.execute(
                 "DELETE FROM managed_hosts WHERE panel_id=? AND host_id=?",
                 (panel_id, str(host_id)),
+            )
+            db.execute(
+                """UPDATE managed_host_intents SET state='applied',last_error=NULL,
+                   applied_generation=generation,finished_at=?,updated_at=?
+                   WHERE panel_id=? AND host_id=? AND desired_managed=0""",
+                (utc_now(), utc_now(), panel_id, str(host_id)),
             )
 
     def dns_record_owners(self, zone_id: str, record_id: str,
@@ -11536,8 +11878,8 @@ class Store:
         with self.connect() as db:
             return self._inbound_number(db, panel_id, core_id, tag)
 
-    def begin_scan(self) -> int:
-        with self.connect() as db:
+    def begin_scan(self, *, _db: Any = None) -> int:
+        with (nullcontext(_db) if _db is not None else self.connect()) as db:
             cursor = db.execute("INSERT INTO scans(started_at,status) VALUES (?,?)", (utc_now(), "running"))
             return int(cursor.lastrowid)
 
@@ -11551,7 +11893,8 @@ class Store:
                 (utc_now(),),
             ).rowcount)
 
-    def seed_scan_from_latest(self, scan_id: int, *, exclude_panel_id: str) -> int | None:
+    def seed_scan_from_latest(self, scan_id: int, *, exclude_panel_id: str,
+                              _db: Any = None) -> int | None:
         """Copy unaffected inventory into a targeted scan generation.
 
         A manual revision only needs a fresh read of its own panel.  Retaining
@@ -11563,7 +11906,7 @@ class Store:
             "panel_snapshots", "nodes", "inbounds", "hosts",
             "egress_outbounds", "egress_targets", "inbound_egress_bindings",
         )
-        with self.connect() as db:
+        with (nullcontext(_db) if _db is not None else self.connect()) as db:
             previous = db.execute(
                 """SELECT id FROM scans
                    WHERE id < ? AND finished_at IS NOT NULL
@@ -12147,7 +12490,8 @@ class Store:
 
     def finish_reconciliation_job(self, work_key: str, claimed_generation: int,
                                   *, claim_token: str, lease_epoch: int,
-                                  error: str | None = None) -> str:
+                                  error: str | None = None,
+                                  transient_retry_ms: int | None = None) -> str:
         """Finish one claim, preserving events coalesced during execution."""
         now, now_ms = utc_now(), int(time.time() * 1000)
         with self.connect() as db:
@@ -12159,7 +12503,13 @@ class Store:
             if not row:
                 raise LostJobLease(f"reconciliation lease lost for {work_key}")
             changed = int(row["generation"]) > int(claimed_generation)
-            if error is None and not changed:
+            if transient_retry_ms is not None and not changed:
+                status = "pending"
+                available = now_ms + max(250, int(transient_retry_ms))
+                attempts = max(0, int(row["attempts"]) - 1)
+                final_error = str(error or "transient external conflict")[:2000]
+                finished = None
+            elif error is None and not changed:
                 status, available, attempts, final_error = "succeeded", now_ms, 0, None
                 finished = now
             elif changed:
@@ -12313,16 +12663,98 @@ class Store:
             )
             return int(cursor.rowcount)
 
-    def reconciliation_jobs(self, limit: int = 100) -> list[dict[str, Any]]:
+    def reconciliation_jobs(self, limit: int = 100, *, status: str | None = None,
+                            kind: str | None = None, lane: str | None = None,
+                            scope_id: str | None = None,
+                            actor: str | None = None, reason: str | None = None,
+                            since: str | None = None, until: str | None = None,
+                            cursor: str | None = None) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        values: list[Any] = []
+        for column, value in (("status", status), ("kind", kind), ("lane", lane),
+                              ("scope_id", scope_id)):
+            if value:
+                clauses.append(f"{column}=?")
+                values.append(str(value))
+        if actor:
+            clauses.append(
+                "operation_id IN (SELECT id FROM controller_operations "
+                "WHERE actor_id=? OR actor_role=?)"
+            )
+            values.extend((str(actor), str(actor)))
+        if reason:
+            clauses.append("reason LIKE ?")
+            values.append("%" + str(reason) + "%")
+        if since:
+            clauses.append("created_at>=?")
+            values.append(str(since))
+        if until:
+            clauses.append("created_at<=?")
+            values.append(str(until))
+        if cursor:
+            clauses.append("updated_at<?")
+            values.append(str(cursor))
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        values.append(max(1, min(int(limit), 500)))
         with self.connect() as db:
             rows = db.execute(
-                """SELECT * FROM reconciliation_jobs
-                   ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'pending' THEN 1
+                """SELECT reconciliation_jobs.*,
+                          (SELECT actor_id FROM controller_operations operation
+                           WHERE operation.id=reconciliation_jobs.operation_id) AS actor_id,
+                          (SELECT actor_role FROM controller_operations operation
+                           WHERE operation.id=reconciliation_jobs.operation_id) AS actor_role
+                   FROM reconciliation_jobs""" + where +
+                """ ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'pending' THEN 1
                             WHEN 'dead' THEN 2 ELSE 3 END,
                             priority DESC,updated_at DESC LIMIT ?""",
-                (max(1, min(int(limit), 500)),),
+                tuple(values),
             ).fetchall()
         return [self._reconciliation_job(row) for row in rows]
+
+    def reconciliation_jobs_page(self, limit: int = 100, **filters: Any) -> dict[str, Any]:
+        items = self.reconciliation_jobs(limit=limit, **filters)
+        clauses: list[str] = []
+        values: list[Any] = []
+        for column in ("status", "kind", "lane", "scope_id"):
+            value = filters.get(column)
+            if value:
+                clauses.append(f"{column}=?")
+                values.append(str(value))
+        actor = filters.get("actor")
+        if actor:
+            clauses.append(
+                "operation_id IN (SELECT id FROM controller_operations "
+                "WHERE actor_id=? OR actor_role=?)"
+            )
+            values.extend((str(actor), str(actor)))
+        reason = filters.get("reason")
+        if reason:
+            clauses.append("reason LIKE ?")
+            values.append("%" + str(reason) + "%")
+        for key, operator, column in (
+            ("since", ">=", "created_at"), ("until", "<=", "created_at"),
+            ("cursor", "<", "updated_at"),
+        ):
+            value = filters.get(key)
+            if value:
+                clauses.append(f"{column}{operator}?")
+                values.append(str(value))
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self.connect() as db:
+            count = int(db.execute(
+                "SELECT count(*) FROM reconciliation_jobs" + where, tuple(values)
+            ).fetchone()[0])
+            summary = {
+                str(row["status"]): int(row["total"])
+                for row in db.execute(
+                    "SELECT status,count(*) AS total FROM reconciliation_jobs" + where
+                    + " GROUP BY status", tuple(values),
+                )
+            }
+        return {
+            "jobs": items, "count": count, "summary": {"counts": summary},
+            "next_cursor": items[-1]["updated_at"] if len(items) == limit else None,
+        }
 
     def reconciliation_job(self, work_key: str) -> dict[str, Any] | None:
         """Read one durable job, including its final checkpoint/result metadata."""
@@ -12384,17 +12816,22 @@ class Store:
                         panel_id: str | None = None,
                         resource_id: str | None = None,
                         correlation_id: str | None = None,
-                        parent_id: str | None = None) -> str:
+                        parent_id: str | None = None,
+                        actor_id: str | None = None,
+                        actor_role: str | None = None,
+                        reason: str | None = None) -> str:
         operation_id = "op-" + secrets.token_hex(8)
         now = utc_now()
         with self.connect() as db:
             db.execute(
                 """INSERT INTO controller_operations
                    (id,kind,trigger,panel_id,resource_id,correlation_id,parent_id,
-                    status,current_stage,requested_at,started_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,'running','requested',?,?,?)""",
+                    actor_id,actor_role,reason,status,current_stage,requested_at,
+                    started_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,'running','requested',?,?,?)""",
                 (operation_id, str(kind), str(trigger), panel_id, resource_id,
-                 correlation_id or operation_id, parent_id, now, now, now),
+                 correlation_id or operation_id, parent_id, actor_id, actor_role,
+                 reason, now, now, now),
             )
             db.execute(
                 """INSERT INTO controller_operation_events
@@ -12402,6 +12839,16 @@ class Store:
                    VALUES (?,1,'info','requested','Operation accepted','{}',?)""",
                 (operation_id, now),
             )
+            if actor_id:
+                db.execute(
+                    """INSERT INTO controller_audit_events
+                       (actor_id,actor_role,action,resource_type,resource_id,reason,
+                        details_json,created_at) VALUES (?,?,?,?,?,?,?,?)""",
+                    (str(actor_id), str(actor_role or "user"), "operation.accepted",
+                     "operation", operation_id, reason,
+                     json.dumps(redact({"kind": kind, "panel_id": panel_id,
+                                        "resource_id": resource_id}), ensure_ascii=False), now),
+                )
         return operation_id
 
     @staticmethod
@@ -12444,7 +12891,8 @@ class Store:
         message = "Operation failed" if terminal == "failed" else "Operation completed"
         with self.connect() as db:
             row = db.execute(
-                "SELECT started_at FROM controller_operations WHERE id=?",
+                """SELECT started_at,actor_id,actor_role,reason,kind,panel_id,resource_id
+                   FROM controller_operations WHERE id=?""",
                 (str(operation_id),),
             ).fetchone()
             if not row:
@@ -12471,6 +12919,18 @@ class Store:
                 (terminal, now, now, duration_ms, str(error)[:2000] if error else None,
                  json.dumps(redact(result or {}), ensure_ascii=False), str(operation_id)),
             )
+            if row["actor_id"]:
+                db.execute(
+                    """INSERT INTO controller_audit_events
+                       (actor_id,actor_role,action,resource_type,resource_id,reason,
+                        details_json,created_at) VALUES (?,?,?,?,?,?,?,?)""",
+                    (str(row["actor_id"]), str(row["actor_role"] or "user"),
+                     f"operation.{terminal}", "operation", str(operation_id),
+                     row["reason"], json.dumps(redact({
+                         "kind": row["kind"], "panel_id": row["panel_id"],
+                         "resource_id": row["resource_id"], "error": error,
+                     }), ensure_ascii=False), now),
+                )
 
     def recover_interrupted_operations(self) -> int:
         now = utc_now()
@@ -12498,16 +12958,40 @@ class Store:
         return len(rows)
 
     def operations(self, limit: int = 100, *, include_events: bool = True,
-                   panel_id: str | None = None) -> list[dict[str, Any]]:
+                   panel_id: str | None = None, status: str | None = None,
+                   kind: str | None = None, actor: str | None = None,
+                   reason: str | None = None, since: str | None = None,
+                   until: str | None = None, cursor: str | None = None
+                   ) -> list[dict[str, Any]]:
         with self.connect() as db:
-            where = " WHERE panel_id=?" if panel_id else ""
-            args: tuple[Any, ...] = ((str(panel_id),) if panel_id else ()) + (
-                max(1, min(int(limit), 500)),
-            )
+            clauses: list[str] = []
+            values: list[Any] = []
+            for column, value in (("panel_id", panel_id), ("status", status),
+                                  ("kind", kind)):
+                if value:
+                    clauses.append(f"{column}=?")
+                    values.append(str(value))
+            if actor:
+                clauses.append("(actor_id=? OR actor_role=?)")
+                values.extend((str(actor), str(actor)))
+            if reason:
+                clauses.append("reason LIKE ?")
+                values.append("%" + str(reason) + "%")
+            if since:
+                clauses.append("requested_at>=?")
+                values.append(str(since))
+            if until:
+                clauses.append("requested_at<=?")
+                values.append(str(until))
+            if cursor:
+                clauses.append("requested_at<?")
+                values.append(str(cursor))
+            where = " WHERE " + " AND ".join(clauses) if clauses else ""
+            values.append(max(1, min(int(limit), 500)))
             rows = db.execute(
                 "SELECT * FROM controller_operations" + where
                 + " ORDER BY requested_at DESC LIMIT ?",
-                args,
+                tuple(values),
             ).fetchall()
             result = []
             for row in rows:
@@ -12532,6 +13016,46 @@ class Store:
                         item["events"].append(value)
                 result.append(item)
         return result
+
+    def operations_page(self, limit: int = 100, *, include_events: bool = True,
+                        **filters: Any) -> dict[str, Any]:
+        items = self.operations(limit=limit, include_events=include_events, **filters)
+        clauses: list[str] = []
+        values: list[Any] = []
+        for column in ("panel_id", "status", "kind"):
+            value = filters.get(column)
+            if value:
+                clauses.append(f"{column}=?")
+                values.append(str(value))
+        actor = filters.get("actor")
+        if actor:
+            clauses.append("(actor_id=? OR actor_role=?)")
+            values.extend((str(actor), str(actor)))
+        reason = filters.get("reason")
+        if reason:
+            clauses.append("reason LIKE ?")
+            values.append("%" + str(reason) + "%")
+        for key, operator in (("since", ">="), ("until", "<="), ("cursor", "<")):
+            value = filters.get(key)
+            if value:
+                clauses.append(f"requested_at{operator}?")
+                values.append(str(value))
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self.connect() as db:
+            count = int(db.execute(
+                "SELECT count(*) FROM controller_operations" + where, tuple(values)
+            ).fetchone()[0])
+            summary = {
+                str(row["status"]): int(row["total"])
+                for row in db.execute(
+                    "SELECT status,count(*) AS total FROM controller_operations" + where
+                    + " GROUP BY status", tuple(values),
+                )
+            }
+        return {
+            "operations": items, "count": count, "summary": {"statuses": summary},
+            "next_cursor": items[-1]["requested_at"] if len(items) == limit else None,
+        }
 
     def operation(self, operation_id: str) -> dict[str, Any] | None:
         """Return one operation with its complete, ordered event timeline."""
@@ -12752,6 +13276,61 @@ class Store:
         )
         item.pop("event_payload", None)
         return item
+
+    def operation_by_correlation(self, correlation_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT id FROM controller_operations WHERE correlation_id=?
+                   ORDER BY requested_at DESC LIMIT 1""",
+                (str(correlation_id),),
+            ).fetchone()
+        return self.operation(str(row["id"])) if row else None
+
+    def record_audit_event(self, *, actor_id: str, actor_role: str, action: str,
+                           resource_type: str, resource_id: str,
+                           reason: str | None = None,
+                           details: dict[str, Any] | None = None) -> dict[str, Any]:
+        now = utc_now()
+        with self.connect() as db:
+            row = db.execute(
+                """INSERT INTO controller_audit_events
+                   (actor_id,actor_role,action,resource_type,resource_id,reason,
+                    details_json,created_at) VALUES (?,?,?,?,?,?,?,?) RETURNING *""",
+                (str(actor_id), str(actor_role), str(action), str(resource_type),
+                 str(resource_id), str(reason)[:1000] if reason else None,
+                 json.dumps(redact(details or {}), ensure_ascii=False), now),
+            ).fetchone()
+        return self._audit_event(row)
+
+    @staticmethod
+    def _audit_event(row: Any) -> dict[str, Any]:
+        item = dict(row)
+        try:
+            item["details"] = json.loads(item.pop("details_json") or "{}")
+        except json.JSONDecodeError:
+            item["details"] = {}
+        return item
+
+    def audit_events(self, *, limit: int = 100, actor_id: str | None = None,
+                     action: str | None = None, resource_type: str | None = None,
+                     resource_id: str | None = None) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        values: list[Any] = []
+        for column, value in (
+            ("actor_id", actor_id), ("action", action),
+            ("resource_type", resource_type), ("resource_id", resource_id),
+        ):
+            if value:
+                clauses.append(f"{column}=?")
+                values.append(str(value))
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        values.append(max(1, min(int(limit), 500)))
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM controller_audit_events" + where
+                + " ORDER BY created_at DESC,id DESC LIMIT ?", tuple(values),
+            ).fetchall()
+        return [self._audit_event(row) for row in rows]
 
     def notification_delivery_logs(self, panel_id: str, limit: int = 100) -> list[dict[str, Any]]:
         with self.connect() as db:
@@ -13054,13 +13633,14 @@ class Store:
                     names.update(item.strip() for item in str(value).split(",") if item.strip())
         return sorted(names)
 
-    def save_panel(self, scan_id: int, panel: dict[str, Any], result: dict[str, Any]) -> None:
+    def save_panel(self, scan_id: int, panel: dict[str, Any], result: dict[str, Any],
+                   *, _db: Any = None) -> None:
         panel_id = panel["id"]
         panel_number = self.panel_number(panel_id)
         raw_panel = result.get("panel") or {}
         errors = result.get("errors") or []
         status = "ok" if not errors else "degraded"
-        with self.connect() as db:
+        with (nullcontext(_db) if _db is not None else self.connect()) as db:
             db.execute(
                 "INSERT OR REPLACE INTO panel_snapshots VALUES (?,?,?,?,?,?)",
                 (scan_id, panel_id, panel["name"], status, json.dumps(compact_panel_snapshot(result, panel_number)), "\n".join(errors) or None),
@@ -13135,8 +13715,9 @@ class Store:
                     (scan_id, panel_id, host_id, host.get("remark"), address, host.get("port"), host.get("inbound_tag"), json.dumps(redact(host))),
                 )
 
-    def finish_scan(self, scan_id: int, status: str, error: str | None = None) -> None:
-        with self.connect() as db:
+    def finish_scan(self, scan_id: int, status: str, error: str | None = None,
+                    *, _db: Any = None) -> None:
+        with (nullcontext(_db) if _db is not None else self.connect()) as db:
             impacted_panels: set[str] = set()
             previous = db.execute(
                 """SELECT id FROM scans
