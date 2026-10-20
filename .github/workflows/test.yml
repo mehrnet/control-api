@@ -112,7 +112,7 @@ jobs:
           tags: ghcr.io/${{ github.repository }}:${{ github.sha }}
           build-args: O3_GIT_REVISION=${{ github.sha }}
           labels: |
-            org.opencontainers.image.source=https://github.com/mehrnet/o3-controller
+            org.opencontainers.image.source=https://github.com/mehrnet/control-api
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

@@ -1,6 +1,6 @@
 # Git-owned production deployments
 
-Production deploys from the private `mehrnet/o3-controller` repository. The
+Production deploys from the private `mehrnet/control-api` repository. The
 host, rather than a developer workstation or GitHub Actions runner, performs
 the build, tests, health checks, Caddy promotion, and rollback.
 
@@ -50,11 +50,11 @@ remain under `/opt/o3-controller`; no Git operation can overwrite them.
 ## Initial host setup
 
 Grant the production host's dedicated read-only SSH identity access to the
-private `mehrnet/o3-controller` repository through `MehrWizard`. Install
+private `mehrnet/control-api` repository through `MehrWizard`. Install
 Install the service/timer from `deploy/`, copy
 `deploy/o3-git-deploy.env.example` to
 `/etc/o3-git-deploy.env`, set the remote to
-`git@github.com:mehrnet/o3-controller.git`, and enable the timer:
+`git@github.com:mehrnet/control-api.git`, and enable the timer:
 
 ```bash
 systemctl daemon-reload

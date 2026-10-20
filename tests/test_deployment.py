@@ -506,25 +506,25 @@ def test_immutable_controller_image_is_verified_and_tagged(monkeypatch):
     revision = "1" * 40
     digest = "sha256:" + "a" * 64
     calls = []
-    monkeypatch.setattr(git_deploy, "OCI_IMAGE", "ghcr.io/mehrnet/o3-controller")
+    monkeypatch.setattr(git_deploy, "OCI_IMAGE", "ghcr.io/mehrnet/control-api")
 
     def fake_run(*args, **kwargs):
         calls.append(args)
         stdout = revision + "\n"
         if args[:5] == ("docker", "image", "inspect", "--format", "{{json .RepoDigests}}"):
-            stdout = json.dumps([f"ghcr.io/mehrnet/o3-controller@{digest}"])
+            stdout = json.dumps([f"ghcr.io/mehrnet/control-api@{digest}"])
         return type("Result", (), {"stdout": stdout, "returncode": 0})()
 
     monkeypatch.setattr(git_deploy, "run", fake_run)
     image = git_deploy.prepare_controller_image(revision)
 
     assert image == f"o3-controller:{revision}"
-    assert calls[0] == ("docker", "pull", f"ghcr.io/mehrnet/o3-controller:{revision}")
+    assert calls[0] == ("docker", "pull", f"ghcr.io/mehrnet/control-api:{revision}")
     assert calls[2] == (
-        "docker", "pull", f"ghcr.io/mehrnet/o3-controller@{digest}",
+        "docker", "pull", f"ghcr.io/mehrnet/control-api@{digest}",
     )
     assert calls[3] == (
-        "docker", "tag", f"ghcr.io/mehrnet/o3-controller@{digest}", image,
+        "docker", "tag", f"ghcr.io/mehrnet/control-api@{digest}", image,
     )
 
 

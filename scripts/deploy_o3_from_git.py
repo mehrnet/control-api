@@ -29,7 +29,7 @@ STATE = DEPLOY_HOME / "state.json"
 HISTORY = DEPLOY_HOME / "deployment-history.jsonl"
 LOCK = DEPLOY_HOME / "deploy.lock"
 RUNTIME = Path(os.getenv("O3_DEPLOY_ROOT", "/opt/o3-controller"))
-REMOTE = os.getenv("O3_GIT_REMOTE", "git@github.com:mehrnet/o3-controller.git")
+REMOTE = os.getenv("O3_GIT_REMOTE", "git@github.com:mehrnet/control-api.git")
 BRANCH = os.getenv("O3_GIT_BRANCH", "production")
 SSH_KEY = os.getenv("O3_GIT_SSH_KEY", "/root/.ssh/o3-controller-deploy")
 KEEP_RELEASES = max(2, int(os.getenv("O3_KEEP_RELEASES", "3")))
@@ -94,7 +94,7 @@ def report_deployment(value: dict, *, telegram: bool = False) -> None:
     except OSError:
         pass
     token = os.getenv("O3_GITHUB_STATUS_TOKEN", "").strip()
-    repository = os.getenv("O3_GITHUB_REPOSITORY", "mehrnet/o3-controller").strip()
+    repository = os.getenv("O3_GITHUB_REPOSITORY", "mehrnet/control-api").strip()
     revision = str(value.get("revision") or value.get("deployed_revision")
                    or value.get("failed_revision") or "")
     status = str(value.get("status") or "")
@@ -565,7 +565,7 @@ def prepare_controller_image(revision: str, release: Path | None = None) -> str 
 
 def download_controller_artifact(revision: str) -> None:
     token = os.getenv("O3_GITHUB_STATUS_TOKEN", "").strip()
-    repository = os.getenv("O3_GITHUB_REPOSITORY", "mehrnet/o3-controller").strip()
+    repository = os.getenv("O3_GITHUB_REPOSITORY", "mehrnet/control-api").strip()
     if not token:
         raise RuntimeError("O3_GITHUB_STATUS_TOKEN is required for CI artifact delivery")
     name = f"o3-controller-{revision}"

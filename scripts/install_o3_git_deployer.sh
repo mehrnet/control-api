@@ -8,7 +8,7 @@ set -eu
 
 deploy_home=${O3_GIT_DEPLOY_HOME:-/opt/o3-deploy}
 runtime_root=${O3_DEPLOY_ROOT:-/opt/o3-controller}
-remote=${O3_GIT_REMOTE:-git@github.com:mehrnet/o3-controller.git}
+remote=${O3_GIT_REMOTE:-git@github.com:mehrnet/control-api.git}
 branch=${O3_GIT_BRANCH:-production}
 ssh_key=${O3_GIT_SSH_KEY:-/root/.ssh/o3-controller-deploy}
 env_file=/etc/o3-git-deploy.env
