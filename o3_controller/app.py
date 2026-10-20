@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
@@ -400,6 +401,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         time.monotonic() - persisted_audit_age if persisted_audit_ms else 0.0
     )
     app = FastAPI(title="O3 Controller", version="0.1.0", docs_url=None, redoc_url=None)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "https://control.mehrnet.com",
+            "https://control-api.mehrnet.com",
+        ],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["X-Migrated-Token", "Content-Disposition"],
+        max_age=86400,
+    )
     process_started_at = time.time()
     leadership = WorkerLeadership(
         settings.database_path.parent,
@@ -579,6 +592,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def account_session_alias(request: Request, call_next):
         path = request.scope.get("path", "")
+        if (
+            request.method == "OPTIONS"
+            and request.headers.get("origin")
+            and request.headers.get("access-control-request-method")
+        ):
+            return await call_next(request)
         if path.startswith("/app/"):
             principal = request_principal(request)
             if not principal:

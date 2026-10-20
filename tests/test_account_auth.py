@@ -108,6 +108,26 @@ def test_root_is_credential_free_api_metadata(tmp_path: Path) -> None:
         assert json.loads(body)["detail"] == "Not Found"
 
 
+def test_control_frontend_cors_is_explicit_and_preflighted(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    status, headers, _ = request(app, "OPTIONS", "/app/api/v1/panels", headers={
+        "origin": "https://control.mehrnet.com",
+        "access-control-request-method": "GET",
+        "access-control-request-headers": "authorization,content-type",
+    })
+    assert status == 200
+    assert header(headers, "access-control-allow-origin") == "https://control.mehrnet.com"
+    assert "GET" in (header(headers, "access-control-allow-methods") or "")
+    assert "authorization" in (header(headers, "access-control-allow-headers") or "").lower()
+    assert header(headers, "access-control-max-age") == "86400"
+
+    status, headers, _ = request(app, "GET", "/", headers={
+        "origin": "https://untrusted.example",
+    })
+    assert status == 200
+    assert header(headers, "access-control-allow-origin") is None
+
+
 def test_panel_monitoring_resource_is_local_and_never_calls_panel_adapter(
         tmp_path: Path, monkeypatch) -> None:
     app = create_app(settings(tmp_path))
