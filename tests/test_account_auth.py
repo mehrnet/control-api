@@ -87,13 +87,25 @@ def root_authorization() -> dict[str, str]:
     return {"authorization": f"Bearer {ACCOUNT_ID}:{ACCOUNT_SECRET}"}
 
 
-def test_root_renders_login_without_embedding_credentials(tmp_path: Path) -> None:
+def test_root_is_credential_free_api_metadata(tmp_path: Path) -> None:
     app = create_app(settings(tmp_path))
     status, headers, body = request(app, "GET", "/", headers={"accept": "text/html"})
     assert status == 200
-    assert b"Sign in to O\xc2\xb3" in body
+    payload = json.loads(body)
+    assert payload["ok"] is True
+    assert payload == {
+        "ok": True,
+        "service": "control-api",
+        "health": "/health",
+        "frontend": "https://control.mehrnet.com",
+    }
     assert ACCOUNT_SECRET.encode() not in body
     assert header(headers, "cache-control") == "no-store"
+
+    for path in ("/login.html", "/assets/app.js", "/panels/example/"):
+        status, _, body = request(app, "GET", path, headers={"accept": "text/html"})
+        assert status == 404
+        assert json.loads(body)["detail"] == "Not Found"
 
 
 def test_panel_monitoring_resource_is_local_and_never_calls_panel_adapter(
@@ -489,8 +501,9 @@ def test_local_authenticated_deployment_drain_controls_readiness(tmp_path: Path)
 
 def test_login_issues_hardened_cookie_and_protects_app_alias(tmp_path: Path) -> None:
     app = create_app(settings(tmp_path))
-    status, _, _ = request(app, "GET", "/app/", headers={"accept": "text/html"})
-    assert status == 303
+    status, _, body = request(app, "GET", "/app/", headers={"accept": "text/html"})
+    assert status == 401
+    assert json.loads(body)["detail"] == "authentication required"
 
     status, headers, _ = request(app, "POST", "/auth/login", body={
         "account_id": ACCOUNT_ID, "account_secret": ACCOUNT_SECRET,
@@ -506,8 +519,8 @@ def test_login_issues_hardened_cookie_and_protects_app_alias(tmp_path: Path) -> 
     status, _, body = request(
         app, "GET", "/app/", headers={"accept": "text/html", "cookie": f"o3_session={session}"}
     )
-    assert status == 200
-    assert b"Fleet overview" in body
+    assert status == 404
+    assert json.loads(body)["detail"] == "Not Found"
 
     status, _, body = request(
         app, "GET", "/app/api/v1/panels", headers={"cookie": f"o3_session={session}"}
@@ -569,8 +582,8 @@ def test_account_bearer_authenticates_session_and_app_alias(tmp_path: Path) -> N
     status, _, body = request(
         app, "GET", "/app/", headers={**authorization, "accept": "text/html"},
     )
-    assert status == 200
-    assert b"Fleet overview" in body
+    assert status == 404
+    assert json.loads(body)["detail"] == "Not Found"
 
     status, _, body = request(
         app, "GET", "/app/api/v1/panels", headers=authorization,
@@ -601,7 +614,7 @@ def test_invalid_account_bearer_is_rejected_by_session_and_app_alias(tmp_path: P
     status, _, _ = request(
         app, "GET", "/app/", headers={**invalid, "accept": "text/html"},
     )
-    assert status == 303
+    assert status == 401
 
 
 def test_non_root_account_is_limited_to_assigned_panels(tmp_path: Path) -> None:
@@ -695,12 +708,12 @@ def test_invalid_or_tampered_credentials_never_open_account_alias(tmp_path: Path
     status, _, _ = request(
         app, "GET", "/app/", headers={"accept": "text/html", "cookie": f"o3_session={session}x"}
     )
-    assert status == 303
+    assert status == 401
 
-    # The legacy capability remains available during the seamless migration.
+    # The UUID-scoped API remains, but it no longer has an HTML shell.
     status, _, body = request(app, "GET", f"/{ROOT_UUID}/", headers={"accept": "text/html"})
-    assert status == 200
-    assert b"Fleet overview" in body
+    assert status == 404
+    assert json.loads(body)["detail"] == "Not Found"
 
 
 def test_logout_invalidates_browser_cookie(tmp_path: Path) -> None:

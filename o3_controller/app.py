@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
@@ -35,7 +35,6 @@ from .config import Settings, load_settings
 from .dns import CloudflareError, DNSPreviewService
 from .management import HostManagementError, ManagedHostService
 from .maintenance import cleanup_orphan_panel_nodes
-from .web import static_file, web_root
 from .notifications import (
     SYSTEM_PANEL_ID, NotificationError, NotificationService, TelegramClient,
     validate_destination,
@@ -580,13 +579,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def account_session_alias(request: Request, call_next):
         path = request.scope.get("path", "")
-        if path == "/app":
-            return RedirectResponse("/app/", status_code=307)
         if path.startswith("/app/"):
             principal = request_principal(request)
             if not principal:
-                if path == "/app/" or "text/html" in request.headers.get("accept", ""):
-                    return RedirectResponse("/", status_code=303)
                 return JSONResponse({"detail": "authentication required"}, status_code=401)
             try:
                 authorize_app_path(path, principal)
@@ -3608,11 +3603,14 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 logger.critical("critical worker threads stayed dead; exiting leader")
                 os._exit(70)
 
-    @app.get("/", response_class=HTMLResponse)
-    def account_login(request: Request):
-        if valid_session_cookie(request.cookies.get(session_cookie)):
-            return static_file('index.html')
-        return static_file('login.html')
+    @app.get("/")
+    def api_root() -> JSONResponse:
+        return JSONResponse({
+            "ok": True,
+            "service": "control-api",
+            "health": "/health",
+            "frontend": "https://control.mehrnet.com",
+        }, headers={"Cache-Control": "no-store"})
 
     @app.get("/auth/session")
     def account_session(request: Request) -> dict[str, Any]:
@@ -3944,10 +3942,6 @@ exec sudo "$tmp"
         if not settings.account_id or not store.consume_enrollment_grant(grant, settings.account_id):
             raise HTTPException(status_code=401, detail="expired or already-used enrollment grant")
         return enroll_account_agent(request)
-
-    @app.get(prefix + "/", response_class=HTMLResponse)
-    def dashboard():
-        return static_file('index.html')
 
     def scoped_panel_ids(request: Request | None) -> set[str] | None:
         if request is None:
@@ -7596,25 +7590,6 @@ exec sudo "$tmp"
     @app.get(prefix + "/api/v1/changes")
     def changes() -> dict[str, Any]:
         return {"changes": store.changes()}
-
-    @app.get("/{path:path}")
-    def web_files(path: str, request: Request):
-        # Unknown API/agent requests must stay 404, never return the HTML shell.
-        if path.split('/', 1)[0] in {
-            'api','auth','agent','healthz','livez','readyz','leaderz',settings.root_uuid
-        }:
-            raise HTTPException(status_code=404, detail='Not found')
-        if path.startswith('assets/'):
-            return static_file(path)
-        if path in {'login.html','favicon.ico','favicon.svg','manifest.webmanifest'}:
-            return static_file(path)
-        if not valid_session_cookie(request.cookies.get(session_cookie)):
-            return RedirectResponse('/', status_code=303)
-        if (web_root() / path).is_file():
-            return static_file(path)
-        if path and not Path(path).suffix and all(p and not p.startswith('.') for p in path.strip('/').split('/')):
-            return static_file('index.html')
-        raise HTTPException(status_code=404, detail='Not found')
 
     app.state.o3_settings = settings
     app.state.o3_store = store

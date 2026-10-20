@@ -1,7 +1,7 @@
 """Small, credential-free compatibility surface for MehrControl clients.
 
-The static frontend used to talk to the retired MehrControl API directly.
-Keeping the response construction outside ``app.py`` makes the compatibility
+MehrControl is deployed independently and talks to this API over HTTPS.
+Keeping the response construction outside ``app.py`` makes that compatibility
 boundary explicit and prevents public routes from accidentally serializing
 controller store objects containing credentials.
 """
