@@ -562,7 +562,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return
         allowed_panels = set(principal.get("panel_ids") or [])
         if path in {
-            "/app/api/v1/overview", "/app/api/v1/panels",
+            "/app/api/v1/account", "/app/api/v1/overview", "/app/api/v1/panels",
             "/app/api/v1/routing", "/app/api/v1/traffic/live",
         }:
             return
@@ -4000,6 +4000,42 @@ exec sudo "$tmp"
             panel_budget_state=panel_budget_state,
             panel_nonessential_deferred=panel_nonessential_deferred,
             edge_lifecycle=edge_lifecycle, drill_data_root=drill_data_root,
+        )
+
+    @app.get(prefix + "/api/v1/account")
+    def current_account(request: Request) -> JSONResponse:
+        principal = require_account_session(request)
+        is_root = principal.get("role") == "root"
+        stored = None if is_root else store.control_account(
+            str(principal["account_id"])
+        )
+        # A scoped account can only authenticate while enabled.  Keep the
+        # defensive check here so a concurrent disable cannot produce a
+        # partially populated identity response.
+        if not is_root and stored is None:
+            raise HTTPException(status_code=401, detail="account is no longer active")
+        assignments = store.control_account_panel_assignments(
+            None if is_root else str(principal["account_id"])
+        )
+        account = {
+            "account_id": str(principal["account_id"]),
+            "name": "Root" if is_root else str(stored.get("name") or ""),
+            "role": str(principal["role"]),
+            "enabled": True if is_root else bool(stored.get("enabled")),
+            "created_at": None if is_root else stored.get("created_at"),
+            "updated_at": None if is_root else stored.get("updated_at"),
+            "last_login_at": None if is_root else stored.get("last_login_at"),
+        }
+        return JSONResponse(
+            {
+                "account": account,
+                "capabilities": list(principal.get("capabilities") or []),
+                "panel_assignments": assignments,
+                "resource_counts": store.control_account_resource_counts(
+                    assignments, include_global=is_root,
+                ),
+            },
+            headers={"Cache-Control": "no-store, private"},
         )
 
     @app.get(prefix + "/api/v1/admin/accounts")

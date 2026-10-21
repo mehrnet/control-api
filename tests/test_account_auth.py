@@ -620,6 +620,112 @@ def test_account_bearer_authenticates_session_and_app_alias(tmp_path: Path) -> N
     assert json.loads(body) == {"panels": []}
 
 
+def test_current_root_account_exposes_authoritative_resources(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    store.upsert_panel({
+        "id": "panel-a", "name": "Panel A", "panel_type": "managed",
+        "base_url": "https://panel.example.test", "username": "admin",
+        "password": "secret",
+    })
+    with store.connect() as db:
+        now = "2026-10-21T00:00:00+00:00"
+        db.execute(
+            """INSERT INTO domain_providers
+               (id,name,type,account_id,api_token,credential_digest,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            ("dns-a", "DNS A", "cloudflare", "cf-account", "token", "digest-a", now, now),
+        )
+        db.execute(
+            """INSERT INTO server_providers
+               (id,name,type,api_token,credential_digest,enabled,created_at,updated_at)
+               VALUES (?,?,?,?,?,1,?,?)""",
+            ("server-a", "Servers A", "hetzner", "token", "digest-b", now, now),
+        )
+
+    status, headers, body = request(
+        app, "GET", "/app/api/v1/account", headers=root_authorization(),
+    )
+    assert status == 200
+    assert header(headers, "cache-control") == "no-store, private"
+    payload = json.loads(body)
+    assert payload["account"] == {
+        "account_id": ACCOUNT_ID, "name": "Root", "role": "root",
+        "enabled": True, "created_at": None, "updated_at": None,
+        "last_login_at": None,
+    }
+    assert payload["capabilities"] == ["admin"]
+    assert payload["panel_assignments"] == [{
+        "panel_id": "panel-a", "name": "Panel A", "panel_type": "managed",
+        "enabled": True, "access_level": "admin", "assigned_at": None,
+        "exists": True,
+    }]
+    assert payload["resource_counts"] == {
+        "panel_assignments": 1, "panels": 1,
+        "domain_providers": 1, "server_providers": 1,
+    }
+    for legacy_key in ("balance", "plan", "quota", "invoices", "subscription"):
+        assert legacy_key not in payload
+
+
+def test_current_scoped_account_preserves_access_and_unavailable_assignments(
+        tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    for panel_id in ("fardad", "premium"):
+        store.upsert_panel({
+            "id": panel_id, "name": panel_id.title(), "panel_type": "managed",
+            "base_url": f"https://{panel_id}.example.test",
+            "username": "admin", "password": "secret",
+        })
+    status, _, body = request(
+        app, "POST", "/app/api/v1/admin/accounts", headers=root_authorization(),
+        body={"name": "Fardad Premium", "panel_ids": ["fardad", "premium"]},
+    )
+    assert status == 200
+    created = json.loads(body)
+    account_id = created["account"]["account_id"]
+    with store.connect() as db:
+        db.execute(
+            "UPDATE control_account_panels SET access_level='read' "
+            "WHERE account_id=? AND panel_id='premium'",
+            (account_id,),
+        )
+        db.execute(
+            "UPDATE panel_registry SET enabled=0 WHERE panel_id='premium'"
+        )
+
+    scoped = {"authorization": f"Bearer {created['token']}"}
+    status, _, body = request(app, "GET", "/app/api/v1/account", headers=scoped)
+    assert status == 200
+    payload = json.loads(body)
+    assert payload["account"]["account_id"] == account_id
+    assert payload["account"]["name"] == "Fardad Premium"
+    assert payload["account"]["role"] == "operator"
+    assert payload["account"]["enabled"] is True
+    assert payload["capabilities"] == ["panels"]
+    assert [(row["panel_id"], row["access_level"], row["enabled"])
+            for row in payload["panel_assignments"]] == [
+        ("fardad", "write", True), ("premium", "read", False),
+    ]
+    assert payload["resource_counts"] == {
+        "panel_assignments": 2, "panels": 1,
+        "domain_providers": 0, "server_providers": 0,
+    }
+
+
+def test_current_account_requires_authentication_on_alias_and_direct_route(
+        tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    for path in (
+        "/app/api/v1/account",
+        f"/{ROOT_UUID}/api/v1/account",
+    ):
+        status, _, body = request(app, "GET", path)
+        assert status == 401
+        assert json.loads(body)["detail"] == "authentication required"
+
+
 def test_invalid_account_bearer_is_rejected_by_session_and_app_alias(tmp_path: Path) -> None:
     app = create_app(settings(tmp_path))
     invalid = {"authorization": f"Bearer {ACCOUNT_ID}:{'B' * 43}"}

@@ -9327,6 +9327,69 @@ class Store:
             result.pop("secret_hash", None)
         return result
 
+    def control_account_panel_assignments(
+            self, account_id: str | None = None) -> list[dict[str, Any]]:
+        """Return the lightweight panel-access projection for a principal.
+
+        Root access is configuration-backed rather than stored in
+        ``control_account_panels``.  Passing ``None`` therefore projects all
+        active panels with administrator access.  Scoped accounts retain
+        assignments to disabled or deleted panels in the result so the UI can
+        explain why an assigned resource is currently unavailable.
+        """
+        with self.connect() as db:
+            if account_id is None:
+                rows = db.execute(
+                    """SELECT p.panel_id,p.name,p.panel_type,p.enabled,p.deleted,
+                              'admin' AS access_level,NULL AS assigned_at
+                       FROM panel_registry p
+                       WHERE p.enabled=1 AND p.deleted=0
+                       ORDER BY p.panel_number,p.panel_id"""
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """SELECT a.panel_id,a.access_level,a.created_at AS assigned_at,
+                              p.name,p.panel_type,p.enabled,p.deleted
+                       FROM control_account_panels a
+                       LEFT JOIN panel_registry p ON p.panel_id=a.panel_id
+                       WHERE a.account_id=?
+                       ORDER BY a.panel_id""",
+                    (account_id,),
+                ).fetchall()
+        assignments = []
+        for row in rows:
+            value = dict(row)
+            exists = value.get("name") is not None
+            value["enabled"] = bool(
+                exists and value.get("enabled") and not value.get("deleted")
+            )
+            value["exists"] = exists
+            value.pop("deleted", None)
+            assignments.append(value)
+        return assignments
+
+    def control_account_resource_counts(
+            self, assignments: list[dict[str, Any]], *, include_global: bool) -> dict[str, int]:
+        """Return cheap, authorization-scoped counts for the account page."""
+        counts = {
+            "panel_assignments": len(assignments),
+            "panels": sum(bool(row.get("enabled")) for row in assignments),
+            "domain_providers": 0,
+            "server_providers": 0,
+        }
+        if not include_global:
+            return counts
+        with self.connect() as db:
+            counts["domain_providers"] = int(
+                db.execute("SELECT count(*) FROM domain_providers").fetchone()[0]
+            )
+            counts["server_providers"] = int(
+                db.execute(
+                    "SELECT count(*) FROM server_providers WHERE enabled=1"
+                ).fetchone()[0]
+            )
+        return counts
+
     def control_accounts(self) -> list[dict[str, Any]]:
         with self.connect() as db:
             account_ids = [
