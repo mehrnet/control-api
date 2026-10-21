@@ -6824,7 +6824,7 @@ class Store:
                    completed_at=CASE WHEN ? THEN ? ELSE completed_at END
                    WHERE id=?""",
                 (str(status), rationale, operation_id, override_id, now,
-                 int(bool(completed)), now, str(decision_id)),
+                 bool(completed), now, str(decision_id)),
             )
             updated = db.execute(
                 "SELECT * FROM edge_promotion_decisions WHERE id=?", (decision_id,)
