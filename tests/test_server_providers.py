@@ -44,6 +44,37 @@ def test_crud_redacts_credentials_and_blank_update_preserves_token(registry):
     assert registry.list() == []
 
 
+def test_ip_hold_policy_is_owned_by_each_provider_account(registry):
+    first = registry.create({
+        "name": "Primary", "type": "hetzner", "api_token": "first",
+        "ip_hold_hours": 2,
+    })
+    second = registry.create({
+        "name": "Backup", "type": "hetzner", "api_token": "second",
+        "ip_hold_hours": 9,
+    })
+
+    assert registry.ip_hold_policy(first["id"])["hours"] == 2
+    assert registry.ip_hold_policy(second["id"])["hours"] == 9
+    assert registry.ip_hold_policy()["hours"] == registry.DEFAULT_IP_HOLD_HOURS
+
+    registry.save_ip_hold_policy(first["id"], 4)
+    assert registry.ip_hold_policy(first["id"])["hours"] == 4
+    assert registry.ip_hold_policy(second["id"])["hours"] == 9
+
+    first_hold = registry.hold_ip(first["id"], "192.0.2.11")
+    second_hold = registry.hold_ip(second["id"], "192.0.2.12")
+    first_until = datetime.fromisoformat(first_hold["held_until"])
+    second_until = datetime.fromisoformat(second_hold["held_until"])
+    first_delta = first_until - datetime.fromisoformat(first_hold["created_at"])
+    second_delta = second_until - datetime.fromisoformat(second_hold["created_at"])
+    assert first_delta == timedelta(hours=4)
+    assert second_delta == timedelta(hours=9)
+
+    updated = registry.update(first["id"], {"ip_hold_hours": 7})
+    assert updated["ip_hold_hours"] == 7
+
+
 def test_project_field_is_gcore_only_and_credentials_are_unique(registry):
     with pytest.raises(ValueError):
         registry.create({"name": "Wrong", "type": "hetzner", "api_token": "x", "project_id": "1"})

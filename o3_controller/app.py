@@ -4048,10 +4048,17 @@ exec sudo "$tmp"
             panel_nonessential_deferred=panel_nonessential_deferred,
             edge_lifecycle=edge_lifecycle, drill_data_root=drill_data_root,
         )
-        value["ip_recovery"] = {
-            "policy": server_providers.ip_hold_policy(),
-            "active_holds": server_providers.ip_holds(),
-        }
+        provider_policies = []
+        for provider in server_providers.list():
+            provider_id = str(provider.get("id") or "")
+            if not provider_id:
+                continue
+            provider_policies.append({
+                "provider": provider,
+                "policy": server_providers.ip_hold_policy(provider_id),
+                "active_holds": server_providers.ip_holds(provider_id),
+            })
+        value["ip_recovery"] = {"providers": provider_policies}
         return value
 
     @app.get(prefix + "/api/v1/account")
@@ -5806,10 +5813,33 @@ exec sudo "$tmp"
     @app.get(prefix + "/api/v1/admin/ip-recovery")
     def ip_recovery_status(request: Request, provider_id: str | None = None) -> dict[str, Any]:
         require_root_session(request)
+        if provider_id:
+            provider = next(
+                (item for item in server_providers.list()
+                 if str(item.get("id") or "") == provider_id),
+                None,
+            )
+            if not provider:
+                raise HTTPException(status_code=404, detail="Server provider not found")
+            return {
+                "provider": provider,
+                "policy": server_providers.ip_hold_policy(provider_id),
+                "holds": server_providers.ip_holds(provider_id),
+                "terminology": {"setting": "Hold previous IPs", "scope": "server_provider_account"},
+            }
+        providers = []
+        for provider in server_providers.list():
+            current_id = str(provider.get("id") or "")
+            if not current_id:
+                continue
+            providers.append({
+                "provider": provider,
+                "policy": server_providers.ip_hold_policy(current_id),
+                "holds": server_providers.ip_holds(current_id),
+            })
         return {
-            "policy": server_providers.ip_hold_policy(),
-            "holds": server_providers.ip_holds(provider_id),
-            "terminology": {"setting": "Hold previous IPs", "internal": "previous_ip_hold_hours"},
+            "providers": providers,
+            "terminology": {"setting": "Hold previous IPs", "scope": "server_provider_account"},
         }
 
     @app.put(prefix + "/api/v1/admin/ip-recovery/policy")
@@ -5817,7 +5847,10 @@ exec sudo "$tmp"
         require_root_session(request)
         try:
             data = await request.json()
-            return {"policy": server_providers.save_ip_hold_policy(data.get("hours"))}
+            provider_id = str(data.get("provider_id") or "").strip()
+            if not provider_id:
+                raise ValueError("provider_id is required; IP hold policy belongs to a server provider account")
+            return {"policy": server_providers.save_ip_hold_policy(provider_id, data.get("hours"))}
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

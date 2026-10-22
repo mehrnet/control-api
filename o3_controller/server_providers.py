@@ -1308,6 +1308,7 @@ class ServerProviderRegistry:
     IDEMPOTENCY_WAIT_SECONDS = 15
     IP_HOLD_SETTING = "ip_recovery.previous_ip_hold_hours"
     DEFAULT_IP_HOLD_HOURS = 6
+    MAX_IP_HOLD_HOURS = 168
 
     def __init__(self, store: Store, adapters: dict[str, type] | None = None,
                  contracts: ServerContractRegistry | None = None):
@@ -1324,6 +1325,7 @@ class ServerProviderRegistry:
                     proxy_url TEXT NOT NULL DEFAULT '',
                     config_json TEXT NOT NULL DEFAULT '{}', credentials_json TEXT NOT NULL DEFAULT '{}',
                     credential_digest TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1,
+                    ip_hold_hours INTEGER NOT NULL DEFAULT 6,
                     inventory_json TEXT NOT NULL DEFAULT '{}',
                     last_test_status TEXT, last_test_error TEXT, last_test_at TEXT,
                     last_synced_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -1371,6 +1373,25 @@ class ServerProviderRegistry:
                 db.execute("ALTER TABLE server_providers ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'")
             if "credentials_json" not in columns:
                 db.execute("ALTER TABLE server_providers ADD COLUMN credentials_json TEXT NOT NULL DEFAULT '{}'")
+            if "ip_hold_hours" not in columns:
+                # The old setting was controller-wide.  Preserve its value for
+                # accounts that already exist, then let every account own the
+                # setting independently from this point onward.
+                legacy_value = self.store.controller_setting(
+                    self.IP_HOLD_SETTING, self.DEFAULT_IP_HOLD_HOURS,
+                )
+                try:
+                    legacy_hours = max(0, min(self.MAX_IP_HOLD_HOURS, int(legacy_value)))
+                except (TypeError, ValueError):
+                    legacy_hours = self.DEFAULT_IP_HOLD_HOURS
+                db.execute(
+                    f"ALTER TABLE server_providers ADD COLUMN ip_hold_hours INTEGER NOT NULL DEFAULT {legacy_hours}",
+                )
+            db.execute(
+                "UPDATE server_providers SET ip_hold_hours=? "
+                "WHERE ip_hold_hours IS NULL OR ip_hold_hours<0 OR ip_hold_hours>?",
+                (self.DEFAULT_IP_HOLD_HOURS, self.MAX_IP_HOLD_HOURS),
+            )
             cache_columns = {
                 row["name"] for row in db.execute("PRAGMA table_info(server_provider_resource_cache)")
             }
@@ -1378,23 +1399,50 @@ class ServerProviderRegistry:
                 db.execute("ALTER TABLE server_provider_resource_cache ADD COLUMN refreshing_until TEXT")
             ensure_public_ids(db, "server_providers", "id")
 
-    def ip_hold_policy(self) -> dict[str, Any]:
-        value = self.store.controller_setting(self.IP_HOLD_SETTING, self.DEFAULT_IP_HOLD_HOURS)
+    @classmethod
+    def _normalize_ip_hold_hours(cls, value: Any, default: int | None = None) -> int:
+        if value is None and default is not None:
+            return default
         try:
-            hours = max(0, min(168, int(value)))
+            normalized = int(value)
         except (TypeError, ValueError):
-            hours = self.DEFAULT_IP_HOLD_HOURS
-        return {"hours": hours, "label": "Hold previous IPs", "maximum_hours": 168}
+            if default is not None:
+                return default
+            raise ValueError("IP hold hours must be an integer")
+        if normalized < 0 or normalized > cls.MAX_IP_HOLD_HOURS:
+            raise ValueError(
+                f"IP hold hours must be between 0 and {cls.MAX_IP_HOLD_HOURS}"
+            )
+        return normalized
 
-    def save_ip_hold_policy(self, hours: Any) -> dict[str, Any]:
-        try:
-            value = int(hours)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("IP hold hours must be an integer") from exc
-        if value < 0 or value > 168:
-            raise ValueError("IP hold hours must be between 0 and 168")
-        self.store.save_controller_setting(self.IP_HOLD_SETTING, value)
-        return self.ip_hold_policy()
+    def ip_hold_policy(self, provider_id: str | None = None) -> dict[str, Any]:
+        policy: dict[str, Any] = {
+            "hours": self.DEFAULT_IP_HOLD_HOURS,
+            "label": "Hold previous IPs",
+            "maximum_hours": self.MAX_IP_HOLD_HOURS,
+            "scope": "server_provider_account",
+        }
+        if not provider_id:
+            return policy
+        row = self._row(provider_id)
+        policy.update({
+            "provider_id": str(row["id"]),
+            "provider_name": str(row["name"]),
+            "hours": self._normalize_ip_hold_hours(
+                row["ip_hold_hours"], self.DEFAULT_IP_HOLD_HOURS,
+            ),
+        })
+        return policy
+
+    def save_ip_hold_policy(self, provider_id: str, hours: Any) -> dict[str, Any]:
+        value = self._normalize_ip_hold_hours(hours)
+        self._row(provider_id)
+        with self.store.connect() as db:
+            db.execute(
+                "UPDATE server_providers SET ip_hold_hours=?,updated_at=? WHERE id=?",
+                (value, utc_now(), provider_id),
+            )
+        return self.ip_hold_policy(provider_id)
 
     def ip_holds(self, provider_id: str | None = None, *, active_only: bool = True) -> list[dict[str, Any]]:
         where = []
@@ -1416,7 +1464,7 @@ class ServerProviderRegistry:
         address = str(address or "").strip()
         if not address:
             raise ValueError("IP address is required")
-        hold_hours = self.ip_hold_policy()["hours"] if hours is None else max(0, min(168, int(hours)))
+        hold_hours = self.ip_hold_policy(provider_id)["hours"] if hours is None else self._normalize_ip_hold_hours(hours)
         now = datetime.now(timezone.utc)
         held_until = (now + timedelta(hours=hold_hours)).isoformat()
         row = {
@@ -1575,7 +1623,7 @@ class ServerProviderRegistry:
             "status": "dry-run", "provider_id": provider_id, "server_id": server_id,
             "ip_kind": kind, "old_address": old_address, "old_ip_id": old_id,
             "home_location": preferred[0], "release_mode": release_mode,
-            "hold_policy": self.ip_hold_policy(), "steps": [
+            "hold_policy": self.ip_hold_policy(provider_id), "steps": [
                 "poweroff", "hold old address", "unassign/delete old primary IP",
                 "create and assign new primary IP", "poweron", "verify agent and customer path",
             ],
@@ -1778,6 +1826,9 @@ class ServerProviderRegistry:
             project_id = ""
         elif kind != "gcore" and project_id:
             raise ValueError("Project ID is only supported for Gcore")
+        hold_hours = self._normalize_ip_hold_hours(
+            data.get("ip_hold_hours"), self.DEFAULT_IP_HOLD_HOURS,
+        )
         if max(map(len, (name, token, project_id))) > 4096:
             raise ValueError("Provider field is too long")
         now, provider_id = utc_now(), uuid.uuid4().hex
@@ -1786,10 +1837,10 @@ class ServerProviderRegistry:
             with self.store.connect() as db:
                 db.execute("""INSERT INTO server_providers
                     (id,short_id,name,type,api_token,project_id,proxy_url,config_json,credentials_json,
-                     credential_digest,created_at,updated_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (provider_id, allocate_public_id(db, "server_providers"), name, kind, token, project_id,
+                    credential_digest,ip_hold_hours,created_at,updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", (provider_id, allocate_public_id(db, "server_providers"), name, kind, token, project_id,
                     configured_proxy, json.dumps(config, separators=(",", ":")),
-                    json.dumps(credentials, separators=(",", ":")), digest, now, now))
+                    json.dumps(credentials, separators=(",", ":")), digest, hold_hours, now, now))
         except Exception as exc:
             if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
                 raise ValueError("These provider credentials are already configured") from exc
@@ -1804,6 +1855,11 @@ class ServerProviderRegistry:
         token = str(data.get("api_token") or "").strip() or old["api_token"]
         project_id = str(data.get("project_id", old["project_id"]) or "").strip()
         enabled = 1 if data.get("enabled", bool(old["enabled"])) is not False else 0
+        hold_hours = self._normalize_ip_hold_hours(
+            data.get("ip_hold_hours"), self._normalize_ip_hold_hours(
+                old["ip_hold_hours"], self.DEFAULT_IP_HOLD_HOURS,
+            ),
+        )
         configured_proxy = proxy_value(data, old["proxy_url"])
         config = self._json_dict(old["config_json"])
         credentials = self._json_dict(old["credentials_json"])
@@ -1821,8 +1877,8 @@ class ServerProviderRegistry:
             if duplicate:
                 raise ValueError("These provider credentials are already configured")
             db.execute("""UPDATE server_providers SET name=?,api_token=?,project_id=?,proxy_url=?,enabled=?,
-                config_json=?,credentials_json=?,credential_digest=?,updated_at=? WHERE id=?""",
-                (name, token, project_id, configured_proxy, enabled,
+                ip_hold_hours=?,config_json=?,credentials_json=?,credential_digest=?,updated_at=? WHERE id=?""",
+                (name, token, project_id, configured_proxy, enabled, hold_hours,
                  json.dumps(config, separators=(",", ":")), json.dumps(credentials, separators=(",", ":")),
                  digest, utc_now(), provider_id))
             if old["type"] == "openstack" and (
