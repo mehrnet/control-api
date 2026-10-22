@@ -134,7 +134,11 @@ def report_deployment(value: dict, *, telegram: bool = False) -> None:
         try:
             _json_request(
                 f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                {"chat_id": chat_id, "text": "\n".join(lines)}, {},
+                {
+                    "chat_id": chat_id,
+                    "text": "\n".join(lines),
+                    "disable_notification": status == "deployed",
+                }, {},
             )
         except Exception as exc:
             with contextlib.suppress(OSError):

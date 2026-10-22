@@ -710,3 +710,34 @@ def test_host_deployment_reports_exact_commit_status(tmp_path, monkeypatch):
     assert calls[0][1]["context"] == "o3/production-host"
     recorded = json.loads(history.read_text().splitlines()[0])
     assert recorded["gate"] == "candidate-smoke"
+
+
+@pytest.mark.parametrize(("status", "silent"), (
+    ("deployed", True),
+    ("failed", False),
+    ("degraded", False),
+))
+def test_deployment_telegram_only_silences_success(
+    tmp_path, monkeypatch, status, silent,
+):
+    calls = []
+    monkeypatch.setattr(git_deploy, "HISTORY", tmp_path / "history.jsonl")
+    monkeypatch.delenv("O3_GITHUB_STATUS_TOKEN", raising=False)
+    monkeypatch.setenv("O3_DEPLOY_TELEGRAM_BOT_TOKEN", "bot-token")
+    monkeypatch.setenv("O3_DEPLOY_TELEGRAM_CHAT_ID", "123")
+    monkeypatch.setattr(
+        git_deploy, "_json_request",
+        lambda url, payload, headers, timeout=10: calls.append(
+            (url, payload, headers, timeout)
+        ) or {},
+    )
+
+    git_deploy.report_deployment({
+        "status": status,
+        "revision": "1" * 40,
+        "deployed_revision": "1" * 40 if status == "deployed" else "2" * 40,
+    }, telegram=True)
+
+    assert len(calls) == 1
+    assert calls[0][0].endswith("/sendMessage")
+    assert calls[0][1]["disable_notification"] is silent
