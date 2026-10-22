@@ -2153,14 +2153,18 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         try:
             result = panel_client(panel).scan()
         except Exception as exc:
+            failure_duration_ms = round((time.monotonic() - started) * 1000)
             record_panel_budget(
-                panel_id, "scan", round((time.monotonic() - started) * 1000),
+                panel_id, "scan", failure_duration_ms,
                 success=False,
             )
             store.fail_panel_inventory(panel_id, str(exc))
+            store.record_panel_scan_failure_evidence(
+                panel_id, str(exc), duration_ms=failure_duration_ms,
+            )
             store.record_worker_health(
                 f"inventory-{panel.id}", success=False,
-                duration_ms=round((time.monotonic() - started) * 1000),
+                duration_ms=failure_duration_ms,
                 error=str(exc), details={"panel_id": panel.id, "phase": "fetch"},
             )
             operation_event(
@@ -2171,8 +2175,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             )
             raise
 
+        fetch_duration_ms = round((time.monotonic() - started) * 1000)
         record_panel_budget(
-            panel_id, "scan", round((time.monotonic() - started) * 1000),
+            panel_id, "scan", fetch_duration_ms,
             success=not bool(result.get("errors") or []),
         )
 
@@ -2212,6 +2217,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 content_hash=hashlib.sha256(canonical.encode()).hexdigest(),
                 routing_hash=hashlib.sha256(routing_canonical.encode()).hexdigest(),
                 next_due_seconds=max(60, settings.scan_interval_seconds),
+                duration_ms=fetch_duration_ms,
+                slow_threshold_ms=settings.panel_slow_threshold_ms,
             )
             scan_id = int(publication["scan_id"])
             if not failures and publication["routing_changed"]:
@@ -2228,14 +2235,19 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 duration_ms=duration_ms, error="\n".join(failures) or None,
                 details={"panel_id": panel.id, "scan_id": scan_id,
                          "phase": "complete",
-                         "status": "degraded" if failures else "ok"},
+                         "status": "held" if publication.get("held") else (
+                             "degraded" if failures else "ok"
+                         ),
+                         "evidence": publication.get("evidence", {})},
             )
             operation_event(
                 operation_id, "scan.panel.complete",
                 f"Inventory received from {panel.name}",
-                level="warning" if failures else "info",
+                level="warning" if failures or publication.get("held") else "info",
                 details={"scan_id": scan_id, "panel_id": panel.id,
-                         "warnings": len(failures)},
+                         "warnings": len(failures),
+                         "publication_held": bool(publication.get("held")),
+                         "evidence": publication.get("evidence", {})},
             )
             resumable = []
             for intent in store.managed_host_intents(panel_id, actionable_only=True):
@@ -2254,7 +2266,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     reason=("published inventory made managed-host intent actionable: "
                             + ", ".join(resumable[:20])),
                 )
-            if not failures:
+            if not failures and not publication.get("held"):
                 registration_health = store.panel_node_registration_health(panel_id).get(
                     panel_id, {}
                 )
@@ -4172,6 +4184,24 @@ exec sudo "$tmp"
                 "fetching": sum(row.get("state") == "fetching" for row in panels),
             },
         }
+
+    @app.get(prefix + "/api/v1/admin/panels/evidence")
+    def admin_panel_evidence(request: Request, panel_id: str | None = None,
+                             limit: int = 200,
+                             active_only: bool = False) -> dict[str, Any]:
+        """Expose the observations behind panel inventory decisions.
+
+        This is intentionally root-only: evidence can include internal node,
+        host and inbound identifiers that scoped operators do not need.
+        """
+        require_root_session(request)
+        if limit < 1 or limit > 500:
+            raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
+        if panel_id and store.panel_config(panel_id) is None:
+            raise HTTPException(status_code=404, detail="panel not found")
+        return store.panel_evidence(
+            panel_id=panel_id, limit=limit, active_only=active_only,
+        )
 
     @app.get(prefix + "/api/v1/admin/edges/{zone_id}/promotion")
     def admin_edge_promotion(zone_id: str, request: Request) -> dict[str, Any]:

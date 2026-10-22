@@ -117,3 +117,172 @@ def test_degraded_publication_preserves_last_good_normalized_generation(tmp_path
     assert latest_host["address"] == "one.example"
     assert latest_snapshot["status"] == "degraded"
     assert latest_snapshot["error"] == "core inventory unavailable"
+
+
+def test_single_missing_host_is_held_until_repeated_authoritative_evidence(tmp_path):
+    db = store(tmp_path)
+    first = publish(db)
+
+    db.start_panel_inventory("p1")
+    observed = db.publish_panel_inventory(
+        {"id": "p1", "name": "Panel", "base_url": "https://panel.test"},
+        {"hosts": [], "inbounds": [], "nodes": [], "errors": []},
+        content_hash="empty", routing_hash="empty", next_due_seconds=60,
+    )
+
+    assert observed["held"] is True
+    assert observed["content_changed"] is False
+    assert head(db)["source_scan_id"] == first["scan_id"]
+    assert db.published_panel_host("p1", "h1")["address"] == "one.example"
+    evidence = db.panel_evidence(panel_id="p1", active_only=True)
+    removal = next(row for row in evidence["incidents"]
+                   if row["event_type"] == "host.removed")
+    assert removal["state"] == "observing"
+    assert removal["consecutive_observations"] == 1
+    assert removal["required_observations"] == 2
+
+    db.start_panel_inventory("p1")
+    confirmed = db.publish_panel_inventory(
+        {"id": "p1", "name": "Panel", "base_url": "https://panel.test"},
+        {"hosts": [], "inbounds": [], "nodes": [], "errors": []},
+        content_hash="empty", routing_hash="empty", next_due_seconds=60,
+    )
+
+    assert confirmed["held"] is False
+    assert confirmed["routing_changed"] is True
+    assert head(db)["source_scan_id"] == confirmed["scan_id"]
+    assert db.published_panel_host("p1", "h1") is None
+    evidence = db.panel_evidence(panel_id="p1", active_only=True)
+    removal = next(row for row in evidence["incidents"]
+                   if row["event_type"] == "host.removed")
+    assert removal["state"] == "confirmed"
+    assert removal["consecutive_observations"] == 2
+
+
+def test_inventory_collapse_requires_three_matching_clean_scans(tmp_path):
+    db = store(tmp_path)
+    initial = {
+        "hosts": [{"id": f"h{number}", "address": f"{number}.example", "port": 443}
+                  for number in range(4)],
+        "inbounds": [], "nodes": [], "errors": [],
+    }
+    db.start_panel_inventory("p1")
+    db.publish_panel_inventory(
+        {"id": "p1", "name": "Panel", "base_url": "https://panel.test"},
+        initial, content_hash="full", routing_hash="full", next_due_seconds=60,
+    )
+
+    publications = []
+    for _ in range(3):
+        db.start_panel_inventory("p1")
+        publications.append(db.publish_panel_inventory(
+            {"id": "p1", "name": "Panel", "base_url": "https://panel.test"},
+            {"hosts": [], "inbounds": [], "nodes": [], "errors": []},
+            content_hash="empty", routing_hash="empty", next_due_seconds=60,
+        ))
+
+    assert [row["held"] for row in publications] == [True, True, False]
+    evidence = db.panel_evidence(panel_id="p1", active_only=True)
+    collapse = next(row for row in evidence["incidents"]
+                    if row["event_type"] == "host.inventory.collapse")
+    assert collapse["state"] == "confirmed"
+    assert collapse["required_observations"] == 3
+
+
+def test_resource_reappearance_resolves_removal_incident(tmp_path):
+    db = store(tmp_path)
+    publish(db)
+    for _ in range(2):
+        db.start_panel_inventory("p1")
+        db.publish_panel_inventory(
+            {"id": "p1", "name": "Panel", "base_url": "https://panel.test"},
+            {"hosts": [], "inbounds": [], "nodes": [], "errors": []},
+            content_hash="empty", routing_hash="empty", next_due_seconds=60,
+        )
+
+    publish(db, "returned.example")
+    evidence = db.panel_evidence(panel_id="p1")
+    removal = next(row for row in evidence["incidents"]
+                   if row["event_type"] == "host.removed")
+    assert removal["state"] == "resolved"
+    assert any(row["decision"] == "resolved" and row["event_type"] == "host.removed"
+               for row in evidence["events"])
+
+
+def test_failed_scan_is_audited_without_becoming_authoritative(tmp_path):
+    db = store(tmp_path)
+    first = publish(db)
+    db.record_panel_scan_failure_evidence("p1", "upstream timeout", duration_ms=10_001)
+
+    evidence = db.panel_evidence(panel_id="p1", active_only=True)
+    failure = next(row for row in evidence["incidents"]
+                   if row["event_type"] == "panel.scan.failed")
+    assert failure["state"] == "observing"
+    assert failure["consecutive_observations"] == 0
+    assert failure["evidence"]["error"] == "upstream timeout"
+    assert head(db)["source_scan_id"] == first["scan_id"]
+
+    publish(db)
+    evidence = db.panel_evidence(panel_id="p1")
+    failure = next(row for row in evidence["incidents"]
+                   if row["event_type"] == "panel.scan.failed")
+    assert failure["state"] == "resolved"
+
+
+def test_omitted_inventory_section_is_never_interpreted_as_deletion(tmp_path):
+    db = store(tmp_path)
+    first = publish(db)
+
+    for _ in range(3):
+        db.start_panel_inventory("p1")
+        result = db.publish_panel_inventory(
+            {"id": "p1", "name": "Panel", "base_url": "https://panel.test"},
+            {"inbounds": [], "nodes": [], "errors": []},
+            content_hash="omitted-hosts", routing_hash="omitted-hosts",
+            next_due_seconds=60,
+        )
+        assert result["held"] is True
+
+    assert head(db)["source_scan_id"] == first["scan_id"]
+    assert db.published_panel_host("p1", "h1")["address"] == "one.example"
+    evidence = db.panel_evidence(panel_id="p1", active_only=True)
+    missing = next(row for row in evidence["incidents"]
+                   if row["event_type"] == "host.inventory.section_missing")
+    assert missing["state"] == "observing"
+    assert missing["consecutive_observations"] == 0
+
+
+def test_explicit_inbound_disablement_requires_confirmation_only_once(tmp_path):
+    db = store(tmp_path)
+    panel = {"id": "p1", "name": "Panel", "base_url": "https://panel.test"}
+
+    def candidate(disabled):
+        return {
+            "nodes": [], "hosts": [], "errors": [],
+            "cores": [{"id": "c1", "name": "Core", "config": {"inbounds": [{
+                "tag": "vless", "port": 443, "protocol": "vless",
+                "isDisabled": disabled,
+                "streamSettings": {"network": "tcp", "security": "reality"},
+            }]}}],
+        }
+
+    db.start_panel_inventory("p1")
+    db.publish_panel_inventory(
+        panel, candidate(False), content_hash="enabled", routing_hash="enabled",
+        next_due_seconds=60,
+    )
+    publications = []
+    for _ in range(2):
+        db.start_panel_inventory("p1")
+        publications.append(db.publish_panel_inventory(
+            panel, candidate(True), content_hash="disabled", routing_hash="disabled",
+            next_due_seconds=60,
+        ))
+    assert [row["held"] for row in publications] == [True, False]
+
+    db.start_panel_inventory("p1")
+    stable = db.publish_panel_inventory(
+        panel, candidate(True), content_hash="disabled", routing_hash="disabled",
+        next_due_seconds=60,
+    )
+    assert stable["held"] is False

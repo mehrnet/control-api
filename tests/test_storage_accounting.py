@@ -76,5 +76,5 @@ def test_event_journal_retention_is_bounded(tmp_path):
     assert result == {
         "notification_delivery_logs": 5,
         "certificate_events": 5,
+        "panel_evidence_events": 0,
     }
-

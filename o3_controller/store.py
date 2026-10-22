@@ -208,6 +208,11 @@ def compact_inbound(inbound: dict[str, Any], panel_number: int, inbound_number: 
         # Keep it for target selection, but inbound_client_fingerprint()
         # intentionally excludes it so a version bump cannot trigger itself.
         result["source_remark"] = inbound.get("remark") or ""
+    # Lifecycle fields are evidence. Retaining them prevents a confirmed
+    # disablement from looking like a new transition on every later scan.
+    for field in ("is_disabled", "isDisabled", "disabled", "enabled", "status"):
+        if field in inbound:
+            result[field] = inbound.get(field)
     # Retain only fields that can alter a generated client configuration. Full
     # core payloads, clients, certificates and credentials never enter O3.
     selected_stream_fields = {
@@ -761,6 +766,52 @@ class Store:
                 db.execute(
                     """CREATE INDEX IF NOT EXISTS panel_inventory_heads_due
                        ON panel_inventory_heads(state,next_due_at_ms)"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS panel_inventory_incidents (
+                           incident_key TEXT PRIMARY KEY,
+                           panel_id TEXT NOT NULL,
+                           event_type TEXT NOT NULL,
+                           entity_type TEXT NOT NULL,
+                           entity_id TEXT NOT NULL,
+                           state TEXT NOT NULL,
+                           severity TEXT NOT NULL,
+                           candidate_hash TEXT NOT NULL,
+                           consecutive_observations INTEGER NOT NULL DEFAULT 0,
+                           required_observations INTEGER NOT NULL DEFAULT 1,
+                           first_observed_at_ms BIGINT NOT NULL,
+                           last_observed_at_ms BIGINT NOT NULL,
+                           confirmed_at_ms BIGINT,
+                           resolved_at_ms BIGINT,
+                           summary TEXT NOT NULL,
+                           evidence_json TEXT NOT NULL DEFAULT '{}',
+                           updated_at TEXT NOT NULL
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS panel_inventory_incidents_panel
+                       ON panel_inventory_incidents(panel_id,state,last_observed_at_ms DESC)"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS panel_evidence_events (
+                           id BIGSERIAL PRIMARY KEY,
+                           incident_key TEXT,
+                           panel_id TEXT NOT NULL,
+                           event_type TEXT NOT NULL,
+                           entity_type TEXT NOT NULL,
+                           entity_id TEXT NOT NULL,
+                           severity TEXT NOT NULL,
+                           decision TEXT NOT NULL,
+                           authoritative INTEGER NOT NULL DEFAULT 0,
+                           summary TEXT NOT NULL,
+                           evidence_json TEXT NOT NULL DEFAULT '{}',
+                           observed_at_ms BIGINT NOT NULL,
+                           created_at TEXT NOT NULL
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS panel_evidence_events_panel
+                       ON panel_evidence_events(panel_id,observed_at_ms DESC,id DESC)"""
                 )
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS route_plan_snapshots (
@@ -1494,6 +1545,44 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS panel_inventory_heads_due
                     ON panel_inventory_heads(state,next_due_at_ms);
+                CREATE TABLE IF NOT EXISTS panel_inventory_incidents (
+                    incident_key TEXT PRIMARY KEY,
+                    panel_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    candidate_hash TEXT NOT NULL,
+                    consecutive_observations INTEGER NOT NULL DEFAULT 0,
+                    required_observations INTEGER NOT NULL DEFAULT 1,
+                    first_observed_at_ms INTEGER NOT NULL,
+                    last_observed_at_ms INTEGER NOT NULL,
+                    confirmed_at_ms INTEGER,
+                    resolved_at_ms INTEGER,
+                    summary TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS panel_inventory_incidents_panel
+                    ON panel_inventory_incidents(panel_id,state,last_observed_at_ms DESC);
+                CREATE TABLE IF NOT EXISTS panel_evidence_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    incident_key TEXT,
+                    panel_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    authoritative INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL DEFAULT '{}',
+                    observed_at_ms INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS panel_evidence_events_panel
+                    ON panel_evidence_events(panel_id,observed_at_ms DESC,id DESC);
                 CREATE TABLE IF NOT EXISTS o3_cells (
                     cell_id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -3998,12 +4087,16 @@ class Store:
 
     def prune_event_journals(self, *, notification_days: int = 30,
                              certificate_days: int = 90,
+                             panel_evidence_days: int = 30,
                              keep_latest: int = 1000,
                              batch_size: int = 1000) -> dict[str, int]:
         """Bound append-only operator journals while retaining recent context."""
         now = datetime.now(timezone.utc)
         notification_cutoff = (now - timedelta(days=max(1, notification_days))).isoformat()
         certificate_cutoff = (now - timedelta(days=max(1, certificate_days))).isoformat()
+        panel_evidence_cutoff = (
+            now - timedelta(days=max(1, panel_evidence_days))
+        ).isoformat()
         keep = max(100, int(keep_latest))
         limit = max(1, min(int(batch_size), 5000))
         with self.connect() as db:
@@ -4025,9 +4118,19 @@ class Store:
                    )""",
                 (certificate_cutoff, keep, limit),
             ).rowcount
+            panel_evidence = db.execute(
+                """DELETE FROM panel_evidence_events WHERE id IN (
+                     SELECT id FROM panel_evidence_events
+                     WHERE created_at<? AND id NOT IN (
+                       SELECT id FROM panel_evidence_events ORDER BY id DESC LIMIT ?
+                     ) ORDER BY created_at,id LIMIT ?
+                   )""",
+                (panel_evidence_cutoff, max(keep, 5000), limit),
+            ).rowcount
         return {
             "notification_delivery_logs": int(notifications),
             "certificate_events": int(certificates),
+            "panel_evidence_events": int(panel_evidence),
         }
 
     def prune_inventory(self, *, detailed_hours: int = 72, archive_days: int = 30,
@@ -7048,9 +7151,531 @@ class Store:
             ).fetchone()
         return dict(updated)
 
+    @staticmethod
+    def _inventory_entity_disabled(value: dict[str, Any]) -> bool:
+        """Interpret only explicit lifecycle evidence; absence is never disabled."""
+        for key in ("is_disabled", "isDisabled", "disabled"):
+            if key in value:
+                return bool(value.get(key))
+        if "enabled" in value:
+            return not bool(value.get("enabled"))
+        return str(value.get("status") or "").strip().lower() in {
+            "disabled", "deleted", "inactive", "stopped",
+        }
+
+    @staticmethod
+    def _inventory_candidate_resources(result: dict[str, Any]
+                                       ) -> dict[str, dict[str, dict[str, Any]]]:
+        resources: dict[str, dict[str, dict[str, Any]]] = {
+            "node": {}, "host": {}, "inbound": {},
+        }
+        nodes = result.get("nodes") or []
+        if isinstance(nodes, dict):
+            nodes = nodes.get("nodes") or []
+        for value in nodes:
+            if not isinstance(value, dict):
+                continue
+            identity = str(value.get("id", value.get("name", "unknown")))
+            resources["node"][identity] = {
+                "id": identity, "name": value.get("name"),
+                "address": value.get("address"), "port": value.get("port"),
+                "status": value.get("status"),
+                "disabled": Store._inventory_entity_disabled(value),
+            }
+        for value in result.get("hosts") or []:
+            if not isinstance(value, dict):
+                continue
+            identity = str(value.get(
+                "id", f"{value.get('remark', 'unknown')}:{value.get('port', '')}",
+            ))
+            address = value.get("address")
+            if isinstance(address, list):
+                address = ",".join(map(str, address))
+            resources["host"][identity] = {
+                "id": identity, "remark": value.get("remark"),
+                "address": address, "port": value.get("port"),
+                "inbound_tag": value.get("inbound_tag"),
+                "disabled": Store._inventory_entity_disabled(value),
+            }
+        cores = result.get("cores") or []
+        for core in cores:
+            if not isinstance(core, dict):
+                continue
+            core_id = str(core.get("id", core.get("name", "unknown")))
+            core_name = core.get("name")
+            for value in (core.get("config") or {}).get("inbounds") or []:
+                if not isinstance(value, dict):
+                    continue
+                tag = str(value.get("tag", "unknown"))
+                stream = value.get("streamSettings") or {}
+                identity = f"{core_id}:{tag}"
+                resources["inbound"][identity] = {
+                    "id": identity, "core_id": core_id, "core_name": core_name,
+                    "tag": tag, "listen": value.get("listen"),
+                    "port": value.get("port"), "protocol": value.get("protocol"),
+                    "network": stream.get("network"),
+                    "security": stream.get("security"),
+                    "disabled": Store._inventory_entity_disabled(value),
+                }
+        # A few adapter fixtures expose already-normalized inbounds. Support
+        # that contract without replacing richer core-derived evidence.
+        for value in result.get("inbounds") or []:
+            if not isinstance(value, dict):
+                continue
+            core_id = str(value.get("core_id", value.get("core", "default")))
+            tag = str(value.get("tag", value.get("id", "unknown")))
+            identity = f"{core_id}:{tag}"
+            resources["inbound"].setdefault(identity, {
+                "id": identity, "core_id": core_id,
+                "core_name": value.get("core_name"), "tag": tag,
+                "listen": value.get("listen"), "port": value.get("port"),
+                "protocol": value.get("protocol"), "network": value.get("network"),
+                "security": value.get("security"),
+                "disabled": Store._inventory_entity_disabled(value),
+            })
+        return resources
+
+    @staticmethod
+    def _inventory_published_resources_db(db: Any, panel_id: str
+                                         ) -> tuple[int | None, dict[str, dict[str, dict[str, Any]]]]:
+        head = db.execute(
+            "SELECT source_scan_id FROM panel_inventory_heads WHERE panel_id=?",
+            (str(panel_id),),
+        ).fetchone()
+        scan_id = int(head["source_scan_id"]) if head and head["source_scan_id"] else None
+        resources: dict[str, dict[str, dict[str, Any]]] = {
+            "node": {}, "host": {}, "inbound": {},
+        }
+        if scan_id is None:
+            return None, resources
+        for row in db.execute(
+            "SELECT * FROM nodes WHERE scan_id=? AND panel_id=?", (scan_id, panel_id),
+        ):
+            value = _decoded_payload(row["payload"])
+            identity = str(row["node_id"])
+            resources["node"][identity] = {
+                "id": identity, "name": row["name"], "address": row["address"],
+                "port": row["port"], "status": row["status"],
+                "disabled": Store._inventory_entity_disabled(value),
+            }
+        for row in db.execute(
+            "SELECT * FROM hosts WHERE scan_id=? AND panel_id=?", (scan_id, panel_id),
+        ):
+            value = _decoded_payload(row["payload"])
+            identity = str(row["host_id"])
+            resources["host"][identity] = {
+                "id": identity, "remark": row["remark"], "address": row["address"],
+                "port": row["port"], "inbound_tag": row["inbound_tag"],
+                "disabled": Store._inventory_entity_disabled(value),
+            }
+        for row in db.execute(
+            "SELECT * FROM inbounds WHERE scan_id=? AND panel_id=?", (scan_id, panel_id),
+        ):
+            identity = f"{row['core_id']}:{row['tag']}"
+            value = _decoded_payload(row["payload"])
+            resources["inbound"][identity] = {
+                "id": identity, "core_id": str(row["core_id"]),
+                "core_name": row["core_name"], "tag": row["tag"],
+                "listen": row["listen"], "port": row["port"],
+                "protocol": row["protocol"], "network": row["network"],
+                "security": row["security"],
+                "disabled": Store._inventory_entity_disabled(value),
+            }
+        return scan_id, resources
+
+    @staticmethod
+    def _panel_incident_key(panel_id: str, event_type: str,
+                            entity_type: str, entity_id: str) -> str:
+        source = "\0".join((panel_id, event_type, entity_type, entity_id))
+        return "pei-" + hashlib.sha256(source.encode()).hexdigest()[:24]
+
+    def _append_panel_evidence_db(self, db: Any, *, panel_id: str,
+                                  event_type: str, entity_type: str,
+                                  entity_id: str, severity: str,
+                                  decision: str, authoritative: bool,
+                                  summary: str, evidence: dict[str, Any],
+                                  incident_key: str | None = None,
+                                  observed_at_ms: int | None = None) -> None:
+        observed_at_ms = int(observed_at_ms or time.time() * 1000)
+        db.execute(
+            """INSERT INTO panel_evidence_events
+               (incident_key,panel_id,event_type,entity_type,entity_id,severity,
+                decision,authoritative,summary,evidence_json,observed_at_ms,created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (incident_key, str(panel_id), str(event_type), str(entity_type),
+             str(entity_id), str(severity), str(decision), int(authoritative),
+             str(summary)[:1000], json.dumps(redact(evidence), ensure_ascii=False),
+             observed_at_ms, utc_now()),
+        )
+
+    def _observe_panel_incident_db(self, db: Any, *, panel_id: str,
+                                   event_type: str, entity_type: str,
+                                   entity_id: str, severity: str,
+                                   summary: str, evidence: dict[str, Any],
+                                   required_observations: int,
+                                   authoritative: bool = True,
+                                   candidate_key: str | None = None) -> dict[str, Any]:
+        now, now_ms = utc_now(), int(time.time() * 1000)
+        key = self._panel_incident_key(panel_id, event_type, entity_type, entity_id)
+        candidate_hash = hashlib.sha256((candidate_key or json.dumps(
+            redact(evidence), sort_keys=True, separators=(",", ":"), default=str,
+        )).encode()).hexdigest()
+        old = db.execute(
+            "SELECT * FROM panel_inventory_incidents WHERE incident_key=?", (key,),
+        ).fetchone()
+        if old and str(old["state"]) != "resolved" and \
+                str(old["candidate_hash"]) == candidate_hash:
+            consecutive = int(old["consecutive_observations"] or 0) + (
+                1 if authoritative else 0
+            )
+            first_ms = int(old["first_observed_at_ms"])
+        else:
+            consecutive = 1 if authoritative else 0
+            first_ms = now_ms
+        required = max(1, int(required_observations))
+        confirmed = bool(authoritative and consecutive >= required)
+        state = "confirmed" if confirmed else "observing"
+        confirmed_at = now_ms if confirmed else (
+            int(old["confirmed_at_ms"]) if old and old["confirmed_at_ms"] else None
+        )
+        db.execute(
+            """INSERT INTO panel_inventory_incidents
+               (incident_key,panel_id,event_type,entity_type,entity_id,state,severity,
+                candidate_hash,consecutive_observations,required_observations,
+                first_observed_at_ms,last_observed_at_ms,confirmed_at_ms,resolved_at_ms,
+                summary,evidence_json,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?)
+               ON CONFLICT(incident_key) DO UPDATE SET
+                 state=excluded.state,severity=excluded.severity,
+                 candidate_hash=excluded.candidate_hash,
+                 consecutive_observations=excluded.consecutive_observations,
+                 required_observations=excluded.required_observations,
+                 first_observed_at_ms=excluded.first_observed_at_ms,
+                 last_observed_at_ms=excluded.last_observed_at_ms,
+                 confirmed_at_ms=CASE
+                   WHEN panel_inventory_incidents.state='resolved'
+                     THEN excluded.confirmed_at_ms
+                   ELSE coalesce(panel_inventory_incidents.confirmed_at_ms,
+                                 excluded.confirmed_at_ms)
+                 END,
+                 resolved_at_ms=NULL,summary=excluded.summary,
+                 evidence_json=excluded.evidence_json,updated_at=excluded.updated_at""",
+            (key, panel_id, event_type, entity_type, entity_id, state, severity,
+             candidate_hash, consecutive, required, first_ms, now_ms, confirmed_at,
+             summary[:1000], json.dumps(redact(evidence), ensure_ascii=False), now),
+        )
+        self._append_panel_evidence_db(
+            db, panel_id=panel_id, event_type=event_type,
+            entity_type=entity_type, entity_id=entity_id, severity=severity,
+            decision=state, authoritative=authoritative, summary=summary,
+            evidence={**evidence, "consecutive_observations": consecutive,
+                      "required_observations": required}, incident_key=key,
+            observed_at_ms=now_ms,
+        )
+        return {"incident_key": key, "state": state, "confirmed": confirmed,
+                "consecutive_observations": consecutive,
+                "required_observations": required, "summary": summary}
+
+    def _resolve_panel_incident_db(self, db: Any, row: Any, *,
+                                   summary: str, evidence: dict[str, Any]) -> None:
+        if str(row["state"]) == "resolved":
+            return
+        now, now_ms = utc_now(), int(time.time() * 1000)
+        db.execute(
+            """UPDATE panel_inventory_incidents SET state='resolved',resolved_at_ms=?,
+               last_observed_at_ms=?,summary=?,evidence_json=?,updated_at=?
+               WHERE incident_key=?""",
+            (now_ms, now_ms, summary[:1000],
+             json.dumps(redact(evidence), ensure_ascii=False), now,
+             str(row["incident_key"])),
+        )
+        self._append_panel_evidence_db(
+            db, panel_id=str(row["panel_id"]), event_type=str(row["event_type"]),
+            entity_type=str(row["entity_type"]), entity_id=str(row["entity_id"]),
+            severity="info", decision="resolved", authoritative=True,
+            summary=summary, evidence=evidence,
+            incident_key=str(row["incident_key"]), observed_at_ms=now_ms,
+        )
+
+    def _evaluate_panel_inventory_candidate_db(
+        self, db: Any, panel_id: str, result: dict[str, Any], *,
+        duration_ms: int | None = None, slow_threshold_ms: int = 5_000,
+    ) -> dict[str, Any]:
+        """Classify a panel response before it can replace authoritative state."""
+        failures = [str(value) for value in result.get("errors") or []]
+        source_scan_id, before = self._inventory_published_resources_db(db, panel_id)
+        after = self._inventory_candidate_resources(result)
+        active = db.execute(
+            """SELECT * FROM panel_inventory_incidents
+               WHERE panel_id=? AND state!='resolved'""", (panel_id,),
+        ).fetchall()
+
+        slow = duration_ms is not None and int(duration_ms) >= max(250, int(slow_threshold_ms))
+        if slow:
+            self._observe_panel_incident_db(
+                db, panel_id=panel_id, event_type="panel.api.slow",
+                entity_type="panel", entity_id=panel_id, severity="warning",
+                summary=(f"Panel inventory API took {int(duration_ms)} ms; "
+                         "the response was evaluated independently of its latency."),
+                evidence={"duration_ms": int(duration_ms),
+                          "threshold_ms": int(slow_threshold_ms)},
+                required_observations=1, authoritative=True,
+                candidate_key="panel-api-slow",
+            )
+        if failures:
+            incident = self._observe_panel_incident_db(
+                db, panel_id=panel_id, event_type="panel.scan.degraded",
+                entity_type="panel", entity_id=panel_id, severity="error",
+                summary=("Panel returned an incomplete inventory; the last complete "
+                         "generation remains authoritative."),
+                evidence={"errors": failures, "source_scan_id": source_scan_id,
+                          "candidate_counts": {key: len(value) for key, value in after.items()}},
+                required_observations=1, authoritative=False,
+                candidate_key="panel-scan-degraded",
+            )
+            return {"publish": True, "held": False, "degraded": True,
+                    "incidents": [incident], "source_scan_id": source_scan_id,
+                    "reason": "adapter reported incomplete inventory"}
+
+        # A complete scan resolves transport/degradation evidence. Slow API
+        # recovery is independent from inventory correctness.
+        for row in active:
+            event_type = str(row["event_type"])
+            if event_type in {"panel.scan.degraded", "panel.scan.failed"}:
+                self._resolve_panel_incident_db(
+                    db, row, summary="Panel returned a complete authoritative inventory.",
+                    evidence={"duration_ms": duration_ms},
+                )
+            elif event_type == "panel.api.slow" and not slow:
+                self._resolve_panel_incident_db(
+                    db, row, summary="Panel API latency returned below the warning threshold.",
+                    evidence={"duration_ms": duration_ms,
+                              "threshold_ms": int(slow_threshold_ms)},
+                )
+
+        if source_scan_id is None:
+            self._append_panel_evidence_db(
+                db, panel_id=panel_id, event_type="panel.inventory.baseline",
+                entity_type="panel", entity_id=panel_id, severity="info",
+                decision="accepted", authoritative=True,
+                summary="Accepted the first complete inventory as the evidence baseline.",
+                evidence={"counts": {key: len(value) for key, value in after.items()}},
+            )
+            return {"publish": True, "held": False, "degraded": False,
+                    "incidents": [], "source_scan_id": None, "reason": None}
+
+        supplied_sections = {
+            "node": "nodes" in result,
+            "host": "hosts" in result,
+            "inbound": "cores" in result or "inbounds" in result,
+        }
+        missing_sections = [
+            entity_type for entity_type, supplied in supplied_sections.items()
+            if before[entity_type] and not supplied
+        ]
+        if missing_sections:
+            incidents = [self._observe_panel_incident_db(
+                db, panel_id=panel_id,
+                event_type=f"{entity_type}.inventory.section_missing",
+                entity_type=entity_type, entity_id="*", severity="error",
+                summary=(f"The complete response omitted the {entity_type} section; "
+                         "absence is not accepted as deletion and publication is held."),
+                evidence={"source_scan_id": source_scan_id,
+                          "previous_count": len(before[entity_type]),
+                          "response_keys": sorted(map(str, result.keys()))},
+                required_observations=1, authoritative=False,
+                candidate_key=f"{entity_type}-section-missing",
+            ) for entity_type in missing_sections]
+            return {
+                "publish": False, "held": True, "degraded": False,
+                "incidents": incidents, "source_scan_id": source_scan_id,
+                "reason": "; ".join(item["summary"] for item in incidents),
+                "counts": {key: {"before": len(before[key]), "after": len(after[key])}
+                           for key in before},
+            }
+
+        facts: list[dict[str, Any]] = []
+        changed_events: list[dict[str, Any]] = []
+        collapse_types: set[str] = set()
+        for entity_type in ("node", "host", "inbound"):
+            old_values, new_values = before[entity_type], after[entity_type]
+            removed = sorted(old_values.keys() - new_values.keys())
+            collapse = len(removed) >= 2 and len(new_values) * 4 < len(old_values) * 3
+            if collapse:
+                collapse_types.add(entity_type)
+                facts.append({
+                    "event_type": f"{entity_type}.inventory.collapse",
+                    "entity_type": entity_type, "entity_id": "*",
+                    "severity": "critical", "required": 3,
+                    "summary": (f"{entity_type.title()} inventory fell from "
+                                f"{len(old_values)} to {len(new_values)} entries; "
+                                "publication is held for corroboration."),
+                    "evidence": {"before_count": len(old_values),
+                                 "after_count": len(new_values),
+                                 "removed_ids": removed[:100],
+                                 "source_scan_id": source_scan_id},
+                })
+            for entity_id in removed:
+                facts.append({
+                    "event_type": f"{entity_type}.removed",
+                    "entity_type": entity_type, "entity_id": entity_id,
+                    "severity": "error", "required": 3 if collapse else 2,
+                    "summary": (f"{entity_type.title()} {entity_id} is absent from a "
+                                "complete response; destructive publication is held "
+                                "until the same evidence is repeated."),
+                    "evidence": {"before": old_values[entity_id], "after": None,
+                                 "source_scan_id": source_scan_id},
+                })
+            for entity_id in sorted(old_values.keys() & new_values.keys()):
+                old_value, new_value = old_values[entity_id], new_values[entity_id]
+                if not bool(old_value.get("disabled")) and bool(new_value.get("disabled")):
+                    facts.append({
+                        "event_type": f"{entity_type}.disabled",
+                        "entity_type": entity_type, "entity_id": entity_id,
+                        "severity": "warning", "required": 2,
+                        "summary": (f"{entity_type.title()} {entity_id} changed to an "
+                                    "explicit disabled state; publication awaits confirmation."),
+                        "evidence": {"before": old_value, "after": new_value,
+                                     "source_scan_id": source_scan_id},
+                    })
+                elif old_value != new_value:
+                    changed_events.append({
+                        "event_type": f"{entity_type}.changed",
+                        "entity_type": entity_type, "entity_id": entity_id,
+                        "summary": f"{entity_type.title()} {entity_id} changed in the panel inventory.",
+                        "evidence": {"before": old_value, "after": new_value,
+                                     "source_scan_id": source_scan_id},
+                    })
+            for entity_id in sorted(new_values.keys() - old_values.keys()):
+                changed_events.append({
+                    "event_type": f"{entity_type}.added",
+                    "entity_type": entity_type, "entity_id": entity_id,
+                    "summary": f"{entity_type.title()} {entity_id} appeared in the panel inventory.",
+                    "evidence": {"before": None, "after": new_values[entity_id],
+                                 "source_scan_id": source_scan_id},
+                })
+
+        current_fact_keys = {
+            self._panel_incident_key(panel_id, item["event_type"],
+                                     item["entity_type"], item["entity_id"])
+            for item in facts
+        }
+        # Resolve an observation only when the new complete response contains
+        # affirmative recovery evidence. A confirmed deletion remains open
+        # until that exact resource reappears; mere silence is not recovery.
+        for row in active:
+            event_type = str(row["event_type"])
+            entity_type = str(row["entity_type"])
+            entity_id = str(row["entity_id"])
+            key = str(row["incident_key"])
+            resolve = False
+            if event_type.endswith(".removed"):
+                resolve = entity_id in after.get(entity_type, {})
+            elif event_type.endswith(".disabled"):
+                value = after.get(entity_type, {}).get(entity_id)
+                resolve = value is not None and not bool(value.get("disabled"))
+            elif event_type.endswith(".inventory.collapse"):
+                try:
+                    old_evidence = json.loads(row["evidence_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    old_evidence = {}
+                resolve = len(after.get(entity_type, {})) >= int(
+                    old_evidence.get("before_count") or 0
+                )
+            elif event_type.endswith(".inventory.section_missing"):
+                resolve = supplied_sections.get(entity_type, False)
+            elif key not in current_fact_keys and event_type not in {
+                "panel.api.slow", "panel.scan.degraded",
+            } and str(row["state"]) == "observing":
+                resolve = True
+            if resolve:
+                self._resolve_panel_incident_db(
+                    db, row, summary=f"{entity_type.title()} {entity_id} recovered in a complete scan.",
+                    evidence={"candidate": after.get(entity_type, {}).get(entity_id),
+                              "source_scan_id": source_scan_id},
+                )
+
+        incidents = [self._observe_panel_incident_db(
+            db, panel_id=panel_id, event_type=item["event_type"],
+            entity_type=item["entity_type"], entity_id=item["entity_id"],
+            severity=item["severity"], summary=item["summary"],
+            evidence=item["evidence"], required_observations=item["required"],
+            authoritative=True,
+        ) for item in facts]
+        held = any(not item["confirmed"] for item in incidents)
+        decision = "held" if held else "accepted"
+        for item in changed_events:
+            self._append_panel_evidence_db(
+                db, panel_id=panel_id, event_type=item["event_type"],
+                entity_type=item["entity_type"], entity_id=item["entity_id"],
+                severity="info", decision=decision, authoritative=True,
+                summary=item["summary"], evidence=item["evidence"],
+            )
+        return {
+            "publish": not held, "held": held, "degraded": False,
+            "incidents": incidents, "source_scan_id": source_scan_id,
+            "reason": "; ".join(item["summary"] for item in incidents[:5]) if held else None,
+            "counts": {key: {"before": len(before[key]), "after": len(after[key])}
+                       for key in before},
+        }
+
+    def record_panel_scan_failure_evidence(self, panel_id: str, error: str, *,
+                                           duration_ms: int | None = None) -> None:
+        with self.connect() as db:
+            self._observe_panel_incident_db(
+                db, panel_id=str(panel_id), event_type="panel.scan.failed",
+                entity_type="panel", entity_id=str(panel_id), severity="error",
+                summary="Panel inventory request failed; no inventory state was changed.",
+                evidence={"error": str(error)[:2000], "duration_ms": duration_ms},
+                required_observations=1, authoritative=False,
+                candidate_key="panel-scan-failed",
+            )
+
+    def panel_evidence(self, *, panel_id: str | None = None, limit: int = 200,
+                       active_only: bool = False) -> dict[str, Any]:
+        clauses, values = [], []
+        if panel_id:
+            clauses.append("panel_id=?")
+            values.append(str(panel_id))
+        incident_clauses = list(clauses)
+        if active_only:
+            incident_clauses.append("state!='resolved'")
+        incident_where = " WHERE " + " AND ".join(incident_clauses) \
+            if incident_clauses else ""
+        event_where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self.connect() as db:
+            incidents = [dict(row) for row in db.execute(
+                "SELECT * FROM panel_inventory_incidents" + incident_where
+                + " ORDER BY last_observed_at_ms DESC LIMIT ?",
+                tuple(values + [max(1, min(int(limit), 500))]),
+            ).fetchall()]
+            events = [dict(row) for row in db.execute(
+                "SELECT * FROM panel_evidence_events" + event_where
+                + " ORDER BY observed_at_ms DESC,id DESC LIMIT ?",
+                tuple(values + [max(1, min(int(limit), 500))]),
+            ).fetchall()]
+        for collection in (incidents, events):
+            for row in collection:
+                field = "evidence_json"
+                try:
+                    row["evidence"] = json.loads(row.pop(field) or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    row["evidence"] = {}
+        return {
+            "incidents": incidents, "events": events,
+            "summary": {
+                "active": sum(row["state"] != "resolved" for row in incidents),
+                "observing": sum(row["state"] == "observing" for row in incidents),
+                "confirmed": sum(row["state"] == "confirmed" for row in incidents),
+                "resolved": sum(row["state"] == "resolved" for row in incidents),
+            },
+        }
+
     def publish_panel_inventory(self, panel: dict[str, Any], result: dict[str, Any], *,
                                 content_hash: str, routing_hash: str,
-                                next_due_seconds: int) -> dict[str, Any]:
+                                next_due_seconds: int,
+                                duration_ms: int | None = None,
+                                slow_threshold_ms: int = 5_000) -> dict[str, Any]:
         """Atomically publish a targeted inventory generation and its head.
 
         Readers only discover ``scan_id`` after every normalized row, change
@@ -7064,6 +7689,10 @@ class Store:
                 (panel_id,),
             ).fetchone()
             failures = [str(value) for value in result.get("errors") or []]
+            evidence = self._evaluate_panel_inventory_candidate_db(
+                db, panel_id, result, duration_ms=duration_ms,
+                slow_threshold_ms=slow_threshold_ms,
+            )
             scan_id = self.begin_scan(_db=db)
             # A partial adapter response is an observation, not an
             # authoritative replacement.  Keep the last complete normalized
@@ -7072,9 +7701,19 @@ class Store:
             # an instruction to delete every panel workload.  The degraded
             # snapshot itself is still retained for diagnosis and alerting.
             self.seed_scan_from_latest(
-                scan_id, exclude_panel_id=None if failures else panel_id, _db=db,
+                scan_id,
+                exclude_panel_id=None if failures or evidence["held"] else panel_id,
+                _db=db,
             )
-            if failures:
+            if evidence["held"]:
+                panel_number = self.panel_number(panel_id)
+                db.execute(
+                    "INSERT OR REPLACE INTO panel_snapshots VALUES (?,?,?,?,?,?)",
+                    (scan_id, panel_id, panel["name"], "held",
+                     json.dumps(compact_panel_snapshot(result, panel_number)),
+                     str(evidence.get("reason") or "candidate requires corroboration")),
+                )
+            elif failures:
                 panel_number = self.panel_number(panel_id)
                 db.execute(
                     "INSERT OR REPLACE INTO panel_snapshots VALUES (?,?,?,?,?,?)",
@@ -7085,10 +7724,24 @@ class Store:
             else:
                 self.save_panel(scan_id, panel, result, _db=db)
             self.finish_scan(
-                scan_id, "degraded" if failures else "ok",
-                "\n".join(failures) or None, _db=db,
+                scan_id, "partial" if evidence["held"] else (
+                    "degraded" if failures else "ok"
+                ),
+                str(evidence.get("reason") or "") or "\n".join(failures) or None,
+                _db=db,
             )
-            if failures:
+            if evidence["held"]:
+                now, now_ms = utc_now(), int(time.time() * 1000)
+                db.execute(
+                    """UPDATE panel_inventory_heads SET state='observing',
+                       next_due_at_ms=?,last_error=?,updated_at=? WHERE panel_id=?""",
+                    (now_ms + 15_000, str(evidence.get("reason") or "")[:2000],
+                     now, panel_id),
+                )
+                head = dict(db.execute(
+                    "SELECT * FROM panel_inventory_heads WHERE panel_id=?", (panel_id,),
+                ).fetchone())
+            elif failures:
                 head = self.fail_panel_inventory(
                     panel_id, "\n".join(failures), _db=db,
                 )
@@ -7108,13 +7761,16 @@ class Store:
             # Degraded observations never change authoritative content.  This
             # also prevents callers from scheduling routing or subscription
             # mutations from an incomplete response.
-            "content_changed": False if failures else (
+            "content_changed": False if failures or evidence["held"] else (
                 not previous or previous_content_hash != str(content_hash)
             ),
             "routing_changed": False if failures else (
-                not previous or previous_routing_hash != str(routing_hash)
+                False if evidence["held"] else
+                (not previous or previous_routing_hash != str(routing_hash))
             ),
             "degraded": bool(failures),
+            "held": bool(evidence["held"]),
+            "evidence": evidence,
         }
 
     def fail_panel_inventory(self, panel_id: str, error: str,
