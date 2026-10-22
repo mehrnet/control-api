@@ -7063,34 +7063,64 @@ class Store:
                 "SELECT * FROM panel_inventory_heads WHERE panel_id=?",
                 (panel_id,),
             ).fetchone()
-            scan_id = self.begin_scan(_db=db)
-            self.seed_scan_from_latest(
-                scan_id, exclude_panel_id=panel_id, _db=db,
-            )
-            self.save_panel(scan_id, panel, result, _db=db)
             failures = [str(value) for value in result.get("errors") or []]
+            scan_id = self.begin_scan(_db=db)
+            # A partial adapter response is an observation, not an
+            # authoritative replacement.  Keep the last complete normalized
+            # rows in the new fleet generation so an unrelated zone reconcile
+            # cannot interpret a temporarily missing core/inbound endpoint as
+            # an instruction to delete every panel workload.  The degraded
+            # snapshot itself is still retained for diagnosis and alerting.
+            self.seed_scan_from_latest(
+                scan_id, exclude_panel_id=None if failures else panel_id, _db=db,
+            )
+            if failures:
+                panel_number = self.panel_number(panel_id)
+                db.execute(
+                    "INSERT OR REPLACE INTO panel_snapshots VALUES (?,?,?,?,?,?)",
+                    (scan_id, panel_id, panel["name"], "degraded",
+                     json.dumps(compact_panel_snapshot(result, panel_number)),
+                     "\n".join(failures)),
+                )
+            else:
+                self.save_panel(scan_id, panel, result, _db=db)
             self.finish_scan(
                 scan_id, "degraded" if failures else "ok",
                 "\n".join(failures) or None, _db=db,
             )
-            head = self.complete_panel_inventory(
-                panel_id, scan_id, content_hash=content_hash,
-                routing_hash=routing_hash, next_due_seconds=next_due_seconds,
-                _db=db,
-            )
+            if failures:
+                head = self.fail_panel_inventory(
+                    panel_id, "\n".join(failures), _db=db,
+                )
+            else:
+                head = self.complete_panel_inventory(
+                    panel_id, scan_id, content_hash=content_hash,
+                    routing_hash=routing_hash, next_due_seconds=next_due_seconds,
+                    _db=db,
+                )
+            previous_content_hash = str(previous["content_hash"] or "") if previous else ""
+            previous_routing_hash = str(previous["routing_hash"] or "") if previous else ""
         return {
             "scan_id": scan_id,
             "head": head,
-            "previous_content_hash": str(previous["content_hash"] or "") if previous else "",
-            "previous_routing_hash": str(previous["routing_hash"] or "") if previous else "",
-            "content_changed": not previous or str(previous["content_hash"] or "") != str(content_hash),
-            "routing_changed": not previous or str(previous["routing_hash"] or "") != str(routing_hash),
-            "degraded": bool(result.get("errors") or []),
+            "previous_content_hash": previous_content_hash,
+            "previous_routing_hash": previous_routing_hash,
+            # Degraded observations never change authoritative content.  This
+            # also prevents callers from scheduling routing or subscription
+            # mutations from an incomplete response.
+            "content_changed": False if failures else (
+                not previous or previous_content_hash != str(content_hash)
+            ),
+            "routing_changed": False if failures else (
+                not previous or previous_routing_hash != str(routing_hash)
+            ),
+            "degraded": bool(failures),
         }
 
-    def fail_panel_inventory(self, panel_id: str, error: str) -> dict[str, Any]:
+    def fail_panel_inventory(self, panel_id: str, error: str,
+                             *, _db: Any = None) -> dict[str, Any]:
         now, now_ms = utc_now(), int(time.time() * 1000)
-        with self.connect() as db:
+        with (nullcontext(_db) if _db is not None else self.connect()) as db:
             db.execute(
                 """INSERT INTO panel_inventory_heads
                    (panel_id,desired_generation,state,last_failed_at,next_due_at_ms,

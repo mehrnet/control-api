@@ -77,3 +77,43 @@ def test_unchanged_routing_hash_does_not_signal_route_rebuild(tmp_path):
     assert second["scan_id"] > first["scan_id"]
     assert second["content_changed"] is True
     assert second["routing_changed"] is False
+
+
+def test_degraded_publication_preserves_last_good_normalized_generation(tmp_path):
+    db = store(tmp_path)
+    first = publish(db)
+    first_head = head(db)
+
+    db.start_panel_inventory("p1")
+    degraded = db.publish_panel_inventory(
+        {"id": "p1", "name": "Panel", "base_url": "https://panel.test"},
+        {"hosts": [{"id": "h1", "address": "partial.example", "port": 443}],
+         "inbounds": [], "nodes": [], "errors": ["core inventory unavailable"]},
+        content_hash="partial-content", routing_hash="partial-routing",
+        next_due_seconds=60,
+    )
+
+    current = head(db)
+    assert degraded["degraded"] is True
+    assert degraded["content_changed"] is False
+    assert degraded["routing_changed"] is False
+    assert current["state"] == "failed"
+    assert current["source_scan_id"] == first["scan_id"]
+    assert current["content_hash"] == first_head["content_hash"]
+    assert current["routing_hash"] == first_head["routing_hash"]
+    assert current["last_good_at"] == first_head["last_good_at"]
+    assert current["consecutive_failures"] == 1
+    assert db.published_panel_host("p1", "h1")["address"] == "one.example"
+
+    with db.connect() as connection:
+        latest_host = connection.execute(
+            "SELECT address FROM hosts WHERE scan_id=? AND panel_id='p1' AND host_id='h1'",
+            (degraded["scan_id"],),
+        ).fetchone()
+        latest_snapshot = connection.execute(
+            "SELECT status,error FROM panel_snapshots WHERE scan_id=? AND panel_id='p1'",
+            (degraded["scan_id"],),
+        ).fetchone()
+    assert latest_host["address"] == "one.example"
+    assert latest_snapshot["status"] == "degraded"
+    assert latest_snapshot["error"] == "core inventory unavailable"
