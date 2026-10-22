@@ -1611,10 +1611,23 @@ class ServerProviderRegistry:
             created_ip = created.get("primary_ip") if isinstance(created, dict) else None
             created_ip = created_ip if isinstance(created_ip, dict) else (created if isinstance(created, dict) else {})
             new_address = self._resource_ip(created_ip)
+            if not new_address or not created_ip.get("id"):
+                raise ServerProviderError("Hetzner did not return a usable new primary IP")
             execution_log[-1].update({"state": "completed", "address": new_address, "ip_id": created_ip.get("id")})
             result = {**preview, "status": "completed", "new_address": new_address,
                       "new_ip_id": created_ip.get("id"), "held": held}
             return result
+        except Exception as exc:
+            execution_log.append({"step": "rollback-old-primary", "state": "started"})
+            if release_mode == "hold":
+                try:
+                    adapter.action("primary_ip.assign", {"server_id": server_id, "primary_ip_id": old_id})
+                    execution_log[-1]["state"] = "completed"
+                except Exception as rollback_error:
+                    execution_log[-1].update({"state": "failed", "error": str(rollback_error)[:500]})
+            else:
+                execution_log[-1]["state"] = "skipped"
+            raise exc
         finally:
             if powered_off:
                 execution_log.append({"step": "poweron", "state": "started"})
