@@ -2254,6 +2254,41 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     reason=("published inventory made managed-host intent actionable: "
                             + ", ".join(resumable[:20])),
                 )
+            if not failures:
+                registration_health = store.panel_node_registration_health(panel_id).get(
+                    panel_id, {}
+                )
+                repair_zone_ids = list(
+                    registration_health.get("repair_zone_ids") or []
+                ) if registration_health.get("authoritative") else []
+                for zone_id in repair_zone_ids:
+                    store.enqueue_reconciliation(
+                        f"zone-reconcile:{zone_id}", "zone.reconcile",
+                        scope_type="zone", scope_id=zone_id,
+                        trigger="panel.node-health", priority=105,
+                        payload={"zone_id": zone_id, "force_node_refresh": True},
+                        reason=(
+                            f"repair missing or disconnected {panel_id} node "
+                            f"registration after authoritative scan {scan_id}"
+                        ),
+                    )
+                if repair_zone_ids:
+                    operation_event(
+                        operation_id, "scan.panel.node-repair-queued",
+                        f"Queued {panel.name} node registration recovery",
+                        level="warning",
+                        details={
+                            "panel_id": panel_id,
+                            "scan_id": scan_id,
+                            "zone_ids": repair_zone_ids,
+                            "missing_zone_ids": registration_health.get(
+                                "missing_zone_ids", []
+                            ),
+                            "disconnected_zone_ids": registration_health.get(
+                                "disconnected_zone_ids", []
+                            ),
+                        },
+                    )
             return scan_id
         except Exception as exc:
             store.fail_panel_inventory(panel_id, str(exc))

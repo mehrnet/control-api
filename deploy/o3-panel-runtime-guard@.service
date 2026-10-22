@@ -1,0 +1,16 @@
+[Unit]
+Description=Reconcile the %i panel runtime
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/o3-panel-runtime-guard/%i.env
+ExecStart=/usr/local/lib/o3-panel-runtime-guard.py
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+[Install]
+WantedBy=multi-user.target

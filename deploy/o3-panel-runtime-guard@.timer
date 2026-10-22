@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodically reconcile the %i panel runtime
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Persistent=true
+Unit=o3-panel-runtime-guard@%i.service
+
+[Install]
+WantedBy=timers.target

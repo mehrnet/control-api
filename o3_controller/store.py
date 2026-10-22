@@ -11205,6 +11205,7 @@ class Store:
             )
 
     def panel_registry(self) -> list[dict[str, Any]]:
+        registration_health = self.panel_node_registration_health()
         with self.connect() as db:
             rows = db.execute("SELECT * FROM panel_registry ORDER BY panel_number").fetchall()
             version_rows = db.execute("SELECT * FROM panel_version_state").fetchall()
@@ -11214,12 +11215,11 @@ class Store:
             profiles = db.execute(
                 "SELECT * FROM panel_node_profiles WHERE enabled=1 ORDER BY panel_id,is_default DESC,profile_id"
             ).fetchall()
-            latest_scan = db.execute(
-                "SELECT id FROM scans WHERE status IN ('ok','degraded','partial') ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-            node_rows = [] if latest_scan is None else db.execute(
-                "SELECT panel_id,node_id,status FROM nodes WHERE scan_id=?",
-                (int(latest_scan["id"]),),
+            node_rows = db.execute(
+                """SELECT n.panel_id,n.node_id,n.status
+                   FROM panel_inventory_heads h
+                   JOIN nodes n ON n.scan_id=h.source_scan_id
+                     AND n.panel_id=h.panel_id"""
             ).fetchall()
             registrations = db.execute(
                 """SELECT r.zone_id,r.panel_id,r.remote_node_id,r.container_name
@@ -11337,6 +11337,21 @@ class Store:
                 "expected": 0, "connected": 0, "reported_connected": 0,
                 "stale_plan": 0, "data_plane_failed": 0, "unavailable": 0,
             })
+            desired = registration_health.get(item["panel_id"], {})
+            desired_expected = int(desired.get("expected") or 0)
+            desired_registered = int(desired.get("registered") or 0)
+            if desired_expected:
+                node_health["expected"] = desired_expected
+                node_health["unavailable"] = max(
+                    int(node_health.get("unavailable") or 0),
+                    desired_expected - desired_registered,
+                )
+                node_health["missing_zone_ids"] = list(
+                    desired.get("missing_zone_ids") or []
+                )
+                node_health["disconnected_zone_ids"] = list(
+                    desired.get("disconnected_zone_ids") or []
+                )
             node_health["healthy"] = bool(
                 node_health["expected"] > 0 and
                 node_health["connected"] == node_health["expected"]
@@ -11360,6 +11375,175 @@ class Store:
                     "offline_zone_ids": sorted(selected - alive),
                 }
             result.append(item)
+        return result
+
+    def panel_node_registration_health(
+        self, panel_id: str | None = None, *, alive_window_ms: int = 120_000,
+    ) -> dict[str, dict[str, Any]]:
+        """Compare desired physical placement with panel node registrations.
+
+        Registration rows are applied state, not desired state.  Deriving the
+        denominator from those rows hides the most important failure mode: a
+        panel losing every O3 node.  Desired containers come from retained
+        management-port allocations, with active physical-zone placement as a
+        fallback while a missing zone is being rebuilt.
+        """
+        now_ms = int(time.time() * 1000)
+        args: tuple[Any, ...] = ()
+        panel_filter = ""
+        if panel_id is not None:
+            panel_filter = " AND p.panel_id=?"
+            args = (str(panel_id),)
+        with self.connect() as db:
+            panels = db.execute(
+                """SELECT p.panel_id,p.panel_type,p.xui_node_mode,
+                          p.xui_node_zone_ids,p.o3_cell_id,h.source_scan_id,
+                          ps.status AS snapshot_status
+                   FROM panel_registry p
+                   LEFT JOIN panel_inventory_heads h ON h.panel_id=p.panel_id
+                   LEFT JOIN panel_snapshots ps ON ps.panel_id=p.panel_id
+                     AND ps.scan_id=h.source_scan_id
+                   WHERE p.enabled=1 AND p.deleted=0 AND p.o3_enabled=1"""
+                + panel_filter,
+                args,
+            ).fetchall()
+            if not panels:
+                return {}
+            panel_ids = [str(row["panel_id"]) for row in panels]
+            placeholders = ",".join("?" for _ in panel_ids)
+            zones = db.execute(
+                """SELECT z.zone_id,z.cell_id,c.status,c.collected_at_ms
+                   FROM o3_zones z
+                   LEFT JOIN controller_zone_current c ON c.zone_id=z.zone_id
+                   WHERE z.enabled=1 AND z.role='physical'
+                     AND coalesce(z.lifecycle_state,'active')='active'"""
+            ).fetchall()
+            allocations = db.execute(
+                f"""SELECT zone_id,panel_id,container_name
+                    FROM o3_management_port_allocations
+                    WHERE channel='service' AND panel_id IN ({placeholders})""",
+                tuple(panel_ids),
+            ).fetchall()
+            registrations = db.execute(
+                f"""SELECT zone_id,panel_id,container_name,remote_node_id
+                    FROM o3_panel_node_registrations
+                    WHERE panel_id IN ({placeholders})""",
+                tuple(panel_ids),
+            ).fetchall()
+            nodes = db.execute(
+                f"""SELECT n.panel_id,n.node_id,n.status
+                    FROM panel_inventory_heads h
+                    JOIN nodes n ON n.scan_id=h.source_scan_id
+                      AND n.panel_id=h.panel_id
+                    WHERE n.panel_id IN ({placeholders})""",
+                tuple(panel_ids),
+            ).fetchall()
+            inbound_counts = {
+                str(row["panel_id"]): int(row["amount"] or 0)
+                for row in db.execute(
+                    f"""SELECT i.panel_id,count(*) AS amount
+                        FROM panel_inventory_heads h
+                        JOIN inbounds i ON i.scan_id=h.source_scan_id
+                          AND i.panel_id=h.panel_id
+                        WHERE i.panel_id IN ({placeholders})
+                        GROUP BY i.panel_id""",
+                    tuple(panel_ids),
+                ).fetchall()
+            }
+
+        alive_zones = {
+            str(row["zone_id"]): str(row["cell_id"] or DEFAULT_CELL_ID)
+            for row in zones
+            if str(row["status"] or "") == "connected"
+            and now_ms - int(row["collected_at_ms"] or 0) <= int(alive_window_ms)
+        }
+        allocations_by_panel: dict[str, list[tuple[str, str]]] = {}
+        for row in allocations:
+            zone_id = str(row["zone_id"])
+            if zone_id in alive_zones:
+                allocations_by_panel.setdefault(str(row["panel_id"]), []).append(
+                    (zone_id, str(row["container_name"]))
+                )
+        registrations_by_panel = {
+            (str(row["panel_id"]), str(row["zone_id"]), str(row["container_name"])):
+                str(row["remote_node_id"])
+            for row in registrations
+        }
+        node_status = {
+            (str(row["panel_id"]), str(row["node_id"])):
+                str(row["status"] or "").lower()
+            for row in nodes
+        }
+        positive = {"connected", "healthy", "online", "ready", "active"}
+        result: dict[str, dict[str, Any]] = {}
+        for panel in panels:
+            pid = str(panel["panel_id"])
+            authoritative = str(panel["snapshot_status"] or "") == "ok"
+            mode = str(panel["xui_node_mode"] or "external")
+            if str(panel["panel_type"] or "managed") == "xui":
+                if mode == "external":
+                    selected_zones: set[str] = set()
+                else:
+                    try:
+                        selected_zones = {
+                            str(value) for value in
+                            json.loads(panel["xui_node_zone_ids"] or "[]")
+                        }
+                    except (TypeError, json.JSONDecodeError):
+                        selected_zones = set()
+            else:
+                cell_id = str(panel["o3_cell_id"] or DEFAULT_CELL_ID)
+                selected_zones = {
+                    zone_id for zone_id, zone_cell in alive_zones.items()
+                    if zone_cell == cell_id
+                }
+
+            expected = [
+                item for item in allocations_by_panel.get(pid, [])
+                if item[0] in selected_zones
+            ]
+            allocated_zones = {zone_id for zone_id, _ in expected}
+            # A clean panel with routable inventory belongs on every selected
+            # physical zone.  This fallback catches complete ledger loss and
+            # newly activated zones before their first allocation is rendered.
+            if authoritative and inbound_counts.get(pid, 0) > 0:
+                expected.extend(
+                    (zone_id, "") for zone_id in sorted(selected_zones - allocated_zones)
+                )
+
+            registered = 0
+            connected = 0
+            missing_zones: set[str] = set()
+            disconnected_zones: set[str] = set()
+            for zone_id, container_name in expected:
+                if container_name:
+                    remote_id = registrations_by_panel.get(
+                        (pid, zone_id, container_name)
+                    )
+                else:
+                    candidates = [
+                        remote for (reg_panel, reg_zone, _), remote
+                        in registrations_by_panel.items()
+                        if reg_panel == pid and reg_zone == zone_id
+                    ]
+                    remote_id = candidates[0] if candidates else None
+                if remote_id is None:
+                    missing_zones.add(zone_id)
+                    continue
+                registered += 1
+                if node_status.get((pid, remote_id), "") in positive:
+                    connected += 1
+                else:
+                    disconnected_zones.add(zone_id)
+            result[pid] = {
+                "authoritative": authoritative,
+                "expected": len(expected),
+                "registered": registered,
+                "connected": connected,
+                "missing_zone_ids": sorted(missing_zones),
+                "disconnected_zone_ids": sorted(disconnected_zones),
+                "repair_zone_ids": sorted(missing_zones | disconnected_zones),
+            }
         return result
 
     def node_profiles(self, panel_id: str) -> list[dict[str, Any]]:

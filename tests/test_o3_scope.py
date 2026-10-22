@@ -128,6 +128,69 @@ def test_panel_node_health_excludes_inactive_server_registrations(tmp_path):
     assert health["stale_plan"] == 0
 
 
+def test_missing_panel_registration_remains_visible_and_repairable(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    seed_panel(store, "one", 0, 0)
+    now = utc_now()
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO scans(id,started_at,finished_at,status) VALUES (1,?,?,?)",
+            (now, now, "ok"),
+        )
+        db.execute(
+            "INSERT INTO panel_snapshots VALUES (?,?,?,?,?,?)",
+            (1, "one", "Panel one", "ok", "{}", None),
+        )
+        db.execute(
+            """INSERT INTO panel_inventory_heads
+               (panel_id,source_scan_id,state,updated_at)
+               VALUES ('one',1,'idle',?)""",
+            (now,),
+        )
+        db.execute(
+            """INSERT INTO inbounds VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (1, "one", "core", "Core", "inbound", "0.0.0.0", 443,
+             "vless", "tcp", "reality", "{}"),
+        )
+        db.execute(
+            """INSERT INTO o3_zones
+               (zone_id,node_number,name,address,role,api_url,api_token,enabled,
+                created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            ("sv1", 1, "Server 1", "203.0.113.1", "physical",
+             "http://203.0.113.1:63003", "token", 1, now, now),
+        )
+        db.execute(
+            """INSERT INTO controller_zone_current
+               VALUES (?,?,?,?,?,?,?,?)""",
+            ("sv1", int(time.time() * 1000), "connected", None, 0, 0, None,
+             json.dumps({"configuration_match": True,
+                         "routing_map_health": True,
+                         "data_plane_health": True})),
+        )
+        db.execute(
+            """INSERT INTO o3_management_port_allocations
+               (zone_id,panel_id,container_name,channel,port,legacy_port,
+                migration_state,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            ("sv1", "one", "o3-one", "service", 60001, 20001,
+             "new_only", now, now),
+        )
+
+    registration = store.panel_node_registration_health("one")["one"]
+    health = store.panel_registry()[0]["o3_node_health"]
+
+    assert registration["authoritative"] is True
+    assert registration["expected"] == 1
+    assert registration["registered"] == 0
+    assert registration["missing_zone_ids"] == ["sv1"]
+    assert registration["repair_zone_ids"] == ["sv1"]
+    assert health["expected"] == 1
+    assert health["connected"] == 0
+    assert health["unavailable"] == 1
+    assert health["healthy"] is False
+
+
 def test_restart_marks_interrupted_scope_transition_retryable(tmp_path):
     path = tmp_path / "o3.sqlite3"
     store = Store(path)
