@@ -16,6 +16,36 @@ def test_public_zone_never_contains_control_plane_secrets() -> None:
     assert value == {"zone_id": "sv1", "bedrock_id": "public-identity"}
 
 
+def test_compact_pull_preserves_route_and_data_plane_health(tmp_path: Path) -> None:
+    store = Store(tmp_path / "o3.sqlite3")
+    add_zone(store, "sv1")
+    collector = TelemetryCollector(store)
+    collector._request_json = lambda _zone, path, _timeout: {  # type: ignore[method-assign]
+        "schema": "compact-snapshot-v1",
+        "control": {
+            "generation": 9,
+            "plan_id": 544,
+            "configuration_match": True,
+            "service_health": True,
+            "routing_map_health": True,
+            "data_plane_health": False,
+            "data_plane_checked": True,
+            "data_plane_failures": [{"port": 30100}],
+            "data_plane_failed_panels": ["n9ne"],
+        },
+        "observability": {"counts": {"desired_containers": 1, "routes": 2}},
+        "metering": {},
+    } if path == "/v1/snapshot" else {}
+
+    value = collector.probe_zone(store.zone_connection("sv1") or {})
+
+    assert value["plan_id"] == 544
+    assert value["data_plane_health"] is False
+    assert value["data_plane_checked"] is True
+    assert value["data_plane_failures"] == [{"port": 30100}]
+    assert value["data_plane_failed_panels"] == ["n9ne"]
+
+
 def test_persisted_zone_snapshot_never_contains_bedrock_secret(tmp_path: Path) -> None:
     store = Store(tmp_path / "o3.sqlite3")
     store.save_current_zones([{

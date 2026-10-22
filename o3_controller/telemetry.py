@@ -609,12 +609,17 @@ class TelemetryCollector:
             control = snapshot.get("control") or {}
             public.update({
                 "status": "connected", "generation": control.get("generation"),
+                "plan_id": control.get("plan_id"),
                 "containers": (snapshot.get("observability") or {}).get("counts", {}).get("desired_containers"),
                 "routes": (snapshot.get("observability") or {}).get("counts", {}).get("routes"),
                 "last_error": control.get("last_error"),
                 "configuration_match": control.get("configuration_match"),
                 "service_health": control.get("service_health"),
                 "routing_map_health": control.get("routing_map_health"),
+                "data_plane_health": control.get("data_plane_health"),
+                "data_plane_checked": control.get("data_plane_checked"),
+                "data_plane_failures": control.get("data_plane_failures") or [],
+                "data_plane_failed_panels": control.get("data_plane_failed_panels") or [],
                 "observability": _normalize_observability(snapshot.get("observability") or {}),
                 "observation_age_ms": snapshot.get("observation_age_ms"),
                 "access_logs": control.get("access_logs") or {},
