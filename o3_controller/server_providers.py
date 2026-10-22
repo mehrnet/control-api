@@ -219,6 +219,17 @@ class HetznerCloudAdapter:
                  {"id": "server.reset", "label": "Hard reset", "scope": "resource", "tone": "danger"},
                  {"id": "server.delete", "label": "Delete", "scope": "resource", "tone": "danger"},
              ]},
+            {"id": "ip_addresses", "label": "IP addresses", "icon": "globe",
+             "actions": [
+                 {"id": "floating_ip.create", "label": "Create floating IPv4", "scope": "collection"},
+                 {"id": "floating_ip.assign", "label": "Assign floating IPv4", "scope": "resource"},
+                 {"id": "floating_ip.unassign", "label": "Unassign floating IPv4", "scope": "resource", "tone": "warning"},
+                 {"id": "floating_ip.delete", "label": "Delete floating IPv4", "scope": "resource", "tone": "danger"},
+                 {"id": "primary_ip.create", "label": "Create primary IPv4", "scope": "resource"},
+                 {"id": "primary_ip.assign", "label": "Assign primary IP", "scope": "resource"},
+                 {"id": "primary_ip.unassign", "label": "Unassign primary IP", "scope": "resource", "tone": "warning"},
+                 {"id": "primary_ip.delete", "label": "Delete primary IP", "scope": "resource", "tone": "danger"},
+             ]},
             {"id": "locations", "label": "Locations", "icon": "globe"},
             {"id": "server_types", "label": "Server types", "icon": "cpu"},
             {"id": "images", "label": "Images", "icon": "box"},
@@ -266,6 +277,8 @@ class HetznerCloudAdapter:
             "images": ("images?type=system&per_page=50", "images"),
             "networks": ("networks?per_page=50", "networks"),
             "ssh_keys": ("ssh_keys?per_page=50", "ssh_keys"),
+            "floating_ips": ("floating_ips?per_page=50", "floating_ips"),
+            "primary_ips": ("primary_ips?per_page=50", "primary_ips"),
         }
         if category not in endpoints:
             raise ServerProviderError(f"Unsupported Hetzner resource category: {category}")
@@ -290,6 +303,17 @@ class HetznerCloudAdapter:
                                 json_body={"name": payload.get("name"),
                                            "public_key": payload.get("public_key")},
                                 method="POST", proxy_url=self.proxy_url)
+        if action == "floating_ip.create":
+            location = str(data.get("home_location") or data.get("location") or "").strip()
+            if not location:
+                raise ServerProviderError("A home location is required for a floating IP")
+            body = {"type": "ipv4", "home_location": location}
+            if data.get("description"):
+                body["description"] = str(data["description"])
+            if data.get("labels"):
+                body["labels"] = data["labels"]
+            return self.request("https://api.hetzner.cloud/v1/floating_ips", headers=headers,
+                                json_body=body, method="POST", proxy_url=self.proxy_url)
         if not server_id:
             raise ServerProviderError("Server ID is required")
         base = "https://api.hetzner.cloud/v1/servers/" + urllib.parse.quote(server_id, safe="")
@@ -298,6 +322,39 @@ class HetznerCloudAdapter:
                                 method="PUT", proxy_url=self.proxy_url)
         if action == "server.delete":
             return self.request(base, headers=headers, method="DELETE", proxy_url=self.proxy_url)
+        if action in {"floating_ip.assign", "floating_ip.unassign", "floating_ip.delete"}:
+            floating_id = str(data.get("floating_ip_id") or data.get("ip_id") or "").strip()
+            if not floating_id:
+                raise ServerProviderError("Floating IP ID is required")
+            floating_base = "https://api.hetzner.cloud/v1/floating_ips/" + urllib.parse.quote(floating_id, safe="")
+            if action == "floating_ip.delete":
+                return self.request(floating_base, headers=headers, method="DELETE", proxy_url=self.proxy_url)
+            endpoint = "assign" if action == "floating_ip.assign" else "unassign"
+            body = {} if endpoint == "unassign" else {"server": int(server_id)}
+            return self.request(floating_base + "/actions/" + endpoint, headers=headers,
+                                json_body=body, method="POST", proxy_url=self.proxy_url)
+        if action in {"primary_ip.create", "primary_ip.assign", "primary_ip.unassign", "primary_ip.delete"}:
+            primary_id = str(data.get("primary_ip_id") or data.get("ip_id") or "").strip()
+            if action == "primary_ip.create":
+                location = str(data.get("home_location") or data.get("location") or "").strip()
+                if not location:
+                    raise ServerProviderError("A home location is required for a primary IP")
+                body = {"type": str(data.get("type") or "ipv4"), "assignee_type": "server",
+                        "assignee_id": int(server_id), "home_location": location,
+                        "auto_delete": bool(data.get("auto_delete", False))}
+                if data.get("description"):
+                    body["description"] = str(data["description"])
+                return self.request("https://api.hetzner.cloud/v1/primary_ips", headers=headers,
+                                    json_body=body, method="POST", proxy_url=self.proxy_url)
+            if not primary_id:
+                raise ServerProviderError("Primary IP ID is required")
+            primary_base = "https://api.hetzner.cloud/v1/primary_ips/" + urllib.parse.quote(primary_id, safe="")
+            if action == "primary_ip.delete":
+                return self.request(primary_base, headers=headers, method="DELETE", proxy_url=self.proxy_url)
+            endpoint = "assign" if action == "primary_ip.assign" else "unassign"
+            body = {} if endpoint == "unassign" else {"assignee_type": "server", "assignee_id": int(server_id)}
+            return self.request(primary_base + "/actions/" + endpoint, headers=headers,
+                                json_body=body, method="POST", proxy_url=self.proxy_url)
         action_name = {"server.poweron": "poweron", "server.poweroff": "poweroff",
                        "server.reboot": "reboot", "server.reset": "reset"}.get(action)
         if not action_name:
@@ -1249,6 +1306,8 @@ class ServerProviderRegistry:
     METRICS_CACHE_KEY = "metrics.summary"
     IDEMPOTENT_ACTIONS = {"server.create", "ssh_key.import"}
     IDEMPOTENCY_WAIT_SECONDS = 15
+    IP_HOLD_SETTING = "ip_recovery.previous_ip_hold_hours"
+    DEFAULT_IP_HOLD_HOURS = 6
 
     def __init__(self, store: Store, adapters: dict[str, type] | None = None,
                  contracts: ServerContractRegistry | None = None):
@@ -1288,6 +1347,22 @@ class ServerProviderRegistry:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY(provider_id,action,idempotency_key)
                 );
+                CREATE TABLE IF NOT EXISTS server_ip_holds (
+                    id TEXT PRIMARY KEY,
+                    provider_id TEXT NOT NULL,
+                    server_id TEXT,
+                    address TEXT NOT NULL,
+                    ip_kind TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    strategy TEXT NOT NULL DEFAULT '',
+                    held_until TEXT NOT NULL,
+                    released_at TEXT,
+                    operation_id TEXT,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(provider_id,address,held_until)
+                );
+                CREATE INDEX IF NOT EXISTS server_ip_holds_active
+                    ON server_ip_holds(provider_id,address,held_until);
             """)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(server_providers)")}
             if "proxy_url" not in columns:
@@ -1302,6 +1377,249 @@ class ServerProviderRegistry:
             if "refreshing_until" not in cache_columns:
                 db.execute("ALTER TABLE server_provider_resource_cache ADD COLUMN refreshing_until TEXT")
             ensure_public_ids(db, "server_providers", "id")
+
+    def ip_hold_policy(self) -> dict[str, Any]:
+        value = self.store.controller_setting(self.IP_HOLD_SETTING, self.DEFAULT_IP_HOLD_HOURS)
+        try:
+            hours = max(0, min(168, int(value)))
+        except (TypeError, ValueError):
+            hours = self.DEFAULT_IP_HOLD_HOURS
+        return {"hours": hours, "label": "Hold previous IPs", "maximum_hours": 168}
+
+    def save_ip_hold_policy(self, hours: Any) -> dict[str, Any]:
+        try:
+            value = int(hours)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("IP hold hours must be an integer") from exc
+        if value < 0 or value > 168:
+            raise ValueError("IP hold hours must be between 0 and 168")
+        self.store.save_controller_setting(self.IP_HOLD_SETTING, value)
+        return self.ip_hold_policy()
+
+    def ip_holds(self, provider_id: str | None = None, *, active_only: bool = True) -> list[dict[str, Any]]:
+        where = []
+        params: list[Any] = []
+        if provider_id:
+            where.append("provider_id=?")
+            params.append(str(provider_id))
+        if active_only:
+            where.append("released_at IS NULL AND held_until>?" )
+            params.append(utc_now())
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        with self.store.connect() as db:
+            rows = db.execute("SELECT * FROM server_ip_holds" + clause + " ORDER BY held_until", params).fetchall()
+        return [dict(row) for row in rows]
+
+    def hold_ip(self, provider_id: str, address: str, *, server_id: str | None = None,
+                ip_kind: str = "floating_ipv4", hours: int | None = None,
+                reason: str = "", strategy: str = "", operation_id: str | None = None) -> dict[str, Any]:
+        address = str(address or "").strip()
+        if not address:
+            raise ValueError("IP address is required")
+        hold_hours = self.ip_hold_policy()["hours"] if hours is None else max(0, min(168, int(hours)))
+        now = datetime.now(timezone.utc)
+        held_until = (now + timedelta(hours=hold_hours)).isoformat()
+        row = {
+            "id": uuid.uuid4().hex, "provider_id": str(provider_id),
+            "server_id": str(server_id or "") or None, "address": address,
+            "ip_kind": str(ip_kind or "floating_ipv4"), "reason": str(reason or ""),
+            "strategy": str(strategy or ""), "held_until": held_until,
+            "operation_id": str(operation_id or "") or None,
+            "created_at": now.isoformat(),
+        }
+        with self.store.connect() as db:
+            db.execute("""INSERT INTO server_ip_holds
+                (id,provider_id,server_id,address,ip_kind,reason,strategy,held_until,operation_id,created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?)""", tuple(row[key] for key in (
+                    "id", "provider_id", "server_id", "address", "ip_kind", "reason",
+                    "strategy", "held_until", "operation_id", "created_at")))
+        return row
+
+    def _held_ip_addresses(self, provider_id: str) -> set[str]:
+        return {str(row["address"]) for row in self.ip_holds(provider_id)}
+
+    @staticmethod
+    def _resource_ip(item: dict[str, Any]) -> str:
+        return str(item.get("ip") or item.get("address") or item.get("network") or "").strip()
+
+    @staticmethod
+    def _resource_assignee(item: dict[str, Any]) -> str:
+        value = item.get("assignee_id") or item.get("server_id") or item.get("assignee")
+        if isinstance(value, dict):
+            value = value.get("id")
+        return str(value or item.get("server") or "").strip()
+
+    def find_and_assign_floating_ip(self, provider_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Select a reusable unique floating address or allocate one, then assign it.
+
+        This deliberately does not claim that a provider-created IP is clean from
+        a customer network's perspective.  Cleanliness is established later by
+        the authoritative probers; this operation only prevents duplicate,
+        recently-held, or explicitly avoided addresses from being selected.
+        """
+        row = self._row(provider_id)
+        if str(row["type"]) != "hetzner":
+            raise ServerProviderError("Floating-IP recovery is currently implemented for Hetzner Cloud")
+        server_id = str(data.get("server_id") or data.get("resource_id") or "").strip()
+        if not server_id:
+            raise ServerProviderError("Server ID is required")
+        adapter = self._adapter_for_row(row)
+        preferred = [str(value).strip() for value in (data.get("preferred_locations") or []) if str(value).strip()]
+        if not preferred and data.get("home_location"):
+            preferred = [str(data["home_location"]).strip()]
+        if not preferred:
+            raise ServerProviderError("At least one preferred home location is required")
+        avoid = {str(value).strip() for value in (data.get("avoid_addresses") or []) if str(value).strip()}
+        avoid.update(self._held_ip_addresses(provider_id))
+        avoid_prefixes = tuple(str(value).strip() for value in (data.get("avoid_prefixes") or []) if str(value).strip())
+        inventory = self._json_dict(row["inventory_json"])
+        for server in inventory.get("servers") or []:
+            if isinstance(server, dict):
+                avoid.update(_addresses(server.get("addresses") or []))
+        resources = adapter.resources("floating_ips")
+        def available(item: dict[str, Any]) -> bool:
+            address = self._resource_ip(item)
+            if not address or address in avoid or any(address.startswith(prefix) for prefix in avoid_prefixes):
+                return False
+            assigned = self._resource_assignee(item)
+            return not assigned
+        candidates = [item for item in resources if isinstance(item, dict) and available(item)]
+        candidates.sort(key=lambda item: (
+            preferred.index(str(item.get("home_location") or item.get("location") or ""))
+            if str(item.get("home_location") or item.get("location") or "") in preferred else len(preferred),
+            self._resource_ip(item),
+        ))
+        selected = candidates[0] if candidates else None
+        strategy = str(data.get("strategy") or "preferred_location_then_allocate")
+        created = False
+        if selected is None:
+            selected = adapter.action("floating_ip.create", {
+                "home_location": preferred[0],
+                "description": data.get("description") or f"o3-recovery:{server_id}",
+                "labels": {"o3-recovery": "true"},
+            })
+            if isinstance(selected, dict):
+                selected = selected.get("floating_ip") or selected
+            created = True
+        address = self._resource_ip(selected if isinstance(selected, dict) else {})
+        floating_id = str((selected if isinstance(selected, dict) else {}).get("id") or "").strip()
+        if not address or not floating_id:
+            raise ServerProviderError("Hetzner did not return a usable floating IP")
+        assigned = False
+        if bool(data.get("assign", True)):
+            adapter.action("floating_ip.assign", {"server_id": server_id, "floating_ip_id": floating_id})
+            assigned = True
+        return {
+            "status": "assigned" if assigned else "selected", "address": address,
+            "floating_ip_id": floating_id, "server_id": server_id,
+            "home_location": selected.get("home_location") or selected.get("location") or preferred[0],
+            "created": created, "strategy": strategy, "held_excluded": sorted(self._held_ip_addresses(provider_id)),
+            "cleanliness": "unverified",
+            "verification_required": True,
+            "verification_note": "Provider uniqueness is not customer-network cleanliness; authoritative probers must verify this address.",
+            "netplan": self.netplan_instruction([address], interface=str(data.get("interface") or "eth0")),
+        }
+
+    @staticmethod
+    def netplan_instruction(addresses: list[str], *, interface: str = "eth0") -> dict[str, Any]:
+        values = [str(value).strip() for value in addresses if str(value).strip()]
+        quoted = ", ".join(f"{value}/32" for value in values)
+        command = (
+            "install -d -m 0755 /etc/netplan && "
+            "cat > /etc/netplan/60-o3-floating-ips.yaml <<'YAML'\n"
+            "network:\n  version: 2\n  ethernets:\n"
+            f"    {interface}:\n      addresses: [{quoted}]\n"
+            "YAML\nnetplan apply"
+        )
+        return {"path": "/etc/netplan/60-o3-floating-ips.yaml", "interface": interface,
+                "addresses": values, "command": command, "requires_operator_apply": True}
+
+    def rotate_native_ip(self, provider_id: str, data: dict[str, Any], *, operation_id: str | None = None) -> dict[str, Any]:
+        """Perform a guarded Hetzner primary-IP replacement.
+
+        ``dry_run`` is the default. A real replacement always powers the server
+        down first, records the old address in the hold table, changes the
+        provider attachment, and powers it back on in a finally block.
+        """
+        row = self._row(provider_id)
+        if str(row["type"]) != "hetzner":
+            raise ServerProviderError("Native IP rotation is currently implemented for Hetzner Cloud")
+        server_id = str(data.get("server_id") or data.get("resource_id") or "").strip()
+        if not server_id:
+            raise ServerProviderError("Server ID is required")
+        kind = str(data.get("ip_kind") or "primary_ipv4").strip()
+        release_mode = str(data.get("release_mode") or "hold").strip().lower()
+        if release_mode not in {"hold", "delete"}:
+            raise ServerProviderError("release_mode must be hold or delete")
+        inventory = self._json_dict(row["inventory_json"])
+        server = next((item for item in inventory.get("servers") or []
+                       if str(item.get("id") or item.get("provider_id") or "") == server_id), None)
+        server = server or {"id": server_id, "addresses": []}
+        old_address = str((data.get("old_address") or next(iter(_addresses(server.get("addresses") or [])), ""))).strip()
+        if not old_address:
+            raise ServerProviderError("The current address could not be identified; provide old_address explicitly")
+        preferred = [str(value).strip() for value in (data.get("preferred_locations") or []) if str(value).strip()]
+        location = str(data.get("home_location") or (server.get("location") or "")).strip()
+        if not preferred and location:
+            preferred = [location]
+        if kind != "primary_ipv4":
+            raise ServerProviderError("Native rotation currently supports primary_ipv4; use floating-IP recovery for floating addresses")
+        resources = self._adapter_for_row(row).resources("primary_ips")
+        current = next((item for item in resources if self._resource_ip(item) == old_address), {})
+        old_id = str(current.get("id") or "").strip()
+        if not old_id:
+            raise ServerProviderError("The current primary IP ID was not found in the provider inventory")
+        if not preferred:
+            raise ServerProviderError("A home location is required for a new primary IP")
+        preview = {
+            "status": "dry-run", "provider_id": provider_id, "server_id": server_id,
+            "ip_kind": kind, "old_address": old_address, "old_ip_id": old_id,
+            "home_location": preferred[0], "release_mode": release_mode,
+            "hold_policy": self.ip_hold_policy(), "steps": [
+                "poweroff", "hold old address", "unassign/delete old primary IP",
+                "create and assign new primary IP", "poweron", "verify agent and customer path",
+            ],
+        }
+        if not bool(data.get("confirm")) or bool(data.get("dry_run", True)):
+            return preview
+        adapter = self._adapter_for_row(row)
+        held = self.hold_ip(provider_id, old_address, server_id=server_id,
+                            ip_kind=kind, hours=data.get("hold_hours"),
+                            reason=data.get("reason") or "native IP rotation", strategy="native_rotation",
+                            operation_id=operation_id)
+        powered_off = False
+        execution_log: list[dict[str, Any]] = []
+        preview["execution_log"] = execution_log
+        try:
+            execution_log.append({"step": "poweroff", "state": "started"})
+            adapter.action("server.poweroff", {"server_id": server_id})
+            powered_off = True
+            execution_log[-1]["state"] = "completed"
+            execution_log.append({"step": "hold-old-address", "state": "completed", "address": old_address})
+            execution_log.append({"step": "unassign-old-primary", "state": "started", "ip_id": old_id})
+            adapter.action("primary_ip.unassign", {"server_id": server_id, "primary_ip_id": old_id})
+            execution_log[-1]["state"] = "completed"
+            if release_mode == "delete":
+                execution_log.append({"step": "delete-old-primary", "state": "started", "ip_id": old_id})
+                adapter.action("primary_ip.delete", {"server_id": server_id, "primary_ip_id": old_id})
+                execution_log[-1]["state"] = "completed"
+            execution_log.append({"step": "create-new-primary", "state": "started", "home_location": preferred[0]})
+            created = adapter.action("primary_ip.create", {
+                "server_id": server_id, "home_location": preferred[0], "type": "ipv4",
+                "auto_delete": False, "description": data.get("description") or "o3-native-rotation",
+            })
+            created_ip = created.get("primary_ip") if isinstance(created, dict) else None
+            created_ip = created_ip if isinstance(created_ip, dict) else (created if isinstance(created, dict) else {})
+            new_address = self._resource_ip(created_ip)
+            execution_log[-1].update({"state": "completed", "address": new_address, "ip_id": created_ip.get("id")})
+            result = {**preview, "status": "completed", "new_address": new_address,
+                      "new_ip_id": created_ip.get("id"), "held": held}
+            return result
+        finally:
+            if powered_off:
+                execution_log.append({"step": "poweron", "state": "started"})
+                adapter.action("server.poweron", {"server_id": server_id})
+                execution_log[-1]["state"] = "completed"
 
     @staticmethod
     def identity(kind: str, token: str, project_id: str, config: dict[str, Any] | None = None,

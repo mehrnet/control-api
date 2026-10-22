@@ -123,6 +123,76 @@ def test_hetzner_adapter_paginates_and_normalizes():
     }
 
 
+def test_hetzner_ip_recovery_excludes_held_and_avoided_addresses(tmp_path):
+    calls = []
+
+    class Adapter:
+        def __init__(self, token, request=None, *, proxy_url=""):
+            self.requested = request
+
+        def inventory(self):
+            return {"projects": [], "servers": [{
+                "id": "42", "name": "edge", "status": "running",
+                "location": "fsn1", "addresses": ["192.0.2.10"],
+            }]}
+
+        def resources(self, category):
+            assert category == "floating_ips"
+            return [
+                {"id": 1, "ip": "65.109.240.77", "home_location": "fsn1"},
+                {"id": 2, "ip": "192.0.2.11", "home_location": "fsn1"},
+            ]
+
+        def action(self, action, data):
+            calls.append((action, data))
+            return {"floating_ip": {"id": data.get("floating_ip_id", 3), "ip": "192.0.2.12"}}
+
+    registry = ServerProviderRegistry(Store(tmp_path / "ip-recovery.sqlite3"), {"hetzner": Adapter})
+    provider = registry.create({"name": "Hetzner", "type": "hetzner", "api_token": "token"})
+    registry.hold_ip(provider["id"], "192.0.2.11", server_id="42", hours=6, reason="blocked")
+    result = registry.find_and_assign_floating_ip(provider["id"], {
+        "server_id": "42", "preferred_locations": ["fsn1"],
+        "avoid_prefixes": ["65."], "assign": True,
+    })
+    assert result["address"] == "192.0.2.12"
+    assert result["created"] is True
+    assert calls[0][0] == "floating_ip.create"
+    assert calls[1][0] == "floating_ip.assign"
+
+
+def test_native_ip_rotation_defaults_to_a_non_mutating_preview(tmp_path):
+    calls = []
+
+    class Adapter:
+        def __init__(self, token, request=None, *, proxy_url=""):
+            pass
+
+        def inventory(self):
+            return {"projects": [], "servers": [{
+                "id": "42", "name": "edge", "status": "running",
+                "location": "fsn1", "addresses": ["192.0.2.10"],
+            }]}
+
+        def resources(self, category):
+            assert category == "primary_ips"
+            return [{"id": 99, "ip": "192.0.2.10", "assignee_id": "42"}]
+
+        def action(self, action, data):
+            calls.append((action, data))
+            return {}
+
+    registry = ServerProviderRegistry(Store(tmp_path / "native-preview.sqlite3"), {"hetzner": Adapter})
+    provider = registry.create({"name": "Hetzner", "type": "hetzner", "api_token": "token"})
+    registry.sync(provider["id"])
+    result = registry.rotate_native_ip(provider["id"], {
+        "server_id": "42", "preferred_locations": ["fsn1"],
+    })
+    assert result["status"] == "dry-run"
+    assert result["old_address"] == "192.0.2.10"
+    assert result["old_ip_id"] == "99"
+    assert calls == []
+
+
 def test_gcore_uses_apikey_scheme_and_optional_project_filter():
     def request(url, **kwargs):
         assert kwargs["headers"]["Authorization"] == "apikey token"

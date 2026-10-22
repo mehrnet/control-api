@@ -4040,7 +4040,7 @@ exec sudo "$tmp"
     @app.get(prefix + "/api/v1/admin/system")
     def admin_system(request: Request) -> dict[str, Any]:
         require_root_session(request)
-        return build_admin_system(
+        value = build_admin_system(
             store=store, settings=settings, controller_host=controller_host,
             current_agent_release=current_agent_release,
             probe_dist_root=probe_dist_root,
@@ -4048,6 +4048,11 @@ exec sudo "$tmp"
             panel_nonessential_deferred=panel_nonessential_deferred,
             edge_lifecycle=edge_lifecycle, drill_data_root=drill_data_root,
         )
+        value["ip_recovery"] = {
+            "policy": server_providers.ip_hold_policy(),
+            "active_holds": server_providers.ip_holds(),
+        }
+        return value
 
     @app.get(prefix + "/api/v1/account")
     def current_account(request: Request) -> JSONResponse:
@@ -5794,6 +5799,159 @@ exec sudo "$tmp"
             if isinstance(exc, ServerProviderValidationError):
                 detail = {"message": str(exc), "field_errors": exc.field_errors}
             raise HTTPException(status_code=400, detail=detail) from exc
+        except Exception as exc:
+            store.finish_operation(operation_id, "failed", error=str(exc))
+            raise
+
+    @app.get(prefix + "/api/v1/admin/ip-recovery")
+    def ip_recovery_status(request: Request, provider_id: str | None = None) -> dict[str, Any]:
+        require_root_session(request)
+        return {
+            "policy": server_providers.ip_hold_policy(),
+            "holds": server_providers.ip_holds(provider_id),
+            "terminology": {"setting": "Hold previous IPs", "internal": "previous_ip_hold_hours"},
+        }
+
+    @app.put(prefix + "/api/v1/admin/ip-recovery/policy")
+    async def update_ip_recovery_policy(request: Request) -> dict[str, Any]:
+        require_root_session(request)
+        try:
+            data = await request.json()
+            return {"policy": server_providers.save_ip_hold_policy(data.get("hours"))}
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(prefix + "/api/v1/server-providers/{provider_id}/ip-recovery/floating")
+    async def recover_floating_ip(provider_id: str, request: Request) -> dict[str, Any]:
+        principal = require_root_session(request)
+        idempotency_key = str(request.headers.get("idempotency-key") or "").strip()
+        if not idempotency_key:
+            raise HTTPException(status_code=400, detail="Idempotency-Key is required for IP recovery")
+        try:
+            data = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="invalid IP recovery request") from exc
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="IP recovery request must be an object")
+        correlation_id = f"ip-recovery:floating:{provider_id}:{idempotency_key}"
+        existing = store.operation_by_correlation(correlation_id)
+        if existing:
+            if existing.get("status") == "running":
+                return {"status": "accepted", "pending": True, "operation_id": existing["id"]}
+            return {**(existing.get("result") or {}), "operation_id": existing["id"], "replayed": True}
+        operation_id = store.start_operation(
+            "ip-recovery-floating", trigger="api", resource_id=provider_id,
+            correlation_id=correlation_id,
+            actor_id=str(principal.get("account_id") or "root"),
+            actor_role=str(principal.get("role") or "root"),
+            reason=str(data.get("reason") or "").strip() or None,
+        )
+        store.record_operation_event(operation_id, "selection", "Selecting a unique floating IPv4",
+                                     details={"provider_id": provider_id, "strategy": data.get("strategy") or "preferred_location_then_allocate"})
+        result: dict[str, Any] = {}
+        try:
+            if bool(data.get("apply_netplan")):
+                if not data.get("zone_id"):
+                    raise ServerProviderError("zone_id is required when apply_netplan is enabled")
+                if not isinstance(data.get("netplan_addresses"), list) or not data.get("netplan_addresses"):
+                    raise ServerProviderError(
+                        "netplan_addresses must include the existing persistent addresses when apply_netplan is enabled"
+                    )
+            result = await run_in_threadpool(server_providers.find_and_assign_floating_ip,
+                                             provider_id, data)
+            result["operation_id"] = operation_id
+            result["dry_run"] = not bool(data.get("apply_netplan"))
+            if bool(data.get("apply_netplan")):
+                existing_addresses = data.get("netplan_addresses")
+                netplan_addresses = [str(value).strip() for value in existing_addresses if str(value).strip()]
+                if result.get("address") not in netplan_addresses:
+                    netplan_addresses.append(str(result["address"]))
+                result["netplan"] = server_providers.netplan_instruction(
+                    netplan_addresses, interface=str(data.get("interface") or "eth0")
+                )
+                zone = store.zone_connection(str(data["zone_id"]))
+                if not zone:
+                    raise ServerProviderError("The requested edge zone was not found")
+                command = (result.get("netplan") or {}).get("command")
+                store.record_operation_event(operation_id, "netplan", "Applying the persistent floating-IP address",
+                                             details={"zone_id": data["zone_id"], "address": result.get("address")})
+                applied = await run_in_threadpool(bedrock.execute, zone, {
+                    "argv": ["/bin/sh", "-c", command], "cwd": "/", "timeout_seconds": 45,
+                })
+                if applied.get("status") != "completed" or int(applied.get("exit_code") or 0) != 0:
+                    raise ServerProviderError("Netplan apply failed; the newly assigned floating IP was rolled back")
+                result["netplan_apply"] = applied
+            store.finish_operation(operation_id, "succeeded", result={
+                "address": result.get("address"), "strategy": result.get("strategy"),
+                "netplan_applied": bool(data.get("apply_netplan")),
+            })
+            return result
+        except (ValueError, ServerProviderError) as exc:
+            if result.get("floating_ip_id") and result.get("status") == "assigned":
+                try:
+                    server_providers.action(provider_id, "floating_ip.unassign", {
+                        "server_id": data.get("server_id") or data.get("resource_id"),
+                        "floating_ip_id": result["floating_ip_id"],
+                    })
+                    if result.get("created"):
+                        server_providers.action(provider_id, "floating_ip.delete", {
+                            "server_id": data.get("server_id") or data.get("resource_id"),
+                            "floating_ip_id": result["floating_ip_id"],
+                        })
+                except Exception:
+                    pass
+            store.finish_operation(operation_id, "failed", error=str(exc))
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            store.finish_operation(operation_id, "failed", error=str(exc))
+            raise
+
+    @app.post(prefix + "/api/v1/server-providers/{provider_id}/ip-recovery/native")
+    async def recover_native_ip(provider_id: str, request: Request) -> dict[str, Any]:
+        principal = require_root_session(request)
+        idempotency_key = str(request.headers.get("idempotency-key") or "").strip()
+        if not idempotency_key:
+            raise HTTPException(status_code=400, detail="Idempotency-Key is required for native IP rotation")
+        try:
+            data = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="invalid native IP rotation request") from exc
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="native IP rotation request must be an object")
+        correlation_id = f"ip-recovery:native:{provider_id}:{idempotency_key}"
+        existing = store.operation_by_correlation(correlation_id)
+        if existing:
+            if existing.get("status") == "running":
+                return {"status": "accepted", "pending": True, "operation_id": existing["id"]}
+            return {**(existing.get("result") or {}), "operation_id": existing["id"], "replayed": True}
+        operation_id = store.start_operation(
+            "ip-recovery-native", trigger="api", resource_id=provider_id,
+            correlation_id=correlation_id,
+            actor_id=str(principal.get("account_id") or "root"),
+            actor_role=str(principal.get("role") or "root"),
+            reason=str(data.get("reason") or "").strip() or None,
+        )
+        store.record_operation_event(operation_id, "preview", "Evaluating the native IP replacement plan",
+                                     details={"provider_id": provider_id, "server_id": data.get("server_id"),
+                                              "confirm": bool(data.get("confirm")), "dry_run": bool(data.get("dry_run", True))})
+        try:
+            result = await run_in_threadpool(server_providers.rotate_native_ip,
+                                             provider_id, data, operation_id=operation_id)
+            result["operation_id"] = operation_id
+            for event in result.get("execution_log") or []:
+                store.record_operation_event(
+                    operation_id, str(event.get("step") or "ip-change"),
+                    f"{event.get('step') or 'IP change'}: {event.get('state') or 'observed'}",
+                    details=event,
+                )
+            store.finish_operation(operation_id, "succeeded", result={
+                "status": result.get("status"), "old_address": result.get("old_address"),
+                "new_address": result.get("new_address"),
+            })
+            return result
+        except (ValueError, ServerProviderError) as exc:
+            store.finish_operation(operation_id, "failed", error=str(exc))
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             store.finish_operation(operation_id, "failed", error=str(exc))
             raise
