@@ -225,6 +225,11 @@ def test_registration_reuses_one_panel_session_and_verifies_once(tmp_path, monke
             node = {**value, "id": len(live_nodes) + 1}
             live_nodes.append(node)
             return dict(node)
+        if path.startswith("/api/node/") and method == "PUT":
+            node_id = int(path.rsplit("/", 1)[1])
+            node = next(node for node in live_nodes if node["id"] == node_id)
+            node.update(value)
+            return dict(node)
         if path == "/api/nodes/bulk/reconnect":
             bulk_calls.append(value)
             return {"count": len(value["ids"])}
@@ -241,6 +246,18 @@ def test_registration_reuses_one_panel_session_and_verifies_once(tmp_path, monke
     assert list_calls == ["/api/nodes", "/api/nodes"]
     assert bulk_calls == [{"ids": [1, 2]}]
     assert [item["status"] for item in json.loads(capsys.readouterr().out)] == ["created", "created"]
+
+    # Updating an existing PasarGuard node already makes the panel reconnect
+    # it. A second explicit reconnect raced two Xray starts in production and
+    # left the node in a permanent address-in-use loop.
+    monkeypatch.setattr(sys, "argv", [
+        str(SCRIPT), "--db", str(database), "--registrations", str(registrations),
+        "--zone-id", "sv1", "--update-existing-by-name", "--force-update-existing",
+    ])
+    module.main()
+
+    assert bulk_calls == [{"ids": [1, 2]}]
+    assert [item["status"] for item in json.loads(capsys.readouterr().out)] == ["updated", "updated"]
 
 
 def test_native_xui_registration_mirrors_template_tests_and_enrolls(monkeypatch):

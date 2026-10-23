@@ -457,6 +457,19 @@ func (d Docker) StopContainers(ctx context.Context, names []string) error {
 	return err
 }
 
+// RestartContainer repairs a running supervisor whose child data-plane
+// process has disappeared. The caller must provide evidence from customer
+// listener probes; ordinary container liveness alone is not sufficient.
+func (d Docker) RestartContainer(ctx context.Context, spec model.ContainerSpec) (Action, error) {
+	if _, err := command(ctx, "restart", "--time", "30", spec.Name); err != nil {
+		return Action{}, err
+	}
+	if err := d.waitHealthy(ctx, spec); err != nil {
+		return Action{}, err
+	}
+	return Action{"restart-container", spec.Name, "customer data-plane listeners unavailable"}, nil
+}
+
 func (d Docker) Plan(ctx context.Context, state model.DesiredState) ([]Action, error) {
 	var actions []Action
 	if state.Role != "relay" {

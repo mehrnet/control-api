@@ -658,8 +658,16 @@ func TestVerifyLocalDataPlaneChecksCustomerListeners(t *testing.T) {
 		DestinationIP: "127.0.0.1", DestinationPort: port,
 	}})
 	if failed.Healthy || failed.Checked != 1 || len(failed.Failures) != 1 ||
-		len(failed.FailedPanels) != 1 || failed.FailedPanels[0] != "sanly" {
+		len(failed.FailedPanels) != 1 || failed.FailedPanels[0] != "sanly" ||
+		len(failed.FailedBackends) != 1 || failed.FailedBackends[0] != "127.0.0.1" {
 		t.Fatalf("expected closed listener to fail: %#v", failed)
+	}
+	containers := failedDataPlaneContainers(failed, []model.ContainerSpec{
+		{Name: "sanly-core", PanelID: "sanly", IPv4: "127.0.0.1"},
+		{Name: "unrelated", PanelID: "aex", IPv4: "127.0.0.2"},
+	})
+	if len(containers) != 1 || containers[0].Name != "sanly-core" {
+		t.Fatalf("failed listener mapped to wrong containers: %#v", containers)
 	}
 }
 

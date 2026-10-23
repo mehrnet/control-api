@@ -654,6 +654,12 @@ def main() -> None:
                 "panel_id": str(panel["panel_id"]), "node_id": node_id,
                 "body": body, "legacy_body": registration.get("legacy_body"),
                 "result_index": len(results) - 1, "registration": registration,
+                # PasarGuard applies an updated node by reconnecting it as part
+                # of the PUT. Sending a second reconnect immediately afterward
+                # can overlap two Xray Start RPCs: the replacement process then
+                # races the still-running process for the same listeners and
+                # both lifecycle paths can leave the node without Xray.
+                "explicit_reconnect": False,
             })
             continue
         if existing:
@@ -694,6 +700,9 @@ def main() -> None:
             "panel_id": str(panel["panel_id"]), "node_id": str(created.get("id")),
             "body": body, "legacy_body": None,
             "result_index": len(results) - 1, "registration": registration,
+            # A fresh node has no old Xray process with which this initial
+            # reconnect can collide.
+            "explicit_reconnect": True,
         })
     # Verify all changed nodes with one fresh inventory read per panel. This
     # replaces the previous one-full-list-read-per-container pattern.
@@ -745,7 +754,10 @@ def main() -> None:
                      pending["node_id"], pending["body"]["name"],
                      int(pending["body"]["port"])),
                 )
-                if str(pending["registration"].get("kind") or "") == "pasarguard":
+                if (
+                    str(pending["registration"].get("kind") or "") == "pasarguard"
+                    and bool(pending.get("explicit_reconnect"))
+                ):
                     reconnect_ids.append(pending["node_id"])
                 mark_management_switched(db, args.zone_id, pending["registration"])
                 continue
