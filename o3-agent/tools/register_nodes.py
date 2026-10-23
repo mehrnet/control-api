@@ -255,7 +255,7 @@ def retire_xui_native_node(master: XUISession, remote_id: str) -> dict[str, Any]
 
 
 def reconcile_xui_native(db: Any, zone_id: str, panel: Any,
-                         registration: dict[str, Any]) -> dict[str, Any]:
+                         registration: dict[str, Any], *, commit: bool = True) -> dict[str, Any]:
     """Bootstrap, test and register one native 3x-ui worker atomically."""
     worker = registration["worker"]
     worker_base = (
@@ -333,28 +333,36 @@ def reconcile_xui_native(db: Any, zone_id: str, panel: Any,
 
     # The master-side probe is authoritative: do not publish the ledger or
     # retire the dual management mapping until the native link is healthy.
-    probe = master.call(f"/panel/api/nodes/probe/{remote_id}", "POST", {}) or {}
-    if str(probe.get("status") or "").lower() not in {"online", "healthy", "running"}:
-        raise RuntimeError(
-            "3x-ui node probe failed: " + str(probe.get("error") or probe.get("status") or "unknown")
-        )
+    probes = []
+    for sample_index in range(2):
+        probe = master.call(f"/panel/api/nodes/probe/{remote_id}", "POST", {}) or {}
+        probes.append(probe)
+        if str(probe.get("status") or "").lower() not in {"online", "healthy", "running"}:
+            raise RuntimeError(
+                "3x-ui node probe failed: "
+                + str(probe.get("error") or probe.get("status") or "unknown")
+            )
+        if sample_index == 0:
+            time.sleep(1)
     inbound_sync = ensure_xui_node_inbounds(master, remote_id)
     if inbound_sync["present"] != inbound_sync["expected"]:
         raise RuntimeError(
             "3x-ui node inbound staging incomplete: "
             f"{inbound_sync['present']}/{inbound_sync['expected']} present"
         )
-    db.execute(
-        """INSERT OR REPLACE INTO o3_panel_node_registrations
-           (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
-           VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
-        (zone_id, panel["panel_id"], registration["container"], remote_id,
-         body["name"], int(body["port"])),
-    )
-    mark_management_switched(db, zone_id, registration)
+    if commit:
+        db.execute(
+            """INSERT OR REPLACE INTO o3_panel_node_registrations
+               (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
+               VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+            (zone_id, panel["panel_id"], registration["container"], remote_id,
+             body["name"], int(body["port"])),
+        )
+        mark_management_switched(db, zone_id, registration)
     return {"panel_id": panel["panel_id"], "container": registration["container"],
-            "status": status, "node_id": remote_id, "probe": probe,
-            "inbound_sync": inbound_sync}
+            "status": status, "node_id": remote_id, "probe": probes[-1],
+            "probe_samples": len(probes), "panel_stable": True,
+            "mutation": registration.get("_mutation") or {}, "inbound_sync": inbound_sync}
 
 
 def request(base: str, token: str, path: str, method: str = "GET", value=None):
@@ -696,8 +704,22 @@ def main() -> None:
                                 "detail": "panel unavailable"})
                 continue
             try:
+                mutation = registration.get("_mutation") or {}
+                if mutation and not mutation.get("replayed"):
+                    transition_mutation(mutation, "repairing", failed=False, result={})
+                if args.operation_id and store is not None:
+                    store.record_operation_event(
+                        args.operation_id, "repairing",
+                        "Applying one native 3x-ui node registration",
+                        details={"panel_id": panel["panel_id"], "zone_id": args.zone_id,
+                                 "container": registration["container"],
+                                 "operation": "update-or-create",
+                                 "generation": mutation.get("generation")},
+                    )
                 probe_management_ports(str(registration["body"]["address"]), registration)
-                results.append(reconcile_xui_native(db, args.zone_id, panel, registration))
+                results.append(reconcile_xui_native(
+                    db, args.zone_id, panel, registration, commit=not args.defer_commit,
+                ))
             except Exception as exc:
                 results.append({"panel_id": panel["panel_id"],
                                 "container": registration["container"], "status": "error",
