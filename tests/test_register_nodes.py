@@ -243,8 +243,8 @@ def test_registration_reuses_one_panel_session_and_verifies_once(tmp_path, monke
     module.main()
 
     assert auth_calls == ["auth"]
-    assert list_calls == ["/api/nodes", "/api/nodes"]
-    assert bulk_calls == [{"ids": [1, 2]}]
+    assert list_calls == ["/api/nodes", "/api/nodes", "/api/nodes"]
+    assert bulk_calls == []
     assert [item["status"] for item in json.loads(capsys.readouterr().out)] == ["created", "created"]
 
     # Updating an existing PasarGuard node already makes the panel reconnect
@@ -256,7 +256,7 @@ def test_registration_reuses_one_panel_session_and_verifies_once(tmp_path, monke
     ])
     module.main()
 
-    assert bulk_calls == [{"ids": [1, 2]}]
+    assert bulk_calls == []
     assert [item["status"] for item in json.loads(capsys.readouterr().out)] == ["updated", "updated"]
 
 

@@ -1951,6 +1951,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             return reconcile_zone(
                 settings, store, zone_id,
                 force_node_refresh=bool(payload.get("force_node_refresh")),
+                operation_id=operation_id,
             )
         if kind == "zone.role-transition":
             zone_id = str(payload["zone_id"])
@@ -1975,6 +1976,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 runtime = reconcile_zone(
                     settings, store, zone_id,
                     force_node_refresh=role == "physical",
+                    operation_id=operation_id,
                 )
                 route_job = store.enqueue_reconciliation(
                     "routing:plan", "routing.plan", scope_type="routing",
@@ -6882,6 +6884,7 @@ exec sudo "$tmp"
                 "data_plane_checked": control.get("data_plane_checked"),
                 "data_plane_failures": control.get("data_plane_failures") or [],
                 "data_plane_failed_panels": control.get("data_plane_failed_panels") or [],
+                "data_plane_repair_events": control.get("data_plane_repair_events") or [],
                 "observability": observability, "access_logs": access,
                 "telemetry_spool": control.get("telemetry_spool") or {},
                 "capabilities": control.get("capabilities") or [],
@@ -6902,6 +6905,19 @@ exec sudo "$tmp"
                 zone=public, sample=sample,
             )
         telemetry.accept_pushed(public)
+        for repair in control.get("data_plane_repair_events") or []:
+            if not isinstance(repair, dict):
+                continue
+            phase = str(repair.get("phase") or "")
+            if phase not in {"detected", "confirmed", "repairing", "recovered", "failed"}:
+                continue
+            await run_in_threadpool(
+                store.record_agent_repair_transition, zone_id,
+                int(repair.get("generation") or 0),
+                str(repair.get("container") or "unknown"),
+                str(repair.get("panel_id") or ""), phase,
+                error=str(repair.get("error") or "") or None,
+            )
         # A heartbeat is also a convergence signal. Never wait for the next
         # full-fleet audit when an agent acknowledges an older route plan or
         # when its mapped customer ports no longer terminate at Xray.

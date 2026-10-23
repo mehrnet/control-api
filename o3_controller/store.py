@@ -861,6 +861,28 @@ class Store:
                        ON edge_promotions(state,updated_at)"""
                 )
                 db.execute(
+                    """CREATE TABLE IF NOT EXISTS panel_node_mutations (
+                           mutation_key TEXT PRIMARY KEY,
+                           panel_id TEXT NOT NULL, zone_id TEXT NOT NULL,
+                           core_key TEXT NOT NULL, generation BIGINT NOT NULL,
+                           idempotency_key TEXT NOT NULL, desired_hash TEXT NOT NULL,
+                           status TEXT NOT NULL DEFAULT 'pending',
+                           phase TEXT NOT NULL DEFAULT 'detected', operation_id TEXT,
+                           remote_node_id TEXT, acknowledged_generation BIGINT,
+                           acknowledged_hash TEXT,
+                           verification_json TEXT NOT NULL DEFAULT '{}',
+                           claim_token TEXT, claim_owner TEXT,
+                           lease_epoch BIGINT NOT NULL DEFAULT 0,
+                           lease_expires_at_ms BIGINT, error TEXT,
+                           created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                           UNIQUE(panel_id,zone_id,core_key,idempotency_key)
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS panel_node_mutations_status
+                       ON panel_node_mutations(status,lease_expires_at_ms,updated_at)"""
+                )
+                db.execute(
                     """CREATE TABLE IF NOT EXISTS edge_promotion_evidence (
                            id BIGSERIAL PRIMARY KEY,
                            zone_id TEXT NOT NULL,
@@ -1782,6 +1804,24 @@ class Store:
                     ON reconciliation_jobs(exclusion_key,status,lease_expires_at_ms);
                 CREATE INDEX IF NOT EXISTS reconciliation_jobs_retention
                     ON reconciliation_jobs(status,updated_at);
+                CREATE TABLE IF NOT EXISTS panel_node_mutations (
+                    mutation_key TEXT PRIMARY KEY,
+                    panel_id TEXT NOT NULL, zone_id TEXT NOT NULL,
+                    core_key TEXT NOT NULL, generation INTEGER NOT NULL,
+                    idempotency_key TEXT NOT NULL, desired_hash TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    phase TEXT NOT NULL DEFAULT 'detected', operation_id TEXT,
+                    remote_node_id TEXT, acknowledged_generation INTEGER,
+                    acknowledged_hash TEXT,
+                    verification_json TEXT NOT NULL DEFAULT '{}',
+                    claim_token TEXT, claim_owner TEXT,
+                    lease_epoch INTEGER NOT NULL DEFAULT 0,
+                    lease_expires_at_ms INTEGER, error TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    UNIQUE(panel_id,zone_id,core_key,idempotency_key)
+                );
+                CREATE INDEX IF NOT EXISTS panel_node_mutations_status
+                    ON panel_node_mutations(status,lease_expires_at_ms,updated_at);
                 CREATE TABLE IF NOT EXISTS controller_operations (
                     id TEXT PRIMARY KEY,
                     kind TEXT NOT NULL,
@@ -13772,6 +13812,99 @@ class Store:
             if row["oldest_pending_at_ms"] else 0,
         } for row in rows]
 
+    def claim_panel_node_mutation(
+        self, panel_id: str, zone_id: str, core_key: str, *,
+        generation: int, idempotency_key: str, desired_hash: str,
+        operation_id: str | None = None, owner: str | None = None,
+        lease_seconds: int = 900,
+    ) -> dict[str, Any] | None:
+        """Claim a fenced mutation lease for one panel/node/core tuple.
+
+        The tuple is the serialization boundary. A claim token and monotonic
+        lease epoch fence a worker that resumes after losing its lease. The
+        idempotency key makes replay of an already committed generation a
+        read-only acknowledgement instead of a second remote mutation.
+        """
+        panel_id, zone_id, core_key = map(str, (panel_id, zone_id, core_key))
+        mutation_key = f"{panel_id}:{zone_id}:{core_key}"
+        now, now_ms = utc_now(), int(time.time() * 1000)
+        token = secrets.token_hex(16)
+        expiry = now_ms + max(30, int(lease_seconds)) * 1000
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT * FROM panel_node_mutations WHERE mutation_key=?",
+                (mutation_key,),
+            ).fetchone()
+            if row and str(row["status"]) == "committed" and str(
+                row["idempotency_key"]
+            ) == str(idempotency_key):
+                db.commit()
+                return {**dict(row), "replayed": True}
+            if row and row["lease_expires_at_ms"] and int(
+                row["lease_expires_at_ms"]
+            ) > now_ms and str(row["claim_token"] or ""):
+                db.rollback()
+                return None
+            epoch = int(row["lease_epoch"] or 0) + 1 if row else 1
+            if row:
+                db.execute(
+                    """UPDATE panel_node_mutations SET generation=?,idempotency_key=?,
+                       desired_hash=?,status='running',phase='detected',operation_id=?,
+                       remote_node_id=NULL,acknowledged_generation=NULL,
+                       acknowledged_hash=NULL,verification_json='{}',claim_token=?,
+                       claim_owner=?,lease_epoch=?,lease_expires_at_ms=?,error=NULL,
+                       updated_at=? WHERE mutation_key=?""",
+                    (int(generation), str(idempotency_key), str(desired_hash), operation_id,
+                     token, str(owner or "controller"), epoch, expiry, now, mutation_key),
+                )
+            else:
+                db.execute(
+                    """INSERT INTO panel_node_mutations
+                       (mutation_key,panel_id,zone_id,core_key,generation,idempotency_key,
+                        desired_hash,status,phase,operation_id,claim_token,claim_owner,
+                        lease_epoch,lease_expires_at_ms,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,'running','detected',?,?,?,?,?,?,?)""",
+                    (mutation_key, panel_id, zone_id, core_key, int(generation),
+                     str(idempotency_key), str(desired_hash), operation_id, token,
+                     str(owner or "controller"), epoch, expiry, now, now),
+                )
+            claimed = db.execute(
+                "SELECT * FROM panel_node_mutations WHERE mutation_key=?",
+                (mutation_key,),
+            ).fetchone()
+            db.commit()
+        return dict(claimed)
+
+    def transition_panel_node_mutation(
+        self, mutation_key: str, claim_token: str, lease_epoch: int,
+        phase: str, *, status: str = "running", remote_node_id: str | None = None,
+        acknowledged_generation: int | None = None,
+        acknowledged_hash: str | None = None,
+        verification: dict[str, Any] | None = None, error: str | None = None,
+        release: bool = False,
+    ) -> bool:
+        """Advance a mutation only while the caller still owns its fence."""
+        now = utc_now()
+        with self.connect() as db:
+            changed = db.execute(
+                """UPDATE panel_node_mutations SET phase=?,status=?,
+                   remote_node_id=coalesce(?,remote_node_id),
+                   acknowledged_generation=coalesce(?,acknowledged_generation),
+                   acknowledged_hash=coalesce(?,acknowledged_hash),
+                   verification_json=?,error=?,updated_at=?,
+                   claim_token=CASE WHEN ? THEN NULL ELSE claim_token END,
+                   claim_owner=CASE WHEN ? THEN NULL ELSE claim_owner END,
+                   lease_expires_at_ms=CASE WHEN ? THEN NULL ELSE lease_expires_at_ms END
+                   WHERE mutation_key=? AND claim_token=? AND lease_epoch=?""",
+                (str(phase), str(status), remote_node_id, acknowledged_generation,
+                 acknowledged_hash, json.dumps(redact(verification or {}), ensure_ascii=False),
+                 str(error)[:2000] if error else None, now,
+                 bool(release), bool(release), bool(release), str(mutation_key),
+                 str(claim_token), int(lease_epoch)),
+            ).rowcount
+        return bool(changed)
+
     def start_operation(self, kind: str, *, trigger: str = "internal",
                         panel_id: str | None = None,
                         resource_id: str | None = None,
@@ -13808,6 +13941,51 @@ class Store:
                      "operation", operation_id, reason,
                      json.dumps(redact({"kind": kind, "panel_id": panel_id,
                                         "resource_id": resource_id}), ensure_ascii=False), now),
+                )
+        return operation_id
+
+    def record_agent_repair_transition(
+        self, zone_id: str, generation: int, container: str, panel_id: str,
+        phase: str, *, error: str | None = None,
+    ) -> str:
+        """Project one agent repair state change into the Admin timeline."""
+        correlation = f"agent-repair:{zone_id}:{generation}:{container}"
+        operation_id = "op-repair-" + hashlib.sha256(correlation.encode()).hexdigest()[:16]
+        now = utc_now()
+        terminal = phase in {"recovered", "failed"}
+        status = phase if terminal else "running"
+        level = "error" if phase == "failed" else "info"
+        with self.connect() as db:
+            db.execute(
+                """INSERT OR IGNORE INTO controller_operations
+                   (id,kind,trigger,panel_id,resource_id,correlation_id,status,
+                    current_stage,requested_at,started_at,updated_at,next_event_sequence)
+                   VALUES (?,'agent.data-plane.repair','agent.telemetry',?,?,?,
+                           'running','detected',?,?,?,1)""",
+                (operation_id, panel_id or None, zone_id, correlation, now, now, now),
+            )
+            row = db.execute(
+                "SELECT current_stage,next_event_sequence FROM controller_operations WHERE id=?",
+                (operation_id,),
+            ).fetchone()
+            if row and str(row["current_stage"] or "") != str(phase):
+                sequence = int(row["next_event_sequence"] or 1) + 1
+                db.execute(
+                    """INSERT INTO controller_operation_events
+                       (operation_id,sequence,level,stage,message,details_json,created_at)
+                       VALUES (?,?,?,?,?,?,?)""",
+                    (operation_id, sequence, level, str(phase),
+                     f"Customer listener repair {phase}",
+                     json.dumps(redact({"zone_id": zone_id, "container": container,
+                                        "generation": generation, "error": error}),
+                                ensure_ascii=False), now),
+                )
+                db.execute(
+                    """UPDATE controller_operations SET status=?,current_stage=?,updated_at=?,
+                       finished_at=CASE WHEN ? THEN ? ELSE finished_at END,
+                       error=?,next_event_sequence=? WHERE id=?""",
+                    (status, str(phase), now, terminal, now,
+                     str(error)[:2000] if error else None, sequence, operation_id),
                 )
         return operation_id
 

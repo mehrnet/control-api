@@ -94,11 +94,44 @@ type Service struct {
 	dataPlaneMu       sync.Mutex
 	dataPlaneStarted  bool
 	dataPlaneRepairs  map[string]dataPlaneRepairState
+	repairMu          sync.Mutex
+	repairEvents      []dataPlaneRepairEvent
 }
 
 type dataPlaneRepairState struct {
 	ConsecutiveFailures int
 	LastRestart         time.Time
+	AttemptedGeneration uint64
+	Phase               string
+	Error               string
+}
+
+type dataPlaneRepairEvent struct {
+	Phase      string    `json:"phase"`
+	Generation uint64    `json:"generation"`
+	Container  string    `json:"container"`
+	PanelID    string    `json:"panel_id,omitempty"`
+	Error      string    `json:"error,omitempty"`
+	ObservedAt time.Time `json:"observed_at"`
+}
+
+func (s *Service) recordRepairEvent(phase string, generation uint64,
+	container, panelID, detail string) {
+	s.repairMu.Lock()
+	defer s.repairMu.Unlock()
+	s.repairEvents = append(s.repairEvents, dataPlaneRepairEvent{
+		Phase: phase, Generation: generation, Container: container,
+		PanelID: panelID, Error: detail, ObservedAt: time.Now().UTC(),
+	})
+	if len(s.repairEvents) > 24 {
+		s.repairEvents = append([]dataPlaneRepairEvent(nil), s.repairEvents[len(s.repairEvents)-24:]...)
+	}
+}
+
+func (s *Service) repairEventSnapshot() []dataPlaneRepairEvent {
+	s.repairMu.Lock()
+	defer s.repairMu.Unlock()
+	return append([]dataPlaneRepairEvent(nil), s.repairEvents...)
 }
 
 type Plan struct {
@@ -152,6 +185,9 @@ type observabilityResponse struct {
 }
 
 type dataPlaneCheck struct {
+	Expected       int      `json:"expected"`
+	Completed      int      `json:"completed"`
+	Complete       bool     `json:"complete"`
 	Checked        int      `json:"checked"`
 	Healthy        bool     `json:"healthy"`
 	Failures       []string `json:"failures,omitempty"`
@@ -176,8 +212,9 @@ func verifyLocalDataPlane(ctx context.Context, routes []model.RouteSpec) dataPla
 			address: address, panel: route.PanelID, backend: route.DestinationIP,
 		}
 	}
-	result := dataPlaneCheck{Checked: len(unique), Healthy: true}
+	result := dataPlaneCheck{Expected: len(unique), Healthy: true}
 	if len(unique) == 0 {
+		result.Complete = true
 		return result
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -198,11 +235,14 @@ func verifyLocalDataPlane(ctx context.Context, routes []model.RouteSpec) dataPla
 			dialer := net.Dialer{Timeout: 350 * time.Millisecond}
 			for target := range jobs {
 				conn, err := dialer.DialContext(checkCtx, "tcp", target.address)
+				mu.Lock()
+				result.Completed++
+				result.Checked++
 				if err == nil {
 					conn.Close()
+					mu.Unlock()
 					continue
 				}
-				mu.Lock()
 				result.Healthy = false
 				if len(result.Failures) < 24 {
 					result.Failures = append(result.Failures, target.address)
@@ -227,6 +267,12 @@ dispatch:
 	}
 	close(jobs)
 	wg.Wait()
+	result.Complete = result.Completed == result.Expected
+	if !result.Complete {
+		result.Healthy = false
+		result.Failures = append(result.Failures,
+			fmt.Sprintf("verification-incomplete:%d/%d", result.Completed, result.Expected))
+	}
 	for panel := range failedPanels {
 		result.FailedPanels = append(result.FailedPanels, panel)
 	}
@@ -905,45 +951,86 @@ func (s *Service) repairLocalDataPlane(
 	}
 
 	now := time.Now()
-	var firstErr error
 	for _, container := range failed {
 		state := s.dataPlaneRepairs[container.Name]
 		state.ConsecutiveFailures++
 		s.dataPlaneRepairs[container.Name] = state
 		if state.ConsecutiveFailures == 1 {
+			s.recordRepairEvent("detected", applied.Generation, container.Name, container.PanelID, "")
 			slog.Warn(
 				"customer data-plane listener check failed; awaiting confirmation",
 				"container", container.Name, "panel", container.PanelID,
 				"backend", container.IPv4,
 			)
 		}
-		if state.ConsecutiveFailures < 2 ||
+		if state.ConsecutiveFailures < 2 || state.AttemptedGeneration == applied.Generation ||
 			(!state.LastRestart.IsZero() && now.Sub(state.LastRestart) < 5*time.Minute) {
 			continue
 		}
 
 		state.ConsecutiveFailures = 0
+		s.recordRepairEvent("confirmed", applied.Generation, container.Name, container.PanelID, "")
 		state.LastRestart = now
+		state.AttemptedGeneration = applied.Generation
+		state.Phase = "repairing"
+		state.Error = ""
 		s.dataPlaneRepairs[container.Name] = state
+		s.recordRepairEvent("repairing", applied.Generation, container.Name, container.PanelID, "")
 		slog.Warn(
 			"restarting container after confirmed customer data-plane failure",
 			"container", container.Name, "panel", container.PanelID,
 			"backend", container.IPv4,
 		)
 		repairCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		current, currentErr := s.store.Applied()
+		if currentErr != nil || current.Generation != applied.Generation {
+			cancel()
+			return fmt.Errorf("repair generation changed before mutation")
+		}
 		_, err := s.docker.RestartContainer(repairCtx, container)
-		cancel()
 		if err != nil {
+			cancel()
+			state.Phase, state.Error = "failed", err.Error()
+			s.dataPlaneRepairs[container.Name] = state
+			s.recordRepairEvent("failed", applied.Generation, container.Name, container.PanelID, err.Error())
 			slog.Error(
 				"customer data-plane container repair failed",
 				"container", container.Name, "panel", container.PanelID, "err", err,
 			)
-			if firstErr == nil {
-				firstErr = fmt.Errorf("repair data-plane container %s: %w", container.Name, err)
+			return fmt.Errorf("repair data-plane container %s: %w", container.Name, err)
+		}
+		containerRoutes := make([]model.RouteSpec, 0)
+		for _, route := range applied.Routes {
+			if route.Mode == "local" && route.DestinationIP == container.IPv4 {
+				containerRoutes = append(containerRoutes, route)
 			}
 		}
+		for sample := 0; sample < 2; sample++ {
+			verified := verifyLocalDataPlane(repairCtx, containerRoutes)
+			if !verified.Healthy || !verified.Complete {
+				cancel()
+				state.Phase = "failed"
+				state.Error = fmt.Sprintf("original listener failure remains after repair: %v", verified.Failures)
+				s.dataPlaneRepairs[container.Name] = state
+				s.recordRepairEvent("failed", applied.Generation, container.Name, container.PanelID, state.Error)
+				return fmt.Errorf("repair data-plane container %s: %s", container.Name, state.Error)
+			}
+			if sample == 0 && !waitContext(repairCtx, 2*time.Second) {
+				cancel()
+				return repairCtx.Err()
+			}
+		}
+		cancel()
+		state.Phase = "recovered"
+		s.dataPlaneRepairs[container.Name] = state
+		s.recordRepairEvent("recovered", applied.Generation, container.Name, container.PanelID, "")
+		slog.Info("customer data-plane repair verified", "container", container.Name,
+			"panel", container.PanelID, "generation", applied.Generation)
+		// One bounded repair per cycle prevents a correlated panel failure from
+		// restarting every customer container at once.
+		return nil
 	}
-	return firstErr
+	return nil
 }
 
 func (s *Service) repairLoop(ctx context.Context) {
@@ -972,8 +1059,8 @@ func (s *Service) repairLoop(ctx context.Context) {
 			continue
 		}
 		if plan.Noop {
-			repairErr := s.repairLocalDataPlane(ctx, applied)
 			s.mu.Unlock()
+			repairErr := s.repairLocalDataPlane(ctx, applied)
 			if repairErr != nil {
 				s.setError(repairErr)
 			}
@@ -1150,7 +1237,7 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 	shuttingDown := s.shuttingDown
 	s.statusMu.RUnlock()
 	optimizer := s.optimizer.Snapshot()
-	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "kernel_boot_id": s.identity.KernelBootID, "incarnation": s.incarnationSnapshot(), "management_port": managementPort(s.cfg.Listen), "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "plan_id": applied.PlanID, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "network_optimizer": optimizer, "network_optimizer_state": optimizer.State, "network_optimizer_critical_ready": optimizer.CriticalReady, "network_profile_revision": optimizer.ProfileRevision, "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "route-plan-revision-v1", "data-plane-listener-health-v1", "autonomous-data-plane-repair-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1", "durable-access-spool-v2", "adaptive-access-spool-v1", "agent-port-discovery-v1", "self-update-v1", "dynamic-net-profile-v1", "incarnation-id-v1", "exclusive-incarnation-lease-v1"}}
+	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "kernel_boot_id": s.identity.KernelBootID, "incarnation": s.incarnationSnapshot(), "management_port": managementPort(s.cfg.Listen), "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "plan_id": applied.PlanID, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "network_optimizer": optimizer, "network_optimizer_state": optimizer.State, "network_optimizer_critical_ready": optimizer.CriticalReady, "network_profile_revision": optimizer.ProfileRevision, "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "route-plan-revision-v1", "data-plane-listener-health-v1", "complete-data-plane-verification-v1", "bounded-data-plane-repair-v2", "autonomous-data-plane-repair-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1", "durable-access-spool-v2", "adaptive-access-spool-v1", "agent-port-discovery-v1", "self-update-v1", "dynamic-net-profile-v1", "incarnation-id-v1", "exclusive-incarnation-lease-v1"}}
 	update := s.updateSnapshot()
 	response["update_pending"] = update.Pending
 	response["update_error"] = update.Error
@@ -1167,6 +1254,9 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 		response["runtime_healthy"] = verifyErr == nil && plan.Noop && dataPlane.Healthy
 		response["data_plane_health"] = dataPlane.Healthy
 		response["data_plane_checked"] = dataPlane.Checked
+		response["data_plane_expected"] = dataPlane.Expected
+		response["data_plane_completed"] = dataPlane.Completed
+		response["data_plane_complete"] = dataPlane.Complete
 		response["data_plane_failures"] = dataPlane.Failures
 		response["data_plane_failed_panels"] = dataPlane.FailedPanels
 		response["data_plane_failed_backends"] = dataPlane.FailedBackends
@@ -1412,7 +1502,7 @@ func (s *Service) buildSnapshot(ctx context.Context, compactMeters bool) (map[st
 		"version": s.cfg.Version, "generation": observation.Identity.Generation,
 		"boot_id": s.identity.BootID, "kernel_boot_id": s.identity.KernelBootID,
 		"incarnation":                s.incarnationSnapshot(),
-		"capabilities":               []string{"incarnation-id-v1", "exclusive-incarnation-lease-v1", "dynamic-net-profile-v1"},
+		"capabilities":               []string{"incarnation-id-v1", "exclusive-incarnation-lease-v1", "dynamic-net-profile-v1", "complete-data-plane-verification-v1", "bounded-data-plane-repair-v2"},
 		"container_restart_policies": containerRestartPolicies(observation.Containers),
 		"plan_id":                    applied.PlanID,
 		"state_hash":                 observation.Identity.Hash, "reconciling": s.reconciling,
@@ -1425,11 +1515,15 @@ func (s *Service) buildSnapshot(ctx context.Context, compactMeters bool) (map[st
 		"routing_map_health":       s.nft.TableExists(),
 		"data_plane_health":        dataPlane.Healthy,
 		"data_plane_checked":       dataPlane.Checked,
+		"data_plane_expected":      dataPlane.Expected,
+		"data_plane_completed":     dataPlane.Completed,
+		"data_plane_complete":      dataPlane.Complete,
 		"data_plane_failures":      dataPlane.Failures,
 		"data_plane_failed_panels": dataPlane.FailedPanels,
 		"access_logs":              s.access.Snapshot(),
 		"telemetry_spool":          s.telemetry.Snapshot(),
 		"network_optimizer":        s.optimizer.Snapshot(),
+		"data_plane_repair_events": s.repairEventSnapshot(),
 	}
 	s.statusMu.RUnlock()
 	return map[string]any{

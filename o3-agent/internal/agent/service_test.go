@@ -647,7 +647,8 @@ func TestVerifyLocalDataPlaneChecksCustomerListeners(t *testing.T) {
 		Mode: "local", Scope: "edge", Protocol: "tcp", PanelID: "sanly",
 		DestinationIP: "127.0.0.1", DestinationPort: port,
 	}})
-	if !healthy.Healthy || healthy.Checked != 1 || len(healthy.Failures) != 0 {
+	if !healthy.Healthy || !healthy.Complete || healthy.Expected != 1 ||
+		healthy.Completed != 1 || healthy.Checked != 1 || len(healthy.Failures) != 0 {
 		t.Fatalf("expected live listener to pass: %#v", healthy)
 	}
 	if err := listener.Close(); err != nil {
@@ -657,7 +658,8 @@ func TestVerifyLocalDataPlaneChecksCustomerListeners(t *testing.T) {
 		Mode: "local", Scope: "edge", Protocol: "both", PanelID: "sanly",
 		DestinationIP: "127.0.0.1", DestinationPort: port,
 	}})
-	if failed.Healthy || failed.Checked != 1 || len(failed.Failures) != 1 ||
+	if failed.Healthy || !failed.Complete || failed.Expected != 1 ||
+		failed.Completed != 1 || failed.Checked != 1 || len(failed.Failures) != 1 ||
 		len(failed.FailedPanels) != 1 || failed.FailedPanels[0] != "sanly" ||
 		len(failed.FailedBackends) != 1 || failed.FailedBackends[0] != "127.0.0.1" {
 		t.Fatalf("expected closed listener to fail: %#v", failed)

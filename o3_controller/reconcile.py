@@ -11,6 +11,7 @@ import time
 import re
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
@@ -308,8 +309,97 @@ def verify_zone_current(store: Store, zone: dict[str, Any]) -> dict[str, Any] | 
     }
 
 
+def _commit_registration_gate(
+    store: Store, zone_id: str, registrations_path: Path,
+    results: list[dict[str, Any]], *, operation_id: str | None = None,
+) -> None:
+    """Commit registrations only after panel and agent stability both passed."""
+    desired = json.loads(registrations_path.read_text())
+    by_key = {
+        (str(item["panel_id"]), str(item["container"])): item for item in desired
+    }
+    now = datetime.now(timezone.utc).isoformat()
+    transitions: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    with store.connect() as db:
+        for result in results:
+            mutation = result.get("mutation") or {}
+            registration = by_key.get((
+                str(result.get("panel_id") or ""), str(result.get("container") or ""),
+            ))
+            if not registration or not result.get("panel_stable"):
+                continue
+            body = registration["body"]
+            db.execute(
+                """INSERT OR REPLACE INTO o3_panel_node_registrations
+                   (zone_id,panel_id,container_name,remote_node_id,remote_name,
+                    management_port,updated_at) VALUES (?,?,?,?,?,?,?)""",
+                (zone_id, result["panel_id"], result["container"],
+                 str(result["node_id"]), str(body["name"]), int(body["port"]), now),
+            )
+            for mapping in registration.get("management_ports") or []:
+                db.execute(
+                    """UPDATE o3_management_port_allocations SET
+                       migration_state=CASE WHEN migration_state='dual'
+                         THEN 'panel_updated' ELSE migration_state END,
+                       switched_at=coalesce(switched_at,?),verified_at=?,updated_at=?
+                       WHERE zone_id=? AND panel_id=? AND container_name=?
+                         AND channel=? AND port=?""",
+                    (now, now, now, zone_id, result["panel_id"], result["container"],
+                     mapping["channel"], int(mapping["port"])),
+                )
+            if mutation and not mutation.get("replayed"):
+                transitions.append((mutation, result))
+    for mutation, result in transitions:
+        if not store.transition_panel_node_mutation(
+            mutation["mutation_key"], mutation["claim_token"],
+            int(mutation["lease_epoch"]), "recovered", status="committed",
+            remote_node_id=str(result["node_id"]),
+            acknowledged_generation=int(mutation["generation"]),
+            acknowledged_hash=str(mutation["desired_hash"]),
+            verification={"panel_samples": 2, "agent_samples": 2,
+                          "customer_listeners": "healthy"}, release=True,
+        ):
+            raise RuntimeError("registration mutation lease was lost before commit")
+        if operation_id:
+            store.record_operation_event(
+                operation_id, "recovered",
+                "Registration committed after stable customer-listener verification",
+                details={"panel_id": result["panel_id"], "zone_id": zone_id,
+                         "container": result["container"],
+                         "generation": mutation.get("generation")},
+            )
+
+
+def _fail_registration_gate(
+    store: Store, results: list[dict[str, Any]], error: Exception, *,
+    operation_id: str | None = None,
+) -> None:
+    for result in results:
+        mutation = result.get("mutation") or {}
+        if not mutation or mutation.get("replayed"):
+            continue
+        store.transition_panel_node_mutation(
+            mutation["mutation_key"], mutation["claim_token"],
+            int(mutation["lease_epoch"]), "failed", status="failed",
+            remote_node_id=str(result.get("node_id") or "") or None,
+            acknowledged_generation=int(mutation["generation"]),
+            acknowledged_hash=str(mutation["desired_hash"]),
+            verification={"panel_stable": bool(result.get("panel_stable")),
+                          "customer_listeners": "failed"},
+            error=str(error), release=True,
+        )
+        if operation_id:
+            store.record_operation_event(
+                operation_id, "failed", "Registration stability gate failed",
+                level="error", details={"panel_id": result.get("panel_id"),
+                                        "container": result.get("container"),
+                                        "error": str(error)},
+            )
+
+
 def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *,
-                               force_existing: bool = False) -> dict[str, Any]:
+                               force_existing: bool = False,
+                               operation_id: str | None = None) -> dict[str, Any]:
     """Refresh panel node endpoints without touching containers or data-plane routes."""
     zone = store.zone_connection(zone_id)
     if zone is None:
@@ -320,13 +410,18 @@ def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *
     state_dir = settings.database_path.parent / "desired" / zone_id
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     _run(_physical_build_command(settings, store, zone, state_dir))
+    status = _agent_request(zone, "/v1/status?verify_runtime=1")
     command = [
         sys.executable, str(tools / "register_nodes.py"),
         "--db", str(settings.database_path),
         "--registrations", str(state_dir / "registrations.json"),
         "--zone-id", zone_id,
         "--update-existing-by-name",
+        "--generation", str(int(status.get("generation") or 0)),
+        "--defer-commit",
     ]
+    if operation_id:
+        command.extend(["--operation-id", operation_id])
     if force_existing:
         command.append("--force-update-existing")
     output = _run(command)
@@ -339,6 +434,17 @@ def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *
                 for row in failed[:8]
             )
         )
+    try:
+        _wait_for_agent_convergence(
+            zone, int(status.get("generation") or 0), int(status.get("plan_id") or 0),
+        )
+    except Exception as exc:
+        _fail_registration_gate(store, registrations, exc, operation_id=operation_id)
+        raise
+    _commit_registration_gate(
+        store, zone_id, state_dir / "registrations.json", registrations,
+        operation_id=operation_id,
+    )
     return {
         "zone_id": zone_id,
         "address": _node_connect_ipv4(zone),
@@ -441,9 +547,11 @@ def _wait_for_agent_convergence(zone: dict[str, Any], expected_generation: int,
                                 expected_plan_id: int, timeout: float = 150) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     last: dict[str, Any] = {}
+    stable_samples = 0
     while time.monotonic() < deadline:
         last = _agent_request(zone, "/v1/status?verify_runtime=1", timeout=10)
         capabilities = {str(value) for value in last.get("capabilities") or []}
+        complete_supported = "complete-data-plane-verification-v1" in capabilities
         plan_ok = (
             "route-plan-revision-v1" not in capabilities
             or int(last.get("plan_id") or 0) == int(expected_plan_id)
@@ -452,12 +560,21 @@ def _wait_for_agent_convergence(zone: dict[str, Any], expected_generation: int,
             int(last.get("generation") or 0) == int(expected_generation)
             and plan_ok
             and bool(last.get("runtime_verified"))
-            and last.get("data_plane_health") is not False
+            and last.get("data_plane_health") is True
+            and (not complete_supported or (
+                bool(last.get("data_plane_complete", False))
+                and int(last.get("data_plane_completed") or 0)
+                    == int(last.get("data_plane_expected") or -1)
+            ))
             and bool(last.get("service_health"))
             and bool(last.get("routing_map_health"))
             and not last.get("last_error")
         ):
-            return last
+            stable_samples += 1
+            if stable_samples >= 2:
+                return last
+        else:
+            stable_samples = 0
         time.sleep(2)
     failures = last.get("data_plane_failures") or []
     detail = f"; failed listeners: {', '.join(map(str, failures[:8]))}" if failures else ""
@@ -533,7 +650,7 @@ def _apply_agent_state(zone: dict[str, Any], desired: dict[str, Any],
 def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
                    force_node_refresh: bool = False,
                    register_nodes: bool = True,
-                   force: bool = False) -> dict[str, Any]:
+                   force: bool = False, operation_id: str | None = None) -> dict[str, Any]:
     zone = store.zone_connection(zone_id)
     if zone is None:
         raise KeyError("zone not found")
@@ -645,7 +762,11 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
             "--registrations", str(state_dir / "registrations.json"),
             "--zone-id", zone_id,
             "--update-existing-by-name",
+            "--generation", str(int(desired["generation"])),
+            "--defer-commit",
         ]
+        if operation_id:
+            command.extend(["--operation-id", operation_id])
         if force_node_refresh or registration_changed:
             command.append("--force-update-existing")
         output = _run(command)
@@ -678,8 +799,18 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
         registration_action = "retired"
 
     if not verified_unchanged or registration_action != "skipped":
-        status = _wait_for_agent_convergence(
-            zone, int(desired["generation"]), int(desired.get("plan_id") or 0),
+        try:
+            status = _wait_for_agent_convergence(
+                zone, int(desired["generation"]), int(desired.get("plan_id") or 0),
+            )
+        except Exception as exc:
+            if registrations is not None and registration_action == "updated":
+                _fail_registration_gate(store, registrations, exc, operation_id=operation_id)
+            raise
+    if registrations is not None and registration_action == "updated":
+        _commit_registration_gate(
+            store, zone_id, state_dir / "registrations.json", registrations,
+            operation_id=operation_id,
         )
 
     plan_id = store.latest_route_plan_id()

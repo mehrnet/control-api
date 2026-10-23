@@ -620,6 +620,7 @@ class TelemetryCollector:
                 "data_plane_checked": control.get("data_plane_checked"),
                 "data_plane_failures": control.get("data_plane_failures") or [],
                 "data_plane_failed_panels": control.get("data_plane_failed_panels") or [],
+                "data_plane_repair_events": control.get("data_plane_repair_events") or [],
                 "observability": _normalize_observability(snapshot.get("observability") or {}),
                 "observation_age_ms": snapshot.get("observation_age_ms"),
                 "access_logs": control.get("access_logs") or {},

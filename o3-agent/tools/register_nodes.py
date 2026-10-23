@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.cookiejar
 import ipaddress
 import json
 import re
+import secrets
 import ssl
 import socket
 import sys
@@ -481,21 +483,16 @@ def endpoint_matches(node: dict, body: dict) -> bool:
         return False
     if body.get("api_port") is not None and int(node.get("api_port") or 0) != int(body["api_port"]):
         return False
+    if body.get("core_config_id") is not None and str(
+        node.get("core_config_id") or ""
+    ) != str(body.get("core_config_id") or ""):
+        return False
     return True
 
 
-def reconnect_if_needed(panel: Any, token: str, registration: dict,
-                        node_id: str) -> None:
-    """Make PasarGuard reload credentials and start Xray after registration.
-
-    Updating the node object alone can leave its control connection looking
-    healthy while the core process is absent. The reconnect operation is part
-    of the registration transaction from O3's perspective; failure is retried
-    by the durable reconciliation job.
-    """
-    if str(registration.get("kind") or "") != "pasarguard":
-        return
-    request(panel["base_url"], token, f"/api/node/{node_id}/reconnect", "POST")
+def stable_registration_hash(registration: dict[str, Any]) -> str:
+    payload = json.dumps(registration, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def main() -> None:
@@ -503,6 +500,12 @@ def main() -> None:
     parser.add_argument("--db", required=True)
     parser.add_argument("--registrations", required=True)
     parser.add_argument("--zone-id", required=True)
+    parser.add_argument("--generation", type=int, default=0)
+    parser.add_argument("--operation-id")
+    parser.add_argument(
+        "--defer-commit", action="store_true",
+        help="Return fenced registration proofs; the controller commits after its agent gate.",
+    )
     parser.add_argument(
         "--retire-all",
         action="store_true",
@@ -541,6 +544,77 @@ def main() -> None:
                PRIMARY KEY(zone_id,panel_id,container_name,channel),UNIQUE(zone_id,port)
            )"""
     )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS panel_node_mutations (
+               mutation_key TEXT PRIMARY KEY,panel_id TEXT NOT NULL,zone_id TEXT NOT NULL,
+               core_key TEXT NOT NULL,generation INTEGER NOT NULL,idempotency_key TEXT NOT NULL,
+               desired_hash TEXT NOT NULL,status TEXT NOT NULL,phase TEXT NOT NULL,
+               operation_id TEXT,remote_node_id TEXT,acknowledged_generation INTEGER,
+               acknowledged_hash TEXT,verification_json TEXT NOT NULL DEFAULT '{}',
+               claim_token TEXT,claim_owner TEXT,lease_epoch INTEGER NOT NULL DEFAULT 0,
+               lease_expires_at_ms INTEGER,error TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,
+               UNIQUE(panel_id,zone_id,core_key,idempotency_key)
+           )"""
+    )
+
+    def claim_mutation(panel_id: str, core_key: str, generation: int,
+                       idempotency_key: str, desired_hash: str) -> dict[str, Any] | None:
+        if store is not None:
+            return store.claim_panel_node_mutation(
+                panel_id, args.zone_id, core_key, generation=generation,
+                idempotency_key=idempotency_key, desired_hash=desired_hash,
+                operation_id=args.operation_id, owner="register_nodes",
+            )
+        mutation_key = f"{panel_id}:{args.zone_id}:{core_key}"
+        now = datetime.now(timezone.utc).isoformat()
+        now_ms = int(time.time() * 1000)
+        row = db.execute("SELECT * FROM panel_node_mutations WHERE mutation_key=?",
+                         (mutation_key,)).fetchone()
+        if row and row["lease_expires_at_ms"] and int(row["lease_expires_at_ms"]) > now_ms:
+            return None
+        token, epoch = secrets.token_hex(16), int(row["lease_epoch"] or 0) + 1 if row else 1
+        db.execute(
+            """INSERT OR REPLACE INTO panel_node_mutations
+               (mutation_key,panel_id,zone_id,core_key,generation,idempotency_key,desired_hash,
+                status,phase,operation_id,claim_token,claim_owner,lease_epoch,
+                lease_expires_at_ms,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,'running','detected',?,?,'register_nodes',?,?,?,?)""",
+            (mutation_key, panel_id, args.zone_id, core_key, generation, idempotency_key,
+             desired_hash, args.operation_id, token, epoch, now_ms + 900_000,
+             str(row["created_at"]) if row else now, now),
+        )
+        return dict(db.execute("SELECT * FROM panel_node_mutations WHERE mutation_key=?",
+                               (mutation_key,)).fetchone())
+
+    def transition_mutation(mutation: dict[str, Any], phase: str, *, failed: bool,
+                            result: dict[str, Any]) -> None:
+        committed = phase == "recovered"
+        release = failed or committed
+        if store is not None:
+            store.transition_panel_node_mutation(
+                mutation["mutation_key"], mutation["claim_token"], mutation["lease_epoch"],
+                phase, status="failed" if failed else "committed" if committed else "running",
+                remote_node_id=str(result.get("node_id") or "") or None,
+                acknowledged_generation=int(mutation["generation"]),
+                acknowledged_hash=str(mutation["desired_hash"]),
+                verification={"panel_stable": bool(result.get("panel_stable"))},
+                error=str(result.get("detail") or "") or None, release=release,
+            )
+            return
+        db.execute(
+            """UPDATE panel_node_mutations SET phase=?,status=?,remote_node_id=?,
+               acknowledged_generation=?,acknowledged_hash=?,verification_json=?,error=?,
+               claim_token=CASE WHEN ? THEN NULL ELSE claim_token END,
+               lease_expires_at_ms=CASE WHEN ? THEN NULL ELSE lease_expires_at_ms END,
+               updated_at=? WHERE mutation_key=? AND claim_token=? AND lease_epoch=?""",
+            (phase, "failed" if failed else "committed" if committed else "running",
+             str(result.get("node_id") or "") or None,
+             int(mutation["generation"]), str(mutation["desired_hash"]),
+             json.dumps({"panel_stable": bool(result.get("panel_stable"))}),
+             str(result.get("detail") or "") or None, release, release,
+             datetime.now(timezone.utc).isoformat(), mutation["mutation_key"],
+             mutation["claim_token"], int(mutation["lease_epoch"])),
+        )
     registrations = [] if args.retire_all else json.loads(Path(args.registrations).read_text())
     zone = db.execute(
         "SELECT address,role FROM o3_zones WHERE zone_id=?",
@@ -554,6 +628,43 @@ def main() -> None:
     results = []
     panel_sessions: dict[str, dict[str, Any]] = {}
     pending_verifications: list[dict[str, Any]] = []
+
+    # Claim every tuple before the first remote mutation. A second controller
+    # can read panel state, but it cannot update/reconnect the same core while
+    # this fenced lease is alive.
+    claimed_registrations: list[dict[str, Any]] = []
+    run_generation = int(args.generation or time.time_ns())
+    for registration in registrations:
+        panel_id = str(registration["panel_id"])
+        core_key = str(
+            registration.get("body", {}).get("core_config_id")
+            or registration.get("core_key") or registration["container"]
+        )
+        desired_hash = stable_registration_hash(registration)
+        generation = run_generation
+        idempotency_key = hashlib.sha256(
+            f"{panel_id}:{args.zone_id}:{core_key}:{generation}:{desired_hash}".encode()
+        ).hexdigest()
+        claim = claim_mutation(panel_id, core_key, generation, idempotency_key, desired_hash)
+        if claim is None:
+            results.append({
+                "panel_id": panel_id, "container": registration["container"],
+                "status": "error", "detail": "panel/node/core mutation lease is busy",
+            })
+            continue
+        registration["_mutation"] = {
+            "mutation_key": claim["mutation_key"], "claim_token": claim.get("claim_token"),
+            "lease_epoch": int(claim["lease_epoch"]), "generation": generation,
+            "desired_hash": desired_hash, "idempotency_key": idempotency_key,
+            "replayed": bool(claim.get("replayed")),
+        }
+        claimed_registrations.append(registration)
+        if args.operation_id and store is not None:
+            store.record_operation_event(args.operation_id, "detected",
+                f"Detected registration mutation for {panel_id}/{core_key}",
+                details={"zone_id": args.zone_id, "generation": generation,
+                         "idempotency_key": idempotency_key})
+    registrations = claimed_registrations
 
     def panel_session(panel_id: str) -> dict[str, Any]:
         """Authenticate and fetch nodes once for every panel in this pass."""
@@ -632,6 +743,16 @@ def main() -> None:
         if args.update_existing_by_name and update_target and (
             not existing or args.force_update_existing
         ):
+            mutation = registration.get("_mutation") or {}
+            if mutation and not mutation.get("replayed"):
+                transition_mutation(mutation, "repairing", failed=False, result={})
+            if args.operation_id and store is not None:
+                store.record_operation_event(
+                    args.operation_id, "repairing", "Updating one panel node registration",
+                    details={"panel_id": panel["panel_id"], "zone_id": args.zone_id,
+                             "container": registration["container"],
+                             "operation": "update", "generation": mutation.get("generation")},
+                )
             try:
                 updated = request(
                     panel["base_url"], token, f"/api/node/{update_target['id']}", "PUT", body
@@ -654,12 +775,6 @@ def main() -> None:
                 "panel_id": str(panel["panel_id"]), "node_id": node_id,
                 "body": body, "legacy_body": registration.get("legacy_body"),
                 "result_index": len(results) - 1, "registration": registration,
-                # PasarGuard applies an updated node by reconnecting it as part
-                # of the PUT. Sending a second reconnect immediately afterward
-                # can overlap two Xray Start RPCs: the replacement process then
-                # races the still-running process for the same listeners and
-                # both lifecycle paths can leave the node without Xray.
-                "explicit_reconnect": False,
             })
             continue
         if existing:
@@ -673,18 +788,34 @@ def main() -> None:
                     "status": "error", "node_id": existing.get("id"), "detail": str(exc),
                 })
                 continue
+            # Even an unchanged panel row is not committed from this process:
+            # the controller still has to prove customer listeners against the
+            # exact desired generation.
+            mutation = registration.get("_mutation") or {}
             results.append({"panel_id": panel["panel_id"], "container": registration["container"],
-                            "status": "existing", "node_id": existing.get("id")})
-            db.execute(
-                """INSERT OR REPLACE INTO o3_panel_node_registrations
-                   (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
-                   VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
-                (args.zone_id, panel["panel_id"], registration["container"],
-                 str(existing.get("id")), body["name"], int(body["port"])),
-            )
-            mark_management_switched(db, args.zone_id, registration)
+                            "status": "existing", "node_id": existing.get("id"),
+                            "panel_stable": True, "mutation": mutation})
+            if not args.defer_commit:
+                db.execute(
+                    """INSERT OR REPLACE INTO o3_panel_node_registrations
+                       (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
+                       VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+                    (args.zone_id, panel["panel_id"], registration["container"],
+                     str(existing.get("id")), body["name"], int(body["port"])),
+                )
+                mark_management_switched(db, args.zone_id, registration)
             continue
         try:
+            mutation = registration.get("_mutation") or {}
+            if mutation and not mutation.get("replayed"):
+                transition_mutation(mutation, "repairing", failed=False, result={})
+            if args.operation_id and store is not None:
+                store.record_operation_event(
+                    args.operation_id, "repairing", "Creating one panel node registration",
+                    details={"panel_id": panel["panel_id"], "zone_id": args.zone_id,
+                             "container": registration["container"],
+                             "operation": "create", "generation": mutation.get("generation")},
+                )
             created = request(panel["base_url"], token, "/api/node", "POST", body)
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, socket.timeout) as exc:
             detail = (exc.read().decode("utf-8", "replace")[:1000]
@@ -700,20 +831,21 @@ def main() -> None:
             "panel_id": str(panel["panel_id"]), "node_id": str(created.get("id")),
             "body": body, "legacy_body": None,
             "result_index": len(results) - 1, "registration": registration,
-            # A fresh node has no old Xray process with which this initial
-            # reconnect can collide.
-            "explicit_reconnect": True,
         })
-    # Verify all changed nodes with one fresh inventory read per panel. This
-    # replaces the previous one-full-list-read-per-container pattern.
+    # Require two independent fresh panel observations. One successful read
+    # can be a stale cache or an intermediate reconnect response.
     changed_panels = {item["panel_id"] for item in pending_verifications}
     for panel_id in changed_panels:
         session = panel_sessions[panel_id]
-        reconnect_ids: list[str] = []
         try:
-            confirmed = request(session["panel"]["base_url"], session["token"], "/api/nodes")
-            confirmed_nodes = confirmed.get("nodes", []) if isinstance(confirmed, dict) else confirmed
-            session["nodes"] = list(confirmed_nodes or [])
+            samples = []
+            for sample_index in range(2):
+                confirmed = request(session["panel"]["base_url"], session["token"], "/api/nodes")
+                confirmed_nodes = confirmed.get("nodes", []) if isinstance(confirmed, dict) else confirmed
+                samples.append(list(confirmed_nodes or []))
+                if sample_index == 0:
+                    time.sleep(1)
+            session["nodes"] = samples[-1]
         except Exception as exc:
             for pending in pending_verifications:
                 if pending["panel_id"] == panel_id:
@@ -727,17 +859,20 @@ def main() -> None:
         for pending in pending_verifications:
             if pending["panel_id"] != panel_id:
                 continue
-            live = next(
-                (node for node in session["nodes"]
-                 if str(node.get("id")) == pending["node_id"]),
+            live_samples = [next(
+                (node for node in sample if str(node.get("id")) == pending["node_id"]),
                 None,
-            )
-            if live is not None and endpoint_matches(live, pending["body"]):
+            ) for sample in samples]
+            if all(live is not None and endpoint_matches(live, pending["body"])
+                   for live in live_samples):
                 try:
-                    wait_for_management_ports(
-                        str(pending["body"]["address"]), pending["registration"],
-                        {"xray-api"},
-                    )
+                    for sample_index in range(2):
+                        wait_for_management_ports(
+                            str(pending["body"]["address"]), pending["registration"],
+                            {"xray-api"},
+                        )
+                        if sample_index == 0:
+                            time.sleep(1)
                 except RuntimeError as exc:
                     results[pending["result_index"]] = {
                         "panel_id": panel_id,
@@ -746,20 +881,20 @@ def main() -> None:
                         "detail": str(exc),
                     }
                     continue
-                db.execute(
-                    """INSERT OR REPLACE INTO o3_panel_node_registrations
-                       (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
-                       VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
-                    (args.zone_id, panel_id, pending["registration"]["container"],
-                     pending["node_id"], pending["body"]["name"],
-                     int(pending["body"]["port"])),
-                )
-                if (
-                    str(pending["registration"].get("kind") or "") == "pasarguard"
-                    and bool(pending.get("explicit_reconnect"))
-                ):
-                    reconnect_ids.append(pending["node_id"])
-                mark_management_switched(db, args.zone_id, pending["registration"])
+                mutation = pending["registration"].get("_mutation") or {}
+                results[pending["result_index"]]["mutation"] = mutation
+                results[pending["result_index"]]["panel_stable"] = True
+                if not args.defer_commit:
+                    db.execute(
+                        """INSERT OR REPLACE INTO o3_panel_node_registrations
+                           (zone_id,panel_id,container_name,remote_node_id,remote_name,management_port,updated_at)
+                           VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+                        (args.zone_id, panel_id, pending["registration"]["container"],
+                         pending["node_id"], pending["body"]["name"],
+                         int(pending["body"]["port"])),
+                    )
+                if not args.defer_commit:
+                    mark_management_switched(db, args.zone_id, pending["registration"])
                 continue
             legacy_body = pending.get("legacy_body")
             if legacy_body:
@@ -776,25 +911,6 @@ def main() -> None:
                 "status": "error", "node_id": pending["node_id"],
                 "detail": "new endpoint verification failed; legacy endpoint restored",
             }
-        if reconnect_ids:
-            try:
-                if all(node_id.isdigit() for node_id in reconnect_ids):
-                    request(
-                        session["panel"]["base_url"], session["token"],
-                        "/api/nodes/bulk/reconnect", "POST",
-                        {"ids": [int(node_id) for node_id in reconnect_ids]},
-                    )
-                else:
-                    for node_id in reconnect_ids:
-                        request(
-                            session["panel"]["base_url"], session["token"],
-                            f"/api/node/{node_id}/reconnect", "POST",
-                        )
-            except Exception as exc:
-                for pending in pending_verifications:
-                    if pending["panel_id"] == panel_id and pending["node_id"] in reconnect_ids:
-                        results[pending["result_index"]]["reconnect_warning"] = str(exc)
-
     desired_keys = {(str(item["panel_id"]), str(item["container"])) for item in registrations}
     stale = db.execute(
         "SELECT * FROM o3_panel_node_registrations WHERE zone_id=?",
@@ -921,6 +1037,35 @@ def main() -> None:
             )
             results.append({"panel_id": panel["panel_id"], "container": "",
                             "status": "orphan-retired", "node_id": node_id})
+    # Persist the panel-side acknowledgement while retaining successful leases
+    # for the controller's end-to-end listener gate. Failed work releases its
+    # fence and remains explicitly retryable.
+    registration_by_key = {
+        (str(item["panel_id"]), str(item["container"])): item
+        for item in registrations
+    }
+    for result in results:
+        registration = registration_by_key.get((
+            str(result.get("panel_id") or ""), str(result.get("container") or ""),
+        ))
+        mutation = (registration or {}).get("_mutation") or result.get("mutation") or {}
+        if not mutation or mutation.get("replayed"):
+            continue
+        failed = str(result.get("status")) == "error"
+        transition_mutation(mutation,
+            "failed" if failed else "confirmed" if args.defer_commit else "recovered",
+            failed=failed, result=result)
+        if args.operation_id and store is not None:
+            store.record_operation_event(
+                args.operation_id, "failed" if failed else "confirmed",
+                ("Registration mutation failed" if failed else
+                 "Panel acknowledged the registration generation"),
+                level="error" if failed else "info",
+                details={"panel_id": result.get("panel_id"),
+                         "container": result.get("container"),
+                         "generation": mutation["generation"],
+                         "error": result.get("detail")},
+            )
     db.commit()
     db.close()
     print(json.dumps(results, ensure_ascii=False, indent=2))
