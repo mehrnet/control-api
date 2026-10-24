@@ -216,6 +216,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     dns_preview = DNSPreviewService(store)
     job_context = threading.local()
     panel_budget_lock = threading.Lock()
+    fleet_manifest_lock = threading.Lock()
     panel_budget: dict[str, dict[str, Any]] = {}
 
     def panel_budget_state(panel_id: str) -> dict[str, Any]:
@@ -1245,6 +1246,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     "reason": "fresh evidence no longer authorizes registration mutation",
                     "evidence": target,
                 }
+            # Rendering is local and cheap, but the shared manifest can roll
+            # forward when a panel scan commits. Refresh it once under a small
+            # process lock; remote panel mutations remain fully parallel.
+            with fleet_manifest_lock:
+                ensure_fleet_manifest_current(settings, store)
             checkpoint("targeted-registration", {
                 "panel_id": panel_id, "zone_id": zone_id,
                 "container_name": container_name,

@@ -6,6 +6,7 @@ import ipaddress
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import re
 import urllib.error
@@ -425,48 +426,51 @@ def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *
     if zone["role"] != "physical":
         return {"zone_id": zone_id, "registrations": 0}
     tools = Path(os.getenv("O3_AGENT_TOOLS", "/app/agent_tools"))
-    state_dir = settings.database_path.parent / "desired" / zone_id
-    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _run(_physical_build_command(settings, store, zone, state_dir))
-    status = _agent_request(zone, "/v1/status?verify_runtime=1")
-    command = [
-        sys.executable, str(tools / "register_nodes.py"),
-        "--db", str(settings.database_path),
-        "--registrations", str(state_dir / "registrations.json"),
-        "--zone-id", zone_id,
-        "--update-existing-by-name",
-        "--generation", str(int(status.get("generation") or 0)),
-        "--defer-commit",
-    ]
-    if operation_id:
-        command.extend(["--operation-id", operation_id])
-    if panel_id:
-        command.extend(["--only-panel-id", str(panel_id)])
-    if container_name:
-        command.extend(["--only-container", str(container_name)])
-    if force_existing:
-        command.append("--force-update-existing")
-    output = _run(command)
-    registrations = json.loads(output)
-    failed = [row for row in registrations if str(row.get("status")) == "error"]
-    if failed:
-        raise RuntimeError(
-            "panel node registration refresh failed: " + "; ".join(
-                f"{row.get('panel_id')}/{row.get('container')}: {row.get('detail')}"
-                for row in failed[:8]
+    repair_root = settings.database_path.parent / "desired-repairs"
+    repair_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(prefix=f"{zone_id}-", dir=repair_root) as temporary:
+        state_dir = Path(temporary)
+        _run(_physical_build_command(settings, store, zone, state_dir))
+        status = _agent_request(zone, "/v1/status?verify_runtime=1")
+        command = [
+            sys.executable, str(tools / "register_nodes.py"),
+            "--db", str(settings.database_path),
+            "--registrations", str(state_dir / "registrations.json"),
+            "--zone-id", zone_id,
+            "--update-existing-by-name",
+            "--generation", str(int(status.get("generation") or 0)),
+            "--defer-commit",
+        ]
+        if operation_id:
+            command.extend(["--operation-id", operation_id])
+        if panel_id:
+            command.extend(["--only-panel-id", str(panel_id)])
+        if container_name:
+            command.extend(["--only-container", str(container_name)])
+        if force_existing:
+            command.append("--force-update-existing")
+        output = _run(command)
+        registrations = json.loads(output)
+        registration_file = state_dir / "registrations.json"
+        failed = [row for row in registrations if str(row.get("status")) == "error"]
+        if failed:
+            raise RuntimeError(
+                "panel node registration refresh failed: " + "; ".join(
+                    f"{row.get('panel_id')}/{row.get('container')}: {row.get('detail')}"
+                    for row in failed[:8]
+                )
             )
+        try:
+            _wait_for_agent_convergence(
+                zone, int(status.get("generation") or 0), int(status.get("plan_id") or 0),
+            )
+        except Exception as exc:
+            _fail_registration_gate(store, registrations, exc, operation_id=operation_id)
+            raise
+        _commit_registration_gate(
+            store, zone_id, registration_file, registrations,
+            operation_id=operation_id,
         )
-    try:
-        _wait_for_agent_convergence(
-            zone, int(status.get("generation") or 0), int(status.get("plan_id") or 0),
-        )
-    except Exception as exc:
-        _fail_registration_gate(store, registrations, exc, operation_id=operation_id)
-        raise
-    _commit_registration_gate(
-        store, zone_id, state_dir / "registrations.json", registrations,
-        operation_id=operation_id,
-    )
     return {
         "zone_id": zone_id,
         "panel_id": panel_id,
