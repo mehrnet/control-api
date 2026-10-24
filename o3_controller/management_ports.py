@@ -42,16 +42,24 @@ def _tcp_reachable(address: str, port: int, timeout: float = 3.0) -> bool:
 
 def _management_address(zone: dict[str, Any]) -> str:
     """Use the same direct IPv4 that node registration generation uses."""
-    hostname = urlsplit(str(zone.get("api_url") or "")).hostname
-    if not hostname:
-        raise RuntimeError("zone API URL has no hostname")
-    try:
-        address = ipaddress.ip_address(hostname)
-    except ValueError:
-        address = ipaddress.ip_address(socket.gethostbyname(hostname))
-    if address.version != 4:
-        raise RuntimeError("panel node connections require a direct IPv4 address")
-    return str(address)
+    candidates = (
+        zone.get("advertised_ipv4"), zone.get("observed_ipv4"),
+        urlsplit(str(zone.get("api_url") or "")).hostname,
+        zone.get("address"),
+    )
+    for candidate in candidates:
+        try:
+            address = ipaddress.ip_address(str(candidate or "").strip())
+        except ValueError:
+            continue
+        if address.version == 4 and not (
+            address.is_unspecified or address.is_loopback or address.is_multicast
+        ):
+            return str(address)
+    raise RuntimeError(
+        "panel node connections require an authoritative literal IPv4 address; "
+        "DNS names are not accepted"
+    )
 
 
 def _nodes(value: Any) -> list[dict[str, Any]]:

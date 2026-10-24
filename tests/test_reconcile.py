@@ -15,6 +15,27 @@ def test_node_connection_uses_literal_api_ipv4():
     assert _node_connect_ipv4({"api_url": "http://203.0.113.17:30000"}) == "203.0.113.17"
 
 
+def test_node_connection_prefers_authoritative_inventory_ipv4():
+    assert _node_connect_ipv4({
+        "advertised_ipv4": "198.51.100.8",
+        "observed_ipv4": "198.51.100.9",
+        "api_url": "https://node.example.test:30000",
+        "address": "n-abcd.o3.w4r.app",
+    }) == "198.51.100.8"
+
+
+def test_node_connection_never_resolves_dns():
+    try:
+        _node_connect_ipv4({
+            "api_url": "https://node.example.test:30000",
+            "address": "n-abcd.o3.w4r.app",
+        })
+    except RuntimeError as exc:
+        assert "literal IPv4" in str(exc)
+    else:
+        raise AssertionError("DNS-only panel node address was accepted")
+
+
 def test_panel_node_name_contains_o3_alias_and_direct_address(tmp_path):
     settings = SimpleNamespace(database_path=tmp_path / "o3.sqlite3")
     command = _physical_build_command(settings, None, {

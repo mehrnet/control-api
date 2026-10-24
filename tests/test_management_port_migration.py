@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 from datetime import datetime, timezone
 
+import pytest
+
 from o3_controller import management_ports
 from o3_controller.store import Store, utc_now
 
@@ -84,6 +86,18 @@ def test_management_verifier_uses_direct_agent_address():
         "address": "sv2.o3.w4r.app",
         "api_url": "http://65.109.183.146:30000",
     }) == "65.109.183.146"
+
+
+def test_management_verifier_prefers_inventory_ipv4_and_rejects_dns_only():
+    assert management_ports._management_address({
+        "advertised_ipv4": "198.51.100.8",
+        "api_url": "https://node.example.test:30000",
+    }) == "198.51.100.8"
+    with pytest.raises(RuntimeError, match="literal IPv4"):
+        management_ports._management_address({
+            "api_url": "https://node.example.test:30000",
+            "address": "n-abcd.o3.w4r.app",
+        })
 
 
 def test_preserved_customer_port_wins_after_inbound_id_migration():

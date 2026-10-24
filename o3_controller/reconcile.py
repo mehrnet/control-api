@@ -4,7 +4,6 @@ import json
 import hashlib
 import ipaddress
 import os
-import socket
 import subprocess
 import sys
 import time
@@ -173,17 +172,34 @@ def registration_fingerprint(role: str, path: Path) -> str:
 
 
 def _node_connect_ipv4(zone: dict[str, Any]) -> str:
-    """Return the literal node address used by every panel registration."""
-    host = urlsplit(str(zone["api_url"])).hostname
-    if not host:
-        raise RuntimeError("zone API URL has no hostname")
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
+    """Return the authoritative literal IPv4 used by panel node sessions.
+
+    Panel masters must never follow an O3 DNS alias. DNS is the customer edge
+    lease and can lag or be deliberately moved independently. Prefer the
+    address recorded by inventory/heartbeats and only accept a literal API URL
+    host as a compatibility fallback; never resolve a hostname here.
+    """
+    candidates = (
+        zone.get("advertised_ipv4"), zone.get("observed_ipv4"),
+        urlsplit(str(zone.get("api_url") or "")).hostname,
+        zone.get("address"),
+    )
+    address = None
+    for candidate in candidates:
         try:
-            address = ipaddress.ip_address(socket.gethostbyname(host))
-        except (OSError, ValueError) as exc:
-            raise RuntimeError(f"zone API hostname has no usable IPv4 address: {host}") from exc
+            parsed = ipaddress.ip_address(str(candidate or "").strip())
+        except ValueError:
+            continue
+        if parsed.version == 4 and not (
+            parsed.is_unspecified or parsed.is_loopback or parsed.is_multicast
+        ):
+            address = parsed
+            break
+    if address is None:
+        raise RuntimeError(
+            "panel node connections require an authoritative literal IPv4 address; "
+            "DNS names are not accepted"
+        )
     if address.version != 4:
         raise RuntimeError("panel node connections require a direct IPv4 address")
     return str(address)
