@@ -12459,6 +12459,7 @@ class Store:
             for row in nodes
         }
         positive = {"connected", "healthy", "online", "ready", "active"}
+        negative = {"disconnected", "offline", "error", "failed", "disabled", "down"}
         result: dict[str, dict[str, Any]] = {}
         for panel in panels:
             pid = str(panel["panel_id"])
@@ -12530,9 +12531,10 @@ class Store:
                 registered += 1
                 master_status = node_status.get((pid, remote_id), "")
                 master_connected = master_status in positive
+                master_disconnected = master_status in negative
                 if master_connected:
                     connected += 1
-                else:
+                elif master_disconnected:
                     disconnected_zones.add(zone_id)
                 if not agent_online:
                     agent_offline_zones.add(zone_id)
@@ -12568,6 +12570,12 @@ class Store:
                     diagnosis = "local_data_plane_unhealthy"
                 elif not generation_ok:
                     diagnosis = "agent_configuration_stale"
+                elif master_disconnected:
+                    diagnosis = "panel_node_disconnected"
+                elif str(panel["panel_type"] or "managed") == "xui":
+                    # 3x-ui frequently omits or returns an unknown node state.
+                    # Absence of a positive state is not evidence of failure.
+                    diagnosis = "panel_state_inconclusive"
                 elif not master_connected:
                     diagnosis = "panel_node_disconnected"
                 else:
@@ -12584,6 +12592,7 @@ class Store:
                     "diagnosis": diagnosis,
                 })
             result[pid] = {
+                "panel_type": str(panel["panel_type"] or "managed"),
                 "authoritative": authoritative,
                 "expected": len(expected),
                 "registered": registered,

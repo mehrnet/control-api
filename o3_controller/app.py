@@ -1230,6 +1230,21 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 raise RuntimeError(
                     "targeted panel node repair deadline expired; fresh evidence required"
                 )
+            fresh_health = store.panel_node_registration_health(panel_id).get(panel_id, {})
+            target = next((
+                item for item in fresh_health.get("evidence") or []
+                if str(item.get("zone_id") or "") == zone_id
+                and (not container_name or str(item.get("container_name") or "") == container_name)
+            ), {})
+            if target.get("diagnosis") not in {
+                "panel_registration_missing", "panel_node_disconnected",
+            } or target.get("agent_state") != "online":
+                return {
+                    "panel_id": panel_id, "zone_id": zone_id,
+                    "container_name": container_name, "status": "superseded",
+                    "reason": "fresh evidence no longer authorizes registration mutation",
+                    "evidence": target,
+                }
             checkpoint("targeted-registration", {
                 "panel_id": panel_id, "zone_id": zone_id,
                 "container_name": container_name,
@@ -2131,6 +2146,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             panel_id, health, scan_id=scan_id,
         )
         queued: list[str] = []
+        panel_type = str(health.get("panel_type") or "managed")
+        repair_batch_id = f"{panel_id}:{int(time.time() * 1000)}"
         if allow_repair and health.get("authoritative"):
             for incident in audit.get("incidents") or []:
                 if not incident.get("confirmed") or incident.get("event_type") not in {
@@ -2150,10 +2167,19 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     "panel.node-repair", scope_type="panel-node",
                     scope_id=f"{panel_id}:{zone_id}:{container_name}",
                     trigger="panel.node-health", priority=105, max_attempts=3,
-                    lane="recovery", exclusion_key=f"panel-node:{panel_id}:{zone_id}",
+                    lane="recovery", exclusion_key=(
+                        f"panel-repair:{panel_id}" if panel_type == "xui"
+                        else f"panel-node:{panel_id}:{zone_id}"
+                    ),
                     payload={
                         "panel_id": panel_id, "zone_id": zone_id,
                         "container_name": container_name,
+                        "panel_type": panel_type,
+                        "repair_batch_id": repair_batch_id,
+                        "repair_strategy": (
+                            "serialized-panel" if panel_type == "xui"
+                            else "parallel-independent-tuples"
+                        ),
                         "incident_key": incident.get("incident_key"),
                         "deadline_at_ms": int(time.time() * 1000) + 10 * 60_000,
                     },
@@ -3623,7 +3649,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         app.state.o3_access_log_compiler = worker
         reconciliation_workers = {}
         for lane in RECONCILIATION_LANES:
-            count = 3 if lane == "panel" else 1
+            count = 4 if lane == "recovery" else 3 if lane == "panel" else 1
             workers = []
             for index in range(count):
                 worker = start_worker(
