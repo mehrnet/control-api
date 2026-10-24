@@ -646,6 +646,23 @@ def test_systemd_units_are_reconciled_atomically(tmp_path, monkeypatch):
                for name in git_deploy.MANAGED_UNITS)
 
 
+def test_generated_release_artifacts_do_not_make_retry_worktree_dirty():
+    status = "\n".join((
+        " M o3-agent/dist/o3-agent-linux-amd64",
+        "?? o3-agent/dist/release.json",
+        "?? tools/xray-probe-go/dist/o3-cellular-probe-linux-armv7",
+        "?? tools/xray-probe-go/dist/release.json",
+    ))
+
+    assert git_deploy.release_worktree_unexpected_changes(status) == []
+
+
+def test_unexpected_release_worktree_edit_still_blocks_retry():
+    assert git_deploy.release_worktree_unexpected_changes(
+        " M o3_controller/reconcile.py\n?? accidental.txt"
+    ) == [" M o3_controller/reconcile.py", "?? accidental.txt"]
+
+
 def test_corrupt_cached_agent_binary_forces_rebuild(tmp_path, monkeypatch):
     release = tmp_path / "release"
     install = release / "o3-agent" / "install"
