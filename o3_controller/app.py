@@ -46,6 +46,7 @@ from .reconcile import (
     verify_zone_current,
 )
 from .routing import RoutingOrchestrator
+from .route_impact_image import render_route_impact_png
 from .store import RECONCILIATION_LANES, Store
 from .telemetry import (
     TelemetryCollector, _attach_access_log_health, _normalize_observability,
@@ -3005,7 +3006,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
 
     def publish_system_step(event_type: str, *, title: str, step: str,
                             status: str, details: str, icon: str = "ℹ️",
-                            zone_id: str = "", zone_name: str = "") -> dict[str, Any]:
+                            zone_id: str = "", zone_name: str = "",
+                            telegram_photo_png: bytes | None = None,
+                            telegram_caption: str = "") -> dict[str, Any]:
         message = (
             f"{icon} O³ · {title}\n"
             f"Step: {step}\n"
@@ -3016,6 +3019,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "event_title": title, "step": step, "status": status,
             "details": details.strip(), "message": message,
             "zone_id": zone_id, "zone_name": zone_name or zone_id,
+            "_telegram_photo_png": telegram_photo_png,
+            "_telegram_caption": telegram_caption,
         })
 
     def _assignment_state(rows: list[dict[str, Any]]) -> dict[tuple[str, str], tuple[Any, ...]]:
@@ -3029,24 +3034,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
 
     def _promotion_decision_details(decision: dict[str, Any], *,
                                     disposition: str | None = None) -> str:
-        plan = decision.get("plan") or {}
         gates = decision.get("gates") or []
         gate_counts = {
             status: sum(item.get("status") == status for item in gates)
             for status in ("passed", "pending", "failed")
         }
-        changes = plan.get("changes") or []
-        routes = []
-        for change in changes[:12]:
-            before, after = change.get("from") or {}, change.get("to") or {}
-            routes.append(
-                f"• {change.get('panel_id')}/{change.get('host_id')}: "
-                f"{before.get('edge') or 'none'} → {after.get('edge') or 'none'}; "
-                f"backend {before.get('backend') or 'none'} → "
-                f"{after.get('backend') or 'none'}"
-            )
-        if len(changes) > len(routes):
-            routes.append(f"• …and {len(changes) - len(routes)} additional assignment(s)")
         failed_gates = [
             f"• {item.get('zone_id')} / {item.get('gate')}: {item.get('detail')}"
             for item in gates if item.get("status") == "failed"
@@ -3086,8 +3078,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             ])
         if disposition:
             sections.append(f"Operator ownership: {disposition}")
-        if routes:
-            sections.extend(["Proposed backend changes:", *routes])
         if failed_gates:
             sections.extend(["Failed readiness gates:", *failed_gates])
         if decision.get("mode") == "dry-run":
@@ -3231,11 +3221,36 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 report["decision"] = decision
                 report["status"] = "suppressed"
 
+            try:
+                impact = store.route_plan_impact(
+                    int(decision.get("candidate_plan_id") or 0),
+                    int(decision.get("source_plan_id") or 0) or None,
+                )
+                impact_png = render_route_impact_png(
+                    impact, mode=mode,
+                    status="healthy" if promoted else str(decision.get("status") or "observed"),
+                )
+                impact_summary = impact.get("summary") or {}
+            except Exception:
+                impact_png = None
+                impact_summary = {}
+            notification_title = (
+                "Route promotion completed" if promoted else
+                "Route promotion dry-run" if mode == "dry-run" else
+                "Route promotion decision"
+            )
+            caption = (
+                f"{'✅' if promoted else '🧭'} <b>O³ · {notification_title}</b>\n"
+                f"Plan #{decision.get('source_plan_id') or '—'} → "
+                f"#{decision.get('candidate_plan_id') or '—'}\n"
+                f"{impact_summary.get('changed', decision.get('changed_assignments', 0))} routes · "
+                f"{impact_summary.get('panels_affected', len(decision.get('affected_panels') or []))} panels · "
+                f"{impact_summary.get('subscription_changes', 0)} subscription changes\n"
+                f"Status: {'healthy' if promoted else decision.get('status') or 'observed'}"
+            )
             publish_system_step(
                 "system.routing.decision",
-                title=("Route promotion completed" if promoted else
-                       "Route promotion dry-run" if mode == "dry-run" else
-                       "Route promotion decision"),
+                title=notification_title,
                 step="plan and readiness", status=(
                     "healthy" if promoted else str(decision.get("status") or "observed")
                 ),
@@ -3243,6 +3258,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     decision, disposition=disposition if override else None,
                 ),
                 icon="✅" if promoted else "🧭",
+                telegram_photo_png=impact_png,
+                telegram_caption=caption,
             )
             return report
         except Exception as exc:

@@ -372,6 +372,36 @@ def test_system_events_use_global_destination_and_are_audited(tmp_path):
     assert store.notification_destination(SYSTEM_PANEL_ID, destination["id"])["token_configured"]
 
 
+def test_system_route_event_sends_png_with_short_caption_and_never_persists_bytes(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    store.save_notification_destination(SYSTEM_PANEL_ID, {
+        **destination_data(event_type=SYSTEM_EVENT), "template": "{message}",
+    })
+    calls = []
+
+    def factory(token):
+        def transport(method, payload):
+            calls.append((method, payload))
+            return {"message_id": 72, "chat": {"id": 8521821743}}
+        return TelegramClient(token, transport=transport)
+
+    png = b"\x89PNG\r\n\x1a\nroute-impact"
+    report = NotificationService(store, telegram_factory=factory).publish_system(
+        "system.routing.decision", {
+            "message": "long fallback",
+            "_telegram_photo_png": png,
+            "_telegram_caption": "<b>O³ route impact</b>\n2 routes · 0 subscription changes",
+        },
+    )
+
+    assert report["deliveries"][0]["status"] == "success"
+    assert calls[0][0] == "sendPhoto"
+    assert calls[0][1]["photo"] == png
+    assert "long fallback" not in calls[0][1]["caption"]
+    stored = store.notification_delivery_logs(SYSTEM_PANEL_ID)[0]
+    assert "_telegram_photo_png" not in json.dumps(stored)
+
+
 def test_reachability_only_emits_confirmed_block_and_recovery_transitions(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     store.upsert_zone({

@@ -4,6 +4,7 @@ import json
 import re
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from html import escape
 from html.parser import HTMLParser
@@ -295,6 +296,8 @@ class TelegramClient:
         self.transport = transport or self._request
 
     def _request(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(payload.get("photo"), (bytes, bytearray)):
+            return self._request_multipart(method, payload)
         request = urllib.request.Request(
             f"https://api.telegram.org/bot{self.token}/{method}",
             data=json.dumps(payload).encode(),
@@ -313,6 +316,51 @@ class TelegramClient:
             raise TelegramError(str(detail)) from exc
         except Exception as exc:
             # Never include urllib's token-bearing request URL in a persisted error.
+            raise TelegramError(f"Telegram request failed: {type(exc).__name__}") from exc
+        if not value.get("ok"):
+            raise TelegramError(str(value.get("description") or "Telegram rejected the request"))
+        return value.get("result")
+
+    def _request_multipart(self, method: str,
+                           payload: dict[str, Any]) -> dict[str, Any]:
+        boundary = f"----o3-{uuid.uuid4().hex}"
+        chunks: list[bytes] = []
+        for key, value in payload.items():
+            chunks.append(f"--{boundary}\r\n".encode())
+            if key == "photo" and isinstance(value, (bytes, bytearray)):
+                chunks.append(
+                    b'Content-Disposition: form-data; name="photo"; filename="route-impact.png"\r\n'
+                    b"Content-Type: image/png\r\n\r\n"
+                )
+                chunks.extend((bytes(value), b"\r\n"))
+                continue
+            chunks.append(
+                f'Content-Disposition: form-data; name="{key}"\r\n\r\n'.encode()
+            )
+            if isinstance(value, bool):
+                value = "true" if value else "false"
+            chunks.extend((str(value).encode(), b"\r\n"))
+        chunks.append(f"--{boundary}--\r\n".encode())
+        request = urllib.request.Request(
+            f"https://api.telegram.org/bot{self.token}/{method}",
+            data=b"".join(chunks),
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with self.opener.open(request, timeout=30) as response:
+                value = json.load(response)
+        except urllib.error.HTTPError as exc:
+            try:
+                value = json.loads(exc.read())
+                detail = value.get("description") or f"Telegram HTTP {exc.code}"
+            except Exception:
+                detail = f"Telegram HTTP {exc.code}"
+            raise TelegramError(str(detail)) from exc
+        except Exception as exc:
             raise TelegramError(f"Telegram request failed: {type(exc).__name__}") from exc
         if not value.get("ok"):
             raise TelegramError(str(value.get("description") or "Telegram rejected the request"))
@@ -363,6 +411,26 @@ class TelegramClient:
         })
         if deleted is not True:
             raise TelegramError("Telegram did not confirm deletion of the test message")
+
+    def send_photo(self, recipient: str, photo: bytes, caption: str = "", *,
+                   parse_mode: str | None = None,
+                   message_thread_id: int | None = None,
+                   disable_notification: bool = False) -> tuple[str, str]:
+        if not photo.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise TelegramError("route impact photo is not a PNG")
+        payload: dict[str, Any] = {
+            "chat_id": recipient, "photo": photo, "caption": caption[:1024],
+            "disable_notification": disable_notification,
+        }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if message_thread_id is not None:
+            payload["message_thread_id"] = int(message_thread_id)
+        message = self.transport("sendPhoto", payload)
+        if not isinstance(message, dict) or message.get("message_id") is None:
+            raise TelegramError("Telegram returned an invalid sendPhoto response")
+        chat = message.get("chat") or {}
+        return str(chat.get("id") or recipient), str(message["message_id"])
 
 
 class NotificationService:
@@ -437,8 +505,14 @@ class NotificationService:
             SYSTEM_PANEL_ID, event_type, include_secret=True, enabled_only=True,
             include_wildcard=True,
         )
+        photo = payload.get("_telegram_photo_png")
+        caption = str(payload.get("_telegram_caption") or "")
+        public_payload = {
+            key: value for key, value in payload.items()
+            if not key.startswith("_telegram_")
+        }
         enriched = {
-            **payload,
+            **public_payload,
             "panel_id": SYSTEM_PANEL_ID,
             "event_type": event_type,
             "updated_at": payload.get("updated_at") or datetime.now(timezone.utc).isoformat(),
@@ -446,11 +520,22 @@ class NotificationService:
         for destination in destinations:
             try:
                 text, custom_emoji_ids = render_telegram_template(destination["template"], enriched)
-                _, message_id = self.telegram_factory(destination["secret"]).send(
-                    destination["recipient"], text, parse_mode="HTML",
-                    message_thread_id=destination.get("config", {}).get("message_thread_id"),
-                    expected_custom_emoji_ids=custom_emoji_ids,
-                )
+                client = self.telegram_factory(destination["secret"])
+                if isinstance(photo, (bytes, bytearray)):
+                    rendered_caption = caption or text
+                    validate_telegram_html(rendered_caption)
+                    _, message_id = client.send_photo(
+                        destination["recipient"], bytes(photo), rendered_caption,
+                        parse_mode="HTML",
+                        message_thread_id=destination.get("config", {}).get("message_thread_id"),
+                        disable_notification=bool(payload.get("_telegram_silent")),
+                    )
+                else:
+                    _, message_id = client.send(
+                        destination["recipient"], text, parse_mode="HTML",
+                        message_thread_id=destination.get("config", {}).get("message_thread_id"),
+                        expected_custom_emoji_ids=custom_emoji_ids,
+                    )
                 log = self.store.record_notification_delivery(
                     destination, event_type, "success", enriched,
                     provider_message_id=message_id,
