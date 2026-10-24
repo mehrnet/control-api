@@ -6234,12 +6234,18 @@ exec sudo "$tmp"
             raise HTTPException(status_code=409, detail="another host management operation is running")
         try:
             result = managed_hosts.rotate_additive_aliases(panel_id)
-            store.record_audit_event(
-                actor_id=str(principal.get("account_id") or principal.get("role") or "account"),
-                actor_role=str(principal.get("role") or "user"),
-                action="host.management.rotate_aliases", resource_type="panel", resource_id=panel_id,
-                details={"rotated_hosts": result["rotated_hosts"], "new_aliases": result["new_aliases"]},
-            )
+            # Observability must never turn an already-applied DNS/panel
+            # mutation into an API error on installations that predate the
+            # optional audit-event relation.
+            try:
+                store.record_audit_event(
+                    actor_id=str(principal.get("account_id") or principal.get("role") or "account"),
+                    actor_role=str(principal.get("role") or "user"),
+                    action="host.management.rotate_aliases", resource_type="panel", resource_id=panel_id,
+                    details={"rotated_hosts": result["rotated_hosts"], "new_aliases": result["new_aliases"]},
+                )
+            except Exception:
+                pass
             return result
         except HostManagementError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
