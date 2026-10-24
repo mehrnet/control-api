@@ -1021,7 +1021,8 @@ class Store:
                            THEN 'panel'
                          ELSE 'maintenance' END
                        WHERE lane IS NULL OR lane='' OR lane NOT IN
-                         ('edge','node','recovery','panel','maintenance')"""
+                         ('edge','node','recovery','panel','maintenance')
+                         OR (kind='panel.node-repair' AND lane<>'recovery')"""
                 )
                 db.execute(
                     """CREATE INDEX IF NOT EXISTS reconciliation_jobs_lane_ready
@@ -3277,7 +3278,8 @@ class Store:
                        THEN 'panel'
                      ELSE 'maintenance' END
                    WHERE lane IS NULL OR lane='' OR lane NOT IN
-                     ('edge','node','recovery','panel','maintenance')"""
+                     ('edge','node','recovery','panel','maintenance')
+                     OR (kind='panel.node-repair' AND lane<>'recovery')"""
             )
             db.execute(
                 """CREATE INDEX IF NOT EXISTS reconciliation_jobs_lane_ready
