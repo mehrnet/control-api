@@ -7,7 +7,8 @@ import json
 from o3_controller import reconcile
 from o3_controller.reconcile import (
     _node_connect_ipv4, _physical_build_command, desired_state_fingerprint,
-    retire_node_registrations, suspend_zone_runtime, verify_zone_current,
+    retire_node_registrations, suspend_zone_runtime, verify_node_registrations,
+    verify_zone_current,
 )
 
 
@@ -44,6 +45,47 @@ def test_panel_node_name_contains_o3_alias_and_direct_address(tmp_path):
     }, Path(tmp_path / "desired"))
     assert command[command.index("--node-name") + 1] == "o3-sv10-203.0.113.17"
     assert command[command.index("--node-address") + 1] == "203.0.113.17"
+
+
+def test_deferred_registration_verification_is_short_and_commits_after_gate(
+        tmp_path, monkeypatch):
+    settings = SimpleNamespace(database_path=tmp_path / "o3.sqlite3")
+
+    class Store:
+        def zone_connection(self, zone_id):
+            assert zone_id == "sv1"
+            return {"zone_id": zone_id, "role": "physical"}
+
+    waits = []
+    commits = []
+    monkeypatch.setattr(
+        reconcile, "_wait_for_agent_convergence",
+        lambda zone, generation, plan_id, timeout=150: waits.append(
+            (zone["zone_id"], generation, plan_id, timeout)
+        ) or {"data_plane_health": True},
+    )
+    monkeypatch.setattr(
+        reconcile, "_commit_registration_gate",
+        lambda store, zone_id, path, results, operation_id=None: commits.append(
+            (zone_id, json.loads(path.read_text()), results, operation_id)
+        ),
+    )
+    result = verify_node_registrations(
+        settings, Store(), "sv1", expected_generation=12, expected_plan_id=7,
+        operation_id="op-1", items=[{
+            "panel_id": "p", "container": "p-c1", "status": "updated",
+            "node_id": "9", "panel_stable": True,
+            "mutation": {"mutation_key": "p:sv1:p-c1"},
+            "body": {"name": "O3 sv1", "port": 61001},
+            "management_ports": [],
+        }],
+    )
+
+    assert waits == [("sv1", 12, 7, 5)]
+    assert commits[0][0] == "sv1"
+    assert commits[0][1][0]["body"]["port"] == 61001
+    assert commits[0][3] == "op-1"
+    assert result == {"zone_id": "sv1", "registrations": 1, "status": "verified"}
 
 
 def test_desired_fingerprint_ignores_generation_and_list_order():

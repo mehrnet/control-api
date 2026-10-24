@@ -553,6 +553,10 @@ def main() -> None:
         help="Return fenced registration proofs; the controller commits after its agent gate.",
     )
     parser.add_argument(
+        "--defer-listener-verification", action="store_true",
+        help="Acknowledge the panel mutation without waiting for node listeners; the controller verifies asynchronously.",
+    )
+    parser.add_argument(
         "--retire-all",
         action="store_true",
         help="Retire every tracked panel registration for this zone.",
@@ -782,7 +786,10 @@ def main() -> None:
                                  "operation": "update-or-create",
                                  "generation": mutation.get("generation")},
                     )
-                probe_management_ports(str(registration["body"]["address"]), registration)
+                probe_management_ports(
+                    str(registration["body"]["address"]), registration,
+                    {"service"} if args.defer_listener_verification else None,
+                )
                 results.append(reconcile_xui_native(
                     db, args.zone_id, panel, registration, commit=not args.defer_commit,
                 ))
@@ -875,16 +882,17 @@ def main() -> None:
             })
             continue
         if existing:
-            try:
-                wait_for_management_ports(
-                    str(body["address"]), registration, {"xray-api"}
-                )
-            except RuntimeError as exc:
-                results.append({
-                    "panel_id": panel["panel_id"], "container": registration["container"],
-                    "status": "error", "node_id": existing.get("id"), "detail": str(exc),
-                })
-                continue
+            if not args.defer_listener_verification:
+                try:
+                    wait_for_management_ports(
+                        str(body["address"]), registration, {"xray-api"}
+                    )
+                except RuntimeError as exc:
+                    results.append({
+                        "panel_id": panel["panel_id"], "container": registration["container"],
+                        "status": "error", "node_id": existing.get("id"), "detail": str(exc),
+                    })
+                    continue
             # Even an unchanged panel row is not committed from this process:
             # the controller still has to prove customer listeners against the
             # exact desired generation.
@@ -962,22 +970,23 @@ def main() -> None:
             ) for sample in samples]
             if all(live is not None and endpoint_matches(live, pending["body"])
                    for live in live_samples):
-                try:
-                    for sample_index in range(2):
-                        wait_for_management_ports(
-                            str(pending["body"]["address"]), pending["registration"],
-                            {"xray-api"},
-                        )
-                        if sample_index == 0:
-                            time.sleep(1)
-                except RuntimeError as exc:
-                    results[pending["result_index"]] = {
-                        "panel_id": panel_id,
-                        "container": pending["registration"]["container"],
-                        "status": "error", "node_id": pending["node_id"],
-                        "detail": str(exc),
-                    }
-                    continue
+                if not args.defer_listener_verification:
+                    try:
+                        for sample_index in range(2):
+                            wait_for_management_ports(
+                                str(pending["body"]["address"]), pending["registration"],
+                                {"xray-api"},
+                            )
+                            if sample_index == 0:
+                                time.sleep(1)
+                    except RuntimeError as exc:
+                        results[pending["result_index"]] = {
+                            "panel_id": panel_id,
+                            "container": pending["registration"]["container"],
+                            "status": "error", "node_id": pending["node_id"],
+                            "detail": str(exc),
+                        }
+                        continue
                 mutation = pending["registration"].get("_mutation") or {}
                 results[pending["result_index"]]["mutation"] = mutation
                 results[pending["result_index"]]["panel_stable"] = True

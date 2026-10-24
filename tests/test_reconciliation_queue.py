@@ -17,6 +17,7 @@ def test_reconciliation_kinds_have_isolated_lanes():
     assert reconciliation_lane("routing.replace") == "edge"
     assert reconciliation_lane("zone.reconcile") == "node"
     assert reconciliation_lane("panel.node-repair") == "recovery"
+    assert reconciliation_lane("panel.node-verify") == "recovery"
     assert reconciliation_lane("panel.scan") == "panel"
     assert reconciliation_lane("panel.version-bump") == "panel"
     assert reconciliation_lane("routing.rollback-drill") == "edge"

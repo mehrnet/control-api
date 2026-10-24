@@ -83,7 +83,7 @@ def reconciliation_lane(kind: str) -> str:
         "zone.retire", "zone.classify", "zone.role-transition",
     }:
         return "node"
-    if value == "panel.node-repair":
+    if value in {"panel.node-repair", "panel.node-verify"}:
         return "recovery"
     if value in {
         "panel.scan", "panel.fingerprint", "panel.inventory", "panel.action",

@@ -43,7 +43,7 @@ from .notifications import (
 from .reconcile import (
     _node_connect_ipv4, ensure_fleet_manifest_current, reconcile_zone, refresh_fleet_manifest,
     refresh_node_registrations, retire_node_registrations, suspend_zone_runtime,
-    verify_zone_current,
+    verify_node_registrations, verify_zone_current,
 )
 from .routing import RoutingOrchestrator
 from .promotion_notifications import publish_promotion_decision
@@ -1260,12 +1260,52 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 settings, store, zone_id, force_existing=True,
                 panel_id=panel_id, container_name=container_name or None,
                 operation_id=operation_id,
+                defer_verification=True,
             )
-            checkpoint("post-repair-verification", {
+            verification = result.get("verification") or {}
+            verification_job = store.enqueue_reconciliation(
+                f"panel-node-verify:{panel_id}:{zone_id}:{container_name or 'default'}",
+                "panel.node-verify", scope_type="panel-node-verification",
+                scope_id=f"{panel_id}:{zone_id}:{container_name}",
+                trigger="panel.node-repair", priority=70, max_attempts=8,
+                lane="recovery",
+                exclusion_key=f"panel-node-verify:{panel_id}:{zone_id}:{container_name}",
+                payload={
+                    "panel_id": panel_id, "zone_id": zone_id,
+                    "container_name": container_name,
+                    "deadline_at_ms": deadline_at_ms,
+                    **verification,
+                },
+                reason="verify staged panel node registration without blocking mutation workers",
+            )
+            checkpoint("verification-queued", {
                 "panel_id": panel_id, "zone_id": zone_id,
                 "registrations": result.get("registrations", 0),
+                "verification_work_key": verification_job["work_key"],
             })
-            return result
+            return {
+                **result, "status": "staged",
+                "verification_work_key": verification_job["work_key"],
+            }
+        if kind == "panel.node-verify":
+            panel_id = str(payload.get("panel_id") or "")
+            zone_id = str(payload.get("zone_id") or "")
+            deadline_at_ms = int(payload.get("deadline_at_ms") or 0)
+            if not panel_id or not zone_id:
+                raise ValueError("panel node verification is incomplete")
+            if deadline_at_ms and int(time.time() * 1000) > deadline_at_ms:
+                raise RuntimeError("panel node verification deadline expired")
+            checkpoint("listener-verification", {
+                "panel_id": panel_id, "zone_id": zone_id,
+                "registrations": len(payload.get("items") or []),
+            })
+            return verify_node_registrations(
+                settings, store, zone_id,
+                expected_generation=int(payload.get("expected_generation") or 0),
+                expected_plan_id=int(payload.get("expected_plan_id") or 0),
+                items=list(payload.get("items") or []),
+                operation_id=operation_id,
+            )
         if kind == "panel.version-bump":
             panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
             panel = store.panel_config(panel_id)

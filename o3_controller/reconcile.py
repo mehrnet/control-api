@@ -421,7 +421,8 @@ def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *
                                force_existing: bool = False,
                                panel_id: str | None = None,
                                container_name: str | None = None,
-                               operation_id: str | None = None) -> dict[str, Any]:
+                               operation_id: str | None = None,
+                               defer_verification: bool = False) -> dict[str, Any]:
     """Refresh panel node endpoints without touching containers or data-plane routes."""
     zone = store.zone_connection(zone_id)
     if zone is None:
@@ -444,6 +445,8 @@ def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *
             "--generation", str(int(status.get("generation") or 0)),
             "--defer-commit",
         ]
+        if defer_verification:
+            command.append("--defer-listener-verification")
         if operation_id:
             command.extend(["--operation-id", operation_id])
         if panel_id:
@@ -463,17 +466,43 @@ def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *
                     for row in failed[:8]
                 )
             )
-        try:
-            _wait_for_agent_convergence(
-                zone, int(status.get("generation") or 0), int(status.get("plan_id") or 0),
+        if not defer_verification:
+            try:
+                _wait_for_agent_convergence(
+                    zone, int(status.get("generation") or 0), int(status.get("plan_id") or 0),
+                )
+            except Exception as exc:
+                _fail_registration_gate(store, registrations, exc, operation_id=operation_id)
+                raise
+            _commit_registration_gate(
+                store, zone_id, registration_file, registrations,
+                operation_id=operation_id,
             )
-        except Exception as exc:
-            _fail_registration_gate(store, registrations, exc, operation_id=operation_id)
-            raise
-        _commit_registration_gate(
-            store, zone_id, registration_file, registrations,
-            operation_id=operation_id,
-        )
+        desired = json.loads(registration_file.read_text())
+        desired_by_key = {
+            (str(item.get("panel_id") or ""), str(item.get("container") or "")): item
+            for item in desired
+        }
+        verification_items = []
+        for result in registrations:
+            item = desired_by_key.get((
+                str(result.get("panel_id") or ""), str(result.get("container") or ""),
+            ))
+            if item is None:
+                continue
+            verification_items.append({
+                "panel_id": result.get("panel_id"),
+                "container": result.get("container"),
+                "status": result.get("status"),
+                "node_id": result.get("node_id"),
+                "panel_stable": bool(result.get("panel_stable")),
+                "mutation": result.get("mutation") or {},
+                "body": {
+                    "name": (item.get("body") or {}).get("name"),
+                    "port": (item.get("body") or {}).get("port"),
+                },
+                "management_ports": item.get("management_ports") or [],
+            })
     return {
         "zone_id": zone_id,
         "panel_id": panel_id,
@@ -481,7 +510,47 @@ def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *
         "address": _node_connect_ipv4(zone),
         "registrations": len(registrations),
         "results": registrations,
+        "verification": {
+            "expected_generation": int(status.get("generation") or 0),
+            "expected_plan_id": int(status.get("plan_id") or 0),
+            "items": verification_items,
+        } if defer_verification else None,
     }
+
+
+def verify_node_registrations(settings: Settings, store: Store, zone_id: str, *,
+                              expected_generation: int, expected_plan_id: int,
+                              items: list[dict[str, Any]],
+                              operation_id: str | None = None) -> dict[str, Any]:
+    """Verify a staged mutation briefly; retries provide the longer stability window."""
+    zone = store.zone_connection(zone_id)
+    if zone is None:
+        raise KeyError("zone not found")
+    # This call returns after two healthy samples but fails immediately after
+    # an unhealthy sample. Durable retry/backoff must not occupy a worker.
+    _wait_for_agent_convergence(
+        zone, int(expected_generation), int(expected_plan_id),
+        timeout=5,
+    )
+    repair_root = settings.database_path.parent / "desired-repairs"
+    repair_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    desired = [{
+        "panel_id": item["panel_id"], "container": item["container"],
+        "body": item["body"], "management_ports": item.get("management_ports") or [],
+    } for item in items]
+    results = [{
+        "panel_id": item["panel_id"], "container": item["container"],
+        "status": item.get("status"), "node_id": item.get("node_id"),
+        "panel_stable": bool(item.get("panel_stable")),
+        "mutation": item.get("mutation") or {},
+    } for item in items]
+    with tempfile.TemporaryDirectory(prefix=f"verify-{zone_id}-", dir=repair_root) as temporary:
+        registration_file = Path(temporary) / "registrations.json"
+        registration_file.write_text(json.dumps(desired))
+        _commit_registration_gate(
+            store, zone_id, registration_file, results, operation_id=operation_id,
+        )
+    return {"zone_id": zone_id, "registrations": len(results), "status": "verified"}
 
 
 def retire_node_registrations(settings: Settings, store: Store,
