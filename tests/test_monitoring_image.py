@@ -1,0 +1,20 @@
+from o3_controller.monitoring_image import render_monitoring_html
+
+
+def test_server_monitoring_renderer_uses_the_saved_document_contract():
+    template = """<!doctype html><html><body><main class="monitor">
+    <h1>{{panel_name}}</h1>{{#items}}<p class="{{status_tone}}">{{name}} {{latency_label}}</p>{{/items}}
+    {{^items}}<i>empty</i>{{/items}}</main></body></html>"""
+    rendered = render_monitoring_html(
+        template, {"name": "Panel <A>"},
+        {"passing": 1, "total": 2, "monitoring_state": "attention"},
+        [
+            {"remark": "🇩🇪 Germany", "status": "healthy", "warm_min_ttfb_ms": 98,
+             "protocol": "vless", "network": "tcp", "security": "reality"},
+            {"remark": "Skipped", "status": "skipped", "protocol": "vless"},
+        ],
+    )
+    assert "Panel &lt;A&gt;" in rendered
+    assert "🇩🇪 Germany 98 ms" in rendered
+    assert "Skipped" not in rendered
+    assert "{{" not in rendered

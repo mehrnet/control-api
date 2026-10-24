@@ -1053,6 +1053,21 @@ def test_monitoring_view_templates_are_panel_and_account_scoped(tmp_path):
     assert upgraded["css"] == ""
     assert request(app, "PUT", path, headers=root, body=root_template)[0] == 409
 
+    status, _, shared = request(
+        app, "POST", "/app/api/v1/panels/panel-a/monitoring-share", headers=root,
+    )
+    assert status == 200
+    share = json.loads(shared)
+    assert share["png_url"].endswith(".png")
+    public_html = request(app, "GET", share["html_url"].split(".test")[-1])
+    assert public_html[0] == 200, public_html[2]
+
+    status, _, _ = request(
+        app, "DELETE", "/app/api/v1/panels/panel-a/monitoring-share", headers=root,
+    )
+    assert status == 200
+    assert request(app, "GET", share["html_url"].split(".test")[-1])[0] == 404
+
     status, _, created = request(
         app, "POST", "/app/api/v1/admin/accounts", headers=root,
         body={"name": "Panel operator", "panel_ids": ["panel-a"]},

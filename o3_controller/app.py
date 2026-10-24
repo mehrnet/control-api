@@ -86,6 +86,7 @@ from .public_api import public_health, public_panels, public_plans
 from .admin_read_models import build_intent_divergence
 from .drill_monitor import monitor_recovery_drills
 from .admin_system import build_admin_system
+from .monitoring_image import render_monitoring_html, screenshot_monitoring_html
 
 
 logger = logging.getLogger("o3.controller")
@@ -3812,23 +3813,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             public_panels(), headers={"Cache-Control": "public, max-age=60"}
         )
 
-    @app.api_route(
-        "/public/{compatibility_path:path}",
-        methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    )
-    def unsupported_public_compatibility(compatibility_path: str) -> JSONResponse:
-        # Return structured JSON instead of letting the static frontend's SPA
-        # fallback turn an unsupported API call into a misleading HTML 200.
-        return JSONResponse(
-            {
-                "ok": False,
-                "error": "unsupported_public_endpoint",
-                "path": f"/public/{compatibility_path}",
-            },
-            status_code=404,
-            headers={"Cache-Control": "no-store"},
-        )
-
     @app.post("/internal/deployment/drain")
     async def deployment_drain(request: Request, enabled: bool = True,
                                timeout_seconds: float = 30.0) -> JSONResponse:
@@ -7060,6 +7044,24 @@ exec sudo "$tmp"
     def monitoring_template_key(account_id: str, panel_id: str) -> str:
         return f"monitoring_view_template:{account_id}:{panel_id}"
 
+    def monitoring_share_key(account_id: str, panel_id: str) -> str:
+        return f"monitoring_view_share:{account_id}:{panel_id}"
+
+    def monitoring_share_lookup_key(token: str) -> str:
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        return f"monitoring_view_share_token:{digest}"
+
+    def monitoring_share_payload(token: str) -> dict[str, Any]:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{32,96}", token):
+            raise HTTPException(status_code=404, detail="monitoring share not found")
+        value = store.controller_setting(monitoring_share_lookup_key(token), None)
+        if not isinstance(value, dict) or not value.get("enabled"):
+            raise HTTPException(status_code=404, detail="monitoring share not found")
+        panel_id = str(value.get("panel_id") or "")
+        if store.panel_config(panel_id) is None:
+            raise HTTPException(status_code=404, detail="panel not found")
+        return value
+
     def monitoring_template_principal(panel_id: str, request: Request) -> dict[str, Any]:
         principal = require_account_session(request)
         if store.panel_config(panel_id) is None:
@@ -7118,6 +7120,120 @@ exec sudo "$tmp"
             "css": legacy_css,
             "updated_at": payload.get("updated_at"),
         }, headers={"Cache-Control": "no-store"})
+
+    @app.get(prefix + "/api/v1/panels/{panel_id}/monitoring-share")
+    def panel_monitoring_share(panel_id: str, request: Request) -> JSONResponse:
+        principal = monitoring_template_principal(panel_id, request)
+        value = store.controller_setting(
+            monitoring_share_key(str(principal["account_id"]), panel_id), None,
+        )
+        payload = value if isinstance(value, dict) else {}
+        return JSONResponse(payload or {"panel_id": panel_id, "enabled": False},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post(prefix + "/api/v1/panels/{panel_id}/monitoring-share")
+    def rotate_panel_monitoring_share(panel_id: str, request: Request) -> JSONResponse:
+        principal = monitoring_template_principal(panel_id, request)
+        account_id = str(principal["account_id"])
+        template = store.controller_setting(monitoring_template_key(account_id, panel_id), None)
+        if not isinstance(template, dict) or template.get("format") != "document-v1":
+            raise HTTPException(status_code=409, detail="save Monitoring HTML before enabling PNG sharing")
+        setting_key = monitoring_share_key(account_id, panel_id)
+        previous = store.controller_setting(setting_key, None)
+        if isinstance(previous, dict) and previous.get("token"):
+            store.delete_controller_setting(monitoring_share_lookup_key(str(previous["token"])))
+        token = secrets.token_urlsafe(32)
+        base = settings.public_url.rstrip("/")
+        value = {
+            "panel_id": panel_id, "account_id": account_id, "enabled": True,
+            "token": token,
+            "html_url": f"{base}/public/monitoring/{token}",
+            "png_url": f"{base}/public/monitoring/{token}.png",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        store.save_controller_setting(setting_key, value)
+        store.save_controller_setting(monitoring_share_lookup_key(token), {
+            "panel_id": panel_id, "account_id": account_id, "enabled": True,
+        })
+        return JSONResponse(value, headers={"Cache-Control": "no-store"})
+
+    @app.delete(prefix + "/api/v1/panels/{panel_id}/monitoring-share")
+    def revoke_panel_monitoring_share(panel_id: str, request: Request) -> JSONResponse:
+        principal = monitoring_template_principal(panel_id, request)
+        key = monitoring_share_key(str(principal["account_id"]), panel_id)
+        previous = store.controller_setting(key, None)
+        if isinstance(previous, dict) and previous.get("token"):
+            store.delete_controller_setting(monitoring_share_lookup_key(str(previous["token"])))
+        store.delete_controller_setting(key)
+        return JSONResponse({"panel_id": panel_id, "enabled": False},
+                            headers={"Cache-Control": "no-store"})
+
+    def public_monitoring_document(token: str) -> str:
+        share = monitoring_share_payload(token)
+        panel_id = str(share["panel_id"])
+        template = store.controller_setting(
+            monitoring_template_key(str(share["account_id"]), panel_id), None,
+        )
+        if not isinstance(template, dict) or template.get("format") != "document-v1":
+            raise HTTPException(status_code=409, detail="monitoring template is unavailable")
+        resource = panel_monitoring_current_resource(panel_id)
+        panel = next((row for row in store.panel_registry()
+                      if str(row.get("panel_id") or row.get("id")) == panel_id),
+                     {"panel_id": panel_id})
+        return render_monitoring_html(
+            str(template.get("template") or ""), panel,
+            resource.get("current") or {}, resource.get("items") or [],
+        )
+
+    monitoring_png_cache: dict[str, tuple[float, bytes]] = {}
+    monitoring_png_lock = threading.Lock()
+
+    def render_public_monitoring_png(token: str, document: str) -> bytes:
+        now = time.monotonic()
+        cached = monitoring_png_cache.get(token)
+        if cached and now - cached[0] < 30:
+            return cached[1]
+        with monitoring_png_lock:
+            cached = monitoring_png_cache.get(token)
+            if cached and time.monotonic() - cached[0] < 30:
+                return cached[1]
+            png = screenshot_monitoring_html(document)
+            if len(monitoring_png_cache) >= 64:
+                oldest = min(monitoring_png_cache, key=lambda key: monitoring_png_cache[key][0])
+                monitoring_png_cache.pop(oldest, None)
+            monitoring_png_cache[token] = (time.monotonic(), png)
+            return png
+
+    @app.get("/public/monitoring/{token}.png")
+    async def public_monitoring_png(token: str) -> Response:
+        document = public_monitoring_document(token)
+        try:
+            png = await run_in_threadpool(render_public_monitoring_png, token, document)
+        except Exception as exc:
+            logger.exception("monitoring PNG rendering failed")
+            raise HTTPException(status_code=503, detail="monitoring PNG rendering failed") from exc
+        return Response(png, media_type="image/png", headers={
+            "Cache-Control": "public, max-age=30, stale-if-error=300",
+            "Content-Disposition": 'inline; filename="monitoring.png"',
+        })
+
+    @app.get("/public/monitoring/{token}")
+    def public_monitoring_html(token: str) -> Response:
+        return Response(public_monitoring_document(token), media_type="text/html", headers={
+            "Cache-Control": "public, max-age=30, stale-if-error=300",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:",
+        })
+
+    @app.api_route(
+        "/public/{compatibility_path:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    )
+    def unsupported_public_compatibility(compatibility_path: str) -> JSONResponse:
+        return JSONResponse(
+            {"ok": False, "error": "unsupported_public_endpoint",
+             "path": f"/public/{compatibility_path}"},
+            status_code=404, headers={"Cache-Control": "no-store"},
+        )
 
     @app.put(prefix + "/api/v1/panels/{panel_id}/monitoring-template")
     async def save_panel_monitoring_template(panel_id: str, request: Request) -> JSONResponse:
