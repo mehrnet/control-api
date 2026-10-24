@@ -305,8 +305,13 @@ def reconcile_xui_native(db: Any, zone_id: str, panel: Any,
 
     listed = master.call("/panel/api/nodes/list") or []
     body = dict(registration["body"])
+    tracked_id = tracked_remote_id(
+        db, zone_id, str(panel["panel_id"]), str(registration["container"]),
+    )
     desired_slot = node_slot(body["name"])
     existing = next(
+        (item for item in listed if str(item.get("id")) == tracked_id), None
+    ) or next(
         (item for item in listed if node_slot(item.get("name")) == desired_slot), None
     )
     if existing and endpoint_matches(existing, body):
@@ -422,6 +427,17 @@ def node_slot(name: Any) -> str:
         r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])",
         "<ipv4>", str(name or "").strip().lower(), count=1,
     )
+
+
+def tracked_remote_id(db: Any, zone_id: str, panel_id: str,
+                      container_name: str) -> str:
+    cursor = db.execute(
+        """SELECT remote_node_id FROM o3_panel_node_registrations
+           WHERE zone_id=? AND panel_id=? AND container_name=?""",
+        (zone_id, panel_id, container_name),
+    )
+    row = cursor.fetchone() if cursor is not None and hasattr(cursor, "fetchone") else None
+    return str(row["remote_node_id"]) if row else ""
 
 
 def is_owned_node(node: dict, zone_id: str) -> bool:
@@ -768,6 +784,9 @@ def main() -> None:
         token = session["token"]
         nodes = session["nodes"]
         body = registration["body"]
+        tracked_id = tracked_remote_id(
+            db, args.zone_id, str(panel["panel_id"]), str(registration["container"]),
+        )
         try:
             # The service endpoint must exist before panel registration. The
             # Xray API endpoint is panel-provisioned and is verified afterward.
@@ -788,6 +807,9 @@ def main() -> None:
             None,
         )
         desired_slot = node_slot(body["name"])
+        tracked_node = next(
+            (node for node in nodes if str(node.get("id")) == tracked_id), None
+        )
         same_name = next(
             (node for node in nodes if node_slot(node.get("name")) == desired_slot), None
         )
@@ -799,7 +821,7 @@ def main() -> None:
             ),
             None,
         )
-        update_target = same_name or same_endpoint
+        update_target = tracked_node or same_name or same_endpoint
         if args.update_existing_by_name and update_target and (
             not existing or args.force_update_existing
         ):
