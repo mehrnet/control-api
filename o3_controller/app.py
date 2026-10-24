@@ -1436,13 +1436,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                                        f"{len(failed_gates)} readiness gate(s) failed"),
                             operation_id=operation_id, completed=not allowed or bool(failed_gates),
                         )
-                    publish_system_step(
-                        "system.routing.decision",
+                    _publish_promotion_decision(
+                        decision,
                         title="Panel-driven route promotion dry-run",
                         step="inventory plan", status=status,
-                        details=_promotion_decision_details(
-                            decision, disposition=disposition if override else None,
-                        ), icon="🧭",
+                        disposition=disposition if override else None,
                     )
                     return {
                         "plan": plan, "decision": decision,
@@ -2800,13 +2798,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                                     else "readiness gates blocked promotion"),
                         )
                     promotion_deferred = True
-                    publish_system_step(
-                        "system.routing.decision",
+                    _publish_promotion_decision(
+                        decision,
                         title="Maintenance route promotion dry-run",
                         step="deep audit plan", status=str(decision.get("status")),
-                        details=_promotion_decision_details(
-                            decision, disposition=disposition if override else None,
-                        ), icon="🧭",
+                        disposition=disposition if override else None,
                     )
             if promotion_deferred:
                 report["hosts"] = {
@@ -3086,6 +3082,41 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             )
         return "\n".join(sections)[:3900]
 
+    def _publish_promotion_decision(decision: dict[str, Any], *, title: str,
+                                    step: str, status: str,
+                                    disposition: str | None = None,
+                                    icon: str = "🧭") -> dict[str, Any]:
+        """Publish every promotion source through one topology-photo path."""
+        mode = str(decision.get("mode") or "dry-run")
+        try:
+            impact = store.route_plan_impact(
+                int(decision.get("candidate_plan_id") or 0),
+                int(decision.get("source_plan_id") or 0) or None,
+            )
+            impact_png = render_route_impact_png(
+                impact, mode=mode, status=status,
+            )
+            impact_summary = impact.get("summary") or {}
+        except Exception:
+            impact_png = None
+            impact_summary = {}
+        caption = (
+            f"{icon} <b>O³ · {title}</b>\n"
+            f"Current #{decision.get('source_plan_id') or '—'} → "
+            f"Proposed #{decision.get('candidate_plan_id') or '—'}\n"
+            f"{impact_summary.get('changed', decision.get('changed_assignments', 0))} routes · "
+            f"{impact_summary.get('panels_affected', len(decision.get('affected_panels') or []))} panels · "
+            f"{impact_summary.get('subscription_changes', 0)} subscription changes\n"
+            f"Status: {status}"
+        )
+        return publish_system_step(
+            "system.routing.decision", title=title, step=step, status=status,
+            details=_promotion_decision_details(
+                decision, disposition=disposition,
+            ), icon=icon, telegram_photo_png=impact_png,
+            telegram_caption=caption,
+        )
+
     def _apply_promotion_decision(decision: dict[str, Any], *,
                                   skip_gates: bool = False,
                                   operator_override_id: str | None = None) -> dict[str, Any]:
@@ -3221,45 +3252,19 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 report["decision"] = decision
                 report["status"] = "suppressed"
 
-            try:
-                impact = store.route_plan_impact(
-                    int(decision.get("candidate_plan_id") or 0),
-                    int(decision.get("source_plan_id") or 0) or None,
-                )
-                impact_png = render_route_impact_png(
-                    impact, mode=mode,
-                    status="healthy" if promoted else str(decision.get("status") or "observed"),
-                )
-                impact_summary = impact.get("summary") or {}
-            except Exception:
-                impact_png = None
-                impact_summary = {}
             notification_title = (
                 "Route promotion completed" if promoted else
                 "Route promotion dry-run" if mode == "dry-run" else
                 "Route promotion decision"
             )
-            caption = (
-                f"{'✅' if promoted else '🧭'} <b>O³ · {notification_title}</b>\n"
-                f"Plan #{decision.get('source_plan_id') or '—'} → "
-                f"#{decision.get('candidate_plan_id') or '—'}\n"
-                f"{impact_summary.get('changed', decision.get('changed_assignments', 0))} routes · "
-                f"{impact_summary.get('panels_affected', len(decision.get('affected_panels') or []))} panels · "
-                f"{impact_summary.get('subscription_changes', 0)} subscription changes\n"
-                f"Status: {'healthy' if promoted else decision.get('status') or 'observed'}"
-            )
-            publish_system_step(
-                "system.routing.decision",
+            _publish_promotion_decision(
+                decision,
                 title=notification_title,
                 step="plan and readiness", status=(
                     "healthy" if promoted else str(decision.get("status") or "observed")
                 ),
-                details=_promotion_decision_details(
-                    decision, disposition=disposition if override else None,
-                ),
+                disposition=disposition if override else None,
                 icon="✅" if promoted else "🧭",
-                telegram_photo_png=impact_png,
-                telegram_caption=caption,
             )
             return report
         except Exception as exc:
