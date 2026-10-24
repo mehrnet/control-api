@@ -91,8 +91,9 @@ def test_management_verifier_uses_direct_agent_address():
 def test_management_verifier_prefers_inventory_ipv4_and_rejects_dns_only():
     assert management_ports._management_address({
         "advertised_ipv4": "198.51.100.8",
+        "observed_ipv4": "198.51.100.9",
         "api_url": "https://node.example.test:30000",
-    }) == "198.51.100.8"
+    }) == "198.51.100.9"
     with pytest.raises(RuntimeError, match="literal IPv4"):
         management_ports._management_address({
             "api_url": "https://node.example.test:30000",

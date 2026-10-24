@@ -42,10 +42,12 @@ def _tcp_reachable(address: str, port: int, timeout: float = 3.0) -> bool:
 
 def _management_address(zone: dict[str, Any]) -> str:
     """Use the same direct IPv4 that node registration generation uses."""
+    # Management/service mappings belong to the primary host interface.
+    # advertised_ipv4 may be a customer-facing floating edge address.
     candidates = (
-        zone.get("advertised_ipv4"), zone.get("observed_ipv4"),
+        zone.get("observed_ipv4"),
         urlsplit(str(zone.get("api_url") or "")).hostname,
-        zone.get("address"),
+        zone.get("address"), zone.get("advertised_ipv4"),
     )
     for candidate in candidates:
         try:

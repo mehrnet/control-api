@@ -180,10 +180,13 @@ def _node_connect_ipv4(zone: dict[str, Any]) -> str:
     address recorded by inventory/heartbeats and only accept a literal API URL
     host as a compatibility fallback; never resolve a hostname here.
     """
+    # advertised_ipv4 is the customer-facing edge address and may be a
+    # floating backup that is intentionally absent from the host interface.
+    # Panel nodes must connect to the machine's primary/control address.
     candidates = (
-        zone.get("advertised_ipv4"), zone.get("observed_ipv4"),
+        zone.get("observed_ipv4"),
         urlsplit(str(zone.get("api_url") or "")).hostname,
-        zone.get("address"),
+        zone.get("address"), zone.get("advertised_ipv4"),
     )
     address = None
     for candidate in candidates:
