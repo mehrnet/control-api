@@ -9103,6 +9103,34 @@ class Store:
                     "SELECT panel_id,name FROM panel_registry WHERE deleted=0"
                 ).fetchall()
             }
+            node_incident_rows = db.execute(
+                """SELECT panel_id,entity_id,event_type,state,severity,summary,
+                          evidence_json,last_observed_at_ms
+                   FROM panel_inventory_incidents
+                   WHERE state!='resolved' AND event_type LIKE 'node.health.%'
+                   ORDER BY CASE state WHEN 'confirmed' THEN 0 ELSE 1 END,
+                            last_observed_at_ms DESC"""
+            ).fetchall()
+        node_incidents: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in node_incident_rows:
+            zone_id = str(row["entity_id"] or "").split(":", 1)[0]
+            if not zone_id:
+                continue
+            key = (str(row["panel_id"]), zone_id)
+            if key in node_incidents:
+                continue
+            try:
+                evidence = json.loads(row["evidence_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                evidence = {}
+            node_incidents[key] = {
+                "diagnosis": str(row["event_type"]).removeprefix("node.health."),
+                "state": str(row["state"]),
+                "severity": str(row["severity"]),
+                "summary": str(row["summary"]),
+                "last_observed_at_ms": int(row["last_observed_at_ms"] or 0),
+                "evidence": evidence,
+            }
         subscriptions_by_vantage: dict[str, list[dict[str, Any]]] = {}
         for row in subscription_rows:
             try:
@@ -9161,6 +9189,17 @@ class Store:
             relay = reachability.get(str(item.get("relay_zone") or "")) or {}
             physical = reachability.get(str(item.get("physical_zone") or "")) or {}
             route_reports = [row for row in (relay, physical) if row]
+            panel_id = str(item.get("panel_id") or "")
+            route_zone_ids = [
+                str(value) for value in (
+                    item.get("physical_zone"), item.get("relay_zone"),
+                ) if value
+            ]
+            node_cause = next((
+                node_incidents[(panel_id, zone_id)]
+                for zone_id in route_zone_ids
+                if (panel_id, zone_id) in node_incidents
+            ), None)
             route_failed = any(
                 row.get("path_authoritative") and row.get("path_ok") is not None
                 and not row.get("path_ok")
@@ -9190,6 +9229,11 @@ class Store:
                 diagnosis = "probe_not_completed"
             elif vantage_suppressed or item.get("status") == "inconclusive":
                 diagnosis = "inconclusive_vantage"
+            elif node_cause:
+                # A probe failure is an end-to-end symptom. Correlated panel
+                # and agent evidence is a stronger explanation than guessing
+                # that an address or resolver is blocked.
+                diagnosis = str(node_cause["diagnosis"])
             elif peer_works:
                 diagnosis = "hostname_or_panel_configuration"
             elif route_failed:
@@ -9202,6 +9246,7 @@ class Store:
                 "physical_zone": item.get("physical_zone"),
                 "confirmed_failed": route_failed,
                 "same_backend_passing": peer_works,
+                "node_evidence": node_cause,
             }
         config_results = [
             row for row in subscriptions

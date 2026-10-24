@@ -59,6 +59,34 @@ def test_failed_monitor_endpoint_replaces_stale_configs_and_is_not_route_failure
     assert value["summary"]["subscriptions"]["total"] == 0
 
 
+def test_failed_probe_prefers_correlated_node_evidence_over_network_guess(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    now = int(time.time() * 1000)
+    health = {
+        "authoritative": True,
+        "evidence": [{
+            "zone_id": "sv1", "container_name": "o3-panel-a",
+            "remote_node_id": "42", "master_state": "connected",
+            "agent_state": "online", "container_healthy": False,
+            "data_plane_healthy": False, "generation_current": True,
+            "diagnosis": "container_runtime_unhealthy",
+        }],
+    }
+    store.record_panel_node_health_evidence("panel-a", health, scan_id=1)
+    store.record_panel_node_health_evidence("panel-a", health, scan_id=2)
+    save_report(store, now, [{
+        "panel_id": "panel-a", "config_id": "config-1",
+        "connection_id": "connection-1", "protocol": "vless",
+        "status": "failed", "physical_zone": "sv1",
+    }])
+
+    result = store.probe_observability()["subscription_panels"][0]["results"][0]
+
+    assert result["diagnosis"] == "container_runtime_unhealthy"
+    assert result["route_health"]["node_evidence"]["state"] == "confirmed"
+    assert result["route_health"]["node_evidence"]["evidence"]["agent_state"] == "online"
+
+
 def test_probe_observability_keeps_vantages_and_histories_separate(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     store.create_probe_vantage(name="m15", vantage_id="m15", primary=True)
