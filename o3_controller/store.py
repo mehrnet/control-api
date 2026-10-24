@@ -22,7 +22,7 @@ from .postgres_compat import PostgresConnection, create_pool
 from .zone_policy import edge_eligible
 
 
-RECONCILIATION_LANES = ("edge", "node", "panel", "maintenance")
+RECONCILIATION_LANES = ("edge", "node", "recovery", "panel", "maintenance")
 
 PROBE_VANTAGE_STALE_MS = 5 * 60 * 1000
 # Compatibility windows apply only to reporters that predate cycle sequence,
@@ -81,9 +81,10 @@ def reconciliation_lane(kind: str) -> str:
     if value in {
         "zone.ip-change", "agent.release", "zone.reconcile", "zone.drain",
         "zone.retire", "zone.classify", "zone.role-transition",
-        "panel.node-repair",
     }:
         return "node"
+    if value == "panel.node-repair":
+        return "recovery"
     if value in {
         "panel.scan", "panel.fingerprint", "panel.inventory", "panel.action",
         "panel.version-bump", "host.manage", "scope.change", "scope.finalize",

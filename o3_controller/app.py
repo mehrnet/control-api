@@ -2150,7 +2150,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     "panel.node-repair", scope_type="panel-node",
                     scope_id=f"{panel_id}:{zone_id}:{container_name}",
                     trigger="panel.node-health", priority=105, max_attempts=3,
-                    lane="node", exclusion_key=f"panel-node:{panel_id}:{zone_id}",
+                    lane="recovery", exclusion_key=f"panel-node:{panel_id}:{zone_id}",
                     payload={
                         "panel_id": panel_id, "zone_id": zone_id,
                         "container_name": container_name,

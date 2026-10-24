@@ -13,7 +13,7 @@ OPERATION_STATUSES = {
     "running", "succeeded", "failed", "interrupted", "partial", "cancelled",
 }
 JOB_STATUSES = {"pending", "running", "succeeded", "dead", "blocked", "cancelled"}
-JOB_LANES = {"edge", "node", "panel", "maintenance"}
+JOB_LANES = {"edge", "node", "recovery", "panel", "maintenance"}
 
 
 def _timestamp(value: str | None, name: str) -> str | None:
