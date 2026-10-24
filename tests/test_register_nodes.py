@@ -60,11 +60,29 @@ def test_native_xui_retirement_refuses_subscription_visible_inbounds():
     assert calls == [("/panel/api/inbounds/list", "GET", None)]
 
 
-def test_owned_node_requires_o3_name_and_current_zone_address():
+def test_owned_node_uses_stable_zone_identity_not_mutable_address():
     module = load_module()
     assert module.is_owned_node(
-        {"name": "O3 UK sv1 · core 62", "address": "sv1.o3.w4r.app.", "port": 21680},
-        "sv1.o3.w4r.app",
+        {"name": "o3-sv1-203.0.113.4 · core 62", "address": "203.0.113.4", "port": 21680},
+        "sv1",
+    )
+    assert module.is_owned_node(
+        {"name": "o3-sv1-198.51.100.8 · core 62", "address": "198.51.100.8", "port": 21680},
+        "sv1",
+    )
+    assert not module.is_owned_node(
+        {"name": "o3-sv10-198.51.100.8 · core 62", "address": "198.51.100.8", "port": 21680},
+        "sv1",
+    )
+
+
+def test_node_slot_keeps_core_identity_while_ignoring_ipv4():
+    module = load_module()
+    assert module.node_slot("o3-sv1-203.0.113.4 · core 62") == module.node_slot(
+        "o3-sv1-198.51.100.8 · core 62"
+    )
+    assert module.node_slot("o3-sv1-203.0.113.4 · core 1") != module.node_slot(
+        "o3-sv1-198.51.100.8 · core 62"
     )
 
 
@@ -121,11 +139,11 @@ def test_post_registration_probe_waits_for_xray_listener(monkeypatch):
     assert attempts == [("192.0.2.1", 60001)] * 3
     assert not module.is_owned_node(
         {"name": "Original UK", "address": "sv1.o3.w4r.app", "port": 21680},
-        "sv1.o3.w4r.app",
+        "sv1",
     )
     assert not module.is_owned_node(
         {"name": "O3 FI1 sv2", "address": "sv2.o3.w4r.app", "port": 22680},
-        "sv1.o3.w4r.app",
+        "sv1",
     )
 
 
