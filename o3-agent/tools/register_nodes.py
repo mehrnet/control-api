@@ -264,15 +264,31 @@ def ensure_xui_worker_inbounds(master: XUISession, worker: XUISession,
         for item in worker_inbounds
     }
     created: list[dict[str, Any]] = []
+    attach_by_inbound: list[tuple[int, list[str]]] = []
     for identity in sorted(desired - present):
         source = sources[identity]
-        # Client records live inside settings. Excluding derived accounting
-        # stats and master-side node ownership keeps the worker projection
-        # idempotent and prevents duplicate client creation on the master.
+        # The worker may retain client identities after losing its inbounds.
+        # Creating a listener with the master client list then fails with
+        # ``Duplicate email``. Create its transport empty, then attach the
+        # already-known worker clients through 3x-ui's bulk client API.
+        settings = source.get("settings")
+        try:
+            settings_value = json.loads(settings) if isinstance(settings, str) else dict(settings or {})
+        except (TypeError, ValueError, json.JSONDecodeError):
+            settings_value = {}
+        client_emails = [
+            str(client.get("email") or "").strip()
+            for client in (settings_value.get("clients") or [])
+            if isinstance(client, dict) and str(client.get("email") or "").strip()
+        ]
+        settings_value["clients"] = []
+        # Excluding derived accounting stats and master-side node ownership
+        # keeps the worker projection idempotent and scoped to this worker.
         payload = {
             key: source[key] for key in XUI_INBOUND_CREATE_FIELDS
             if key in source and key != "clientStats"
         }
+        payload["settings"] = json.dumps(settings_value, separators=(",", ":"))
         try:
             row = worker.call("/panel/api/inbounds/add", "POST", payload) or {}
         except RuntimeError:
@@ -285,11 +301,20 @@ def ensure_xui_worker_inbounds(master: XUISession, worker: XUISession,
             ):
                 raise
         else:
+            inbound_id = row.get("id")
+            if inbound_id is None:
+                raise RuntimeError(f"3x-ui worker created {identity[0]}/{identity[1]} without an id")
             created.append({
-                "id": row.get("id"), "port": identity[0],
+                "id": inbound_id, "port": identity[0],
                 "protocol": identity[1], "tag": row.get("tag"),
             })
+            if client_emails:
+                attach_by_inbound.append((int(inbound_id), client_emails))
         present.add(identity)
+    for inbound_id, emails in attach_by_inbound:
+        worker.call("/panel/api/clients/bulkAttach", "POST", {
+            "emails": emails, "inboundIds": [inbound_id],
+        })
     confirmed = {
         (int(item.get("port") or 0), str(item.get("protocol") or ""))
         for item in (worker.call("/panel/api/inbounds/list") or [])

@@ -503,6 +503,43 @@ def test_native_xui_force_update_resyncs_worker_without_recreating_inbounds(monk
     assert add_calls == []
 
 
+def test_native_xui_worker_rehydration_attaches_retained_clients_after_empty_create():
+    module = load_module()
+    calls = []
+
+    class Session:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def call(self, path, method="GET", value=None, form=False):
+            calls.append((path, method, value))
+            if path == "/panel/api/inbounds/list":
+                return self.rows
+            if path == "/panel/api/inbounds/add":
+                assert json.loads(value["settings"])["clients"] == []
+                self.rows.append({"id": 77, "port": 443, "protocol": "vless"})
+                return {"id": 77, "port": 443, "protocol": "vless", "tag": "worker-443"}
+            if path == "/panel/api/clients/bulkAttach":
+                assert value == {"emails": ["retained-client"], "inboundIds": [77]}
+                return None
+            raise AssertionError(path)
+
+    master = Session([{
+        "id": 31, "nodeId": 17, "port": 443, "protocol": "vless",
+        "settings": json.dumps({"clients": [{"email": "retained-client"}]}),
+        "streamSettings": "{}", "sniffing": "{}", "enable": True,
+    }])
+    worker = Session([])
+    result = module.ensure_xui_worker_inbounds(
+        master, worker, "17", [{"port": 443, "protocol": "vless"}],
+    )
+
+    assert result == {"expected": 1, "present": 1, "created": [{
+        "id": 77, "port": 443, "protocol": "vless", "tag": "worker-443",
+    }]}
+    assert any(path == "/panel/api/clients/bulkAttach" for path, _, _ in calls)
+
+
 def test_native_xui_registration_adopts_async_inbound_clone(monkeypatch):
     module = load_module()
     list_calls = 0
