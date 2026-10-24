@@ -346,11 +346,17 @@ class TelemetryCollector:
             self._cache = [current[key] for key in sorted(current)]
 
     def public_zones(self, detail: bool = False) -> list[dict[str, Any]]:
-        """Return a UI-safe projection without duplicating raw meter payloads."""
+        """Return a UI-safe projection of managed servers.
+
+        ``zone_id`` remains a retained storage and agent-wire compatibility
+        field.  ``server_id`` is the canonical product-facing identity so it
+        cannot be confused with a VPN panel's own nodes.
+        """
         if detail:
             return self.detailed_zones()
         zones = self.latest_zones()
         for zone in zones:
+            zone["server_id"] = str(zone.get("zone_id") or zone.get("id") or "")
             for field in PRIVATE_ZONE_FIELDS:
                 zone.pop(field, None)
             zone.pop("metering", None)
@@ -396,6 +402,7 @@ class TelemetryCollector:
                 for zone_id, value, error in executor.map(detail, zones):
                     results[zone_id] = (value, error)
         for zone in zones:
+            zone["server_id"] = str(zone.get("zone_id") or zone.get("id") or "")
             for field in PRIVATE_ZONE_FIELDS:
                 zone.pop(field, None)
             zone.pop("metering", None)

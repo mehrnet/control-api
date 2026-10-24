@@ -356,7 +356,7 @@ def _draw_snapshot(draw: ImageDraw.ImageDraw, changes: list[dict[str, Any]], *,
                   font=fonts["tiny"], fill=COLORS["muted"])
 
     node_cards(ingress, ingress_x, ingress_w, "O³ ingress edge", COLORS["cyan"])
-    node_cards(backends, backend_x, backend_w, "physical node", COLORS["accent"])
+    node_cards(backends, backend_x, backend_w, "physical server", COLORS["accent"])
     return bottom
 
 
