@@ -316,6 +316,8 @@ def test_native_xui_registration_mirrors_template_tests_and_enrolls(monkeypatch)
                 assert form is True
                 assert value["outboundTestUrl"] == "https://probe.example/204"
                 return None
+            if path == "/panel/api/server/restartXrayService":
+                return None
             raise AssertionError(path)
 
     class DB:
@@ -379,6 +381,8 @@ def test_native_xui_registration_reuses_existing_node_inbounds(monkeypatch):
             if path == "/panel/api/inbounds/add":
                 add_calls.append(value)
                 return {}
+            if path == "/panel/api/server/restartXrayService":
+                return None
             raise AssertionError(path)
 
     class DB:
@@ -435,6 +439,8 @@ def test_native_xui_registration_adopts_async_inbound_clone(monkeypatch):
                 return [{"inboundIds": [1], "hosts": ["edge.example.com:443"]}]
             if path == "/panel/api/inbounds/add":
                 raise RuntimeError("port 443 already used by inbound #2")
+            if path == "/panel/api/server/restartXrayService":
+                return None
             raise AssertionError(path)
 
     class DB:
@@ -495,6 +501,8 @@ def test_native_xui_registration_skips_and_retires_informational_inbounds(monkey
                 ]
             if path == "/panel/api/inbounds/del/10":
                 deleted.append(10)
+                return None
+            if path == "/panel/api/server/restartXrayService":
                 return None
             raise AssertionError(path)
 

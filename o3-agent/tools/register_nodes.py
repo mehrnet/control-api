@@ -350,6 +350,10 @@ def reconcile_xui_native(db: Any, zone_id: str, panel: Any,
             "3x-ui node inbound staging incomplete: "
             f"{inbound_sync['present']}/{inbound_sync['expected']} present"
         )
+    # Node-owned inbounds are persisted before the worker's running Xray
+    # process observes them. A healthy panel process is not proof that customer
+    # listeners exist, so reload Xray before the controller's listener gate.
+    node.call("/panel/api/server/restartXrayService", "POST", {})
     if commit:
         db.execute(
             """INSERT OR REPLACE INTO o3_panel_node_registrations
@@ -624,6 +628,7 @@ def main() -> None:
              mutation["claim_token"], int(mutation["lease_epoch"])),
         )
     registrations = [] if args.retire_all else json.loads(Path(args.registrations).read_text())
+    requested_registration_count = len(registrations)
     zone = db.execute(
         "SELECT address,role FROM o3_zones WHERE zone_id=?",
         (args.zone_id,),
@@ -673,6 +678,21 @@ def main() -> None:
                 details={"zone_id": args.zone_id, "generation": generation,
                          "idempotency_key": idempotency_key})
     registrations = claimed_registrations
+
+    # A physical-node registration is one fleet mutation. Continuing after a
+    # lease conflict can publish only part of the node and makes the orphan
+    # audit below interpret unclaimed desired registrations as deleted. Abort
+    # before the first panel mutation and release leases already acquired.
+    if not args.retire_all and len(registrations) != requested_registration_count:
+        for registration in registrations:
+            mutation = registration.get("_mutation") or {}
+            if mutation:
+                transition_mutation(
+                    mutation, "failed", failed=True,
+                    result={"detail": "registration batch aborted after lease conflict"},
+                )
+        print(json.dumps(results, indent=2))
+        raise SystemExit(0)
 
     def panel_session(panel_id: str) -> dict[str, Any]:
         """Authenticate and fetch nodes once for every panel in this pass."""
