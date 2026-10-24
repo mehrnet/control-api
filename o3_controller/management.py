@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -287,6 +288,121 @@ class ManagedHostService:
             "candidates": len(candidates), "migrated_hosts": migrated,
             "new_aliases": preserved, "preserved_legacy_aliases": preserved,
             "failures": failures,
+        }
+
+    def rotate_additive_aliases(self, panel_id: str) -> dict[str, Any]:
+        """Give managed hosts fresh additive DNS names without deleting the old ones.
+
+        A hostname rotation is deliberately additive: the new CNAME is created
+        first, the panel is moved to it, and the previous O3-owned alias is
+        retained in Cloudflare for rollback and propagation safety.  It is not
+        a routing change, so the existing endpoint lease and port remain
+        untouched.
+        """
+        assignments = {
+            (str(row["panel_id"]), str(row["host_id"])): row
+            for row in (self.store.routing_overview().get("assignments") or [])
+        }
+        candidates = [
+            row for row in self.store.managed_hosts()
+            if str(row.get("panel_id")) == str(panel_id)
+            and any(snapshot.get("additive_alias") for snapshot in row.get("dns_snapshots") or [])
+        ]
+        config = self.store.panel_dns_connection(panel_id)
+        panel_config = self.store.panel_config(panel_id)
+        if not config or not config.get("dns_api_token") or not panel_config:
+            raise HostManagementError("panel or Cloudflare credentials are unavailable")
+        account_id = str(config["dns_account_id"])
+        token = str(config["dns_api_token"])
+        proxy_url = str(config.get("proxy_url") or "")
+        client = (self.cloudflare_factory(account_id, token, proxy_url=proxy_url)
+                  if proxy_url else self.cloudflare_factory(account_id, token))
+        resolver = CloudflareResolver(client)
+        panel = self.panel_factory(panel_config)
+        reserved: set[str] = set()
+        for current in candidates:
+            for snapshot in current.get("dns_snapshots") or []:
+                name = normalize_name(str(snapshot.get("public_name") or ""))
+                if name:
+                    reserved.add(name)
+
+        rotated = 0
+        created_aliases = 0
+        failures: list[dict[str, str]] = []
+        for current in candidates:
+            host_id = str(current["host_id"])
+            assignment = assignments.get((str(panel_id), host_id))
+            created_records: list[tuple[str, str]] = []
+            panel_changed = False
+            try:
+                if not assignment:
+                    raise HostManagementError("host is absent from the current routing plan")
+                aliases: list[str] = []
+                snapshots: list[dict[str, Any]] = []
+                for index, snapshot in enumerate(current.get("dns_snapshots") or []):
+                    source_name = normalize_name(str(snapshot.get("source_name") or ""))
+                    if not snapshot.get("additive_alias"):
+                        aliases.append(normalize_name(str(snapshot.get("public_name") or "")))
+                        snapshots.append(snapshot)
+                        continue
+                    if not source_name:
+                        raise HostManagementError("managed DNS snapshot has no source hostname")
+                    # Entropy is intentionally per rotation.  The old name is
+                    # reserved above, so this always produces a fresh alias.
+                    identity = "\0".join((str(panel_id), host_id, str(index), source_name,
+                                           str(snapshot.get("public_name") or ""), secrets.token_hex(16)))
+                    digest = hashlib.sha256(identity.encode()).hexdigest()
+                    resolved = resolver.resolve_short_additive(
+                        source_name, digest, str(assignment["route_host"]), reserved,
+                    )
+                    if resolved.get("status") == "blocked":
+                        raise HostManagementError(str(resolved.get("reason") or "DNS alias is blocked"))
+                    record = client.create_record(
+                        str(resolved["managed_zone_id"]),
+                        desired_record(resolved, str(assignment["route_host"])),
+                    )
+                    created_records.append((str(resolved["managed_zone_id"]), str(record["id"])))
+                    new_snapshot = {
+                        key: value for key, value in resolved.items() if not key.startswith("_")
+                    }
+                    new_snapshot.update({
+                        "managed_record_id": str(record["id"]),
+                        "managed_record_type": str(record.get("type") or "CNAME"),
+                        "created_record": True,
+                        "original_record": None,
+                    })
+                    aliases.append(str(resolved["public_name"]))
+                    snapshots.append(new_snapshot)
+                    created_aliases += 1
+                updated_payload = dict(current["managed_payload"])
+                updated_payload["address"] = self._address_value(
+                    current["original_payload"].get("address"), aliases
+                )
+                panel.update_host(host_id, updated_payload)
+                panel_changed = True
+                self.store.save_managed_host(
+                    str(panel_id), host_id, int(current["plan_id"]),
+                    current["original_payload"], updated_payload, snapshots,
+                )
+                self._schedule_version(str(panel_id), "managed host DNS alias rotated")
+                rotated += 1
+            except Exception as exc:
+                if panel_changed:
+                    try:
+                        panel.update_host(host_id, current["managed_payload"])
+                    except Exception:
+                        pass
+                for zone_id, record_id in reversed(created_records):
+                    try:
+                        client.delete_record(zone_id, record_id)
+                    except Exception:
+                        pass
+                failures.append({"panel_id": str(panel_id), "host_id": host_id, "error": str(exc)})
+        return {
+            "status": "ok" if not failures else "partial",
+            "panel_id": str(panel_id), "candidates": len(candidates),
+            "rotated_hosts": rotated, "new_aliases": created_aliases,
+            "retained_previous_aliases": created_aliases, "failures": failures,
         }
 
     def reconcile_diversity(self, *, verify_live: bool = False,

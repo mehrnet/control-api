@@ -364,3 +364,25 @@ def test_legacy_alias_migration_keeps_old_dns_and_updates_panel():
     assert legacy_alias in cloudflare.records_by_name
     assert short_alias in cloudflare.records_by_name
     assert store.saved[("panel", "9")]["dns_snapshots"][0]["public_name"] == short_alias
+
+
+def test_alias_rotation_keeps_previous_alias_and_moves_panel_to_a_fresh_name():
+    store = FakeStore()
+    cloudflare = FakeCloudflare()
+    panel = FakePanel()
+    service = ManagedHostService(
+        store, cloudflare_factory=lambda *_: cloudflare,
+        panel_factory=lambda *_: panel,
+    )
+    service.enable("panel", "9")
+    previous = panel.values["9"]["address"][0]
+
+    result = service.rotate_additive_aliases("panel")
+
+    current = panel.values["9"]["address"][0]
+    assert result["status"] == "ok"
+    assert result["rotated_hosts"] == 1
+    assert current != previous
+    assert previous in cloudflare.records_by_name
+    assert current in cloudflare.records_by_name
+    assert cloudflare.records_by_name[current]["content"] == "route7.o3.w4r.app"

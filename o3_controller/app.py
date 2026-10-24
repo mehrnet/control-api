@@ -6222,6 +6222,30 @@ exec sudo "$tmp"
         finally:
             host_management_lock.release()
 
+    @app.post(prefix + "/api/v1/panels/{panel_id}/hosts/rotate-aliases")
+    def rotate_managed_host_aliases(panel_id: str, request: Request) -> dict[str, Any]:
+        principal = require_root_session(request)
+        if store.panel_config(panel_id) is None:
+            raise HTTPException(status_code=404, detail="panel not found")
+        allowed, denied_reason = host_management_authority(panel_id)
+        if not allowed:
+            raise HTTPException(status_code=403, detail=denied_reason or "host management is not authorized")
+        if not host_management_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="another host management operation is running")
+        try:
+            result = managed_hosts.rotate_additive_aliases(panel_id)
+            store.record_audit_event(
+                actor_id=str(principal.get("account_id") or principal.get("role") or "account"),
+                actor_role=str(principal.get("role") or "user"),
+                action="host.management.rotate_aliases", resource_type="panel", resource_id=panel_id,
+                details={"rotated_hosts": result["rotated_hosts"], "new_aliases": result["new_aliases"]},
+            )
+            return result
+        except HostManagementError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        finally:
+            host_management_lock.release()
+
     @app.post(prefix + "/api/v1/dns/preview")
     def preview_dns(data: dict[str, Any]) -> dict[str, Any]:
         try:
