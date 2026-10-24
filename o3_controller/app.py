@@ -4132,6 +4132,7 @@ exec sudo "$tmp"
         value = store.overview()
         value["probe_health"] = store.probe_observability(compact=True)
         value["zones"] = telemetry.public_zones(detail=detail)
+        value["servers"] = value["zones"]
         allowed = scoped_panel_ids(request)
         if allowed is not None:
             for key in ("panels", "nodes", "inbounds", "hosts", "changes"):
@@ -4149,6 +4150,7 @@ exec sudo "$tmp"
                 row for row in value.get("zones", [])
                 if str(row.get("zone_id") or row.get("id") or "") in zone_ids
             ]
+            value["servers"] = value["zones"]
             value["probe_health"] = {}
             value["scan_history"] = []
         return value
@@ -4627,9 +4629,30 @@ exec sudo "$tmp"
             resource_type=resource_type, resource_id=resource_id,
         )}
 
-    @app.get(prefix + "/api/v1/zones")
-    def zones(detail: bool = False) -> dict[str, Any]:
-        return {"zones": telemetry.public_zones(detail=detail), "routes": store.route_bindings()}
+    @app.get(prefix + "/api/v1/zones", deprecated=True)
+    @app.get(prefix + "/api/v1/servers")
+    def servers(detail: bool = False) -> dict[str, Any]:
+        values = telemetry.public_zones(detail=detail)
+        # ``zones`` remains a compatibility view of routing ownership.  The
+        # canonical public inventory calls these agent-managed machines
+        # servers, avoiding collision with panel-native nodes.
+        return {"servers": values, "zones": values, "routes": store.route_bindings()}
+
+    @app.post(prefix + "/api/v1/zones/{zone_id}/reconcile", deprecated=True)
+    @app.post(prefix + "/api/v1/servers/{zone_id}/reconcile")
+    def reconcile_server(zone_id: str, request: Request) -> dict[str, Any]:
+        """Queue a single-server reconciliation; never perform it inline."""
+        require_account_session(request)
+        server = store.zone_connection(zone_id)
+        if server is None:
+            raise HTTPException(status_code=404, detail="server not found")
+        job = store.enqueue_reconciliation(
+            f"server:{zone_id}", "zone.reconcile", scope_type="zone",
+            scope_id=zone_id, trigger="operator.server.reconcile", priority=100,
+            payload={"zone_id": zone_id, "force_node_refresh": True},
+            reason=f"operator requested server {zone_id} reconciliation",
+        )
+        return {"status": "queued", "server": server, "zone": server, "job": job}
 
     @app.get(prefix + "/api/v1/probe-vantages")
     def probe_vantages(request: Request) -> dict[str, Any]:
@@ -5517,7 +5540,8 @@ exec sudo "$tmp"
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.get(prefix + "/api/v1/zones/{zone_id}/incarnations")
+    @app.get(prefix + "/api/v1/zones/{zone_id}/incarnations", deprecated=True)
+    @app.get(prefix + "/api/v1/servers/{zone_id}/incarnations")
     def zone_incarnations(zone_id: str, request: Request,
                           event_limit: int = 100) -> dict[str, Any]:
         require_account_session(request)
@@ -5526,7 +5550,8 @@ exec sudo "$tmp"
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="zone not found") from exc
 
-    @app.post(prefix + "/api/v1/zones/{zone_id}/incarnations/{boot_id}/promote")
+    @app.post(prefix + "/api/v1/zones/{zone_id}/incarnations/{boot_id}/promote", deprecated=True)
+    @app.post(prefix + "/api/v1/servers/{zone_id}/incarnations/{boot_id}/promote")
     async def promote_zone_incarnation(zone_id: str, boot_id: str,
                                        request: Request):
         require_account_session(request)
@@ -5541,10 +5566,11 @@ exec sudo "$tmp"
                 expected_active_boot_id=(str(expected_boot) if expected_boot else None),
                 expected_generation=expected_generation,
             )
-            return {"status": "promoted", "zone": {
+            server = {
                 key: value for key, value in result.items()
                 if key not in {"api_token", "bedrock_secret"}
-            }}
+            }
+            return {"status": "promoted", "server": server, "zone": server}
         except IncarnationError as exc:
             return JSONResponse(exc.detail, status_code=exc.status_code)
         except KeyError as exc:
@@ -5552,7 +5578,8 @@ exec sudo "$tmp"
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post(prefix + "/api/v1/zones/{zone_id}/incarnation/release")
+    @app.post(prefix + "/api/v1/zones/{zone_id}/incarnation/release", deprecated=True)
+    @app.post(prefix + "/api/v1/servers/{zone_id}/incarnation/release")
     async def release_zone_incarnation(zone_id: str, request: Request):
         require_account_session(request)
         try:
@@ -5565,10 +5592,11 @@ exec sudo "$tmp"
                 zone_id, expected_active_boot_id=expected_boot,
                 expected_generation=expected_generation,
             )
-            return {"status": "released", "zone": {
+            server = {
                 key: value for key, value in result.items()
                 if key not in {"api_token", "bedrock_secret"}
-            }}
+            }
+            return {"status": "released", "server": server, "zone": server}
         except IncarnationError as exc:
             return JSONResponse(exc.detail, status_code=exc.status_code)
         except KeyError as exc:
@@ -5576,7 +5604,8 @@ exec sudo "$tmp"
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post(prefix + "/api/v1/zones/{zone_id}/incarnations/{boot_id}/dismiss")
+    @app.post(prefix + "/api/v1/zones/{zone_id}/incarnations/{boot_id}/dismiss", deprecated=True)
+    @app.post(prefix + "/api/v1/servers/{zone_id}/incarnations/{boot_id}/dismiss")
     async def dismiss_zone_incarnation(zone_id: str, boot_id: str,
                                        request: Request):
         require_account_session(request)
@@ -6308,7 +6337,8 @@ exec sudo "$tmp"
             reason=str(data.get("reason") or "").strip() or None,
         )
 
-    @app.post(prefix + "/api/v1/zones")
+    @app.post(prefix + "/api/v1/zones", deprecated=True)
+    @app.post(prefix + "/api/v1/servers")
     async def add_zone(request: Request) -> dict[str, Any]:
         data = await request.json()
         for field in ("id", "name", "role", "address"):
@@ -6339,14 +6369,15 @@ exec sudo "$tmp"
                 zone_ids=[zone["zone_id"]], route_numbers=route_numbers,
                 trigger="zone.created", reason=f"zone {zone['zone_id']} created",
             )
-            return {"zone": zone, "dns_records": [], "dns_job": job["work_key"],
+            return {"server": zone, "zone": zone, "dns_records": [], "dns_job": job["work_key"],
                     "bootstrap_command": bootstrap_command(zone["zone_id"])}
         except ZoneDNSError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         except (ValueError, KeyError, sqlite3.IntegrityError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.put(prefix + "/api/v1/zones/{zone_id}")
+    @app.put(prefix + "/api/v1/zones/{zone_id}", deprecated=True)
+    @app.put(prefix + "/api/v1/servers/{zone_id}")
     async def edit_zone(zone_id: str, request: Request) -> dict[str, Any]:
         data = await request.json()
         if "edge_enabled" in data and not isinstance(data["edge_enabled"], bool):
@@ -6409,7 +6440,7 @@ exec sudo "$tmp"
                 payload={"zone_id": zone_id, "force_node_refresh": False},
                 reason=f"zone {zone_id} settings changed",
             )
-            return {"zone": zone, "dns_records": [],
+            return {"server": zone, "zone": zone, "dns_records": [],
                     "dns_job": dns_job["work_key"],
                     "reconcile_job": reconcile_job["work_key"],
                     "node_registrations": registrations,
@@ -6419,7 +6450,8 @@ exec sudo "$tmp"
         except (ValueError, KeyError, sqlite3.IntegrityError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post(prefix + "/api/v1/zones/{zone_id}/transition")
+    @app.post(prefix + "/api/v1/zones/{zone_id}/transition", deprecated=True)
+    @app.post(prefix + "/api/v1/servers/{zone_id}/transition")
     async def transition_zone_role(zone_id: str, request: Request) -> dict[str, Any]:
         """Atomically prepare a new agent role before moving managed DNS."""
         principal = require_root_session(request)
@@ -6433,7 +6465,7 @@ exec sudo "$tmp"
         if role not in {"physical", "relay"}:
             raise HTTPException(status_code=400, detail="role must be server or relay")
         if role == old["role"]:
-            return {"status": "unchanged", "zone": old}
+            return {"status": "unchanged", "server": old, "zone": old}
         reason = str(data.get("reason") or request.headers.get("x-o3-reason") or "").strip()
         if not reason:
             raise HTTPException(status_code=400, detail="reason is required")
@@ -6452,19 +6484,23 @@ exec sudo "$tmp"
             lane="node", exclusion_key=f"zone:{zone_id}",
         )
         return JSONResponse({"status": "accepted", "operation_id": operation_id,
-                             "job": job, "zone": old}, status_code=202)
+                             "job": job, "server": old, "zone": old}, status_code=202)
 
-    @app.get(prefix + "/api/v1/zones/{zone_id}/lifecycle")
+    @app.get(prefix + "/api/v1/zones/{zone_id}/lifecycle", deprecated=True)
+    @app.get(prefix + "/api/v1/servers/{zone_id}/lifecycle")
     def zone_lifecycle(zone_id: str, request: Request) -> dict[str, Any]:
         require_account_session(request)
         zone = store.zone_record(zone_id)
         if zone is None:
             raise HTTPException(status_code=404, detail="zone not found")
-        return {"zone": {key: value for key, value in zone.items() if key not in {
+        server = {key: value for key, value in zone.items() if key not in {
             "api_token", "bedrock_secret",
-        }}, "dependencies": store.active_zone_dependencies(zone_id)}
+        }}
+        return {"server": server, "zone": server,
+                "dependencies": store.active_zone_dependencies(zone_id)}
 
-    @app.post(prefix + "/api/v1/zones/{zone_id}/drain")
+    @app.post(prefix + "/api/v1/zones/{zone_id}/drain", deprecated=True)
+    @app.post(prefix + "/api/v1/servers/{zone_id}/drain")
     def drain_zone(zone_id: str, request: Request) -> dict[str, Any]:
         require_account_session(request)
         zone = store.zone_record(zone_id)
@@ -6493,9 +6529,10 @@ exec sudo "$tmp"
             scope_id=zone_id, trigger="operator.zone.drain", priority=120,
             payload={"zone_id": zone_id}, reason=f"drain zone {zone_id}",
         )
-        return {"status": "queued", "zone": zone, "job": job}
+        return {"status": "queued", "server": zone, "zone": zone, "job": job}
 
-    @app.post(prefix + "/api/v1/zones/{zone_id}/retire")
+    @app.post(prefix + "/api/v1/zones/{zone_id}/retire", deprecated=True)
+    @app.post(prefix + "/api/v1/servers/{zone_id}/retire")
     def retire_drained_zone(zone_id: str, request: Request) -> dict[str, Any]:
         require_account_session(request)
         zone = store.zone_record(zone_id)
@@ -6530,9 +6567,10 @@ exec sudo "$tmp"
             scope_id=zone_id, trigger="operator.zone.retire", priority=120,
             payload={"zone_id": zone_id}, reason=f"retire zone {zone_id}",
         )
-        return {"status": "queued", "zone": zone, "job": job}
+        return {"status": "queued", "server": zone, "zone": zone, "job": job}
 
-    @app.delete(prefix + "/api/v1/zones/{zone_id}")
+    @app.delete(prefix + "/api/v1/zones/{zone_id}", deprecated=True)
+    @app.delete(prefix + "/api/v1/servers/{zone_id}")
     def remove_zone(zone_id: str, request: Request, confirm: str = "") -> dict[str, Any]:
         require_account_session(request)
         zone = store.zone_record(zone_id)
@@ -6559,19 +6597,22 @@ exec sudo "$tmp"
         return {"deleted": True, "dns_records_deleted": deleted_records,
                 "historical_plans_preserved": True, "remote_state_preserved": True}
 
-    @app.get(prefix + "/api/v1/zones/{zone_id}/bootstrap")
+    @app.get(prefix + "/api/v1/zones/{zone_id}/bootstrap", deprecated=True)
+    @app.get(prefix + "/api/v1/servers/{zone_id}/bootstrap")
     def zone_bootstrap(zone_id: str) -> dict[str, str]:
         if store.zone_connection(zone_id) is None:
             raise HTTPException(status_code=404, detail="zone not found")
         return {"command": bootstrap_command(zone_id)}
 
-    @app.get(prefix + "/api/v1/zones/{zone_id}/upgrade")
+    @app.get(prefix + "/api/v1/zones/{zone_id}/upgrade", deprecated=True)
+    @app.get(prefix + "/api/v1/servers/{zone_id}/upgrade")
     def zone_upgrade(zone_id: str) -> dict[str, str]:
         if store.zone_connection(zone_id) is None:
             raise HTTPException(status_code=404, detail="zone not found")
         return {"command": upgrade_command(zone_id)}
 
-    @app.get(prefix + "/api/v1/zones/{zone_id}/bedrock/status")
+    @app.get(prefix + "/api/v1/zones/{zone_id}/bedrock/status", deprecated=True)
+    @app.get(prefix + "/api/v1/servers/{zone_id}/bedrock/status")
     def bedrock_status(zone_id: str) -> dict[str, Any]:
         zone = store.zone_connection(zone_id)
         if zone is None:
@@ -6584,7 +6625,8 @@ exec sudo "$tmp"
             store.save_bedrock_probe(zone_id, ok=False, error=str(exc))
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    @app.post(prefix + "/api/v1/zones/{zone_id}/bedrock/exec")
+    @app.post(prefix + "/api/v1/zones/{zone_id}/bedrock/exec", deprecated=True)
+    @app.post(prefix + "/api/v1/servers/{zone_id}/bedrock/exec")
     async def bedrock_exec(zone_id: str, request: Request) -> dict[str, Any]:
         zone = store.zone_connection(zone_id)
         if zone is None:
@@ -6600,7 +6642,8 @@ exec sudo "$tmp"
             store.save_bedrock_probe(zone_id, ok=False, error=str(exc))
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    @app.get(prefix + "/api/v1/zones/{zone_id}/bedrock/file")
+    @app.get(prefix + "/api/v1/zones/{zone_id}/bedrock/file", deprecated=True)
+    @app.get(prefix + "/api/v1/servers/{zone_id}/bedrock/file")
     async def bedrock_file_read(zone_id: str, path: str) -> Response:
         zone = store.zone_connection(zone_id)
         if zone is None:
@@ -6615,7 +6658,8 @@ exec sudo "$tmp"
                      if key.lower() in {"x-o3-sha256", "x-o3-mode"}},
         )
 
-    @app.put(prefix + "/api/v1/zones/{zone_id}/bedrock/file")
+    @app.put(prefix + "/api/v1/zones/{zone_id}/bedrock/file", deprecated=True)
+    @app.put(prefix + "/api/v1/servers/{zone_id}/bedrock/file")
     async def bedrock_file_write(zone_id: str, request: Request, path: str,
                                  mode: str = "0600") -> dict[str, Any]:
         zone = store.zone_connection(zone_id)

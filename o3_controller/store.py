@@ -6781,7 +6781,24 @@ class Store:
                 "agent_version_observed_at,created_at,updated_at "
                 "FROM o3_zones ORDER BY enabled DESC,node_number IS NULL,node_number,zone_id"
             ).fetchall()
-        return [{**dict(row), "node_fqdn": f"n-{row['node_alias']}.o3.w4r.app"} for row in rows]
+        return [self._server_projection(dict(row)) for row in rows]
+
+    @staticmethod
+    def _server_projection(row: dict[str, Any]) -> dict[str, Any]:
+        """Expose a stable machine vocabulary without rewriting zone storage.
+
+        ``o3_zones`` and the node-shaped agent protocol predate the public
+        MehrControl terminology.  A server is the O³-managed machine; a node
+        belongs to a panel adapter.  Keep both legacy keys for old agents and
+        retained plans while giving all new consumers canonical server keys.
+        """
+        result = dict(row)
+        alias = str(result.get("node_alias") or "")
+        result["node_fqdn"] = f"n-{alias}.o3.w4r.app"
+        result["server_id"] = result.get("zone_id")
+        result["server_alias"] = alias
+        result["server_fqdn"] = result["node_fqdn"]
+        return result
 
     def set_agent_rollout(self, release_id: str, zone_id: str, state: str, *,
                           transport: str | None = None,
@@ -10149,8 +10166,7 @@ class Store:
                 (zid,),
             ).fetchone()
         result = dict(row)
-        result["node_fqdn"] = f"n-{result['node_alias']}.o3.w4r.app"
-        return result
+        return self._server_projection(result)
 
     def save_bedrock_probe(self, zone_id: str, *, ok: bool, error: str | None = None) -> None:
         with self.connect() as db:
@@ -12329,7 +12345,11 @@ class Store:
                 ) else "degraded" if recovery["incidents"] else "healthy"
             )
             node_health["recovery"] = recovery
+            # Panel adapters keep their native ``node`` vocabulary.  The
+            # additional canonical key describes the O³ server fleet without
+            # breaking older controller and panel clients.
             item["o3_node_health"] = node_health
+            item["o3_server_health"] = node_health
             if item.get("panel_type") == "xui":
                 selected = set(item.get("xui_node_zone_ids") or [])
                 registered = native_registered_by_panel.get(item["panel_id"], set()) & selected

@@ -25,7 +25,16 @@ PRIVATE_ZONE_FIELDS = frozenset({"api_token", "bedrock_secret"})
 
 
 def _public_zone(zone: dict[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in zone.items() if key not in PRIVATE_ZONE_FIELDS}
+    result = {key: value for key, value in zone.items() if key not in PRIVATE_ZONE_FIELDS}
+    # Controller storage still calls these routing zones.  This projection is
+    # intentionally additive: agent headers and retained plans can continue
+    # using their node/zone identifiers, while UI/API consumers receive the
+    # canonical name for the actual O³ machine.
+    result.setdefault("server_id", result.get("zone_id") or result.get("id"))
+    result.setdefault("server_alias", result.get("node_alias"))
+    if not result.get("server_fqdn") and result.get("node_fqdn"):
+        result["server_fqdn"] = result["node_fqdn"]
+    return result
 
 
 def _timestamp_ms(value: Any) -> int | None:

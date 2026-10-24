@@ -128,7 +128,7 @@ def build_panel_contract(config: PanelConfig, snapshot: dict[str, Any] | None = 
          "reason": None, "batch_mode": "serialized" if external else "document"},
     ]
     if not external:
-        resources.append({"id": "nodes", "label": "Nodes / O3", "icon": "nodes", "access": "write",
+        resources.append({"id": "nodes", "label": "Panel nodes", "icon": "nodes", "access": "write",
                           "operations": ["read", "o3.toggle", "profiles.manage"] + (
                               ["enable", "disable", "reset", "update"] if permits("nodes.update") else []
                           ) + (["reconnect"] if permits("nodes.reconnect") else []) + (
