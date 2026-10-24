@@ -23,6 +23,9 @@ def _item(row: dict[str, Any], panel_name: str) -> dict[str, Any]:
     raw = str(row.get("display_state") or row.get("status") or "unknown").lower()
     skipped = raw in {"ignored", "skipped"}
     healthy = raw in {"ok", "healthy", "reachable", "success", "passing", "passed"} and latency is not None
+    # Pending means that no conclusive measurement was produced. Executed
+    # failures remain failures even when routing automation is suppressed; the
+    # separate authority_state controls whether O3 may act on that evidence.
     pending = raw in {"unavailable", "not_run", "inconclusive", "stale", "unknown", "", "checking"}
     status = "skipped" if skipped else "healthy" if healthy else "pending" if pending else "failed"
     protocol = str(row.get("protocol") or "").lower()

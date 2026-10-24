@@ -4813,10 +4813,16 @@ exec sudo "$tmp"
             for item in clean:
                 item["path_authoritative"] = False
 
+        # Keep the measurement separate from its routing authority.  An Xray
+        # request that executed and failed is still a failed observation and
+        # must render as -1.  Suppression only prevents that observation from
+        # mutating route-health counters; it must not rewrite measured data to
+        # "inconclusive" (which the UI correctly presents as pending).
         if suppression_reason:
             for item in xray_results:
                 if item.get("display_state") != "ignored" and item["status"] != "ok":
-                    item["status"] = "inconclusive"
+                    item["authority_state"] = "inconclusive"
+                    item["authority_reason"] = suppression_reason
 
         circuit_payload = {
             **circuit,

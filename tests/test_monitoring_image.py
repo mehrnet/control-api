@@ -18,3 +18,22 @@ def test_server_monitoring_renderer_uses_the_saved_document_contract():
     assert "🇩🇪 Germany 98 ms" in rendered
     assert "Skipped" not in rendered
     assert "{{" not in rendered
+
+
+def test_server_monitoring_renderer_distinguishes_failed_from_pending():
+    template = """<!doctype html><html><body><main class="monitor">
+    {{#items}}<p class="{{status_tone}}">{{name}} {{latency_label}}</p>{{/items}}
+    </main></body></html>"""
+    rendered = render_monitoring_html(
+        template, {"name": "Panel"},
+        {"passing": 0, "total": 2, "monitoring_state": "attention"},
+        [
+            {
+                "remark": "Executed failure", "status": "failed",
+                "authority_state": "inconclusive", "protocol": "vless",
+            },
+            {"remark": "Not measured", "status": "not_run", "protocol": "vless"},
+        ],
+    )
+    assert 'class="failed">Executed failure -1' in rendered
+    assert 'class="pending">Not measured Pending' in rendered
