@@ -3,7 +3,8 @@ from io import BytesIO
 from PIL import Image
 
 from o3_controller.route_impact_image import (
-    FONT_PATH, _fallback_shape, render_route_impact_png,
+    FONT_PATH, _emoji_font, _emoji_sprite, _fallback_shape,
+    render_route_impact_png,
 )
 
 
@@ -17,7 +18,7 @@ def test_route_impact_png_renders_persian_names_and_before_after_paths():
         },
         "changes": [{
             "panel_id": "premium", "panel_name": "Premium",
-            "host_id": "one", "remark": "آلمان",
+            "host_id": "one", "remark": "🇩🇪 آلمان 🔄",
             "kind": "rerouted", "subscription_change": False,
             "connection_effect": "new_connections_change_ingress",
             "before": {
@@ -41,3 +42,14 @@ def test_route_impact_png_renders_persian_names_and_before_after_paths():
     assert len(image.resize((100, 100)).getcolors(maxcolors=10_001) or []) > 10
     assert _fallback_shape("Premium · آلمان") != "Premium · آلمان"
     assert _fallback_shape("Premium · آلمان").startswith("Premium · ")
+
+
+def test_country_flags_and_emoji_use_the_color_emoji_font():
+    assert _emoji_font() is not None
+    for value in ("🇩🇪", "🔄"):
+        sprite = _emoji_sprite(value, 24)
+        assert sprite is not None
+        assert sprite.mode == "RGBA"
+        assert sprite.width > 4 and sprite.height > 4
+        colors = sprite.convert("RGB").getcolors(maxcolors=100_000) or []
+        assert len(colors) > 8

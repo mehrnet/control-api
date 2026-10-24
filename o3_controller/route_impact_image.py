@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from io import BytesIO
+from functools import lru_cache
 from pathlib import Path
 import re
 from typing import Any
@@ -13,6 +14,14 @@ from PIL import Image, ImageDraw, ImageFont, features
 WIDTH = 1800
 MARGIN = 56
 FONT_PATH = Path(__file__).with_name("assets") / "Vazirmatn-Regular.ttf"
+NOTO_PATHS = (
+    Path("/usr/share/fonts/noto/NotoSans-Regular.ttf"),
+    Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+)
+EMOJI_PATHS = (
+    Path("/usr/share/fonts/noto/NotoColorEmoji.ttf"),
+    Path("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"),
+)
 HAS_RAQM = features.check("raqm")
 PERSIAN_RUN = re.compile(
     r"[\u0600-\u06ff\u200c]+(?:\s+[\u0600-\u06ff\u200c]+)*"
@@ -35,6 +44,80 @@ COLORS = {
 
 def _font(size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(str(FONT_PATH), size=size)
+
+
+@lru_cache(maxsize=1)
+def _emoji_font() -> ImageFont.FreeTypeFont | None:
+    for path in EMOJI_PATHS:
+        if not path.is_file():
+            continue
+        try:
+            # Noto Color Emoji ships a fixed 109 px bitmap strike. Individual
+            # glyphs are rendered at that strike and scaled to the text line.
+            return ImageFont.truetype(str(path), size=109)
+        except OSError:
+            continue
+    return None
+
+
+def _is_emoji(char: str) -> bool:
+    value = ord(char)
+    return (
+        0x1F1E6 <= value <= 0x1F1FF or 0x1F300 <= value <= 0x1FAFF
+        or 0x2600 <= value <= 0x27BF
+    )
+
+
+def _text_runs(value: str) -> list[tuple[str, bool]]:
+    """Split text without breaking flags, modifiers, or ZWJ emoji sequences."""
+    runs: list[tuple[str, bool]] = []
+    index = 0
+    while index < len(value):
+        if not _is_emoji(value[index]):
+            end = index + 1
+            while end < len(value) and not _is_emoji(value[end]):
+                end += 1
+            runs.append((value[index:end], False))
+            index = end
+            continue
+        end = index + 1
+        # Country flags are pairs of regional indicator symbols.
+        if (0x1F1E6 <= ord(value[index]) <= 0x1F1FF and end < len(value)
+                and 0x1F1E6 <= ord(value[end]) <= 0x1F1FF):
+            end += 1
+        while end < len(value):
+            codepoint = ord(value[end])
+            if codepoint in {0xFE0E, 0xFE0F} or 0x1F3FB <= codepoint <= 0x1F3FF:
+                end += 1
+                continue
+            if codepoint == 0x200D and end + 1 < len(value):
+                end += 2
+                continue
+            break
+        runs.append((value[index:end], True))
+        index = end
+    return runs
+
+
+@lru_cache(maxsize=512)
+def _emoji_sprite(value: str, size: int) -> Image.Image | None:
+    font = _emoji_font()
+    if font is None:
+        return None
+    canvas = Image.new("RGBA", (180, 180), (0, 0, 0, 0))
+    painter = ImageDraw.Draw(canvas)
+    try:
+        painter.text((8, 4), value, font=font, embedded_color=True)
+    except (OSError, ValueError):
+        return None
+    alpha = canvas.getchannel("A")
+    box = alpha.getbbox()
+    if not box:
+        return None
+    glyph = canvas.crop(box)
+    target_height = max(1, int(size * 1.05))
+    target_width = max(1, round(glyph.width * target_height / glyph.height))
+    return glyph.resize((target_width, target_height), Image.Resampling.LANCZOS)
 
 
 def _rtl(value: str) -> bool:
@@ -61,12 +144,39 @@ def _text(draw: ImageDraw.ImageDraw, xy: tuple[int, int], value: Any,
     if requires_rtl and HAS_RAQM:
         options["direction"] = "rtl"
         options["language"] = "fa"
-    try:
-        draw.text(xy, text, **options)
-    except (KeyError, TypeError):
-        options.pop("direction", None)
-        options.pop("language", None)
-        draw.text(xy, text, **options)
+    runs = _text_runs(text)
+    if not any(is_emoji for _, is_emoji in runs) or _emoji_font() is None:
+        try:
+            draw.text(xy, text, **options)
+        except (KeyError, TypeError):
+            options.pop("direction", None)
+            options.pop("language", None)
+            draw.text(xy, text, **options)
+        return
+
+    font_size = int(getattr(font, "size", 18))
+    sprites = [
+        _emoji_sprite(run, font_size) if is_emoji else None
+        for run, is_emoji in runs
+    ]
+    widths = [
+        sprite.width if sprite is not None else int(draw.textlength(run, font=font))
+        for (run, _), sprite in zip(runs, sprites)
+    ]
+    x, y = xy
+    if anchor and "r" in anchor:
+        x -= sum(widths)
+    baseline_y = y - font_size if anchor and "a" in anchor else y
+    for (run, _), sprite, width in zip(runs, sprites, widths):
+        if sprite is not None:
+            emoji_y = baseline_y + max(0, (font_size - sprite.height) // 2)
+            draw.bitmap((int(x), int(emoji_y)), sprite)
+        else:
+            run_options = {"font": font, "fill": fill}
+            if _rtl(run) and HAS_RAQM:
+                run_options.update({"direction": "rtl", "language": "fa"})
+            draw.text((x, baseline_y), run, **run_options)
+        x += width
 
 
 def _fit(draw: ImageDraw.ImageDraw, value: Any, font: ImageFont.FreeTypeFont,
