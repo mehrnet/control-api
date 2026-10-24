@@ -119,6 +119,36 @@ def screenshot_monitoring_html(document: str, *, timeout_ms: int = 15_000,
                       if (!outputHeight) outputHeight = Math.round(naturalHeight * outputWidth / naturalWidth);
                       outputWidth = Math.min(3840, Math.max(320, Math.round(outputWidth)));
                       outputHeight = Math.min(2160, Math.max(240, Math.round(outputHeight)));
+                      return {width: outputWidth, height: outputHeight};
+                    }""",
+                    [width, height],
+                )
+                page.set_viewport_size(output)
+                # Width/height media queries can change the target after the first
+                # viewport adjustment. Recompute an omitted dimension from the
+                # settled layout so width-only images neither clip nor retain slack.
+                if width is None or height is None:
+                    output = page.evaluate(
+                        """([requestedWidth, requestedHeight]) => {
+                          const box = document.querySelector('.monitor').getBoundingClientRect();
+                          let outputWidth = requestedWidth;
+                          let outputHeight = requestedHeight;
+                          if (!outputWidth) outputWidth = Math.round(box.width * outputHeight / Math.max(1, box.height));
+                          if (!outputHeight) outputHeight = Math.round(box.height * outputWidth / Math.max(1, box.width));
+                          return {
+                            width: Math.min(3840, Math.max(320, Math.round(outputWidth))),
+                            height: Math.min(2160, Math.max(240, Math.round(outputHeight))),
+                          };
+                        }""",
+                        [width, height],
+                    )
+                    page.set_viewport_size(output)
+                page.evaluate(
+                    """([outputWidth, outputHeight]) => {
+                      const target = document.querySelector('.monitor');
+                      const box = target.getBoundingClientRect();
+                      const naturalWidth = Math.max(1, box.width);
+                      const naturalHeight = Math.max(1, box.height);
                       const scale = Math.min(outputWidth / naturalWidth, outputHeight / naturalHeight);
                       const left = Math.max(0, (outputWidth - naturalWidth * scale) / 2);
                       const top = Math.max(0, (outputHeight - naturalHeight * scale) / 2);
@@ -131,11 +161,9 @@ def screenshot_monitoring_html(document: str, *, timeout_ms: int = 15_000,
                       target.style.top = `${top}px`;
                       target.style.transformOrigin = 'top left';
                       target.style.transform = `scale(${scale})`;
-                      return {width: outputWidth, height: outputHeight};
                     }""",
-                    [width, height],
+                    [output["width"], output["height"]],
                 )
-                page.set_viewport_size(output)
                 return page.screenshot(
                     type="png", timeout=timeout_ms, animations="disabled",
                     clip={"x": 0, "y": 0, "width": output["width"], "height": output["height"]},
