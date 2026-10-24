@@ -7,7 +7,8 @@ import json
 from o3_controller import reconcile
 from o3_controller.reconcile import (
     _node_connect_ipv4, _physical_build_command, desired_state_fingerprint,
-    retire_node_registrations, suspend_zone_runtime, verify_node_registrations,
+    refresh_node_registrations, retire_node_registrations, suspend_zone_runtime,
+    verify_node_registrations,
     verify_zone_current,
 )
 
@@ -45,6 +46,52 @@ def test_panel_node_name_contains_o3_alias_and_direct_address(tmp_path):
     }, Path(tmp_path / "desired"))
     assert command[command.index("--node-name") + 1] == "o3-sv10-203.0.113.17"
     assert command[command.index("--node-address") + 1] == "203.0.113.17"
+
+
+def test_registration_refresh_uses_canonical_desired_state_material(tmp_path, monkeypatch):
+    settings = SimpleNamespace(database_path=tmp_path / "o3.sqlite3")
+
+    class Store:
+        def zone_connection(self, zone_id):
+            assert zone_id == "sv1"
+            return {
+                "zone_id": zone_id, "role": "physical", "node_number": 1,
+                "address": "n-sv1.o3.w4r.app", "observed_ipv4": "203.0.113.17",
+                "api_url": "http://203.0.113.17:63003", "api_token": "token",
+            }
+
+    calls = []
+
+    def fake_run(command, timeout=900):
+        calls.append(command)
+        if "build_physical_state.py" in " ".join(map(str, command)):
+            output = Path(command[command.index("--output") + 1])
+            output.mkdir(parents=True, exist_ok=True)
+            (output / "registrations.json").write_text(json.dumps([{
+                "panel_id": "panel", "container": "o3-panel",
+                "body": {"name": "o3-sv1-203.0.113.17", "port": 60001},
+                "management_ports": [],
+            }]))
+            return "{}"
+        assert Path(command[command.index("--registrations") + 1]) == (
+            tmp_path / "desired" / "sv1" / "registrations.json"
+        )
+        return json.dumps([{
+            "panel_id": "panel", "container": "o3-panel", "status": "existing",
+            "node_id": "7", "panel_stable": True,
+        }])
+
+    monkeypatch.setattr(reconcile, "_run", fake_run)
+    monkeypatch.setattr(reconcile, "_agent_request", lambda *args, **kwargs: {
+        "generation": 7, "plan_id": 9,
+    })
+
+    refresh_node_registrations(
+        settings, Store(), "sv1", panel_id="panel", defer_verification=True,
+    )
+
+    build = calls[0]
+    assert Path(build[build.index("--output") + 1]) == tmp_path / "desired" / "sv1"
 
 
 def test_deferred_registration_verification_is_short_and_commits_after_gate(

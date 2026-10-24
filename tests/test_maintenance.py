@@ -101,6 +101,58 @@ def test_cleanup_can_be_scoped_to_one_panel(monkeypatch):
     assert Client.visited == ["target"]
 
 
+def test_cleanup_preserves_node_with_active_deterministic_zone_identity(monkeypatch):
+    config = PanelConfig(
+        id="panel", name="Panel", base_url="https://panel",
+        username="admin", password="secret", verify_tls=False,
+    )
+
+    class Store:
+        forgotten = []
+
+        def desired_panel_node_ids(self):
+            # A staged registration has not reached the durable ledger yet.
+            return {}
+
+        def zone_connections(self):
+            return [{
+                "zone_id": "node-51c01407", "role": "physical",
+                "lifecycle_state": "active", "observed_ipv4": "167.233.212.152",
+            }]
+
+        def panel_configs(self):
+            return (config,)
+
+        def forget_panel_node_registration(self, panel_id, node_id):
+            self.forgotten.append((panel_id, node_id))
+
+    class Client:
+        deleted = []
+
+        def __init__(self, value):
+            pass
+
+        def authenticate(self):
+            pass
+
+        def get(self, path):
+            return [{
+                "id": 249,
+                "name": "o3-node-51c01407-167.233.212.152 · core 1",
+            }]
+
+        def delete(self, path):
+            self.deleted.append(path)
+
+    monkeypatch.setattr(maintenance, "PanelClient", Client)
+    store = Store()
+    result = maintenance.cleanup_orphan_panel_nodes(store)
+
+    assert result["status"] == "ok"
+    assert Client.deleted == []
+    assert store.forgotten == []
+
+
 def test_cleanup_native_xui_removes_only_hidden_orphan_workers(monkeypatch):
     config = PanelConfig(
         id="kovira", name="Kovira", base_url="https://panel",

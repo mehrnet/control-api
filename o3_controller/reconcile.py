@@ -11,6 +11,7 @@ import time
 import re
 import urllib.error
 import urllib.request
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -438,10 +439,16 @@ def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *
     if zone["role"] != "physical":
         return {"zone_id": zone_id, "registrations": 0}
     tools = Path(os.getenv("O3_AGENT_TOOLS", "/app/agent_tools"))
-    repair_root = settings.database_path.parent / "desired-repairs"
-    repair_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.TemporaryDirectory(prefix=f"{zone_id}-", dir=repair_root) as temporary:
-        state_dir = Path(temporary)
+    # Registration credentials are runtime material.  In particular,
+    # PasarGuard pins the worker's self-signed certificate and API key in its
+    # node record.  Rendering a throw-away state directory here would mint a
+    # different pair, update the panel with it, and leave the already-running
+    # worker presenting its durable pair.  Always render this narrow refresh
+    # through the canonical desired-state directory, which owns the durable
+    # credential material delivered to the agent.
+    state_dir = settings.database_path.parent / "desired" / zone_id
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with nullcontext():
         _run(_physical_build_command(settings, store, zone, state_dir))
         status = _agent_request(zone, "/v1/status?verify_runtime=1")
         command = [

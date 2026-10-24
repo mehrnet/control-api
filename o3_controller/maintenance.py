@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 from typing import Any
+from urllib.parse import urlsplit
 
 from .client import PanelClient, PanelError, panel_client
 from .store import Store
@@ -16,6 +17,40 @@ O3_NODE_NAME = re.compile(
     r"O3\s+.+\ssv(?:10|[0-9])(?:\s*·.*)?)$",
     re.IGNORECASE,
 )
+
+
+def _active_zone_node_prefixes(store: Store) -> set[str]:
+    """Names that still belong to a live physical O3 zone.
+
+    The durable registration ledger is normally the cleanup allow-list.  It
+    can be temporarily absent while a registration repair is staged, though.
+    A cleanup run must never turn that recoverable condition into customer
+    downtime by deleting a node whose deterministic identity still resolves
+    to an enabled physical zone.
+    """
+    loader = getattr(store, "zone_connections", None)
+    if not callable(loader):
+        return set()
+    prefixes: set[str] = set()
+    for zone in loader():
+        if str(zone.get("role") or "") != "physical":
+            continue
+        if str(zone.get("lifecycle_state") or "active") in {"retiring", "retired"}:
+            continue
+        address = str(zone.get("observed_ipv4") or "").strip()
+        if not address:
+            address = str(urlsplit(str(zone.get("api_url") or "")).hostname or "").strip()
+        if not address:
+            continue
+        prefixes.add(f"o3-{str(zone.get('zone_id') or '').lower()}-{address}".casefold())
+    return prefixes
+
+
+def belongs_to_active_o3_zone(node: dict[str, Any], prefixes: set[str]) -> bool:
+    name = str(node.get("name") or "").strip().casefold()
+    if name.startswith("o3 "):
+        name = name[3:].lstrip()
+    return any(name == prefix or name.startswith(prefix + " ") for prefix in prefixes)
 
 
 def is_o3_node(node: dict[str, Any]) -> bool:
@@ -33,6 +68,7 @@ def cleanup_orphan_panel_nodes(
     maintenance pass sees and removes the node again.
     """
     desired = store.desired_panel_node_ids()
+    active_zone_prefixes = _active_zone_node_prefixes(store)
     removed: list[dict[str, str]] = []
     failures: list[dict[str, str]] = []
     for config in store.panel_configs():
@@ -60,7 +96,8 @@ def cleanup_orphan_panel_nodes(
         keep = desired.get(config.id, set())
         for node in nodes:
             node_id = str(node.get("id") or "")
-            if not node_id or not is_o3_node(node) or node_id in keep:
+            if (not node_id or not is_o3_node(node) or node_id in keep
+                    or belongs_to_active_o3_zone(node, active_zone_prefixes)):
                 continue
             try:
                 if config.panel_type == "xui":
