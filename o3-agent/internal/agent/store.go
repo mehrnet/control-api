@@ -132,3 +132,11 @@ func (s Store) LoadIncarnation(state *IncarnationState) error {
 func (s Store) SaveIncarnation(state IncarnationState) error {
 	return s.save("incarnation.json", state)
 }
+
+func (s Store) LoadDataPlaneRepairs(state *map[string]dataPlaneRepairState) error {
+	return s.load("data-plane-repairs.json", state)
+}
+
+func (s Store) SaveDataPlaneRepairs(state map[string]dataPlaneRepairState) error {
+	return s.save("data-plane-repairs.json", state)
+}

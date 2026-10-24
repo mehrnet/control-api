@@ -1214,6 +1214,36 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             )
             checkpoint("inventory-complete", {"panel_id": panel_id, "scan_id": scan_id})
             return {"panel_id": panel_id, "scan_id": scan_id}
+        if kind == "panel.node-audit":
+            panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
+            if not panel_id:
+                raise ValueError("panel node audit job has no panel id")
+            return run_panel_node_audit(panel_id, operation_id=operation_id)
+        if kind == "panel.node-repair":
+            panel_id = str(payload.get("panel_id") or "")
+            zone_id = str(payload.get("zone_id") or "")
+            container_name = str(payload.get("container_name") or "")
+            if not panel_id or not zone_id:
+                raise ValueError("targeted panel node repair is incomplete")
+            deadline_at_ms = int(payload.get("deadline_at_ms") or 0)
+            if deadline_at_ms and int(time.time() * 1000) > deadline_at_ms:
+                raise RuntimeError(
+                    "targeted panel node repair deadline expired; fresh evidence required"
+                )
+            checkpoint("targeted-registration", {
+                "panel_id": panel_id, "zone_id": zone_id,
+                "container_name": container_name,
+            })
+            result = refresh_node_registrations(
+                settings, store, zone_id, force_existing=True,
+                panel_id=panel_id, container_name=container_name or None,
+                operation_id=operation_id,
+            )
+            checkpoint("post-repair-verification", {
+                "panel_id": panel_id, "zone_id": zone_id,
+                "registrations": result.get("registrations", 0),
+            })
+            return result
         if kind == "panel.version-bump":
             panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
             panel = store.panel_config(panel_id)
@@ -2087,6 +2117,71 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         store.request_panel_inventory(panel_id)
         return job
 
+    def run_panel_node_audit(panel_id: str, *, scan_id: int | None = None,
+                             allow_repair: bool = True,
+                             operation_id: str | None = None) -> dict[str, Any]:
+        """Correlate retained panel state with fresh agent telemetry.
+
+        This read-only audit runs independently from inventory fetching. Only
+        confirmed registration failures create a narrowly scoped mutation.
+        Container/listener recovery remains owned by the affected agent.
+        """
+        health = store.panel_node_registration_health(panel_id).get(panel_id, {})
+        audit = store.record_panel_node_health_evidence(
+            panel_id, health, scan_id=scan_id,
+        )
+        queued: list[str] = []
+        if allow_repair and health.get("authoritative"):
+            for incident in audit.get("incidents") or []:
+                if not incident.get("confirmed") or incident.get("event_type") not in {
+                    "node.health.panel_registration_missing",
+                    "node.health.panel_node_disconnected",
+                }:
+                    continue
+                evidence = incident.get("evidence") or {}
+                if evidence.get("agent_state") != "online":
+                    continue
+                zone_id = str(evidence.get("zone_id") or "")
+                container_name = str(evidence.get("container_name") or "")
+                if not zone_id:
+                    continue
+                job = store.enqueue_reconciliation(
+                    f"panel-node-repair:{panel_id}:{zone_id}:{container_name or 'default'}",
+                    "panel.node-repair", scope_type="panel-node",
+                    scope_id=f"{panel_id}:{zone_id}:{container_name}",
+                    trigger="panel.node-health", priority=105, max_attempts=3,
+                    lane="node", exclusion_key=f"panel-node:{panel_id}:{zone_id}",
+                    payload={
+                        "panel_id": panel_id, "zone_id": zone_id,
+                        "container_name": container_name,
+                        "incident_key": incident.get("incident_key"),
+                        "deadline_at_ms": int(time.time() * 1000) + 10 * 60_000,
+                    },
+                    reason=(
+                        f"confirmed targeted registration recovery for {panel_id}/"
+                        f"{zone_id}/{container_name or 'default'}"
+                    ),
+                )
+                queued.append(str(job["work_key"]))
+        operation_event(
+            operation_id, "panel.node-health",
+            f"Correlated master and agent evidence for {panel_id}",
+            level="warning" if audit.get("observed") else "info",
+            details={
+                "panel_id": panel_id, "scan_id": scan_id,
+                "expected": health.get("expected", 0),
+                "healthy": sum(
+                    item.get("diagnosis") == "healthy"
+                    for item in health.get("evidence", [])
+                ),
+                "observed_incidents": audit.get("observed", 0),
+                "confirmed_incidents": audit.get("confirmed", 0),
+                "queued_repairs": queued, "evidence": health.get("evidence", []),
+            },
+        )
+        return {"panel_id": panel_id, "scan_id": scan_id, "health": health,
+                "audit": audit, "queued_repairs": queued}
+
     def host_management_authority(panel_id: str) -> tuple[bool, str | None]:
         config = store.panel_config(panel_id)
         if config is None:
@@ -2175,11 +2270,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             # The panel transport failed, but agent-side evidence remains
             # valuable. Correlate it with the retained last-good master
             # snapshot without scheduling mutations from stale inventory.
-            retained_health = store.panel_node_registration_health(panel_id).get(
-                panel_id, {}
-            )
-            store.record_panel_node_health_evidence(
-                panel_id, retained_health, scan_id=None,
+            run_panel_node_audit(
+                panel_id, scan_id=None, allow_repair=False,
+                operation_id=operation_id,
             )
             raise
 
@@ -2274,83 +2367,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     reason=("published inventory made managed-host intent actionable: "
                             + ", ".join(resumable[:20])),
                 )
-            registration_health = store.panel_node_registration_health(panel_id).get(
-                panel_id, {}
-            )
-            node_audit = store.record_panel_node_health_evidence(
-                panel_id, registration_health, scan_id=scan_id,
-            )
-            if not failures and not publication.get("held"):
-                repair_zone_ids = list(
-                    registration_health.get("repair_zone_ids") or []
-                ) if registration_health.get("authoritative") else []
-                confirmed_registration_repairs = {
-                    str((item.get("evidence") or {}).get("zone_id") or "")
-                    for item in node_audit.get("incidents") or []
-                    if item.get("confirmed") and item.get("event_type") in {
-                        "node.health.panel_registration_missing",
-                        "node.health.panel_node_disconnected",
-                    }
-                }
-                repair_zone_ids = [
-                    zone_id for zone_id in repair_zone_ids
-                    if zone_id in confirmed_registration_repairs
-                ]
-                for zone_id in repair_zone_ids:
-                    store.enqueue_reconciliation(
-                        f"zone-reconcile:{zone_id}", "zone.reconcile",
-                        scope_type="zone", scope_id=zone_id,
-                        trigger="panel.node-health", priority=105,
-                        payload={"zone_id": zone_id, "force_node_refresh": True},
-                        reason=(
-                            f"repair missing or disconnected {panel_id} node "
-                            f"registration after authoritative scan {scan_id}"
-                        ),
-                    )
-                if repair_zone_ids:
-                    operation_event(
-                        operation_id, "scan.panel.node-repair-queued",
-                        f"Queued {panel.name} node registration recovery",
-                        level="warning",
-                        details={
-                            "panel_id": panel_id,
-                            "scan_id": scan_id,
-                            "zone_ids": repair_zone_ids,
-                            "missing_zone_ids": registration_health.get(
-                                "missing_zone_ids", []
-                            ),
-                            "disconnected_zone_ids": registration_health.get(
-                                "disconnected_zone_ids", []
-                            ),
-                            "agent_offline_zone_ids": registration_health.get(
-                                "agent_offline_zone_ids", []
-                            ),
-                            "container_failed_zone_ids": registration_health.get(
-                                "container_failed_zone_ids", []
-                            ),
-                            "data_plane_failed_zone_ids": registration_health.get(
-                                "data_plane_failed_zone_ids", []
-                            ),
-                        },
-                    )
-            operation_event(
-                operation_id, "scan.panel.node-health",
-                f"Correlated panel and agent node health for {panel.name}",
-                level="warning" if node_audit.get("observed") else "info",
-                details={
-                    "panel_id": panel_id, "scan_id": scan_id,
-                    "expected": registration_health.get("expected", 0),
-                    "healthy": sum(
-                        item.get("diagnosis") == "healthy"
-                        for item in registration_health.get("evidence", [])
-                    ),
-                    "observed_incidents": node_audit.get("observed", 0),
-                    "confirmed_incidents": node_audit.get("confirmed", 0),
-                    "inventory_authoritative": bool(
-                        registration_health.get("authoritative")
-                    ),
-                    "evidence": registration_health.get("evidence", []),
-                },
+            run_panel_node_audit(
+                panel_id, scan_id=scan_id, operation_id=operation_id,
             )
             return scan_id
         except Exception as exc:
@@ -2547,6 +2565,35 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     error=str(exc),
                 )
             if stop_event.wait(15):
+                return
+
+    def panel_node_health_loop() -> None:
+        """Schedule control/data-plane audits independently of panel scans."""
+        if stop_event.wait(20):
+            return
+        while not stop_event.is_set():
+            started = time.monotonic()
+            scheduled: list[str] = []
+            failures: list[dict[str, str]] = []
+            for panel in store.panel_configs():
+                try:
+                    job = store.enqueue_reconciliation(
+                        f"panel-node-audit:{panel.id}", "panel.node-audit",
+                        scope_type="panel", scope_id=panel.id,
+                        trigger="scheduled.node-health", priority=75,
+                        payload={"panel_id": panel.id}, max_attempts=3,
+                        reason="scheduled independent master/agent node health audit",
+                    )
+                    scheduled.append(str(job["work_key"]))
+                except Exception as exc:
+                    failures.append({"panel_id": panel.id, "error": str(exc)})
+            store.record_worker_health(
+                "panel-node-health", success=not failures,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error=failures[0]["error"] if failures else None,
+                details={"scheduled": scheduled, "failures": failures},
+            )
+            if stop_event.wait(60):
                 return
 
     def maintenance_once(*, force_deep: bool = False) -> dict[str, Any]:
@@ -3599,6 +3646,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             app.state.o3_panel_fingerprints = worker
             worker = start_worker("panel-freshness", panel_freshness_loop)
             app.state.o3_panel_freshness = worker
+            worker = start_worker("panel-node-health", panel_node_health_loop)
+            app.state.o3_panel_node_health = worker
         if settings.maintenance_interval_seconds > 0:
             worker = start_worker("maintenance", maintenance_loop)
             app.state.o3_maintenance = worker

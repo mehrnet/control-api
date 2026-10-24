@@ -99,11 +99,11 @@ type Service struct {
 }
 
 type dataPlaneRepairState struct {
-	ConsecutiveFailures int
-	LastRestart         time.Time
-	AttemptedGeneration uint64
-	Phase               string
-	Error               string
+	ConsecutiveFailures int       `json:"consecutive_failures"`
+	LastRestart         time.Time `json:"last_restart,omitempty"`
+	AttemptedGeneration uint64    `json:"attempted_generation,omitempty"`
+	Phase               string    `json:"phase,omitempty"`
+	Error               string    `json:"error,omitempty"`
 }
 
 type dataPlaneRepairEvent struct {
@@ -326,7 +326,11 @@ func New(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load agent identity: %w", err)
 	}
-	service := &Service{cfg: cfg, store: store, identity: identity, docker: dockerruntime.Docker{Concurrency: cfg.Concurrency, Timeout: 45 * time.Second, Stagger: cfg.ContainerStagger}, nft: nft.CommandRunner{}, host: host, started: time.Now(), dataPlaneRepairs: map[string]dataPlaneRepairState{}}
+	repairState := map[string]dataPlaneRepairState{}
+	if err := store.LoadDataPlaneRepairs(&repairState); err != nil {
+		return nil, fmt.Errorf("load durable data-plane repair state: %w", err)
+	}
+	service := &Service{cfg: cfg, store: store, identity: identity, docker: dockerruntime.Docker{Concurrency: cfg.Concurrency, Timeout: 45 * time.Second, Stagger: cfg.ContainerStagger}, nft: nft.CommandRunner{}, host: host, started: time.Now(), dataPlaneRepairs: repairState}
 	if err := store.LoadUpdate(&service.updateState); err != nil {
 		return nil, fmt.Errorf("load update state: %w", err)
 	}
@@ -935,7 +939,12 @@ func failedDataPlaneContainers(
 // cooldown so a persistent panel/configuration error cannot create a loop.
 func (s *Service) repairLocalDataPlane(
 	ctx context.Context, applied model.AppliedState,
-) error {
+) (resultErr error) {
+	defer func() {
+		if err := s.store.SaveDataPlaneRepairs(s.dataPlaneRepairs); err != nil && resultErr == nil {
+			resultErr = fmt.Errorf("persist data-plane repair state: %w", err)
+		}
+	}()
 	check := verifyLocalDataPlane(ctx, applied.Routes)
 	failed := failedDataPlaneContainers(check, applied.Containers)
 	failedNames := make(map[string]bool, len(failed))

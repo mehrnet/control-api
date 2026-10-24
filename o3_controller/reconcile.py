@@ -415,6 +415,8 @@ def _fail_registration_gate(
 
 def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *,
                                force_existing: bool = False,
+                               panel_id: str | None = None,
+                               container_name: str | None = None,
                                operation_id: str | None = None) -> dict[str, Any]:
     """Refresh panel node endpoints without touching containers or data-plane routes."""
     zone = store.zone_connection(zone_id)
@@ -438,6 +440,10 @@ def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *
     ]
     if operation_id:
         command.extend(["--operation-id", operation_id])
+    if panel_id:
+        command.extend(["--only-panel-id", str(panel_id)])
+    if container_name:
+        command.extend(["--only-container", str(container_name)])
     if force_existing:
         command.append("--force-update-existing")
     output = _run(command)
@@ -463,6 +469,8 @@ def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *
     )
     return {
         "zone_id": zone_id,
+        "panel_id": panel_id,
+        "container_name": container_name,
         "address": _node_connect_ipv4(zone),
         "registrations": len(registrations),
         "results": registrations,

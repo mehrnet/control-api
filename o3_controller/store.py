@@ -81,11 +81,13 @@ def reconciliation_lane(kind: str) -> str:
     if value in {
         "zone.ip-change", "agent.release", "zone.reconcile", "zone.drain",
         "zone.retire", "zone.classify", "zone.role-transition",
+        "panel.node-repair",
     }:
         return "node"
     if value in {
         "panel.scan", "panel.fingerprint", "panel.inventory", "panel.action",
         "panel.version-bump", "host.manage", "scope.change", "scope.finalize",
+        "panel.node-audit",
     }:
         return "panel"
     return "maintenance"
@@ -12147,6 +12149,20 @@ class Store:
                 "SELECT id FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"
             ).fetchone()
             plan_rows = db.execute("SELECT zone_id,plan_id FROM zone_plan_state").fetchall()
+            node_incident_rows = db.execute(
+                """SELECT panel_id,entity_id,event_type,state,severity,summary,
+                          consecutive_observations,required_observations,last_observed_at_ms
+                   FROM panel_inventory_incidents
+                   WHERE state!='resolved' AND event_type LIKE 'node.health.%'
+                   ORDER BY last_observed_at_ms DESC"""
+            ).fetchall()
+            node_repair_rows = db.execute(
+                """SELECT scope_id,status,phase,attempts,max_attempts,error,updated_at
+                   FROM reconciliation_jobs
+                   WHERE kind='panel.node-repair'
+                     AND status IN ('pending','running','dead','blocked')
+                   ORDER BY updated_at DESC"""
+            ).fetchall()
         by_panel: dict[str, list[dict[str, Any]]] = {}
         for row in profiles:
             item = dict(row)
@@ -12174,6 +12190,26 @@ class Store:
             zone_current[str(row["zone_id"])] = payload
         plan_by_zone = {str(row["zone_id"]): int(row["plan_id"] or 0) for row in plan_rows}
         latest_plan_id = int(latest_plan["id"]) if latest_plan else 0
+        recovery_by_panel: dict[str, dict[str, Any]] = {}
+        for row in node_incident_rows:
+            recovery_by_panel.setdefault(str(row["panel_id"]), {
+                "incidents": [], "repairs": [],
+            })["incidents"].append({
+                "entity_id": str(row["entity_id"]),
+                "diagnosis": str(row["event_type"]).removeprefix("node.health."),
+                "state": str(row["state"]), "severity": str(row["severity"]),
+                "summary": str(row["summary"]),
+                "observations": int(row["consecutive_observations"] or 0),
+                "required_observations": int(row["required_observations"] or 0),
+                "last_observed_at_ms": int(row["last_observed_at_ms"] or 0),
+            })
+        for row in node_repair_rows:
+            parts = str(row["scope_id"] or "").split(":", 2)
+            if not parts:
+                continue
+            recovery_by_panel.setdefault(parts[0], {
+                "incidents": [], "repairs": [],
+            })["repairs"].append(dict(row))
         now_ms = int(time.time() * 1000)
         health_by_panel: dict[str, dict[str, Any]] = {}
         native_registered_by_panel: dict[str, set[str]] = {}
@@ -12268,6 +12304,19 @@ class Store:
                 node_health["expected"] > 0 and
                 node_health["connected"] == node_health["expected"]
             )
+            recovery = recovery_by_panel.get(item["panel_id"], {
+                "incidents": [], "repairs": [],
+            })
+            recovery["state"] = (
+                "repairing" if any(
+                    row.get("status") in {"pending", "running"}
+                    for row in recovery["repairs"]
+                ) else "failed" if any(
+                    row.get("status") in {"dead", "blocked"}
+                    for row in recovery["repairs"]
+                ) else "degraded" if recovery["incidents"] else "healthy"
+            )
+            node_health["recovery"] = recovery
             item["o3_node_health"] = node_health
             if item.get("panel_type") == "xui":
                 selected = set(item.get("xui_node_zone_ids") or [])

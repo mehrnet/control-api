@@ -27,6 +27,30 @@ type fakeOptimizer struct {
 	snapshot          netopt.Snapshot
 }
 
+func TestDataPlaneRepairStatePersistsAcrossAgentRestart(t *testing.T) {
+	dir := t.TempDir()
+	store := Store{Dir: dir}
+	want := map[string]dataPlaneRepairState{
+		"o3-panel-a": {
+			ConsecutiveFailures: 1,
+			LastRestart:         time.Date(2026, time.October, 24, 10, 0, 0, 0, time.UTC),
+			AttemptedGeneration: 42,
+			Phase:               "repairing",
+		},
+	}
+	if err := store.SaveDataPlaneRepairs(want); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]dataPlaneRepairState{}
+	if err := store.LoadDataPlaneRepairs(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got["o3-panel-a"].AttemptedGeneration != 42 ||
+		!got["o3-panel-a"].LastRestart.Equal(want["o3-panel-a"].LastRestart) {
+		t.Fatalf("repair state did not survive restart: %+v", got)
+	}
+}
+
 func (f *fakeOptimizer) Reconcile(context.Context, string) error {
 	f.once.Do(func() { close(f.reconciled) })
 	return nil

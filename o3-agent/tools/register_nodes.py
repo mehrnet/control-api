@@ -546,6 +546,8 @@ def main() -> None:
     parser.add_argument("--zone-id", required=True)
     parser.add_argument("--generation", type=int, default=0)
     parser.add_argument("--operation-id")
+    parser.add_argument("--only-panel-id")
+    parser.add_argument("--only-container")
     parser.add_argument(
         "--defer-commit", action="store_true",
         help="Return fenced registration proofs; the controller commits after its agent gate.",
@@ -660,6 +662,19 @@ def main() -> None:
              mutation["claim_token"], int(mutation["lease_epoch"])),
         )
     registrations = [] if args.retire_all else json.loads(Path(args.registrations).read_text())
+    targeted = bool(args.only_panel_id or args.only_container)
+    if args.only_panel_id:
+        registrations = [
+            item for item in registrations
+            if str(item.get("panel_id") or "") == str(args.only_panel_id)
+        ]
+    if args.only_container:
+        registrations = [
+            item for item in registrations
+            if str(item.get("container") or "") == str(args.only_container)
+        ]
+    if targeted and not registrations:
+        raise SystemExit("targeted registration does not exist in desired state")
     requested_registration_count = len(registrations)
     zone = db.execute(
         "SELECT address,role FROM o3_zones WHERE zone_id=?",
@@ -999,6 +1014,8 @@ def main() -> None:
         (args.zone_id,),
     ).fetchall()
     for tracked in stale:
+        if targeted:
+            continue
         key = (str(tracked["panel_id"]), str(tracked["container_name"]))
         if key in desired_keys:
             continue
@@ -1077,7 +1094,7 @@ def main() -> None:
         desired_remote.setdefault(str(registration["panel_id"]), set()).add(
             node_identity(registration["body"])
         )
-    panels = db.execute(
+    panels = [] if targeted else db.execute(
         """SELECT * FROM panel_registry
            WHERE enabled=1 AND deleted=0 AND panel_type='managed'
            ORDER BY panel_id"""
