@@ -281,6 +281,15 @@ def test_registration_reuses_one_panel_session_and_verifies_once(tmp_path, monke
 def test_native_xui_registration_mirrors_template_tests_and_enrolls(monkeypatch):
     module = load_module()
     calls = []
+    master_inbounds = [
+        {"id": 1, "nodeId": None, "enable": True, "port": 443,
+         "protocol": "vless", "remark": "local", "settings": "{}",
+         "streamSettings": "{}", "sniffing": "{}", "tag": "in-443-tcp",
+         "clientStats": [{"email": "user", "up": 10, "down": 20}]},
+        {"id": 2, "nodeId": None, "enable": True, "port": 2053,
+         "protocol": "vless", "tag": "in-2053-tcp"},
+    ]
+    worker_inbounds = []
 
     class Session:
         def __init__(self, base, *args):
@@ -313,22 +322,24 @@ def test_native_xui_registration_mirrors_template_tests_and_enrolls(monkeypatch)
             if path == "/panel/api/nodes/probe/17":
                 return {"status": "online", "latencyMs": 12}
             if path == "/panel/api/inbounds/list":
-                return [
-                    {"id": 1, "nodeId": None, "enable": True, "port": 443,
-                     "protocol": "vless", "remark": "local", "settings": "{}",
-                     "streamSettings": "{}", "sniffing": "{}", "tag": "in-443-tcp",
-                     "clientStats": [{"email": "user", "up": 10, "down": 20}]},
-                    {"id": 2, "nodeId": None, "enable": True, "port": 2053,
-                     "protocol": "vless", "tag": "in-2053-tcp"},
-                ]
+                return master_inbounds if "master" in self.base else worker_inbounds
             if path == "/panel/api/hosts/list":
                 return [{"inboundIds": [1], "hosts": ["edge.example.com:443"]}]
             if path == "/panel/api/inbounds/add":
-                assert value["nodeId"] == 17
-                assert value["excludeFromSub"] is True
-                assert value["tag"] == ""
-                assert value["clientStats"] == []
-                return {"id": 31, "tag": "n17-in-443-tcp", "port": 443,
+                if "master" in self.base:
+                    assert value["nodeId"] == 17
+                    assert value["excludeFromSub"] is True
+                    assert value["tag"] == ""
+                    assert value["clientStats"] == []
+                    created = {"id": 31, "nodeId": 17, "enable": True,
+                               "port": 443, "protocol": "vless", "remark": "local",
+                               "settings": "{}", "streamSettings": "{}", "sniffing": "{}",
+                               "tag": "n17-in-443-tcp"}
+                    master_inbounds.append(created)
+                    return created
+                assert "nodeId" not in value
+                worker_inbounds.append({"id": 3, **value})
+                return {"id": 3, "tag": value["tag"], "port": 443,
                         "protocol": "vless"}
             if path == "/panel/api/xray/update":
                 assert form is True
@@ -362,6 +373,9 @@ def test_native_xui_registration_mirrors_template_tests_and_enrolls(monkeypatch)
     assert result["node_id"] == "17"
     assert result["inbound_sync"]["expected"] == 1
     assert result["inbound_sync"]["present"] == 1
+    assert result["worker_sync"] == {"expected": 1, "present": 1, "created": [
+        {"id": 3, "port": 443, "protocol": "vless", "tag": "n17-in-443-tcp"},
+    ]}
     assert result["inbound_sync"]["reserved_skipped"] == [2053]
     assert any("o3_panel_node_registrations" in sql for sql, _ in db.statements)
 

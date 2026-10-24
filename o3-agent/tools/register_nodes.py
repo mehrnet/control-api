@@ -213,6 +213,13 @@ def ensure_xui_node_inbounds(master: XUISession, remote_id: str) -> dict[str, An
         "expected": len(local), "present": len(existing & {
             (int(item.get("port") or 0), str(item.get("protocol") or "")) for item in local
         }),
+        # Keep the authoritative, O3-owned identity set explicit. A worker
+        # recovery must not infer desired listeners from arbitrary historical
+        # node inbounds on the master.
+        "identities": [
+            {"port": port, "protocol": protocol}
+            for port, protocol in sorted(eligible_identities)
+        ],
         "created": created,
         "retired": retired,
         "reserved_skipped": sorted({
@@ -221,6 +228,73 @@ def ensure_xui_node_inbounds(master: XUISession, remote_id: str) -> dict[str, An
             and int(item.get("port") or 0) in XUI_WORKER_RESERVED_PORTS
         }),
     }
+
+
+def ensure_xui_worker_inbounds(master: XUISession, worker: XUISession,
+                               remote_id: str,
+                               identities: list[dict[str, Any]]) -> dict[str, Any]:
+    """Rehydrate only absent worker listeners from master-owned replicas.
+
+    A native 3x-ui worker has an isolated database. It may lose its local
+    Xray projection while the master still owns every node inbound. The master
+    copy is canonical: this routine only materializes an existing node-owned
+    inbound on the matching worker when its exact ``(port, protocol)`` is
+    absent. It never creates a master inbound or invents client identities.
+    """
+    node_id = int(remote_id)
+    desired = {
+        (int(item.get("port") or 0), str(item.get("protocol") or ""))
+        for item in identities
+    }
+    master_inbounds = master.call("/panel/api/inbounds/list") or []
+    sources = {
+        (int(item.get("port") or 0), str(item.get("protocol") or "")): item
+        for item in master_inbounds
+        if int(item.get("nodeId") or 0) == node_id
+        and (int(item.get("port") or 0), str(item.get("protocol") or "")) in desired
+    }
+    missing_sources = desired - set(sources)
+    if missing_sources:
+        rendered = ", ".join(f"{port}/{protocol}" for port, protocol in sorted(missing_sources))
+        raise RuntimeError(f"3x-ui master has no owned inbound replica for: {rendered}")
+
+    worker_inbounds = worker.call("/panel/api/inbounds/list") or []
+    present = {
+        (int(item.get("port") or 0), str(item.get("protocol") or ""))
+        for item in worker_inbounds
+    }
+    created: list[dict[str, Any]] = []
+    for identity in sorted(desired - present):
+        source = sources[identity]
+        # Client records live inside settings. Excluding derived accounting
+        # stats and master-side node ownership keeps the worker projection
+        # idempotent and prevents duplicate client creation on the master.
+        payload = {
+            key: source[key] for key in XUI_INBOUND_CREATE_FIELDS
+            if key in source and key != "clientStats"
+        }
+        try:
+            row = worker.call("/panel/api/inbounds/add", "POST", payload) or {}
+        except RuntimeError:
+            # Native sync may win the race. Adopt only the exact listener,
+            # otherwise retain the original error for a bounded retry.
+            refreshed = worker.call("/panel/api/inbounds/list") or []
+            if not any(
+                (int(item.get("port") or 0), str(item.get("protocol") or "")) == identity
+                for item in refreshed
+            ):
+                raise
+        else:
+            created.append({
+                "id": row.get("id"), "port": identity[0],
+                "protocol": identity[1], "tag": row.get("tag"),
+            })
+        present.add(identity)
+    confirmed = {
+        (int(item.get("port") or 0), str(item.get("protocol") or ""))
+        for item in (worker.call("/panel/api/inbounds/list") or [])
+    }
+    return {"expected": len(desired), "present": len(desired & confirmed), "created": created}
 
 
 def retire_xui_native_node(master: XUISession, remote_id: str) -> dict[str, Any]:
@@ -365,6 +439,14 @@ def reconcile_xui_native(db: Any, zone_id: str, panel: Any,
             "3x-ui node inbound staging incomplete: "
             f"{inbound_sync['present']}/{inbound_sync['expected']} present"
         )
+    worker_sync = ensure_xui_worker_inbounds(
+        master, node, remote_id, list(inbound_sync.get("identities") or []),
+    )
+    if worker_sync["present"] != worker_sync["expected"]:
+        raise RuntimeError(
+            "3x-ui worker inbound rehydration incomplete: "
+            f"{worker_sync['present']}/{worker_sync['expected']} present"
+        )
     # Node-owned inbounds are persisted before the worker's running Xray
     # process observes them. A healthy panel process is not proof that customer
     # listeners exist, so reload Xray before the controller's listener gate.
@@ -381,7 +463,8 @@ def reconcile_xui_native(db: Any, zone_id: str, panel: Any,
     return {"panel_id": panel["panel_id"], "container": registration["container"],
             "status": status, "node_id": remote_id, "probe": probes[-1],
             "probe_samples": len(probes), "panel_stable": True,
-            "mutation": registration.get("_mutation") or {}, "inbound_sync": inbound_sync}
+            "mutation": registration.get("_mutation") or {}, "inbound_sync": inbound_sync,
+            "worker_sync": worker_sync}
 
 
 def request(base: str, token: str, path: str, method: str = "GET", value=None):
