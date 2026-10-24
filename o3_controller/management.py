@@ -290,7 +290,8 @@ class ManagedHostService:
             "failures": failures,
         }
 
-    def rotate_additive_aliases(self, panel_id: str) -> dict[str, Any]:
+    def rotate_additive_aliases(self, panel_id: str, *, host_ids: set[str] | None = None,
+                                retain_previous: bool = True) -> dict[str, Any]:
         """Give managed hosts fresh additive DNS names without deleting the old ones.
 
         A hostname rotation is deliberately additive: the new CNAME is created
@@ -303,11 +304,18 @@ class ManagedHostService:
             (str(row["panel_id"]), str(row["host_id"])): row
             for row in (self.store.routing_overview().get("assignments") or [])
         }
+        selected = {str(host_id) for host_id in host_ids} if host_ids is not None else None
         candidates = [
             row for row in self.store.managed_hosts()
             if str(row.get("panel_id")) == str(panel_id)
+            and (selected is None or str(row.get("host_id")) in selected)
             and any(snapshot.get("additive_alias") for snapshot in row.get("dns_snapshots") or [])
         ]
+        missing = sorted(selected.difference(str(row.get("host_id")) for row in candidates)) if selected else []
+        if missing:
+            raise HostManagementError(
+                "selected hosts are not currently managed with additive aliases: " + ", ".join(missing[:20])
+            )
         config = self.store.panel_dns_connection(panel_id)
         panel_config = self.store.panel_config(panel_id)
         if not config or not config.get("dns_api_token") or not panel_config:
@@ -328,11 +336,14 @@ class ManagedHostService:
 
         rotated = 0
         created_aliases = 0
+        removed_previous_aliases = 0
         failures: list[dict[str, str]] = []
+        cleanup_failures: list[dict[str, str]] = []
         for current in candidates:
             host_id = str(current["host_id"])
             assignment = assignments.get((str(panel_id), host_id))
             created_records: list[tuple[str, str]] = []
+            previous_records: list[tuple[str, str]] = []
             panel_changed = False
             try:
                 if not assignment:
@@ -345,6 +356,10 @@ class ManagedHostService:
                         aliases.append(normalize_name(str(snapshot.get("public_name") or "")))
                         snapshots.append(snapshot)
                         continue
+                    if snapshot.get("managed_zone_id") and snapshot.get("managed_record_id"):
+                        previous_records.append((
+                            str(snapshot["managed_zone_id"]), str(snapshot["managed_record_id"]),
+                        ))
                     if not source_name:
                         raise HostManagementError("managed DNS snapshot has no source hostname")
                     # Entropy is intentionally per rotation.  The old name is
@@ -384,6 +399,19 @@ class ManagedHostService:
                     str(panel_id), host_id, int(current["plan_id"]),
                     current["original_payload"], updated_payload, snapshots,
                 )
+                if not retain_previous:
+                    for zone_id, record_id in previous_records:
+                        try:
+                            client.delete_record(zone_id, record_id)
+                            removed_previous_aliases += 1
+                        except Exception as exc:
+                            # The new endpoint is already live. Preserve it
+                            # and make cleanup explicitly visible instead of
+                            # rolling the panel back into a partial mutation.
+                            cleanup_failures.append({
+                                "panel_id": str(panel_id), "host_id": host_id,
+                                "record_id": record_id, "error": str(exc),
+                            })
                 self._schedule_version(str(panel_id), "managed host DNS alias rotated")
                 rotated += 1
             except Exception as exc:
@@ -399,10 +427,12 @@ class ManagedHostService:
                         pass
                 failures.append({"panel_id": str(panel_id), "host_id": host_id, "error": str(exc)})
         return {
-            "status": "ok" if not failures else "partial",
+            "status": "ok" if not failures and not cleanup_failures else "partial",
             "panel_id": str(panel_id), "candidates": len(candidates),
             "rotated_hosts": rotated, "new_aliases": created_aliases,
-            "retained_previous_aliases": created_aliases, "failures": failures,
+            "retained_previous_aliases": created_aliases if retain_previous else 0,
+            "removed_previous_aliases": removed_previous_aliases,
+            "failures": failures, "cleanup_failures": cleanup_failures,
         }
 
     def reconcile_diversity(self, *, verify_live: bool = False,

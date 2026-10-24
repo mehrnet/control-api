@@ -386,3 +386,25 @@ def test_alias_rotation_keeps_previous_alias_and_moves_panel_to_a_fresh_name():
     assert previous in cloudflare.records_by_name
     assert current in cloudflare.records_by_name
     assert cloudflare.records_by_name[current]["content"] == "route7.o3.w4r.app"
+
+
+def test_alias_rotation_can_replace_the_previous_o3_owned_record():
+    store = FakeStore()
+    cloudflare = FakeCloudflare()
+    panel = FakePanel()
+    service = ManagedHostService(
+        store, cloudflare_factory=lambda *_: cloudflare,
+        panel_factory=lambda *_: panel,
+    )
+    service.enable("panel", "9")
+    previous = panel.values["9"]["address"][0]
+
+    result = service.rotate_additive_aliases(
+        "panel", host_ids={"9"}, retain_previous=False,
+    )
+
+    current = panel.values["9"]["address"][0]
+    assert result["status"] == "ok"
+    assert result["removed_previous_aliases"] == 1
+    assert current in cloudflare.records_by_name
+    assert previous not in cloudflare.records_by_name

@@ -6223,17 +6223,28 @@ exec sudo "$tmp"
             host_management_lock.release()
 
     @app.post(prefix + "/api/v1/panels/{panel_id}/hosts/rotate-aliases")
-    def rotate_managed_host_aliases(panel_id: str, request: Request) -> dict[str, Any]:
-        principal = require_root_session(request)
+    async def rotate_managed_host_aliases(panel_id: str, request: Request) -> dict[str, Any]:
+        principal = require_account_session(request)
         if store.panel_config(panel_id) is None:
             raise HTTPException(status_code=404, detail="panel not found")
         allowed, denied_reason = host_management_authority(panel_id)
         if not allowed:
             raise HTTPException(status_code=403, detail=denied_reason or "host management is not authorized")
+        data = await request.json()
+        if not isinstance(data, dict) or not isinstance(data.get("host_ids"), list):
+            raise HTTPException(status_code=400, detail="host_ids must be an array")
+        host_ids = {str(value).strip() for value in data["host_ids"] if str(value).strip()}
+        if not host_ids or len(host_ids) > 500:
+            raise HTTPException(status_code=400, detail="host_ids must contain 1 to 500 hosts")
+        mode = str(data.get("mode") or "retain").strip().lower()
+        if mode not in {"retain", "replace"}:
+            raise HTTPException(status_code=400, detail="mode must be retain or replace")
         if not host_management_lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="another host management operation is running")
         try:
-            result = managed_hosts.rotate_additive_aliases(panel_id)
+            result = managed_hosts.rotate_additive_aliases(
+                panel_id, host_ids=host_ids, retain_previous=(mode == "retain"),
+            )
             # Observability must never turn an already-applied DNS/panel
             # mutation into an API error on installations that predate the
             # optional audit-event relation.
@@ -6242,7 +6253,8 @@ exec sudo "$tmp"
                     actor_id=str(principal.get("account_id") or principal.get("role") or "account"),
                     actor_role=str(principal.get("role") or "user"),
                     action="host.management.rotate_aliases", resource_type="panel", resource_id=panel_id,
-                    details={"rotated_hosts": result["rotated_hosts"], "new_aliases": result["new_aliases"]},
+                    details={"host_ids": sorted(host_ids), "mode": mode,
+                             "rotated_hosts": result["rotated_hosts"], "new_aliases": result["new_aliases"]},
                 )
             except Exception:
                 pass
