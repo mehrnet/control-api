@@ -86,7 +86,8 @@ def render_monitoring_html(template: str, panel: dict[str, Any], current: dict[s
     return substitute(rendered, values)
 
 
-def screenshot_monitoring_html(document: str, *, timeout_ms: int = 15_000) -> bytes:
+def screenshot_monitoring_html(document: str, *, timeout_ms: int = 15_000,
+                               width: int | None = None, height: int | None = None) -> bytes:
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as playwright:
@@ -95,12 +96,48 @@ def screenshot_monitoring_html(document: str, *, timeout_ms: int = 15_000) -> by
             args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
         )
         try:
-            page = browser.new_page(viewport={"width": 1200, "height": 900}, device_scale_factor=2)
+            page = browser.new_page(
+                viewport={"width": width or 1200, "height": height or 900},
+                device_scale_factor=1 if width is not None or height is not None else 2,
+            )
             page.route("**/*", lambda route: route.abort())
             page.set_content(document, wait_until="domcontentloaded", timeout=timeout_ms)
             page.evaluate("document.fonts ? document.fonts.ready : Promise.resolve()")
             target = page.locator(".monitor")
             target.wait_for(state="visible", timeout=timeout_ms)
+            if width is not None or height is not None:
+                output = page.evaluate(
+                    """([requestedWidth, requestedHeight]) => {
+                      const target = document.querySelector('.monitor');
+                      if (!target) throw new Error('monitoring target is unavailable');
+                      const box = target.getBoundingClientRect();
+                      const naturalWidth = Math.max(1, box.width);
+                      const naturalHeight = Math.max(1, box.height);
+                      let outputWidth = requestedWidth;
+                      let outputHeight = requestedHeight;
+                      if (!outputWidth) outputWidth = Math.round(naturalWidth * outputHeight / naturalHeight);
+                      if (!outputHeight) outputHeight = Math.round(naturalHeight * outputWidth / naturalWidth);
+                      outputWidth = Math.min(3840, Math.max(320, Math.round(outputWidth)));
+                      outputHeight = Math.min(2160, Math.max(240, Math.round(outputHeight)));
+                      const scale = Math.min(outputWidth / naturalWidth, outputHeight / naturalHeight);
+                      const left = Math.max(0, (outputWidth - naturalWidth * scale) / 2);
+                      const top = Math.max(0, (outputHeight - naturalHeight * scale) / 2);
+                      document.documentElement.style.cssText = `width:${outputWidth}px;height:${outputHeight}px;overflow:hidden;background:#171d21`;
+                      document.body.style.cssText = 'margin:0;overflow:hidden;background:#171d21';
+                      target.style.position = 'fixed';
+                      target.style.left = `${left}px`;
+                      target.style.top = `${top}px`;
+                      target.style.transformOrigin = 'top left';
+                      target.style.transform = `scale(${scale})`;
+                      return {width: outputWidth, height: outputHeight};
+                    }""",
+                    [width, height],
+                )
+                page.set_viewport_size(output)
+                return page.screenshot(
+                    type="png", timeout=timeout_ms, animations="disabled",
+                    clip={"x": 0, "y": 0, "width": output["width"], "height": output["height"]},
+                )
             return target.screenshot(type="png", timeout=timeout_ms, animations="disabled")
         finally:
             browser.close()

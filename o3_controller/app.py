@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
@@ -7185,30 +7185,38 @@ exec sudo "$tmp"
             resource.get("current") or {}, resource.get("items") or [],
         )
 
-    monitoring_png_cache: dict[str, tuple[float, bytes]] = {}
+    monitoring_png_cache: dict[tuple[str, int | None, int | None], tuple[float, bytes]] = {}
     monitoring_png_lock = threading.Lock()
 
-    def render_public_monitoring_png(token: str, document: str) -> bytes:
+    def render_public_monitoring_png(token: str, document: str,
+                                     width: int | None, height: int | None) -> bytes:
         now = time.monotonic()
-        cached = monitoring_png_cache.get(token)
+        cache_key = (token, width, height)
+        cached = monitoring_png_cache.get(cache_key)
         if cached and now - cached[0] < 30:
             return cached[1]
         with monitoring_png_lock:
-            cached = monitoring_png_cache.get(token)
+            cached = monitoring_png_cache.get(cache_key)
             if cached and time.monotonic() - cached[0] < 30:
                 return cached[1]
-            png = screenshot_monitoring_html(document)
+            png = screenshot_monitoring_html(document, width=width, height=height)
             if len(monitoring_png_cache) >= 64:
                 oldest = min(monitoring_png_cache, key=lambda key: monitoring_png_cache[key][0])
                 monitoring_png_cache.pop(oldest, None)
-            monitoring_png_cache[token] = (time.monotonic(), png)
+            monitoring_png_cache[cache_key] = (time.monotonic(), png)
             return png
 
     @app.get("/public/monitoring/{token}.png")
-    async def public_monitoring_png(token: str) -> Response:
+    async def public_monitoring_png(
+        token: str,
+        width: int | None = Query(default=None, ge=320, le=3840),
+        height: int | None = Query(default=None, ge=240, le=2160),
+    ) -> Response:
         document = public_monitoring_document(token)
         try:
-            png = await run_in_threadpool(render_public_monitoring_png, token, document)
+            png = await run_in_threadpool(
+                render_public_monitoring_png, token, document, width, height,
+            )
         except Exception as exc:
             logger.exception("monitoring PNG rendering failed")
             raise HTTPException(status_code=503, detail="monitoring PNG rendering failed") from exc

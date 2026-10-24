@@ -1059,6 +1059,8 @@ def test_monitoring_view_templates_are_panel_and_account_scoped(tmp_path):
     assert status == 200
     share = json.loads(shared)
     assert share["png_url"].endswith(".png")
+    assert request(app, "GET", share["png_url"].split(".test")[-1] + "?width=319")[0] == 422
+    assert request(app, "GET", share["png_url"].split(".test")[-1] + "?height=2161")[0] == 422
     public_html = request(app, "GET", share["html_url"].split(".test")[-1])
     assert public_html[0] == 200, public_html[2]
 
