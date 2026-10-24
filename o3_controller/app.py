@@ -2172,6 +2172,15 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 details={"panel_id": panel.id, "error": str(exc),
                          "preserved_last_good": True},
             )
+            # The panel transport failed, but agent-side evidence remains
+            # valuable. Correlate it with the retained last-good master
+            # snapshot without scheduling mutations from stale inventory.
+            retained_health = store.panel_node_registration_health(panel_id).get(
+                panel_id, {}
+            )
+            store.record_panel_node_health_evidence(
+                panel_id, retained_health, scan_id=None,
+            )
             raise
 
         fetch_duration_ms = round((time.monotonic() - started) * 1000)
@@ -2265,10 +2274,13 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     reason=("published inventory made managed-host intent actionable: "
                             + ", ".join(resumable[:20])),
                 )
+            registration_health = store.panel_node_registration_health(panel_id).get(
+                panel_id, {}
+            )
+            node_audit = store.record_panel_node_health_evidence(
+                panel_id, registration_health, scan_id=scan_id,
+            )
             if not failures and not publication.get("held"):
-                registration_health = store.panel_node_registration_health(panel_id).get(
-                    panel_id, {}
-                )
                 repair_zone_ids = list(
                     registration_health.get("repair_zone_ids") or []
                 ) if registration_health.get("authoritative") else []
@@ -2298,8 +2310,36 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                             "disconnected_zone_ids": registration_health.get(
                                 "disconnected_zone_ids", []
                             ),
+                            "agent_offline_zone_ids": registration_health.get(
+                                "agent_offline_zone_ids", []
+                            ),
+                            "container_failed_zone_ids": registration_health.get(
+                                "container_failed_zone_ids", []
+                            ),
+                            "data_plane_failed_zone_ids": registration_health.get(
+                                "data_plane_failed_zone_ids", []
+                            ),
                         },
                     )
+            operation_event(
+                operation_id, "scan.panel.node-health",
+                f"Correlated panel and agent node health for {panel.name}",
+                level="warning" if node_audit.get("observed") else "info",
+                details={
+                    "panel_id": panel_id, "scan_id": scan_id,
+                    "expected": registration_health.get("expected", 0),
+                    "healthy": sum(
+                        item.get("diagnosis") == "healthy"
+                        for item in registration_health.get("evidence", [])
+                    ),
+                    "observed_incidents": node_audit.get("observed", 0),
+                    "confirmed_incidents": node_audit.get("confirmed", 0),
+                    "inventory_authoritative": bool(
+                        registration_health.get("authoritative")
+                    ),
+                    "evidence": registration_health.get("evidence", []),
+                },
+            )
             return scan_id
         except Exception as exc:
             store.fail_panel_inventory(panel_id, str(exc))

@@ -128,6 +128,45 @@ def test_panel_node_health_excludes_inactive_server_registrations(tmp_path):
     assert health["stale_plan"] == 0
 
 
+def test_panel_node_health_incident_requires_repeated_correlated_evidence(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    seed_panel(store, "one", 0, 0)
+    health = {
+        "authoritative": True,
+        "evidence": [{
+            "zone_id": "sv1", "container_name": "o3-one",
+            "remote_node_id": "42", "master_state": "connected",
+            "agent_state": "online", "container_healthy": False,
+            "data_plane_healthy": False, "generation_current": True,
+            "diagnosis": "container_runtime_unhealthy",
+        }],
+    }
+
+    first = store.record_panel_node_health_evidence("one", health, scan_id=10)
+    second = store.record_panel_node_health_evidence("one", health, scan_id=11)
+
+    assert first["confirmed"] == 0
+    assert second["confirmed"] == 1
+    with store.connect() as db:
+        incident = db.execute(
+            "SELECT state,consecutive_observations FROM panel_inventory_incidents"
+        ).fetchone()
+    assert incident["state"] == "confirmed"
+    assert incident["consecutive_observations"] == 2
+
+    recovered = {"authoritative": True, "evidence": [{
+        **health["evidence"][0], "container_healthy": True,
+        "data_plane_healthy": True, "diagnosis": "healthy",
+    }]}
+    store.record_panel_node_health_evidence("one", recovered, scan_id=12)
+    with store.connect() as db:
+        incident = db.execute(
+            "SELECT state,resolved_at_ms FROM panel_inventory_incidents"
+        ).fetchone()
+    assert incident["state"] == "resolved"
+    assert incident["resolved_at_ms"] is not None
+
+
 def test_missing_panel_registration_remains_visible_and_repairable(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     seed_panel(store, "one", 0, 0)

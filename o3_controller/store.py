@@ -12276,7 +12276,7 @@ class Store:
             panel_ids = [str(row["panel_id"]) for row in panels]
             placeholders = ",".join("?" for _ in panel_ids)
             zones = db.execute(
-                """SELECT z.zone_id,z.cell_id,c.status,c.collected_at_ms
+                """SELECT z.zone_id,z.cell_id,c.status,c.collected_at_ms,c.payload_json
                    FROM o3_zones z
                    LEFT JOIN controller_zone_current c ON c.zone_id=z.zone_id
                    WHERE z.enabled=1 AND z.role='physical'
@@ -12315,16 +12315,32 @@ class Store:
                 ).fetchall()
             }
 
+        active_zones = {
+            str(row["zone_id"]): str(row["cell_id"] or DEFAULT_CELL_ID)
+            for row in zones
+        }
         alive_zones = {
             str(row["zone_id"]): str(row["cell_id"] or DEFAULT_CELL_ID)
             for row in zones
             if str(row["status"] or "") == "connected"
             and now_ms - int(row["collected_at_ms"] or 0) <= int(alive_window_ms)
         }
+        zone_runtime: dict[str, dict[str, Any]] = {}
+        for row in zones:
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                payload = {}
+            payload["agent_online"] = str(row["zone_id"]) in alive_zones
+            payload["telemetry_age_ms"] = (
+                now_ms - int(row["collected_at_ms"] or 0)
+                if row["collected_at_ms"] else None
+            )
+            zone_runtime[str(row["zone_id"])] = payload
         allocations_by_panel: dict[str, list[tuple[str, str]]] = {}
         for row in allocations:
             zone_id = str(row["zone_id"])
-            if zone_id in alive_zones:
+            if zone_id in active_zones:
                 allocations_by_panel.setdefault(str(row["panel_id"]), []).append(
                     (zone_id, str(row["container_name"]))
                 )
@@ -12358,7 +12374,7 @@ class Store:
             else:
                 cell_id = str(panel["o3_cell_id"] or DEFAULT_CELL_ID)
                 selected_zones = {
-                    zone_id for zone_id, zone_cell in alive_zones.items()
+                    zone_id for zone_id, zone_cell in active_zones.items()
                     if zone_cell == cell_id
                 }
 
@@ -12379,7 +12395,14 @@ class Store:
             connected = 0
             missing_zones: set[str] = set()
             disconnected_zones: set[str] = set()
+            agent_offline_zones: set[str] = set()
+            container_failed_zones: set[str] = set()
+            data_plane_failed_zones: set[str] = set()
+            stale_generation_zones: set[str] = set()
+            evidence: list[dict[str, Any]] = []
             for zone_id, container_name in expected:
+                runtime = zone_runtime.get(zone_id) or {}
+                agent_online = bool(runtime.get("agent_online"))
                 if container_name:
                     remote_id = registrations_by_panel.get(
                         (pid, zone_id, container_name)
@@ -12393,12 +12416,69 @@ class Store:
                     remote_id = candidates[0] if candidates else None
                 if remote_id is None:
                     missing_zones.add(zone_id)
+                    evidence.append({
+                        "zone_id": zone_id, "container_name": container_name,
+                        "remote_node_id": None, "master_state": "missing",
+                        "agent_state": "online" if agent_online else "offline",
+                        "diagnosis": "panel_registration_missing",
+                    })
                     continue
                 registered += 1
-                if node_status.get((pid, remote_id), "") in positive:
+                master_status = node_status.get((pid, remote_id), "")
+                master_connected = master_status in positive
+                if master_connected:
                     connected += 1
                 else:
                     disconnected_zones.add(zone_id)
+                if not agent_online:
+                    agent_offline_zones.add(zone_id)
+                panel_summary = next((
+                    item for item in ((runtime.get("observability") or {}).get("panels") or [])
+                    if str(item.get("panel_id") or "") == pid
+                ), {})
+                container_ok = bool(
+                    int(panel_summary.get("running") or 0) >= 1
+                    and int(panel_summary.get("healthy") or 0) >= 1
+                    and int(panel_summary.get("missing") or 0) == 0
+                )
+                if agent_online and not container_ok:
+                    container_failed_zones.add(zone_id)
+                failed_panels = {
+                    str(value) for value in runtime.get("data_plane_failed_panels") or []
+                }
+                data_plane_known = isinstance(runtime.get("data_plane_health"), bool)
+                data_plane_ok = bool(data_plane_known and pid not in failed_panels)
+                if agent_online and not data_plane_ok:
+                    data_plane_failed_zones.add(zone_id)
+                generation_ok = bool(
+                    runtime.get("configuration_match") is True
+                    and runtime.get("routing_map_health") is True
+                )
+                if agent_online and not generation_ok:
+                    stale_generation_zones.add(zone_id)
+                if not agent_online:
+                    diagnosis = "agent_offline"
+                elif not container_ok:
+                    diagnosis = "container_runtime_unhealthy"
+                elif not data_plane_ok:
+                    diagnosis = "local_data_plane_unhealthy"
+                elif not generation_ok:
+                    diagnosis = "agent_configuration_stale"
+                elif not master_connected:
+                    diagnosis = "panel_node_disconnected"
+                else:
+                    diagnosis = "healthy"
+                evidence.append({
+                    "zone_id": zone_id, "container_name": container_name,
+                    "remote_node_id": remote_id,
+                    "master_state": master_status or "unknown",
+                    "agent_state": "online" if agent_online else "offline",
+                    "container_healthy": container_ok if agent_online else None,
+                    "data_plane_healthy": data_plane_ok if agent_online else None,
+                    "generation_current": generation_ok if agent_online else None,
+                    "telemetry_age_ms": runtime.get("telemetry_age_ms"),
+                    "diagnosis": diagnosis,
+                })
             result[pid] = {
                 "authoritative": authoritative,
                 "expected": len(expected),
@@ -12406,9 +12486,95 @@ class Store:
                 "connected": connected,
                 "missing_zone_ids": sorted(missing_zones),
                 "disconnected_zone_ids": sorted(disconnected_zones),
-                "repair_zone_ids": sorted(missing_zones | disconnected_zones),
+                "agent_offline_zone_ids": sorted(agent_offline_zones),
+                "container_failed_zone_ids": sorted(container_failed_zones),
+                "data_plane_failed_zone_ids": sorted(data_plane_failed_zones),
+                "stale_generation_zone_ids": sorted(stale_generation_zones),
+                # An offline agent is evidence, but not an actionable repair
+                # target.  Queueing reconciliation against it only creates
+                # noise and can obscure the actual heartbeat outage.
+                "repair_zone_ids": sorted({
+                    str(item["zone_id"]) for item in evidence
+                    if item.get("diagnosis") in {
+                        "panel_registration_missing", "panel_node_disconnected",
+                        "container_runtime_unhealthy", "local_data_plane_unhealthy",
+                        "agent_configuration_stale",
+                    } and item.get("agent_state") == "online"
+                }),
+                "evidence": evidence,
             }
         return result
+
+    def record_panel_node_health_evidence(
+        self, panel_id: str, health: dict[str, Any], *, scan_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist correlated master/agent node evidence from a panel scan.
+
+        A node problem is confirmed only after two matching observations.  A
+        healthy observation resolves every prior node-health diagnosis for the
+        same panel/zone/container, preserving the complete incident timeline.
+        """
+        current: set[str] = set()
+        observed: list[dict[str, Any]] = []
+        with self.connect() as db:
+            active = db.execute(
+                """SELECT * FROM panel_inventory_incidents
+                   WHERE panel_id=? AND state!='resolved'
+                     AND event_type LIKE 'node.health.%'""",
+                (str(panel_id),),
+            ).fetchall()
+            for item in health.get("evidence") or []:
+                zone_id = str(item.get("zone_id") or "unknown")
+                container = str(item.get("container_name") or "default")
+                entity_id = f"{zone_id}:{container}"
+                diagnosis = str(item.get("diagnosis") or "unknown")
+                if diagnosis == "healthy":
+                    continue
+                event_type = f"node.health.{diagnosis}"
+                key = self._panel_incident_key(
+                    str(panel_id), event_type, "node", entity_id,
+                )
+                current.add(key)
+                result = self._observe_panel_incident_db(
+                    db, panel_id=str(panel_id), event_type=event_type,
+                    entity_type="node", entity_id=entity_id,
+                    severity=("critical" if diagnosis in {
+                        "panel_registration_missing", "agent_offline",
+                        "container_runtime_unhealthy", "local_data_plane_unhealthy",
+                    } else "warning"),
+                    summary=(
+                        f"O3 node {zone_id} for panel {panel_id} is unhealthy: "
+                        f"{diagnosis.replace('_', ' ')}."
+                    ),
+                    evidence={**item, "scan_id": scan_id},
+                    required_observations=2, authoritative=bool(
+                        health.get("authoritative")
+                    ),
+                    candidate_key=json.dumps({
+                        key: item.get(key) for key in (
+                            "zone_id", "container_name", "remote_node_id",
+                            "master_state", "agent_state", "container_healthy",
+                            "data_plane_healthy", "generation_current", "diagnosis",
+                        )
+                    }, sort_keys=True, default=str),
+                )
+                observed.append(result)
+            for row in active:
+                if str(row["incident_key"]) in current:
+                    continue
+                self._resolve_panel_incident_db(
+                    db, row,
+                    summary=(
+                        f"O3 node {row['entity_id']} recovered on both panel-master "
+                        "and agent-side evidence."
+                    ),
+                    evidence={"scan_id": scan_id, "health": "healthy"},
+                )
+        return {
+            "observed": len(observed),
+            "confirmed": sum(bool(item.get("confirmed")) for item in observed),
+            "incidents": observed,
+        }
 
     def node_profiles(self, panel_id: str) -> list[dict[str, Any]]:
         with self.connect() as db:
