@@ -12,7 +12,8 @@ from .store import Store
 
 
 def open_controller_store(path: str, *, autocommit: bool = False,
-                          read_only: bool = False) -> tuple[Any, Any]:
+                          read_only: bool = False,
+                          initialize_schema: bool = True) -> tuple[Any, Any]:
     """Open authoritative PostgreSQL, with SQLite only as a legacy fallback."""
     database_url = os.getenv("O3_STORAGE_DATABASE_URL", "").strip()
     database_path = Path(path)
@@ -31,7 +32,10 @@ def open_controller_store(path: str, *, autocommit: bool = False,
             pool = create_pool(database_url)
             connection = PostgresConnection(pool, autocommit=autocommit)
             return None, connection
-        store = Store(database_path, database_url=database_url)
+        store = Store(
+            database_path, database_url=database_url,
+            initialize_schema=initialize_schema,
+        )
         return store, store.connect(autocommit=autocommit)
     connection = sqlite3.connect(
         database_path, isolation_level=None if autocommit else "",

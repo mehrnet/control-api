@@ -576,7 +576,12 @@ def main() -> None:
     # Never hold SQLite's single writer lock across panel API requests. Each
     # ledger mutation is independent and safe to autocommit; the remote panel
     # remains the source of truth and the next reconcile repairs interruption.
-    store, db = open_controller_store(args.db, autocommit=True)
+    # The long-lived controller owns schema migration and archival. This
+    # short-lived mutation helper needs Store methods but must not serialize
+    # every recovery behind the global schema initialization lock.
+    store, db = open_controller_store(
+        args.db, autocommit=True, initialize_schema=False,
+    )
     db.execute(
         """CREATE TABLE IF NOT EXISTS o3_panel_node_registrations (
                zone_id TEXT NOT NULL,panel_id TEXT NOT NULL,container_name TEXT NOT NULL,

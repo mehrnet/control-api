@@ -342,7 +342,7 @@ class Store:
     def __init__(self, path: Path, *, expected_traffic_interval_ms: int = 30_000,
                  traffic_max_bytes_per_second: int = 12_500_000_000,
                  traffic_max_packets_per_second: int = 20_000_000,
-                 database_url: str = ""):
+                 database_url: str = "", initialize_schema: bool = True):
         self.path = path
         self.hop_path = path.with_name(f"{path.stem}-hop{path.suffix}")
         self.database_url = database_url.strip()
@@ -354,12 +354,13 @@ class Store:
         self._last_inventory_profile_flush = 0.0
         self._access_partition_day: int | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.init()
-        self.init_hop()
-        # Capture route payloads already rendered on disk before a future
-        # reconciliation can replace them. Blue/green replicas may start at
-        # once; content hashes and the unique constraint make this idempotent.
-        self.archive_rendered_route_configs()
+        if initialize_schema:
+            self.init()
+            self.init_hop()
+            # Capture route payloads already rendered on disk before a future
+            # reconciliation can replace them. Blue/green replicas may start at
+            # once; content hashes and the unique constraint make this idempotent.
+            self.archive_rendered_route_configs()
 
     def connect(self, *, autocommit: bool = False) -> sqlite3.Connection:
         if self.is_postgres:
