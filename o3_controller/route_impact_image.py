@@ -2,15 +2,22 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
+import re
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+import arabic_reshaper
+from bidi.algorithm import get_display
+from PIL import Image, ImageDraw, ImageFont, features
 
 
 WIDTH = 1600
 MARGIN = 56
 ROW_HEIGHT = 112
 FONT_PATH = Path(__file__).with_name("assets") / "Vazirmatn-Regular.ttf"
+HAS_RAQM = features.check("raqm")
+PERSIAN_RUN = re.compile(
+    r"[\u0600-\u06ff\u200c]+(?:\s+[\u0600-\u06ff\u200c]+)*"
+)
 
 COLORS = {
     "background": "#091018",
@@ -35,14 +42,24 @@ def _rtl(value: str) -> bool:
     return any("\u0600" <= char <= "\u06ff" for char in value)
 
 
+def _fallback_shape(value: str) -> str:
+    """Shape Persian runs without reversing surrounding Latin identifiers."""
+    return PERSIAN_RUN.sub(
+        lambda match: get_display(arabic_reshaper.reshape(match.group(0))), value,
+    )
+
+
 def _text(draw: ImageDraw.ImageDraw, xy: tuple[int, int], value: Any,
           *, font: ImageFont.FreeTypeFont, fill: str = COLORS["text"],
           anchor: str | None = None) -> None:
     text = str(value or "—")
+    requires_rtl = _rtl(text)
+    if requires_rtl and not HAS_RAQM:
+        text = _fallback_shape(text)
     options: dict[str, Any] = {"font": font, "fill": fill}
     if anchor:
         options["anchor"] = anchor
-    if _rtl(text):
+    if requires_rtl and HAS_RAQM:
         options["direction"] = "rtl"
         options["language"] = "fa"
     try:
@@ -56,6 +73,8 @@ def _text(draw: ImageDraw.ImageDraw, xy: tuple[int, int], value: Any,
 def _fit(draw: ImageDraw.ImageDraw, value: Any, font: ImageFont.FreeTypeFont,
          width: int) -> str:
     text = str(value or "—")
+    if _rtl(text) and not HAS_RAQM:
+        text = _fallback_shape(text)
     if draw.textlength(text, font=font) <= width:
         return text
     suffix = "…"
