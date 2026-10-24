@@ -1014,12 +1014,14 @@ class Store:
                          WHEN kind IN ('zone.ip-change','agent.release','zone.reconcile',
                                        'zone.drain','zone.retire')
                            THEN 'node'
+                         WHEN kind='panel.node-repair'
+                           THEN 'recovery'
                          WHEN kind IN ('panel.scan','panel.fingerprint','panel.inventory',
                                        'panel.action','host.manage','scope.change')
                            THEN 'panel'
                          ELSE 'maintenance' END
                        WHERE lane IS NULL OR lane='' OR lane NOT IN
-                         ('edge','node','panel','maintenance')"""
+                         ('edge','node','recovery','panel','maintenance')"""
                 )
                 db.execute(
                     """CREATE INDEX IF NOT EXISTS reconciliation_jobs_lane_ready
@@ -3268,12 +3270,14 @@ class Store:
                      WHEN kind IN ('zone.ip-change','agent.release','zone.reconcile',
                                    'zone.drain','zone.retire')
                        THEN 'node'
+                     WHEN kind='panel.node-repair'
+                       THEN 'recovery'
                      WHEN kind IN ('panel.scan','panel.fingerprint','panel.inventory',
                                    'panel.action','host.manage','scope.change')
                        THEN 'panel'
                      ELSE 'maintenance' END
                    WHERE lane IS NULL OR lane='' OR lane NOT IN
-                     ('edge','node','panel','maintenance')"""
+                     ('edge','node','recovery','panel','maintenance')"""
             )
             db.execute(
                 """CREATE INDEX IF NOT EXISTS reconciliation_jobs_lane_ready
