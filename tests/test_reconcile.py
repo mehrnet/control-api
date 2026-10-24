@@ -135,6 +135,46 @@ def test_deferred_registration_verification_is_short_and_commits_after_gate(
     assert result == {"zone_id": "sv1", "registrations": 1, "status": "verified"}
 
 
+def test_failed_deferred_registration_verification_releases_mutation_lease(
+        tmp_path, monkeypatch):
+    settings = SimpleNamespace(database_path=tmp_path / "o3.sqlite3")
+
+    class Store:
+        def zone_connection(self, _zone_id):
+            return {"zone_id": "sv1", "role": "physical"}
+
+        def transition_panel_node_mutation(self, *args, **kwargs):
+            released.append((args, kwargs))
+            return True
+
+    released = []
+    monkeypatch.setattr(
+        reconcile, "_wait_for_agent_convergence",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("listener missing")),
+    )
+
+    try:
+        verify_node_registrations(
+            settings, Store(), "sv1", expected_generation=12, expected_plan_id=7,
+            items=[{
+                "panel_id": "p", "container": "p-c1",
+                "mutation": {"mutation_key": "p:sv1:p-c1", "claim_token": "token",
+                             "lease_epoch": 4},
+                "body": {"name": "O3 sv1", "port": 61001},
+            }],
+        )
+    except RuntimeError as exc:
+        assert str(exc) == "listener missing"
+    else:
+        raise AssertionError("verification failure was swallowed")
+
+    assert released == [
+        (("p:sv1:p-c1", "token", 4, "failed"), {
+            "status": "failed", "error": "listener missing", "release": True,
+        }),
+    ]
+
+
 def test_desired_fingerprint_ignores_generation_and_list_order():
     first = {
         "version": 1, "generation": 1, "node_id": "sv1", "role": "relay",

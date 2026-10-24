@@ -543,10 +543,28 @@ def verify_node_registrations(settings: Settings, store: Store, zone_id: str, *,
         raise KeyError("zone not found")
     # This call returns after two healthy samples but fails immediately after
     # an unhealthy sample. Durable retry/backoff must not occupy a worker.
-    _wait_for_agent_convergence(
-        zone, int(expected_generation), int(expected_plan_id),
-        timeout=5,
-    )
+    try:
+        _wait_for_agent_convergence(
+            zone, int(expected_generation), int(expected_plan_id),
+            timeout=5,
+        )
+    except Exception as exc:
+        # A deferred verifier owns the terminal stability gate. Leaving its
+        # mutation lease in ``running`` after a negative listener sample makes
+        # the next targeted repair wait for the full lease timeout even though
+        # no worker is still mutating the panel. Release the exact fenced
+        # generation so a fresh, evidence-backed repair can proceed.
+        for item in items:
+            mutation = item.get("mutation") or {}
+            if not mutation or mutation.get("replayed"):
+                continue
+            store.transition_panel_node_mutation(
+                str(mutation.get("mutation_key") or ""),
+                str(mutation.get("claim_token") or ""),
+                int(mutation.get("lease_epoch") or 0),
+                "failed", status="failed", error=str(exc), release=True,
+            )
+        raise
     repair_root = settings.database_path.parent / "desired-repairs"
     repair_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     desired = [{
