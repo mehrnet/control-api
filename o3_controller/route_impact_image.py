@@ -10,9 +10,8 @@ from bidi.algorithm import get_display
 from PIL import Image, ImageDraw, ImageFont, features
 
 
-WIDTH = 1600
+WIDTH = 1800
 MARGIN = 56
-ROW_HEIGHT = 112
 FONT_PATH = Path(__file__).with_name("assets") / "Vazirmatn-Regular.ttf"
 HAS_RAQM = features.check("raqm")
 PERSIAN_RUN = re.compile(
@@ -89,19 +88,7 @@ def _rounded(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int],
     draw.rounded_rectangle(box, radius=radius, fill=fill, outline=outline, width=width)
 
 
-def _path_label(path: dict[str, Any] | None) -> str:
-    if not path:
-        return "Not routed"
-    ingress = str(path.get("ingress_edge") or "—")
-    mode = str(path.get("mode") or "relay")
-    backend = str(path.get("backend") or "—")
-    return f"{ingress}  ›  {mode}  ›  {backend}"
-
-
-def _endpoint_label(change: dict[str, Any]) -> str:
-    after = (change.get("after") or {}).get("endpoint") or {}
-    before = (change.get("before") or {}).get("endpoint") or {}
-    endpoint = after or before
+def _format_endpoint(endpoint: dict[str, Any]) -> str:
     addresses = endpoint.get("addresses") or []
     address = ", ".join(map(str, addresses)) or "—"
     port = int(endpoint.get("public_port") or 0)
@@ -116,59 +103,194 @@ def _change_color(kind: str) -> str:
     return COLORS["amber"]
 
 
+def _route_key(change: dict[str, Any]) -> str:
+    return f"{change.get('panel_id')}:{change.get('host_id')}"
+
+
+def _route_positions(changes: list[dict[str, Any]], top: int) -> tuple[
+    dict[str, int], list[tuple[str, int, int]], int,
+]:
+    positions: dict[str, int] = {}
+    groups: list[tuple[str, int, int]] = []
+    cursor = top
+    panels: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for change in changes:
+        panel_id = str(change.get("panel_id") or "panel")
+        panel_name = str(change.get("panel_name") or panel_id)
+        panels.setdefault((panel_id, panel_name), []).append(change)
+    for (_, panel_name), routes in panels.items():
+        start = cursor
+        cursor += 34
+        for route in routes:
+            positions[_route_key(route)] = cursor + 27
+            cursor += 60
+        groups.append((panel_name, start, cursor))
+        cursor += 14
+    return positions, groups, cursor
+
+
+def _node_positions(changes: list[dict[str, Any]], routes: dict[str, int],
+                    side: str, field: str, top: int, bottom: int) -> dict[str, int]:
+    sources: dict[str, list[int]] = {}
+    for change in changes:
+        path = (change.get(side) or {}).get("path") or {}
+        value = str(path.get(field) or "")
+        if value:
+            sources.setdefault(value, []).append(routes[_route_key(change)])
+    ordered = sorted(sources, key=lambda key: sum(sources[key]) / len(sources[key]))
+    if not ordered:
+        return {}
+    card_gap = 72
+    desired = [int(sum(sources[key]) / len(sources[key])) for key in ordered]
+    placed: list[int] = []
+    for value in desired:
+        placed.append(max(value, placed[-1] + card_gap if placed else top + 34))
+    overflow = placed[-1] - (bottom - 34)
+    if overflow > 0:
+        placed = [value - overflow for value in placed]
+    for index in range(len(placed) - 2, -1, -1):
+        placed[index] = min(placed[index], placed[index + 1] - card_gap)
+    underflow = (top + 34) - placed[0]
+    if underflow > 0:
+        placed = [value + underflow for value in placed]
+    return dict(zip(ordered, placed))
+
+
+def _connector(draw: ImageDraw.ImageDraw, start: tuple[int, int],
+               end: tuple[int, int], color: str, lane: int) -> None:
+    bend = start[0] + 38 + lane % 9 * 5
+    draw.line((start, (bend, start[1]), (bend, end[1]), end), fill=color, width=2)
+    draw.polygon(((end[0] - 8, end[1] - 5), end,
+                  (end[0] - 8, end[1] + 5)), fill=color)
+
+
+def _draw_snapshot(draw: ImageDraw.ImageDraw, changes: list[dict[str, Any]], *,
+                   side: str, top: int, plan_id: Any, title: str,
+                   accent: str, fonts: dict[str, ImageFont.FreeTypeFont]) -> int:
+    route_x, route_w = MARGIN + 28, 650
+    ingress_x, ingress_w = 900, 300
+    backend_x, backend_w = 1415, 300
+    routes, groups, content_bottom = _route_positions(changes, top + 112)
+    bottom = content_bottom + 16
+    _rounded(draw, (MARGIN, top, WIDTH - MARGIN, bottom),
+             fill="#0d161f", outline=COLORS["border"], radius=20)
+    draw.rectangle((MARGIN, top, MARGIN + 7, bottom), fill=accent)
+    _text(draw, (MARGIN + 28, top + 18), title, font=fonts["heading"], fill=accent)
+    _text(draw, (MARGIN + 28, top + 57), f"PLAN #{plan_id or '—'}",
+          font=fonts["tiny"], fill=COLORS["muted"])
+    for x, label in ((route_x, "PANELS · USER-FACING INBOUNDS"),
+                     (ingress_x, "O³ INGRESS EDGES"),
+                     (backend_x, "PHYSICAL BACKENDS")):
+        _text(draw, (x, top + 82), label, font=fonts["tiny"], fill=COLORS["muted"])
+
+    ingress = _node_positions(
+        changes, routes, side, "ingress_edge", top + 112, content_bottom,
+    )
+    backends = _node_positions(
+        changes, routes, side, "backend", top + 112, content_bottom,
+    )
+
+    # Relationship lines sit beneath cards, matching the live visualizer.
+    for index, change in enumerate(changes):
+        path = (change.get(side) or {}).get("path") or {}
+        route_y = routes[_route_key(change)]
+        edge = str(path.get("ingress_edge") or "")
+        backend = str(path.get("backend") or "")
+        color = _change_color(str(change.get("kind") or "rerouted"))
+        line_color = color if side == "after" else "#53677a"
+        if edge and edge in ingress:
+            _connector(draw, (route_x + route_w, route_y),
+                       (ingress_x, ingress[edge]), line_color, index)
+        if edge and backend and edge in ingress and backend in backends:
+            _connector(draw, (ingress_x + ingress_w, ingress[edge]),
+                       (backend_x, backends[backend]), line_color, index)
+
+    # Panel boundaries and one compact node per managed inbound.
+    for panel_name, group_top, group_bottom in groups:
+        _rounded(draw, (route_x - 14, group_top, route_x + route_w, group_bottom),
+                 fill="#101b25", outline="#263746", radius=14)
+        _text(draw, (route_x, group_top + 6), panel_name,
+              font=fonts["small"], fill=COLORS["text"])
+    for change in changes:
+        center = routes[_route_key(change)]
+        kind = str(change.get("kind") or "rerouted")
+        color = _change_color(kind)
+        state = change.get(side) or {}
+        endpoint = state.get("endpoint") or (
+            (change.get("after") or {}).get("endpoint") or
+            (change.get("before") or {}).get("endpoint") or {}
+        )
+        remark = str(change.get("remark") or f"Host {change.get('host_id', '—')}")
+        box = (route_x, center - 24, route_x + route_w - 14, center + 24)
+        _rounded(draw, box, fill=COLORS["surface_2"],
+                 outline=color if side == "after" else COLORS["border"], radius=10)
+        draw.ellipse((route_x + 13, center - 5, route_x + 23, center + 5), fill=color)
+        _text(draw, (route_x + 34, center - 17),
+              _fit(draw, remark, fonts["small"], 260), font=fonts["small"])
+        _text(draw, (route_x + 310, center - 16),
+              _fit(draw, _format_endpoint(endpoint), fonts["small"], 300),
+              font=fonts["small"], fill=COLORS["cyan"])
+        if not state.get("path"):
+            _text(draw, (route_x + route_w - 28, center - 15), "NOT ROUTED",
+                  font=fonts["tiny"], fill=COLORS["red"], anchor="ra")
+
+    def node_cards(values: dict[str, int], x: int, width: int,
+                   subtitle: str, color: str) -> None:
+        for name, center in values.items():
+            _rounded(draw, (x, center - 27, x + width, center + 27),
+                     fill=COLORS["surface_2"], outline=color, radius=12)
+            draw.ellipse((x + 15, center - 6, x + 27, center + 6), fill=color)
+            _text(draw, (x + 38, center - 19),
+                  _fit(draw, name, fonts["body"], width - 52), font=fonts["body"])
+            _text(draw, (x + 38, center + 7), subtitle,
+                  font=fonts["tiny"], fill=COLORS["muted"])
+
+    node_cards(ingress, ingress_x, ingress_w, "O³ ingress edge", COLORS["cyan"])
+    node_cards(backends, backend_x, backend_w, "physical node", COLORS["accent"])
+    return bottom
+
+
 def render_route_impact_png(impact: dict[str, Any], *, mode: str = "dry-run",
                             status: str = "observed") -> bytes:
-    """Render one deterministic Telegram-safe before/after route graph."""
+    """Render current and proposed topology snapshots for Telegram."""
     summary = impact.get("summary") or {}
     changed = [
         row for row in (impact.get("changes") or [])
         if str(row.get("kind") or "unchanged") != "unchanged"
     ]
-    max_rows = 55
+    max_rows = 44
     visible = changed[:max_rows]
     omitted = len(changed) - len(visible)
-    header_height = 360
-    footer_height = 72
-    height = header_height + max(1, len(visible)) * ROW_HEIGHT + footer_height
+    panels = len({str(row.get("panel_id")) for row in visible})
+    snapshot_height = 128 + max(1, len(visible)) * 60 + panels * 48
+    height = 240 + snapshot_height * 2 + 92
     image = Image.new("RGB", (WIDTH, height), COLORS["background"])
     draw = ImageDraw.Draw(image)
-    title_font = _font(42)
-    heading_font = _font(26)
-    body_font = _font(23)
-    small_font = _font(19)
-    tiny_font = _font(16)
+    fonts = {
+        "title": _font(40), "heading": _font(27), "body": _font(21),
+        "small": _font(18), "tiny": _font(15),
+    }
 
     # Header and plan identity.
     draw.ellipse((MARGIN, 42, MARGIN + 22, 64), fill=COLORS["accent"])
-    _text(draw, (MARGIN + 36, 34), "O³ ROUTE IMPACT", font=small_font,
+    _text(draw, (MARGIN + 36, 34), "O³ ROUTE IMPACT", font=fonts["small"],
           fill=COLORS["accent"])
-    _text(draw, (MARGIN, 77), "Before / after connection plan", font=title_font)
+    _text(draw, (MARGIN, 77), "Current and proposed topology", font=fonts["title"])
     baseline = impact.get("baseline_plan") or {}
     candidate = impact.get("candidate_plan") or {}
-    plan_text = f"Plan #{baseline.get('id', '—')}  →  Plan #{candidate.get('id', '—')}"
-    _text(draw, (WIDTH - MARGIN, 53), plan_text, font=heading_font,
+    plan_text = f"Plan #{baseline.get('id', '—')}  →  #{candidate.get('id', '—')}"
+    _text(draw, (WIDTH - MARGIN, 53), plan_text, font=fonts["heading"],
           fill=COLORS["text"], anchor="ra")
     _text(draw, (WIDTH - MARGIN, 92), f"{mode.upper()} · {status.upper()}",
-          font=small_font, fill=COLORS["muted"], anchor="ra")
-
-    cards = [
-        ("ROUTES CHANGING", summary.get("changed", 0), COLORS["amber"]),
-        ("PANELS AFFECTED", summary.get("panels_affected", 0), COLORS["accent"]),
-        ("INGRESS MOVES", summary.get("ingress_changes", 0), COLORS["cyan"]),
-        ("SUBSCRIPTION CHANGES", summary.get("subscription_changes", 0),
-         COLORS["red"] if summary.get("subscription_changes") else COLORS["green"]),
-    ]
-    card_gap = 16
-    card_width = (WIDTH - MARGIN * 2 - card_gap * 3) // 4
-    card_y = 142
-    for index, (label, value, color) in enumerate(cards):
-        left = MARGIN + index * (card_width + card_gap)
-        _rounded(draw, (left, card_y, left + card_width, card_y + 98),
-                 fill=COLORS["surface"])
-        draw.rectangle((left, card_y, left + 5, card_y + 98), fill=color)
-        _text(draw, (left + 20, card_y + 15), label, font=tiny_font,
-              fill=COLORS["muted"])
-        _text(draw, (left + 20, card_y + 44), value, font=heading_font, fill=color)
+          font=fonts["small"], fill=COLORS["muted"], anchor="ra")
+    summary_text = (
+        f"{summary.get('changed', 0)} changed routes   ·   "
+        f"{summary.get('panels_affected', 0)} panels   ·   "
+        f"{summary.get('ingress_changes', 0)} ingress moves   ·   "
+        f"{summary.get('subscription_changes', 0)} subscription changes"
+    )
+    _text(draw, (MARGIN, 142), summary_text, font=fonts["body"],
+          fill=COLORS["muted"])
 
     safe = not int(summary.get("subscription_changes") or 0)
     notice_color = COLORS["green"] if safe else COLORS["red"]
@@ -177,64 +299,30 @@ def render_route_impact_png(impact: dict[str, Any], *, mode: str = "dry-run",
         if safe else
         "Public endpoint leases change · customer subscriptions require operator review"
     )
-    _rounded(draw, (MARGIN, 258, WIDTH - MARGIN, 316),
+    _rounded(draw, (MARGIN, 180, WIDTH - MARGIN, 228),
              fill=COLORS["surface"], outline=notice_color, radius=14)
-    draw.ellipse((MARGIN + 18, 278, MARGIN + 34, 294), fill=notice_color)
-    _text(draw, (MARGIN + 48, 272), notice, font=small_font, fill=COLORS["text"])
+    draw.ellipse((MARGIN + 18, 196, MARGIN + 34, 212), fill=notice_color)
+    _text(draw, (MARGIN + 48, 190), notice, font=fonts["small"], fill=COLORS["text"])
 
-    # Fixed columns keep every before/after topology row directly comparable.
-    old_x, endpoint_x, new_x = MARGIN, 625, 990
-    old_w, endpoint_w, new_w = 520, 320, 554
-    for x, label in ((old_x, "BEFORE"), (endpoint_x, "CUSTOMER ENDPOINT"),
-                     (new_x, "AFTER")):
-        _text(draw, (x, 330), label, font=tiny_font, fill=COLORS["muted"])
+    before_bottom = _draw_snapshot(
+        draw, visible, side="before", top=254,
+        plan_id=baseline.get("id"), title="CURRENT · BEFORE",
+        accent="#64748b", fonts=fonts,
+    )
+    after_bottom = _draw_snapshot(
+        draw, visible, side="after", top=before_bottom + 28,
+        plan_id=candidate.get("id"), title="PROPOSED · AFTER",
+        accent=COLORS["accent"], fonts=fonts,
+    )
 
-    if not visible:
-        _rounded(draw, (MARGIN, header_height, WIDTH - MARGIN, header_height + 78),
-                 fill=COLORS["surface"])
-        _text(draw, (WIDTH // 2, header_height + 39), "No route changes",
-              font=body_font, fill=COLORS["green"], anchor="mm")
-    for index, change in enumerate(visible):
-        top = header_height + index * ROW_HEIGHT
-        center_y = top + 65
-        kind = str(change.get("kind") or "rerouted")
-        color = _change_color(kind)
-        panel = str(change.get("panel_name") or change.get("panel_id") or "Panel")
-        remark = str(change.get("remark") or f"Host {change.get('host_id', '—')}")
-        label = _fit(draw, f"{panel} · {remark}", small_font, old_w - 28)
-        _text(draw, (old_x, top + 9), label, font=small_font, fill=COLORS["text"])
-        kind_text = kind.replace("_", " ").upper()
-        _text(draw, (new_x + new_w, top + 10), kind_text, font=tiny_font,
-              fill=color, anchor="ra")
-
-        before_path = (change.get("before") or {}).get("path")
-        after_path = (change.get("after") or {}).get("path")
-        boxes = [
-            (old_x, old_w, _path_label(before_path), COLORS["surface_2"]),
-            (endpoint_x, endpoint_w, _endpoint_label(change),
-             "#161c35" if not change.get("subscription_change") else "#341922"),
-            (new_x, new_w, _path_label(after_path), COLORS["surface_2"]),
-        ]
-        for left, box_width, value, fill in boxes:
-            _rounded(draw, (left, top + 40, left + box_width, top + 94),
-                     fill=fill, outline=color if left == endpoint_x else COLORS["border"],
-                     radius=12)
-            fitted = _fit(draw, value, body_font, box_width - 28)
-            _text(draw, (left + 14, top + 54), fitted, font=body_font)
-        for start, end in ((old_x + old_w, endpoint_x),
-                           (endpoint_x + endpoint_w, new_x)):
-            draw.line((start + 8, center_y, end - 10, center_y), fill=color, width=3)
-            draw.polygon(((end - 10, center_y - 6), (end, center_y),
-                          (end - 10, center_y + 6)), fill=color)
-
-    footer_y = header_height + max(1, len(visible)) * ROW_HEIGHT + 18
+    footer_y = after_bottom + 24
     unchanged = int(summary.get("unchanged") or 0)
     footer = f"{unchanged} unchanged route(s) omitted"
     if omitted:
         footer += f" · {omitted} additional changed route(s) retained in MehrControl"
-    _text(draw, (MARGIN, footer_y), footer, font=small_font, fill=COLORS["muted"])
+    _text(draw, (MARGIN, footer_y), footer, font=fonts["small"], fill=COLORS["muted"])
     _text(draw, (WIDTH - MARGIN, footer_y), "MehrControl · evidence from retained plans",
-          font=small_font, fill=COLORS["muted"], anchor="ra")
+          font=fonts["small"], fill=COLORS["muted"], anchor="ra")
 
     output = BytesIO()
     image.save(output, format="PNG", optimize=True)

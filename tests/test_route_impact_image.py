@@ -36,7 +36,7 @@ def test_route_impact_png_renders_persian_names_and_before_after_paths():
     assert FONT_PATH.name == "Vazirmatn-Regular.ttf"
     assert FONT_PATH.is_file()
     assert image.format == "PNG"
-    assert image.width == 1600
+    assert image.width == 1800
     assert 500 < image.height < 10_000
     assert len(image.resize((100, 100)).getcolors(maxcolors=10_001) or []) > 10
     assert _fallback_shape("Premium · آلمان") != "Premium · آلمان"
