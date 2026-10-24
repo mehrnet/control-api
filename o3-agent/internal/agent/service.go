@@ -140,6 +140,7 @@ type Plan struct {
 	Stale         bool                   `json:"stale"`
 	Noop          bool                   `json:"noop"`
 	Repair        bool                   `json:"repair,omitempty"`
+	RouteRepair   bool                   `json:"route_repair,omitempty"`
 	RepairReasons []string               `json:"repair_reasons,omitempty"`
 	Containers    []dockerruntime.Action `json:"containers"`
 	RouteCount    int                    `json:"route_count"`
@@ -1686,6 +1687,7 @@ func (s *Service) buildPlan(ctx context.Context, state model.DesiredState) (Plan
 		}
 		if err := s.nft.RoutingMatches(state.Routes); err != nil {
 			plan.RepairReasons = append(plan.RepairReasons, "routing-map-drift:"+err.Error())
+			plan.RouteRepair = true
 		}
 		meter, meterErr := s.store.Meter()
 		expectedMeterHash := nft.MeterPolicyHashForRole(state.Routes, state.Role)
@@ -1705,6 +1707,8 @@ func (s *Service) buildPlan(ctx context.Context, state model.DesiredState) (Plan
 		}
 		plan.Noop = len(plan.RepairReasons) == 0
 		plan.Repair = !plan.Noop
+	} else {
+		plan.RouteRepair = true
 	}
 	plan.NFTScript = nft.Render(state.Routes, s.nft.TableExists())
 	return plan, nil
@@ -1816,10 +1820,12 @@ func (s *Service) reconcile(state model.DesiredState, plan Plan) {
 			return
 		}
 	}
-	if err := s.nft.Apply(plan.NFTScript); err != nil {
-		s.setError(err)
-		slog.Error("route reconciliation failed", "generation", state.Generation, "err", err)
-		return
+	if plan.RouteRepair {
+		if err := s.nft.Apply(plan.NFTScript); err != nil {
+			s.setError(err)
+			slog.Error("route reconciliation failed", "generation", state.Generation, "err", err)
+			return
+		}
 	}
 	// Cut ingress over first, then release backend resources. Stopping keeps
 	// durable volumes and credentials intact for a fast future promotion.
