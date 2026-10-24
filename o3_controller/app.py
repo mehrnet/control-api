@@ -1239,6 +1239,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             ), {})
             if target.get("diagnosis") not in {
                 "panel_registration_missing", "panel_node_disconnected",
+                "local_data_plane_unhealthy",
             } or target.get("agent_state") != "online":
                 return {
                     "panel_id": panel_id, "zone_id": zone_id,
@@ -2159,6 +2160,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 if not incident.get("confirmed") or incident.get("event_type") not in {
                     "node.health.panel_registration_missing",
                     "node.health.panel_node_disconnected",
+                    "node.health.local_data_plane_unhealthy",
                 }:
                     continue
                 evidence = incident.get("evidence") or {}
