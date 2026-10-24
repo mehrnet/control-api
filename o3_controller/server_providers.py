@@ -1773,7 +1773,7 @@ class ServerProviderRegistry:
         with self.store.connect() as db:
             row = db.execute("SELECT * FROM server_providers WHERE id=?", (provider_id,)).fetchone()
         if not row:
-            raise ValueError("Server provider not found")
+            raise ValueError("Compute account not found")
         return row
 
     @staticmethod

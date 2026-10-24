@@ -5780,21 +5780,26 @@ exec sudo "$tmp"
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.get(prefix + "/api/v1/server-providers")
-    def list_server_providers(request: Request) -> dict[str, Any]:
+    # Compute is the public name for cloud-provider accounts.  Keep the former
+    # server-providers namespace as an API compatibility alias.
+    @app.get(prefix + "/api/v1/compute-providers")
+    @app.get(prefix + "/api/v1/server-providers", deprecated=True)
+    def list_compute_providers(request: Request) -> dict[str, Any]:
         require_account_session(request)
         return {"providers": server_providers.list()}
 
-    @app.post(prefix + "/api/v1/server-providers")
-    def create_server_provider(data: dict[str, Any], request: Request) -> dict[str, Any]:
+    @app.post(prefix + "/api/v1/compute-providers")
+    @app.post(prefix + "/api/v1/server-providers", deprecated=True)
+    def create_compute_provider(data: dict[str, Any], request: Request) -> dict[str, Any]:
         require_account_session(request)
         try:
             return server_providers.create(data)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post(prefix + "/api/v1/server-providers/test-connection")
-    def test_server_provider_connection(data: dict[str, Any], request: Request) -> dict[str, Any]:
+    @app.post(prefix + "/api/v1/compute-providers/test-connection")
+    @app.post(prefix + "/api/v1/server-providers/test-connection", deprecated=True)
+    def test_compute_provider_connection(data: dict[str, Any], request: Request) -> dict[str, Any]:
         require_account_session(request)
         try:
             return server_providers.test_config(data)
@@ -5803,16 +5808,18 @@ exec sudo "$tmp"
         except ServerProviderError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    @app.patch(prefix + "/api/v1/server-providers/{provider_id}")
-    def update_server_provider(provider_id: str, data: dict[str, Any], request: Request) -> dict[str, Any]:
+    @app.patch(prefix + "/api/v1/compute-providers/{provider_id}")
+    @app.patch(prefix + "/api/v1/server-providers/{provider_id}", deprecated=True)
+    def update_compute_provider(provider_id: str, data: dict[str, Any], request: Request) -> dict[str, Any]:
         require_account_session(request)
         try:
             return server_providers.update(provider_id, data)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.delete(prefix + "/api/v1/server-providers/{provider_id}")
-    def delete_server_provider(provider_id: str, request: Request) -> dict[str, bool]:
+    @app.delete(prefix + "/api/v1/compute-providers/{provider_id}")
+    @app.delete(prefix + "/api/v1/server-providers/{provider_id}", deprecated=True)
+    def delete_compute_provider(provider_id: str, request: Request) -> dict[str, bool]:
         require_account_session(request)
         try:
             server_providers.delete(provider_id)
@@ -5820,8 +5827,9 @@ exec sudo "$tmp"
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @app.post(prefix + "/api/v1/server-providers/{provider_id}/reveal-token")
-    def reveal_server_provider_token(provider_id: str, request: Request) -> JSONResponse:
+    @app.post(prefix + "/api/v1/compute-providers/{provider_id}/reveal-token")
+    @app.post(prefix + "/api/v1/server-providers/{provider_id}/reveal-token", deprecated=True)
+    def reveal_compute_provider_token(provider_id: str, request: Request) -> JSONResponse:
         principal = require_root_session(request)
         reason = str(request.headers.get("x-o3-reason") or "").strip()
         if not reason:
@@ -5832,13 +5840,14 @@ exec sudo "$tmp"
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         store.record_audit_event(
             actor_id=str(principal.get("account_id") or "root"), actor_role="root",
-            action="secret.reveal", resource_type="server_provider",
+            action="secret.reveal", resource_type="compute_account",
             resource_id=provider_id, reason=reason,
         )
         return JSONResponse(secrets, headers={"Cache-Control": "no-store, private", "Pragma": "no-cache"})
 
-    @app.post(prefix + "/api/v1/server-providers/{provider_id}/test")
-    def test_server_provider(provider_id: str, request: Request) -> dict[str, Any]:
+    @app.post(prefix + "/api/v1/compute-providers/{provider_id}/test")
+    @app.post(prefix + "/api/v1/server-providers/{provider_id}/test", deprecated=True)
+    def test_compute_provider(provider_id: str, request: Request) -> dict[str, Any]:
         require_account_session(request)
         try:
             return server_providers.test(provider_id)
@@ -5847,8 +5856,9 @@ exec sudo "$tmp"
         except ServerProviderError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    @app.post(prefix + "/api/v1/server-providers/{provider_id}/sync")
-    def sync_server_provider(provider_id: str, request: Request) -> dict[str, Any]:
+    @app.post(prefix + "/api/v1/compute-providers/{provider_id}/sync")
+    @app.post(prefix + "/api/v1/server-providers/{provider_id}/sync", deprecated=True)
+    def sync_compute_provider(provider_id: str, request: Request) -> dict[str, Any]:
         require_account_session(request)
         try:
             return {"provider": server_providers.sync(provider_id)}
@@ -5857,8 +5867,9 @@ exec sudo "$tmp"
         except ServerProviderError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    @app.get(prefix + "/api/v1/server-providers/{provider_id}/catalog")
-    def server_provider_catalog(provider_id: str, request: Request,
+    @app.get(prefix + "/api/v1/compute-providers/{provider_id}/catalog")
+    @app.get(prefix + "/api/v1/server-providers/{provider_id}/catalog", deprecated=True)
+    def compute_provider_catalog(provider_id: str, request: Request,
                                 provisioning: bool = False) -> dict[str, Any]:
         require_account_session(request)
         try:
@@ -5868,8 +5879,9 @@ exec sudo "$tmp"
         except ServerProviderError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    @app.get(prefix + "/api/v1/server-providers/{provider_id}/resources/{category}")
-    def server_provider_resources(provider_id: str, category: str, request: Request) -> dict[str, Any]:
+    @app.get(prefix + "/api/v1/compute-providers/{provider_id}/resources/{category}")
+    @app.get(prefix + "/api/v1/server-providers/{provider_id}/resources/{category}", deprecated=True)
+    def compute_provider_resources(provider_id: str, category: str, request: Request) -> dict[str, Any]:
         require_account_session(request)
         try:
             return server_providers.resources(provider_id, category)
@@ -5878,8 +5890,9 @@ exec sudo "$tmp"
         except ServerProviderError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.get(prefix + "/api/v1/server-providers/{provider_id}/servers/{server_id}/metrics")
-    def server_provider_server_metrics(provider_id: str, server_id: str,
+    @app.get(prefix + "/api/v1/compute-providers/{provider_id}/servers/{server_id}/metrics")
+    @app.get(prefix + "/api/v1/server-providers/{provider_id}/servers/{server_id}/metrics", deprecated=True)
+    def compute_provider_server_metrics(provider_id: str, server_id: str,
                                        request: Request) -> dict[str, Any]:
         require_account_session(request)
         try:
@@ -5887,8 +5900,9 @@ exec sudo "$tmp"
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @app.post(prefix + "/api/v1/server-providers/{provider_id}/actions/{action}")
-    def run_server_provider_action(provider_id: str, action: str, data: dict[str, Any],
+    @app.post(prefix + "/api/v1/compute-providers/{provider_id}/actions/{action}")
+    @app.post(prefix + "/api/v1/server-providers/{provider_id}/actions/{action}", deprecated=True)
+    def run_compute_provider_action(provider_id: str, action: str, data: dict[str, Any],
                                    request: Request) -> dict[str, Any]:
         principal = require_account_session(request)
         idempotency_key = str(request.headers.get("idempotency-key") or "").strip()
@@ -5900,7 +5914,7 @@ exec sudo "$tmp"
         if len(idempotency_key) > 200:
             raise HTTPException(status_code=400, detail="Idempotency-Key is too long")
         operation_id = store.start_operation(
-            "server-provider-action", trigger="api", resource_id=provider_id,
+            "compute-provider-action", trigger="api", resource_id=provider_id,
             correlation_id=idempotency_key or None,
             actor_id=str(principal.get("account_id") or "account"),
             actor_role=str(principal.get("role") or "user"),
@@ -5951,12 +5965,12 @@ exec sudo "$tmp"
                 None,
             )
             if not provider:
-                raise HTTPException(status_code=404, detail="Server provider not found")
+                raise HTTPException(status_code=404, detail="Compute account not found")
             return {
                 "provider": provider,
                 "policy": server_providers.ip_hold_policy(provider_id),
                 "holds": server_providers.ip_holds(provider_id),
-                "terminology": {"setting": "Hold previous IPs", "scope": "server_provider_account"},
+                "terminology": {"setting": "Hold previous IPs", "scope": "compute_account"},
             }
         providers = []
         for provider in server_providers.list():
@@ -5970,7 +5984,7 @@ exec sudo "$tmp"
             })
         return {
             "providers": providers,
-            "terminology": {"setting": "Hold previous IPs", "scope": "server_provider_account"},
+            "terminology": {"setting": "Hold previous IPs", "scope": "compute_account"},
         }
 
     @app.put(prefix + "/api/v1/admin/ip-recovery/policy")
@@ -5980,12 +5994,13 @@ exec sudo "$tmp"
             data = await request.json()
             provider_id = str(data.get("provider_id") or "").strip()
             if not provider_id:
-                raise ValueError("provider_id is required; IP hold policy belongs to a server provider account")
+                raise ValueError("provider_id is required; IP hold policy belongs to a compute account")
             return {"policy": server_providers.save_ip_hold_policy(provider_id, data.get("hours"))}
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post(prefix + "/api/v1/server-providers/{provider_id}/ip-recovery/floating")
+    @app.post(prefix + "/api/v1/compute-providers/{provider_id}/ip-recovery/floating")
+    @app.post(prefix + "/api/v1/server-providers/{provider_id}/ip-recovery/floating", deprecated=True)
     async def recover_floating_ip(provider_id: str, request: Request) -> dict[str, Any]:
         principal = require_root_session(request)
         idempotency_key = str(request.headers.get("idempotency-key") or "").strip()
@@ -6070,7 +6085,8 @@ exec sudo "$tmp"
             store.finish_operation(operation_id, "failed", error=str(exc))
             raise
 
-    @app.post(prefix + "/api/v1/server-providers/{provider_id}/ip-recovery/native")
+    @app.post(prefix + "/api/v1/compute-providers/{provider_id}/ip-recovery/native")
+    @app.post(prefix + "/api/v1/server-providers/{provider_id}/ip-recovery/native", deprecated=True)
     async def recover_native_ip(provider_id: str, request: Request) -> dict[str, Any]:
         principal = require_root_session(request)
         idempotency_key = str(request.headers.get("idempotency-key") or "").strip()

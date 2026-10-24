@@ -10328,6 +10328,7 @@ class Store:
             "panels": sum(bool(row.get("enabled")) for row in assignments),
             "domain_providers": 0,
             "server_providers": 0,
+            "compute_accounts": 0,
         }
         if not include_global:
             return counts
@@ -10340,6 +10341,9 @@ class Store:
                     "SELECT count(*) FROM server_providers WHERE enabled=1"
                 ).fetchone()[0]
             )
+            # Public terminology: cloud-provider accounts are Compute accounts.
+            # Keep server_providers for old clients and historical payloads.
+            counts["compute_accounts"] = counts["server_providers"]
         return counts
 
     def control_accounts(self) -> list[dict[str, Any]]:

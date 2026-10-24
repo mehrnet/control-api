@@ -662,7 +662,7 @@ def test_current_root_account_exposes_authoritative_resources(tmp_path: Path) ->
     }]
     assert payload["resource_counts"] == {
         "panel_assignments": 1, "panels": 1,
-        "domain_providers": 1, "server_providers": 1,
+        "domain_providers": 1, "server_providers": 1, "compute_accounts": 1,
     }
     for legacy_key in ("balance", "plan", "quota", "invoices", "subscription"):
         assert legacy_key not in payload
@@ -710,7 +710,7 @@ def test_current_scoped_account_preserves_access_and_unavailable_assignments(
     ]
     assert payload["resource_counts"] == {
         "panel_assignments": 2, "panels": 1,
-        "domain_providers": 0, "server_providers": 0,
+        "domain_providers": 0, "server_providers": 0, "compute_accounts": 0,
     }
 
 
@@ -1115,10 +1115,10 @@ def test_monitoring_view_templates_are_panel_and_account_scoped(tmp_path):
     )[0] == 403
 
 
-def test_server_provider_credentials_require_session_and_explicit_reveal(tmp_path):
+def test_compute_provider_credentials_require_session_and_explicit_reveal(tmp_path):
     app = create_app(settings(tmp_path))
-    path = '/app/api/v1/server-providers'
-    assert request(app, 'GET', f'/{ROOT_UUID}/api/v1/server-providers')[0] == 401
+    path = '/app/api/v1/compute-providers'
+    assert request(app, 'GET', f'/{ROOT_UUID}/api/v1/compute-providers')[0] == 401
     session = sign_in(app)
     headers = {'cookie': f'o3_session={session}'}
     status, _, body = request(app, 'POST', path, headers=headers, body={
@@ -1126,7 +1126,7 @@ def test_server_provider_credentials_require_session_and_explicit_reveal(tmp_pat
     assert status == 200
     assert b'server-provider-secret' not in body
     provider_id = json.loads(body)['id']
-    reveal = f'/app/api/v1/server-providers/{provider_id}/reveal-token'
+    reveal = f'/app/api/v1/compute-providers/{provider_id}/reveal-token'
     assert request(app, 'POST', reveal)[0] == 401
     status, response_headers, body = request(app, 'POST', reveal, headers={**headers, 'x-o3-reason': 'edit provider'})
     assert status == 200
@@ -1136,15 +1136,17 @@ def test_server_provider_credentials_require_session_and_explicit_reveal(tmp_pat
     status, _, body = request(app, 'GET', path, headers=headers)
     assert status == 200
     assert b'server-provider-secret' not in body
+    # Existing automations using the former namespace remain supported.
+    assert request(app, 'GET', '/app/api/v1/server-providers', headers=headers)[0] == 200
 
 
-def test_server_provider_control_routes_require_account_session(tmp_path):
+def test_compute_provider_control_routes_require_account_session(tmp_path):
     app = create_app(settings(tmp_path))
     routes = (
-        ("POST", "/app/api/v1/server-providers/test-connection"),
-        ("GET", "/app/api/v1/server-providers/provider/catalog"),
-        ("GET", "/app/api/v1/server-providers/provider/resources/servers"),
-        ("POST", "/app/api/v1/server-providers/provider/actions/server.reboot"),
+        ("POST", "/app/api/v1/compute-providers/test-connection"),
+        ("GET", "/app/api/v1/compute-providers/provider/catalog"),
+        ("GET", "/app/api/v1/compute-providers/provider/resources/servers"),
+        ("POST", "/app/api/v1/compute-providers/provider/actions/server.reboot"),
     )
     for method, path in routes:
         assert request(app, method, path, body={} if method == "POST" else None)[0] == 401
