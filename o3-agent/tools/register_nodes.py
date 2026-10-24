@@ -255,7 +255,8 @@ def retire_xui_native_node(master: XUISession, remote_id: str) -> dict[str, Any]
 
 
 def reconcile_xui_native(db: Any, zone_id: str, panel: Any,
-                         registration: dict[str, Any], *, commit: bool = True) -> dict[str, Any]:
+                         registration: dict[str, Any], *, commit: bool = True,
+                         force_update_existing: bool = False) -> dict[str, Any]:
     """Bootstrap, test and register one native 3x-ui worker atomically."""
     worker = registration["worker"]
     worker_base = (
@@ -314,7 +315,13 @@ def reconcile_xui_native(db: Any, zone_id: str, panel: Any,
     ) or next(
         (item for item in listed if node_slot(item.get("name")) == desired_slot), None
     )
-    if existing and endpoint_matches(existing, body):
+    # A native worker can lose its local Xray state while its master-side node
+    # and node-owned inbounds remain perfectly valid.  In that case an exact
+    # endpoint match is not proof of a healthy replica: force one *update*
+    # through 3x-ui's node-sync channel.  This deliberately does not recreate
+    # master inbounds (and therefore cannot duplicate clients); the inbound
+    # pass below only adopts the existing node-owned copies.
+    if existing and endpoint_matches(existing, body) and not force_update_existing:
         remote_id = str(existing["id"])
         status = "existing"
     else:
@@ -800,6 +807,7 @@ def main() -> None:
                 )
                 results.append(reconcile_xui_native(
                     db, args.zone_id, panel, registration, commit=not args.defer_commit,
+                    force_update_existing=args.force_update_existing,
                 ))
             except Exception as exc:
                 results.append({"panel_id": panel["panel_id"],

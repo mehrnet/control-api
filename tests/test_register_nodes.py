@@ -423,6 +423,72 @@ def test_native_xui_registration_reuses_existing_node_inbounds(monkeypatch):
     assert result["inbound_sync"]["present"] == 1
 
 
+def test_native_xui_force_update_resyncs_worker_without_recreating_inbounds(monkeypatch):
+    module = load_module()
+    add_calls = []
+    update_calls = []
+
+    class Session:
+        def __init__(self, base, *args):
+            self.base = base
+
+        def login(self):
+            pass
+
+        def call(self, path, method="GET", value=None, form=False):
+            if path in {"/panel/api/setting/all", "/panel/api/xray/"}:
+                return {}
+            if path == "/panel/api/nodes/list":
+                return [{"id": 4, "name": "O3 test", "address": "192.0.2.10",
+                         "port": 60123}]
+            if path == "/panel/api/setting/apiTokens/create":
+                return {"token": "node-sync-token"}
+            if path == "/panel/api/nodes/test":
+                return {"status": "online"}
+            if path == "/panel/api/nodes/update/4":
+                update_calls.append(value)
+                return {"id": 4}
+            if path == "/panel/api/nodes/probe/4":
+                return {"status": "online"}
+            if path == "/panel/api/inbounds/list":
+                return [
+                    {"id": 1, "nodeId": None, "enable": True, "port": 443,
+                     "protocol": "vless", "settings": "{}", "streamSettings": "{}"},
+                    {"id": 2, "nodeId": 4, "enable": True, "port": 443,
+                     "protocol": "vless"},
+                ]
+            if path == "/panel/api/hosts/list":
+                return [{"inboundIds": [1], "hosts": ["edge.example.com:443"]}]
+            if path == "/panel/api/inbounds/add":
+                add_calls.append(value)
+                return {}
+            if path == "/panel/api/server/restartXrayService":
+                return None
+            raise AssertionError(path)
+
+    class DB:
+        def execute(self, *_args, **_kwargs):
+            return None
+
+    monkeypatch.setattr(module, "XUISession", Session)
+    monkeypatch.setattr(module, "mark_management_switched", lambda *args: None)
+    result = module.reconcile_xui_native(
+        DB(), "zone-1",
+        {"panel_id": "kovira", "base_url": "https://master/panel", "username": "u",
+         "password": "p", "api_token": ""},
+        {"panel_id": "kovira", "container": "o3-kovira-xui",
+         "worker": {"scheme": "https", "address": "192.0.2.10", "port": 60123,
+                    "base_path": "/o3-node/", "username": "wu", "password": "wp"},
+         "body": {"name": "O3 test", "address": "192.0.2.10", "port": 60123}},
+        force_update_existing=True,
+    )
+
+    assert result["status"] == "updated"
+    assert len(update_calls) == 1
+    assert update_calls[0]["apiToken"] == "node-sync-token"
+    assert add_calls == []
+
+
 def test_native_xui_registration_adopts_async_inbound_clone(monkeypatch):
     module = load_module()
     list_calls = 0
