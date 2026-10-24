@@ -46,7 +46,7 @@ from .reconcile import (
     verify_zone_current,
 )
 from .routing import RoutingOrchestrator
-from .route_impact_image import render_route_impact_png
+from .promotion_notifications import publish_promotion_decision
 from .store import RECONCILIATION_LANES, Store
 from .telemetry import (
     TelemetryCollector, _attach_access_log_health, _normalize_observability,
@@ -1410,20 +1410,17 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 )
                 allowed, disposition, override = edge_lifecycle.automation_disposition([])
                 mode = str(decision.get("mode") or "dry-run")
-                failed_gates = [
-                    gate for gate in decision.get("gates") or []
-                    if gate.get("required") and gate.get("status") == "failed"
-                ]
+                failed_gates = edge_lifecycle.failed_required_gates(decision)
                 if mode != "guarded" or not allowed or failed_gates:
                     candidate_plan_id = int(decision.get("candidate_plan_id") or 0)
                     active_plan_id = int(decision.get("source_plan_id") or 0)
                     if candidate_plan_id and candidate_plan_id != active_plan_id:
                         store.hold_route_plan(
                             candidate_plan_id,
-                            reason=("dry-run observation" if mode == "dry-run" else
-                                    "operator approval required" if mode == "approval-required"
-                                    else disposition if not allowed
-                                    else "readiness gates blocked promotion"),
+                            reason=edge_lifecycle.retention_reason(
+                                mode=mode, automation_allowed=allowed,
+                                disposition=disposition, failed_gates=failed_gates,
+                            ),
                         )
                     status = (
                         "suppressed-by-override" if not allowed else
@@ -1541,17 +1538,17 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 override_id=str(override["id"]) if override else None,
                 completed=True,
             )
-            publish_system_step(
-                "system.routing.operator-promotion",
+            _publish_promotion_decision(
+                decision,
                 title="Operator route promotion completed",
                 step="human override" if skip_gates else "human approval",
                 status=status,
-                details=(
-                    _promotion_decision_details(decision)
-                    + (f"\nOverride: {override['id']}\nLocked: "
-                       f"{'yes' if override['locked'] else 'no'}" if override else "")
-                ),
                 icon="⚡",
+                disposition=(
+                    f"override {override['id']} · "
+                    f"{'locked' if override['locked'] else 'unlocked'}"
+                    if override else None
+                ),
             )
             return {"status": status, "decision": decision,
                     "override": override, "hosts": hosts}
@@ -2782,20 +2779,17 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 )
                 report["promotion_decision"] = decision
                 allowed, disposition, override = edge_lifecycle.automation_disposition([])
-                failed_gates = [
-                    gate for gate in decision.get("gates") or []
-                    if gate.get("required") and gate.get("status") == "failed"
-                ]
-                if edge_lifecycle.mode() != "guarded" or not allowed or failed_gates:
+                mode = str(decision.get("mode") or "dry-run")
+                failed_gates = edge_lifecycle.failed_required_gates(decision)
+                if mode != "guarded" or not allowed or failed_gates:
                     candidate_id = int(decision.get("candidate_plan_id") or 0)
                     if candidate_id:
                         store.hold_route_plan(
                             candidate_id,
-                            reason=("dry-run observation" if edge_lifecycle.mode() == "dry-run"
-                                    else "operator approval required"
-                                    if edge_lifecycle.mode() == "approval-required"
-                                    else disposition if not allowed
-                                    else "readiness gates blocked promotion"),
+                            reason=edge_lifecycle.retention_reason(
+                                mode=mode, automation_allowed=allowed,
+                                disposition=disposition, failed_gates=failed_gates,
+                            ),
                         )
                     promotion_deferred = True
                     _publish_promotion_decision(
@@ -3028,93 +3022,14 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             for row in rows
         }
 
-    def _promotion_decision_details(decision: dict[str, Any], *,
-                                    disposition: str | None = None) -> str:
-        gates = decision.get("gates") or []
-        gate_counts = {
-            status: sum(item.get("status") == status for item in gates)
-            for status in ("passed", "pending", "failed")
-        }
-        failed_gates = [
-            f"• {item.get('zone_id')} / {item.get('gate')}: {item.get('detail')}"
-            for item in gates if item.get("status") == "failed"
-        ][:8]
-        sections = [
-            f"Mode: {decision.get('mode')}",
-            f"Decision: {decision.get('id')}",
-            f"Active plan: #{decision.get('source_plan_id') or '—'}",
-            f"Candidate plan: #{decision.get('candidate_plan_id') or '—'}",
-            f"Assignments affected: {decision.get('changed_assignments', 0)}",
-            "Panels: " + (", ".join(decision.get("affected_panels") or []) or "none"),
-            "Zones: " + (", ".join(decision.get("affected_zones") or []) or "none"),
-            ("Readiness: "
-             f"{gate_counts['passed']} passed · {gate_counts['pending']} pending · "
-             f"{gate_counts['failed']} failed"),
-            f"Decision state: {decision.get('status')}",
-            f"Reason: {decision.get('rationale')}",
-        ]
-        try:
-            candidate_id = int(decision.get("candidate_plan_id") or 0)
-            source_id = int(decision.get("source_plan_id") or 0)
-            impact = store.route_plan_impact(
-                candidate_id, source_id or None,
-            )["summary"] if candidate_id else {}
-        except (KeyError, TypeError, ValueError):
-            impact = {}
-        if impact:
-            sections.extend([
-                ("Connection impact: "
-                 f"{impact.get('rerouted', 0)} rerouted · "
-                 f"{impact.get('ingress_changes', 0)} ingress moves · "
-                 f"{impact.get('subscription_changes', 0)} subscription changes"),
-                ("Customer effect: existing subscriptions stay unchanged; new connections "
-                 "use the candidate path after promotion."
-                 if not impact.get("subscription_changes") else
-                 "Customer effect: one or more public endpoint leases change and require review."),
-            ])
-        if disposition:
-            sections.append(f"Operator ownership: {disposition}")
-        if failed_gates:
-            sections.extend(["Failed readiness gates:", *failed_gates])
-        if decision.get("mode") == "dry-run":
-            sections.append(
-                "Action: observation only. No route, DNS, panel host, or active plan was changed."
-            )
-        return "\n".join(sections)[:3900]
-
     def _publish_promotion_decision(decision: dict[str, Any], *, title: str,
                                     step: str, status: str,
                                     disposition: str | None = None,
                                     icon: str = "🧭") -> dict[str, Any]:
-        """Publish every promotion source through one topology-photo path."""
-        mode = str(decision.get("mode") or "dry-run")
-        try:
-            impact = store.route_plan_impact(
-                int(decision.get("candidate_plan_id") or 0),
-                int(decision.get("source_plan_id") or 0) or None,
-            )
-            impact_png = render_route_impact_png(
-                impact, mode=mode, status=status,
-            )
-            impact_summary = impact.get("summary") or {}
-        except Exception:
-            impact_png = None
-            impact_summary = {}
-        caption = (
-            f"{icon} <b>O³ · {title}</b>\n"
-            f"Current #{decision.get('source_plan_id') or '—'} → "
-            f"Proposed #{decision.get('candidate_plan_id') or '—'}\n"
-            f"{impact_summary.get('changed', decision.get('changed_assignments', 0))} routes · "
-            f"{impact_summary.get('panels_affected', len(decision.get('affected_panels') or []))} panels · "
-            f"{impact_summary.get('subscription_changes', 0)} subscription changes\n"
-            f"Status: {status}"
-        )
-        return publish_system_step(
-            "system.routing.decision", title=title, step=step, status=status,
-            details=_promotion_decision_details(
-                decision, disposition=disposition,
-            ), icon=icon, telegram_photo_png=impact_png,
-            telegram_caption=caption,
+        return publish_promotion_decision(
+            store=store, publish_system_step=publish_system_step,
+            decision=decision, title=title, step=step, status=status,
+            disposition=disposition, icon=icon,
         )
 
     def _apply_promotion_decision(decision: dict[str, Any], *,
@@ -3123,10 +3038,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         candidate_plan_id = int(decision.get("candidate_plan_id") or 0)
         if not candidate_plan_id:
             raise RuntimeError("promotion decision has no candidate plan")
-        failures = [
-            item for item in decision.get("gates") or []
-            if item.get("required") and item.get("status") == "failed"
-        ]
+        failures = edge_lifecycle.failed_required_gates(decision)
         if failures and not skip_gates:
             raise RuntimeError(
                 f"candidate has {len(failures)} failed readiness gate(s)"
@@ -3210,9 +3122,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     and not should_apply):
                 store.hold_route_plan(
                     candidate_plan_id,
-                    reason=("dry-run observation" if mode == "dry-run" else
-                            "operator approval required" if mode == "approval-required" else
-                            disposition if not allowed else "readiness gates blocked promotion"),
+                    reason=edge_lifecycle.retention_reason(
+                        mode=mode, automation_allowed=allowed,
+                        disposition=disposition,
+                        failed_gates=edge_lifecycle.failed_required_gates(decision),
+                    ),
                 )
             promoted = False
             if should_apply:

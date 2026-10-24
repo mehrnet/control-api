@@ -327,3 +327,28 @@ def render_route_impact_png(impact: dict[str, Any], *, mode: str = "dry-run",
     output = BytesIO()
     image.save(output, format="PNG", optimize=True)
     return output.getvalue()
+
+
+def render_route_impact_error_png(*, source_plan_id: Any, candidate_plan_id: Any,
+                                  error: str) -> bytes:
+    """Return a durable photo artifact when detailed topology rendering fails."""
+    image = Image.new("RGB", (1200, 420), COLORS["background"])
+    draw = ImageDraw.Draw(image)
+    title = _font(34)
+    body = _font(22)
+    small = _font(18)
+    _rounded(draw, (40, 40, 1160, 380), fill=COLORS["surface"],
+             outline=COLORS["red"], radius=20, width=3)
+    _text(draw, (72, 72), "O³ ROUTE IMPACT", font=small, fill=COLORS["red"])
+    _text(draw, (72, 116), "Topology preview unavailable", font=title)
+    _text(draw, (72, 178),
+          f"Plan #{source_plan_id or '—'}  →  #{candidate_plan_id or '—'}",
+          font=body, fill=COLORS["muted"])
+    _text(draw, (72, 236),
+          _fit(draw, error, small, 1030), font=small, fill=COLORS["red"])
+    _text(draw, (72, 318),
+          "The decision was retained; inspect the Admin operation timeline.",
+          font=small, fill=COLORS["muted"])
+    output = BytesIO()
+    image.save(output, format="PNG", optimize=True)
+    return output.getvalue()

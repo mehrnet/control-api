@@ -74,6 +74,27 @@ class EdgeLifecycleService:
         self.store.save_controller_setting("edge_promotion_mode", selected)
         return selected
 
+    @staticmethod
+    def failed_required_gates(decision: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            gate for gate in decision.get("gates") or []
+            if gate.get("required") and gate.get("status") == "failed"
+        ]
+
+    @staticmethod
+    def retention_reason(*, mode: str, automation_allowed: bool,
+                         disposition: str, failed_gates: list[dict[str, Any]]) -> str:
+        """Return the canonical reason a candidate was retained, not promoted."""
+        if mode == "dry-run":
+            return "dry-run observation"
+        if mode == "approval-required":
+            return "operator approval required"
+        if not automation_allowed:
+            return disposition
+        if failed_gates:
+            return "readiness gates blocked promotion"
+        return "promotion policy retained candidate"
+
     def bootstrap(self) -> list[dict[str, Any]]:
         return self.store.bootstrap_edge_promotions()
 

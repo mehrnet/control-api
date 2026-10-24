@@ -160,6 +160,19 @@ def test_promotion_mode_is_runtime_configurable_and_persistent(tmp_path):
         service.set_mode("unsafe-auto")
 
 
+@pytest.mark.parametrize(("mode", "allowed", "failures", "expected"), [
+    ("dry-run", True, [], "dry-run observation"),
+    ("approval-required", True, [], "operator approval required"),
+    ("guarded", False, [], "operator override active"),
+    ("guarded", True, [{"gate": "probe"}], "readiness gates blocked promotion"),
+])
+def test_candidate_retention_reason_is_shared(mode, allowed, failures, expected):
+    assert EdgeLifecycleService.retention_reason(
+        mode=mode, automation_allowed=allowed,
+        disposition="operator override active", failed_gates=failures,
+    ) == expected
+
+
 def test_operator_override_blocks_automation_until_protected_edge_fails(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     service = EdgeLifecycleService(store)

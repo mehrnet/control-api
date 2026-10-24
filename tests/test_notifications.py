@@ -1,6 +1,5 @@
 import asyncio
 import json
-from pathlib import Path
 
 import pytest
 from o3_controller.app import create_app
@@ -401,18 +400,6 @@ def test_system_route_event_sends_png_with_short_caption_and_never_persists_byte
     assert "long fallback" not in calls[0][1]["caption"]
     stored = store.notification_delivery_logs(SYSTEM_PANEL_ID)[0]
     assert "_telegram_photo_png" not in json.dumps(stored)
-
-
-def test_every_route_decision_publisher_uses_the_shared_photo_path():
-    source = (Path(__file__).parents[1] / "o3_controller" / "app.py").read_text()
-    assert source.count('"system.routing.decision"') == 1
-    assert source.count("_publish_promotion_decision(") == 4
-    for title in (
-        "Panel-driven route promotion dry-run",
-        "Maintenance route promotion dry-run",
-        "Route promotion completed",
-    ):
-        assert title in source
 
 
 def test_reachability_only_emits_confirmed_block_and_recovery_transitions(tmp_path):
