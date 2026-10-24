@@ -6098,6 +6098,21 @@ class Store:
                      item.get("path_mode", "relay"), item.get("latency_ms"),
                         item.get("loss_pct"), item["score"]),
                 )
+            impact = self._route_plan_impact_with_db(
+                db, plan_id, int(active["id"]) if active is not None else None,
+            )
+            enriched_summary = {
+                **summary,
+                "baseline_plan_id": (
+                    int(impact["baseline_plan"]["id"])
+                    if impact.get("baseline_plan") else None
+                ),
+                "impact": impact["summary"],
+            }
+            db.execute(
+                "UPDATE route_plans SET summary=? WHERE id=?",
+                (json.dumps(enriched_summary), plan_id),
+            )
             self._ensure_route_plan_snapshot(db, plan_id)
         return plan_id
 
@@ -6142,6 +6157,159 @@ class Store:
             "storage_bytes": snapshot_bytes + config_bytes,
             "snapshot_bytes": snapshot_bytes, "config_bytes": config_bytes,
         }
+
+    @staticmethod
+    def _route_assignment_endpoint(row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        addresses = row.get("addresses") or []
+        if isinstance(addresses, str):
+            try:
+                addresses = json.loads(addresses)
+            except json.JSONDecodeError:
+                addresses = [addresses]
+        return {
+            "addresses": sorted(str(value) for value in addresses),
+            "public_port": int(row.get("public_port") or 0),
+            "inbound_tag": str(row.get("inbound_tag") or ""),
+            "core_id": str(row.get("core_id") or ""),
+        }
+
+    @staticmethod
+    def _route_assignment_path(row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        return {
+            "ingress_edge": row.get("relay_zone"),
+            "route_host": row.get("route_host"),
+            "mode": row.get("path_mode") or "relay",
+            "backend": row.get("physical_zone"),
+            "destination_type": row.get("destination_type") or "physical",
+            "destination_address": row.get("destination_address"),
+            "destination_port": row.get("destination_port"),
+            "destination_slot": row.get("destination_slot"),
+        }
+
+    def _route_plan_impact_with_db(self, db: Any, plan_id: int,
+                                   baseline_plan_id: int | None = None) -> dict[str, Any]:
+        candidate = db.execute(
+            "SELECT id,status,created_at FROM route_plans WHERE id=?", (int(plan_id),)
+        ).fetchone()
+        if candidate is None:
+            raise KeyError(plan_id)
+        if baseline_plan_id is None:
+            baseline = db.execute(
+                """SELECT id,status,created_at FROM route_plans
+                   WHERE status='active' AND id!=? ORDER BY id DESC LIMIT 1""",
+                (int(plan_id),),
+            ).fetchone()
+            if baseline is None and str(candidate["status"]) == "active":
+                baseline = db.execute(
+                    """SELECT id,status,created_at FROM route_plans
+                       WHERE id<? AND status IN ('superseded','active')
+                       ORDER BY id DESC LIMIT 1""",
+                    (int(plan_id),),
+                ).fetchone()
+        else:
+            baseline = db.execute(
+                "SELECT id,status,created_at FROM route_plans WHERE id=?",
+                (int(baseline_plan_id),),
+            ).fetchone()
+            if baseline is None:
+                raise KeyError(baseline_plan_id)
+
+        def assignments(source_id: int | None) -> dict[tuple[str, str], dict[str, Any]]:
+            if source_id is None:
+                return {}
+            return {
+                (str(row["panel_id"]), str(row["host_id"])): dict(row)
+                for row in db.execute(
+                    "SELECT * FROM route_assignments WHERE plan_id=?",
+                    (int(source_id),),
+                ).fetchall()
+            }
+
+        before = assignments(int(baseline["id"]) if baseline is not None else None)
+        after = assignments(int(candidate["id"]))
+        panel_names = {
+            str(row["panel_id"]): str(row["name"])
+            for row in db.execute("SELECT panel_id,name FROM panel_registry").fetchall()
+        }
+        changes: list[dict[str, Any]] = []
+        counts = Counter()
+        panels: set[str] = set()
+        for key in sorted(set(before) | set(after)):
+            old = before.get(key)
+            new = after.get(key)
+            old_endpoint = self._route_assignment_endpoint(old)
+            new_endpoint = self._route_assignment_endpoint(new)
+            old_path = self._route_assignment_path(old)
+            new_path = self._route_assignment_path(new)
+            if old is None:
+                kind = "added"
+            elif new is None:
+                kind = "removed"
+            elif old_endpoint != new_endpoint:
+                kind = "endpoint_changed"
+            elif old_path != new_path:
+                kind = "rerouted"
+            else:
+                kind = "unchanged"
+            counts[kind] += 1
+            if kind != "unchanged":
+                panels.add(key[0])
+            ingress_changed = bool(
+                old_path and new_path and
+                (old_path["ingress_edge"], old_path["route_host"]) !=
+                (new_path["ingress_edge"], new_path["route_host"])
+            )
+            if kind == "endpoint_changed":
+                connection_effect = "subscription_update_required"
+            elif kind in {"added", "removed"}:
+                connection_effect = "availability_changes"
+            elif ingress_changed:
+                connection_effect = "new_connections_change_ingress"
+            elif kind == "rerouted":
+                connection_effect = "new_connections_change_backend"
+            else:
+                connection_effect = "none"
+            changes.append({
+                "panel_id": key[0],
+                "panel_name": panel_names.get(key[0], key[0]),
+                "host_id": key[1],
+                "remark": (new or old or {}).get("remark"),
+                "kind": kind,
+                "connection_effect": connection_effect,
+                "subscription_change": kind == "endpoint_changed",
+                "ingress_changed": ingress_changed,
+                "before": {"endpoint": old_endpoint, "path": old_path},
+                "after": {"endpoint": new_endpoint, "path": new_path},
+            })
+        changed = sum(value for name, value in counts.items() if name != "unchanged")
+        subscription_changes = int(counts["endpoint_changed"])
+        return {
+            "baseline_plan": dict(baseline) if baseline is not None else None,
+            "candidate_plan": dict(candidate),
+            "summary": {
+                "assignments_before": len(before),
+                "assignments_after": len(after),
+                "changed": changed,
+                "unchanged": int(counts["unchanged"]),
+                "rerouted": int(counts["rerouted"]),
+                "added": int(counts["added"]),
+                "removed": int(counts["removed"]),
+                "endpoint_changes": subscription_changes,
+                "subscription_changes": subscription_changes,
+                "panels_affected": len(panels),
+                "ingress_changes": sum(bool(row["ingress_changed"]) for row in changes),
+            },
+            "changes": changes,
+        }
+
+    def route_plan_impact(self, plan_id: int,
+                          baseline_plan_id: int | None = None) -> dict[str, Any]:
+        with self.connect() as db:
+            return self._route_plan_impact_with_db(db, plan_id, baseline_plan_id)
 
     def route_plan_archive(self, plan_id: int) -> dict[str, Any]:
         with self.connect() as db:

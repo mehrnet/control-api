@@ -93,6 +93,47 @@ def test_equivalent_route_plan_reuses_id_and_advances_evaluation(tmp_path):
     assert plan["last_evaluated_probe_run_id"] == 2
 
 
+def test_route_plan_impact_explains_backend_and_endpoint_changes(tmp_path):
+    store = Store(tmp_path / "o3.db")
+    common = {
+        "panel_id": "p", "host_id": "1", "addresses": ["stable.example"],
+        "inbound_tag": "de", "core_id": "1", "inbound_number": 1,
+        "relay_zone": "edge-a", "route_host": "edge-a.internal",
+        "physical_zone": "node-a", "public_port": 31101, "score": 1.0,
+    }
+    first = store.save_route_plan(1, 10, [common], {})
+    second = store.save_route_plan(2, 11, [{
+        **common, "physical_zone": "node-b",
+    }], {})
+
+    impact = store.route_plan_impact(second)
+    assert impact["baseline_plan"]["id"] == first
+    assert impact["summary"] == {
+        "assignments_before": 1,
+        "assignments_after": 1,
+        "changed": 1,
+        "unchanged": 0,
+        "rerouted": 1,
+        "added": 0,
+        "removed": 0,
+        "endpoint_changes": 0,
+        "subscription_changes": 0,
+        "panels_affected": 1,
+        "ingress_changes": 0,
+    }
+    assert impact["changes"][0]["connection_effect"] == "new_connections_change_backend"
+    assert impact["changes"][0]["before"]["path"]["backend"] == "node-a"
+    assert impact["changes"][0]["after"]["path"]["backend"] == "node-b"
+
+    third = store.save_route_plan(3, 12, [{
+        **common, "addresses": ["changed.example"], "public_port": 31102,
+    }], {})
+    endpoint_impact = store.route_plan_impact(third, first)
+    assert endpoint_impact["summary"]["subscription_changes"] == 1
+    assert endpoint_impact["changes"][0]["kind"] == "endpoint_changed"
+    assert endpoint_impact["changes"][0]["connection_effect"] == "subscription_update_required"
+
+
 def test_relay_dependencies_only_include_physical_destinations(tmp_path):
     store = Store(tmp_path / "o3.db")
     common = {

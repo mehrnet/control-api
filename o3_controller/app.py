@@ -3065,6 +3065,25 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             f"Decision state: {decision.get('status')}",
             f"Reason: {decision.get('rationale')}",
         ]
+        try:
+            candidate_id = int(decision.get("candidate_plan_id") or 0)
+            source_id = int(decision.get("source_plan_id") or 0)
+            impact = store.route_plan_impact(
+                candidate_id, source_id or None,
+            )["summary"] if candidate_id else {}
+        except (KeyError, TypeError, ValueError):
+            impact = {}
+        if impact:
+            sections.extend([
+                ("Connection impact: "
+                 f"{impact.get('rerouted', 0)} rerouted · "
+                 f"{impact.get('ingress_changes', 0)} ingress moves · "
+                 f"{impact.get('subscription_changes', 0)} subscription changes"),
+                ("Customer effect: existing subscriptions stay unchanged; new connections "
+                 "use the candidate path after promotion."
+                 if not impact.get("subscription_changes") else
+                 "Customer effect: one or more public endpoint leases change and require review."),
+            ])
         if disposition:
             sections.append(f"Operator ownership: {disposition}")
         if routes:
@@ -5277,6 +5296,15 @@ exec sudo "$tmp"
             archive = store.route_plan_archive(plan_id)
             archive["rollback"] = store.rollback_plan_preview(plan_id)
             return archive
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="route plan not found") from exc
+
+    @app.get(prefix + "/api/v1/routing/plans/{plan_id}/impact")
+    def route_plan_impact(plan_id: int, request: Request,
+                          baseline_plan_id: int | None = None) -> dict[str, Any]:
+        require_account_session(request)
+        try:
+            return store.route_plan_impact(plan_id, baseline_plan_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="route plan not found") from exc
 
