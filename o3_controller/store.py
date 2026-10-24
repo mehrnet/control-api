@@ -14351,6 +14351,25 @@ class Store:
             ).rowcount
         return bool(changed)
 
+    def finalize_panel_node_mutation(
+        self, mutation_key: str, generation: int, desired_hash: str, *,
+        remote_node_id: str | None = None,
+        verification: dict[str, Any] | None = None,
+    ) -> bool:
+        """Commit deferred verification only for the exact staged generation."""
+        with self.connect() as db:
+            changed = db.execute(
+                """UPDATE panel_node_mutations SET phase='recovered',status='committed',
+                   remote_node_id=coalesce(?,remote_node_id),verification_json=?,
+                   error=NULL,updated_at=?
+                   WHERE mutation_key=? AND generation=? AND desired_hash=?
+                     AND status='awaiting_verification'""",
+                (remote_node_id,
+                 json.dumps(redact(verification or {}), ensure_ascii=False), utc_now(),
+                 str(mutation_key), int(generation), str(desired_hash)),
+            ).rowcount
+        return bool(changed)
+
     def start_operation(self, kind: str, *, trigger: str = "internal",
                         panel_id: str | None = None,
                         resource_id: str | None = None,

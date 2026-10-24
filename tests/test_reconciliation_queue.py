@@ -25,6 +25,26 @@ def test_reconciliation_kinds_have_isolated_lanes():
     assert reconciliation_lane("cleanup.orphans") == "maintenance"
 
 
+def test_deferred_panel_mutation_commits_by_exact_generation(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    mutation = store.claim_panel_node_mutation(
+        "p", "sv1", "core", generation=4, idempotency_key="idem",
+        desired_hash="desired", owner="test",
+    )
+    assert mutation is not None
+    assert store.transition_panel_node_mutation(
+        mutation["mutation_key"], mutation["claim_token"], mutation["lease_epoch"],
+        "staged", status="awaiting_verification", release=True,
+    )
+    assert not store.finalize_panel_node_mutation(
+        mutation["mutation_key"], 3, "desired",
+    )
+    assert store.finalize_panel_node_mutation(
+        mutation["mutation_key"], 4, "desired",
+        verification={"customer_listeners": "healthy"},
+    )
+
+
 def test_lane_claim_never_takes_work_from_another_lane(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     store.enqueue_reconciliation(

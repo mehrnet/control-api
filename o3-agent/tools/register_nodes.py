@@ -644,11 +644,14 @@ def main() -> None:
     def transition_mutation(mutation: dict[str, Any], phase: str, *, failed: bool,
                             result: dict[str, Any]) -> None:
         committed = phase == "recovered"
-        release = failed or committed
+        staged = phase == "staged"
+        release = failed or committed or staged
+        status = "failed" if failed else "committed" if committed else \
+            "awaiting_verification" if staged else "running"
         if store is not None:
             store.transition_panel_node_mutation(
                 mutation["mutation_key"], mutation["claim_token"], mutation["lease_epoch"],
-                phase, status="failed" if failed else "committed" if committed else "running",
+                phase, status=status,
                 remote_node_id=str(result.get("node_id") or "") or None,
                 acknowledged_generation=int(mutation["generation"]),
                 acknowledged_hash=str(mutation["desired_hash"]),
@@ -662,7 +665,7 @@ def main() -> None:
                claim_token=CASE WHEN ? THEN NULL ELSE claim_token END,
                lease_expires_at_ms=CASE WHEN ? THEN NULL ELSE lease_expires_at_ms END,
                updated_at=? WHERE mutation_key=? AND claim_token=? AND lease_epoch=?""",
-            (phase, "failed" if failed else "committed" if committed else "running",
+            (phase, status,
              str(result.get("node_id") or "") or None,
              int(mutation["generation"]), str(mutation["desired_hash"]),
              json.dumps({"panel_stable": bool(result.get("panel_stable"))}),
@@ -1166,7 +1169,8 @@ def main() -> None:
             continue
         failed = str(result.get("status")) == "error"
         transition_mutation(mutation,
-            "failed" if failed else "confirmed" if args.defer_commit else "recovered",
+            "failed" if failed else "staged" if args.defer_listener_verification
+            else "confirmed" if args.defer_commit else "recovered",
             failed=failed, result=result)
         if args.operation_id and store is not None:
             store.record_operation_event(

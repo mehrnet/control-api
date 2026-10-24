@@ -370,15 +370,23 @@ def _commit_registration_gate(
             if mutation and not mutation.get("replayed"):
                 transitions.append((mutation, result))
     for mutation, result in transitions:
-        if not store.transition_panel_node_mutation(
-            mutation["mutation_key"], mutation["claim_token"],
-            int(mutation["lease_epoch"]), "recovered", status="committed",
+        verification = {"panel_samples": 2, "agent_samples": 2,
+                        "customer_listeners": "healthy"}
+        committed = store.transition_panel_node_mutation(
+            mutation["mutation_key"], mutation.get("claim_token") or "",
+            int(mutation.get("lease_epoch") or 0), "recovered", status="committed",
             remote_node_id=str(result["node_id"]),
             acknowledged_generation=int(mutation["generation"]),
             acknowledged_hash=str(mutation["desired_hash"]),
-            verification={"panel_samples": 2, "agent_samples": 2,
-                          "customer_listeners": "healthy"}, release=True,
-        ):
+            verification=verification, release=True,
+        )
+        if not committed:
+            committed = store.finalize_panel_node_mutation(
+                mutation["mutation_key"], int(mutation["generation"]),
+                str(mutation["desired_hash"]), remote_node_id=str(result["node_id"]),
+                verification=verification,
+            )
+        if not committed:
             raise RuntimeError("registration mutation lease was lost before commit")
         if operation_id:
             store.record_operation_event(
