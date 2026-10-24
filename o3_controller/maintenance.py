@@ -111,7 +111,7 @@ def cleanup_orphan_panel_nodes(
                     ]
                     if unsafe:
                         raise PanelError(
-                            f"{config.id}: refusing to remove O3 node {node_id}; "
+                            f"{config.id}: refusing to remove O3 server registration {node_id}; "
                             "subscription-visible inbounds remain attached"
                         )
                     inbound_ids = [int(inbound["id"]) for inbound in attached]

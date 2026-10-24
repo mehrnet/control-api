@@ -12377,7 +12377,7 @@ class Store:
 
         Registration rows are applied state, not desired state.  Deriving the
         denominator from those rows hides the most important failure mode: a
-        panel losing every O3 node.  Desired containers come from retained
+        panel losing every O3 server registration. Desired containers come from retained
         management-port allocations, with active physical-zone placement as a
         fallback while a missing zone is being rebuilt.
         """
@@ -12679,7 +12679,7 @@ class Store:
                         "container_runtime_unhealthy", "local_data_plane_unhealthy",
                     } else "warning"),
                     summary=(
-                        f"O3 node {zone_id} for panel {panel_id} is unhealthy: "
+                        f"O3 server {zone_id} for panel {panel_id} is unhealthy: "
                         f"{diagnosis.replace('_', ' ')}."
                     ),
                     evidence={**item, "scan_id": scan_id},
@@ -12701,7 +12701,7 @@ class Store:
                 self._resolve_panel_incident_db(
                     db, row,
                     summary=(
-                        f"O3 node {row['entity_id']} recovered on both panel-master "
+                        f"O3 server {row['entity_id']} recovered on both panel-master "
                         "and agent-side evidence."
                     ),
                     evidence={"scan_id": scan_id, "health": "healthy"},
