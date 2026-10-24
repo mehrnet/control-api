@@ -291,7 +291,7 @@ def main() -> None:
         shutil.rmtree(materials)
     materials.mkdir(exist_ok=True)
 
-    store, db = open_controller_store(args.db)
+    store, db = open_controller_store(args.db, read_only=True)
     ensure_management_port_schema(db)
 
     # Only customer-facing assignments for this zone are traffic-accounting

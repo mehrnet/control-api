@@ -40,7 +40,7 @@ def main() -> None:
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
 
-    store, db = open_controller_store(args.db)
+    store, db = open_controller_store(args.db, read_only=True)
     scan = db.execute(
         "SELECT max(id) FROM scans WHERE status IN ('ok','degraded','partial')"
     ).fetchone()[0]
