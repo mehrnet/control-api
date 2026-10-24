@@ -2284,6 +2284,18 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 repair_zone_ids = list(
                     registration_health.get("repair_zone_ids") or []
                 ) if registration_health.get("authoritative") else []
+                confirmed_registration_repairs = {
+                    str((item.get("evidence") or {}).get("zone_id") or "")
+                    for item in node_audit.get("incidents") or []
+                    if item.get("confirmed") and item.get("event_type") in {
+                        "node.health.panel_registration_missing",
+                        "node.health.panel_node_disconnected",
+                    }
+                }
+                repair_zone_ids = [
+                    zone_id for zone_id in repair_zone_ids
+                    if zone_id in confirmed_registration_repairs
+                ]
                 for zone_id in repair_zone_ids:
                     store.enqueue_reconciliation(
                         f"zone-reconcile:{zone_id}", "zone.reconcile",

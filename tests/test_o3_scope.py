@@ -147,6 +147,10 @@ def test_panel_node_health_incident_requires_repeated_correlated_evidence(tmp_pa
 
     assert first["confirmed"] == 0
     assert second["confirmed"] == 1
+    assert second["incidents"][0]["event_type"] == (
+        "node.health.container_runtime_unhealthy"
+    )
+    assert second["incidents"][0]["evidence"]["zone_id"] == "sv1"
     with store.connect() as db:
         incident = db.execute(
             "SELECT state,consecutive_observations FROM panel_inventory_incidents"

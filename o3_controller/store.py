@@ -7580,7 +7580,10 @@ class Store:
                       "required_observations": required}, incident_key=key,
             observed_at_ms=now_ms,
         )
-        return {"incident_key": key, "state": state, "confirmed": confirmed,
+        return {"incident_key": key, "event_type": event_type,
+                "entity_type": entity_type, "entity_id": entity_id,
+                "evidence": redact(evidence),
+                "state": state, "confirmed": confirmed,
                 "consecutive_observations": consecutive,
                 "required_observations": required, "summary": summary}
 
@@ -12542,8 +12545,6 @@ class Store:
                     str(item["zone_id"]) for item in evidence
                     if item.get("diagnosis") in {
                         "panel_registration_missing", "panel_node_disconnected",
-                        "container_runtime_unhealthy", "local_data_plane_unhealthy",
-                        "agent_configuration_stale",
                     } and item.get("agent_state") == "online"
                 }),
                 "evidence": evidence,

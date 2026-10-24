@@ -944,7 +944,20 @@ func (s *Service) repairLocalDataPlane(
 	}
 	for name := range s.dataPlaneRepairs {
 		if !failedNames[name] {
-			delete(s.dataPlaneRepairs, name)
+			state := s.dataPlaneRepairs[name]
+			state.ConsecutiveFailures = 0
+			// Retain the last successful restart long enough to enforce the
+			// cooldown across a fresh incident. The generation marks one
+			// in-flight incident, not a lifetime ban on repairing unchanged
+			// desired state.
+			if state.Phase == "recovered" {
+				state.AttemptedGeneration = 0
+			}
+			if !state.LastRestart.IsZero() && time.Since(state.LastRestart) >= time.Hour {
+				delete(s.dataPlaneRepairs, name)
+			} else {
+				s.dataPlaneRepairs[name] = state
+			}
 		}
 	}
 	if check.Healthy || len(failed) == 0 {
