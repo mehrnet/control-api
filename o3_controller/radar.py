@@ -1,0 +1,103 @@
+"""Narrow, ownership-safe Radar subscription monitoring integration.
+
+Radar owns probe execution and history.  MehrControl only owns the mapping
+between a customer scope/panel and the Radar objects it created.  This module
+therefore never bulk-deletes groups or probes and never changes objects not
+recorded in the integration mapping.
+"""
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Any
+
+
+class RadarError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class RadarClient:
+    base_url: str
+    token: str
+    timeout: int = 15
+
+    def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        data = json.dumps(body, separators=(",", ":")).encode() if body is not None else None
+        request = urllib.request.Request(
+            self.base_url.rstrip("/") + path,
+            data=data,
+            method=method,
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Bearer {self.token}",
+                # Radar is behind Cloudflare.  A stable service UA prevents a
+                # bot challenge from being mistaken for monitoring failure.
+                "User-Agent": "MehrControl/1.0",
+                **({"Content-Type": "application/json"} if data is not None else {}),
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = json.loads(exc.read().decode("utf-8"))
+            except Exception:
+                detail = {}
+            raise RadarError(str(detail.get("error") or detail.get("message") or f"Radar returned HTTP {exc.code}")) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RadarError(f"Radar request failed: {exc}") from exc
+        try:
+            value = json.loads(raw.decode("utf-8")) if raw else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RadarError("Radar returned invalid JSON") from exc
+        if not isinstance(value, dict):
+            raise RadarError("Radar returned an invalid response")
+        return value
+
+    def identity(self) -> dict[str, Any]:
+        return self.request("GET", "/v1/accounts/me")
+
+    def groups(self) -> list[dict[str, Any]]:
+        return list(self.request("GET", "/v1/probe-groups").get("groups") or [])
+
+    def create_group(self, name: str) -> dict[str, Any]:
+        return dict(self.request("POST", "/v1/probe-groups", {
+            "name": name, "probeCount": 2, "timeoutMs": 12_000,
+            "schedule": {"type": "interval", "intervalSeconds": 300},
+        }).get("group") or {})
+
+    def probes(self) -> list[dict[str, Any]]:
+        return list(self.request("GET", "/v1/probes").get("probes") or [])
+
+    def create_subscription_probe(self, group_id: str, panel_id: str, url: str) -> dict[str, Any]:
+        # The fetch module returns the exact body.  Radar then materializes
+        # Xray configurations and runs its native Xray checks for us.
+        value = self.request("POST", "/v1/probes", {
+            "groupId": group_id,
+            "name": f"MehrControl subscription · {panel_id}",
+            "target": url,
+            "prober": "fetch",
+            "params": {
+                "subscription_type": "base64-xray",
+                "fields": {"content": {"parser": "base64"}},
+                "mehrcontrol": {"managed": True, "panel_id": panel_id},
+            },
+        })
+        return dict(value.get("probe") or {})
+
+    def update_subscription_probe(self, probe_id: str, group_id: str, panel_id: str, url: str) -> dict[str, Any]:
+        value = self.request("PATCH", f"/v1/probes/{probe_id}", {
+            "groupId": group_id,
+            "name": f"MehrControl subscription · {panel_id}",
+            "target": url,
+            "params": {
+                "subscription_type": "base64-xray",
+                "fields": {"content": {"parser": "base64"}},
+                "mehrcontrol": {"managed": True, "panel_id": panel_id},
+            },
+        })
+        return dict(value.get("probe") or {})

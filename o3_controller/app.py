@@ -87,6 +87,7 @@ from .admin_read_models import build_intent_divergence
 from .drill_monitor import monitor_recovery_drills
 from .admin_system import build_admin_system
 from .monitoring_image import render_monitoring_html, screenshot_monitoring_html
+from .radar import RadarClient, RadarError
 
 
 logger = logging.getLogger("o3.controller")
@@ -4219,6 +4220,179 @@ exec sudo "$tmp"
     def admin_accounts(request: Request) -> dict[str, Any]:
         require_root_session(request)
         return {"accounts": store.control_accounts()}
+
+    # Radar is the execution/history engine for subscription monitoring.
+    # Keep this configuration root-only: a scoped MehrControl account may see
+    # its own panel health, but never the shared Radar account credential.
+    radar_setting_key = "radar.monitoring.integration.v1"
+    radar_scope_defaults = (
+        ("aex", "Cloudflare - aex", ("aex", "aedark-tun")),
+        ("fardad", "Cloudflare - fardad", ("fardad", "premium")),
+        ("n9ne", "Cloudflare - n9ne", ("n9ne",)),
+        ("kovira", "Cloudflare - kovira", ("kovira",)),
+        ("sanly", "Cloudflare - sanly-iramyusho", ("sanly", "sanly-iramyusho")),
+        ("root", "Cloudflare - netping", ("netping",)),
+    )
+
+    def radar_monitoring_setting() -> dict[str, Any]:
+        raw = store.controller_setting(radar_setting_key, {})
+        value = dict(raw) if isinstance(raw, dict) else {}
+        known = {str(row.get("scope_id") or "") for row in value.get("scopes") or [] if isinstance(row, dict)}
+        scopes = [dict(row) for row in value.get("scopes") or [] if isinstance(row, dict)]
+        for scope_id, name, panels in radar_scope_defaults:
+            if scope_id not in known:
+                scopes.append({"scope_id": scope_id, "name": name,
+                               "panel_ids": list(panels), "radar_group_id": "",
+                               "probe_ids": {}})
+        value["api_url"] = str(value.get("api_url") or "https://radar-api.mehrnet.com").rstrip("/")
+        value["mode"] = str(value.get("mode") or "shadow")
+        value["enabled"] = bool(value.get("enabled", False))
+        value["scopes"] = scopes
+        return value
+
+    def radar_public_setting(value: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "enabled": bool(value.get("enabled")), "mode": str(value.get("mode") or "shadow"),
+            "api_url": str(value.get("api_url") or ""),
+            "token_configured": bool(value.get("api_token")),
+            "scopes": [{
+                "scope_id": str(scope.get("scope_id") or ""),
+                "name": str(scope.get("name") or ""),
+                "panel_ids": list(scope.get("panel_ids") or []),
+                "radar_group_id": str(scope.get("radar_group_id") or ""),
+                "probe_ids": dict(scope.get("probe_ids") or {}),
+            } for scope in value.get("scopes") or []],
+        }
+
+    def sync_radar_monitoring(value: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+        token = str(value.get("api_token") or "").strip()
+        if not token:
+            raise ValueError("Radar API token is not configured")
+        client = RadarClient(str(value["api_url"]), token)
+        identity = client.identity()
+        if str(identity.get("role") or "") not in {"user", "root"}:
+            raise ValueError("Radar credential cannot manage probe groups")
+        remote_groups = {str(group.get("id") or ""): group for group in client.groups()}
+        remote_probes = {str(probe.get("id") or ""): probe for probe in client.probes()}
+        known_panels = {panel.id: panel for panel in store.panel_configs()}
+        actions: list[dict[str, Any]] = []
+        for scope in value["scopes"]:
+            scope_id = str(scope.get("scope_id") or "")
+            group_id = str(scope.get("radar_group_id") or "")
+            if not group_id or group_id not in remote_groups:
+                actions.append({"action": "create_group", "scope_id": scope_id,
+                                "name": scope["name"]})
+                if not dry_run:
+                    group_id = str(client.create_group(str(scope["name"])).get("id") or "")
+                    if not group_id:
+                        raise RadarError(f"Radar did not return a group id for {scope_id}")
+                    scope["radar_group_id"] = group_id
+                    remote_groups[group_id] = {"id": group_id}
+            probe_ids = dict(scope.get("probe_ids") or {})
+            for panel_id in scope.get("panel_ids") or []:
+                panel = known_panels.get(str(panel_id))
+                if panel is None:
+                    actions.append({"action": "skip_missing_panel", "scope_id": scope_id, "panel_id": panel_id})
+                    continue
+                # Reading the URL from the persistent registry means syncs
+                # reflect a panel edit without copying its secret into Radar
+                # mapping state or logs.
+                row = next((item for item in store.panel_registry()
+                            if str(item.get("panel_id")) == panel.id), {})
+                subscription_url = str(row.get("monitored_subscription_url") or "").strip()
+                if not subscription_url:
+                    actions.append({"action": "skip_no_subscription", "scope_id": scope_id, "panel_id": panel.id})
+                    continue
+                probe_id = str(probe_ids.get(panel.id) or "")
+                if probe_id and probe_id in remote_probes:
+                    actions.append({"action": "update_subscription", "scope_id": scope_id, "panel_id": panel.id, "probe_id": probe_id})
+                    if not dry_run:
+                        client.update_subscription_probe(probe_id, group_id, panel.id, subscription_url)
+                else:
+                    actions.append({"action": "create_subscription", "scope_id": scope_id, "panel_id": panel.id})
+                    if not dry_run:
+                        probe_id = str(client.create_subscription_probe(group_id, panel.id, subscription_url).get("id") or "")
+                        if not probe_id:
+                            raise RadarError(f"Radar did not return a probe id for {panel.id}")
+                        probe_ids[panel.id] = probe_id
+            scope["probe_ids"] = probe_ids
+        if not dry_run:
+            value["last_sync_at"] = datetime.now(timezone.utc).isoformat()
+            value["last_sync_status"] = "ok"
+            store.save_controller_setting(radar_setting_key, value)
+        return {"identity": {"id": identity.get("id"), "name": identity.get("name"), "role": identity.get("role")},
+                "dry_run": dry_run, "mode": value.get("mode"), "actions": actions,
+                "configuration": radar_public_setting(value)}
+
+    @app.get(prefix + "/api/v1/admin/radar-monitoring")
+    def admin_radar_monitoring(request: Request) -> dict[str, Any]:
+        require_root_session(request)
+        return radar_public_setting(radar_monitoring_setting())
+
+    @app.put(prefix + "/api/v1/admin/radar-monitoring")
+    async def update_admin_radar_monitoring(request: Request) -> dict[str, Any]:
+        principal = require_root_session(request)
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="Radar settings must be an object")
+        value = radar_monitoring_setting()
+        if "api_url" in data:
+            api_url = str(data.get("api_url") or "").strip().rstrip("/")
+            if not api_url.startswith("https://"):
+                raise HTTPException(status_code=400, detail="Radar API URL must use HTTPS")
+            value["api_url"] = api_url
+        if "api_token" in data:
+            token = str(data.get("api_token") or "").strip()
+            if not token or ":" not in token:
+                raise HTTPException(status_code=400, detail="Radar API token is invalid")
+            value["api_token"] = token
+        if "enabled" in data:
+            value["enabled"] = bool(data["enabled"])
+        if "mode" in data:
+            mode = str(data["mode"] or "")
+            if mode not in {"shadow", "authoritative"}:
+                raise HTTPException(status_code=400, detail="Radar mode must be shadow or authoritative")
+            # Authority is intentionally unavailable until result ingestion
+            # is implemented and coverage can be proven. Never let a form
+            # toggle accidentally change route evidence.
+            if mode == "authoritative":
+                raise HTTPException(status_code=409, detail="Radar result ingestion is not ready for authoritative mode")
+            value["mode"] = mode
+        store.save_controller_setting(radar_setting_key, value)
+        store.record_audit_event(actor_id=str(principal.get("account_id") or "root"), actor_role="root",
+                                 action="radar.monitoring.configure", resource_type="radar_monitoring",
+                                 resource_id="integration", reason="root updated Radar monitoring integration")
+        return radar_public_setting(value)
+
+    @app.post(prefix + "/api/v1/admin/radar-monitoring/reveal-token")
+    def reveal_admin_radar_token(request: Request) -> JSONResponse:
+        principal = require_root_session(request)
+        reason = str(request.headers.get("x-o3-reason") or "").strip()
+        if not reason:
+            raise HTTPException(status_code=400, detail="a reveal reason is required")
+        token = str(radar_monitoring_setting().get("api_token") or "")
+        store.record_audit_event(actor_id=str(principal.get("account_id") or "root"), actor_role="root",
+                                 action="secret.reveal", resource_type="radar_token",
+                                 resource_id="integration", reason=reason)
+        return JSONResponse({"api_token": token}, headers={"Cache-Control": "no-store, private", "Pragma": "no-cache"})
+
+    @app.post(prefix + "/api/v1/admin/radar-monitoring/sync")
+    async def sync_admin_radar_monitoring(request: Request) -> dict[str, Any]:
+        principal = require_root_session(request)
+        data = await request.json()
+        dry_run = bool(data.get("dry_run", True)) if isinstance(data, dict) else True
+        value = radar_monitoring_setting()
+        try:
+            result = await run_in_threadpool(sync_radar_monitoring, value, dry_run=dry_run)
+        except (ValueError, RadarError) as exc:
+            value["last_sync_status"] = "failed"
+            value["last_sync_error"] = str(exc)
+            store.save_controller_setting(radar_setting_key, value)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        store.record_audit_event(actor_id=str(principal.get("account_id") or "root"), actor_role="root",
+                                 action="radar.monitoring.sync", resource_type="radar_monitoring",
+                                 resource_id="integration", reason="dry run" if dry_run else "synchronized Radar groups and subscriptions")
+        return result
 
     @app.get(prefix + "/api/v1/admin/intent-divergence")
     def admin_intent_divergence(request: Request) -> dict[str, Any]:
