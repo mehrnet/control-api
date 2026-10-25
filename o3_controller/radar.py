@@ -81,6 +81,12 @@ class RadarClient:
     def probes(self) -> list[dict[str, Any]]:
         return list(self.request("GET", "/v1/probes").get("probes") or [])
 
+    def set_probe_status(self, probe_id: str, status: str) -> dict[str, Any]:
+        """Transition one probe without touching any other Radar object."""
+        return dict(self.request("POST", f"/v1/probes/{probe_id}/status", {
+            "status": status,
+        }).get("probe") or {"id": probe_id, "status": status})
+
     def nodes_with_prober(self, prober_id: str) -> list[str]:
         """Return active account nodes that have the required module loaded."""
         nodes = list(self.request("GET", "/v1/nodes").get("nodes") or [])

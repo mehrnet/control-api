@@ -4372,6 +4372,31 @@ exec sudo "$tmp"
                         if not probe_id:
                             raise RadarError(f"Radar did not return a probe id for {panel.id}")
                         probe_ids[panel.id] = probe_id
+                # A previous partial sync may have created a source before
+                # MehrControl durably recorded its id.  Clean up only an
+                # exact controller-owned duplicate: same group, fetch
+                # prober, and explicit managed panel id.  Nothing created by
+                # a Radar user is inferred or modified here.
+                duplicates = []
+                for remote_probe in remote_probes.values():
+                    params = remote_probe.get("params") or {}
+                    managed = params.get("mehrcontrol") if isinstance(params, dict) else {}
+                    if (
+                        str(remote_probe.get("id") or "") != probe_id
+                        and str(remote_probe.get("group_id") or "") == group_id
+                        and str(remote_probe.get("prober") or "") == "fetch"
+                        and isinstance(managed, dict)
+                        and managed.get("managed") is True
+                        and str(managed.get("panel_id") or "") == panel.id
+                        and str(remote_probe.get("status") or "") != "deactivated"
+                    ):
+                        duplicates.append(str(remote_probe.get("id") or ""))
+                for duplicate_id in duplicates:
+                    actions.append({"action": "deactivate_duplicate_subscription", "scope_id": scope_id,
+                                    "panel_id": panel.id, "probe_id": duplicate_id,
+                                    "retained_probe_id": probe_id})
+                    if not dry_run:
+                        client.set_probe_status(duplicate_id, "deactivated")
             scope["probe_ids"] = probe_ids
         if not dry_run:
             value["last_sync_at"] = datetime.now(timezone.utc).isoformat()

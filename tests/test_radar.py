@@ -63,3 +63,15 @@ def test_group_node_update_replaces_inherited_all_node_policy():
     assert request.method == "PATCH"
     assert request.full_url.endswith("/v1/probe-groups/group-1")
     assert json.loads(request.data) == {"nodeIds": ["de-h"]}
+
+
+def test_probe_status_transition_is_narrow_and_explicit():
+    with patch("o3_controller.radar.urllib.request.urlopen", return_value=Response({"probe": {"id": "probe-1", "status": "deactivated"}})) as opened:
+        result = RadarClient("https://radar-api.example.test", "account:secret").set_probe_status(
+            "probe-1", "deactivated"
+        )
+    request = opened.call_args.args[0]
+    assert result == {"id": "probe-1", "status": "deactivated"}
+    assert request.method == "POST"
+    assert request.full_url.endswith("/v1/probes/probe-1/status")
+    assert json.loads(request.data) == {"status": "deactivated"}
