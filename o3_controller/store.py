@@ -11401,6 +11401,23 @@ class Store:
             raise KeyError(panel_id)
         return str(row["proxy_url"] or "")
 
+    def monitored_subscription_url(self, panel_id: str) -> str:
+        """Return the root-only subscription source for a live panel.
+
+        ``panel_registry()`` deliberately redacts this URL because its path is
+        often a credential.  Background integrations must use this dedicated
+        method rather than accidentally treating that redaction as absence.
+        """
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT monitored_subscription_url FROM panel_registry
+                   WHERE panel_id=? AND enabled=1 AND deleted=0""",
+                (panel_id,),
+            ).fetchone()
+        if not row:
+            raise KeyError(panel_id)
+        return str(row["monitored_subscription_url"] or "")
+
     def panel_credentials(self, panel_id: str) -> dict[str, str]:
         with self.connect() as db:
             row = db.execute(

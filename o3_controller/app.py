@@ -4297,9 +4297,7 @@ exec sudo "$tmp"
                 # Reading the URL from the persistent registry means syncs
                 # reflect a panel edit without copying its secret into Radar
                 # mapping state or logs.
-                row = next((item for item in store.panel_registry()
-                            if str(item.get("panel_id")) == panel.id), {})
-                subscription_url = str(row.get("monitored_subscription_url") or "").strip()
+                subscription_url = store.monitored_subscription_url(panel.id).strip()
                 if not subscription_url:
                     actions.append({"action": "skip_no_subscription", "scope_id": scope_id, "panel_id": panel.id})
                     continue
