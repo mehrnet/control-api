@@ -51,3 +51,15 @@ def test_nodes_with_prober_uses_batched_module_inventory():
         assert RadarClient("https://radar-api.example.test", "account:secret").nodes_with_prober("fetch") == ["node-a"]
     assert opened.call_count == 2
     assert opened.call_args_list[1].args[0].full_url.endswith("/v1/nodes/modules?ids=node-a")
+
+
+def test_group_node_update_replaces_inherited_all_node_policy():
+    with patch("o3_controller.radar.urllib.request.urlopen", return_value=Response({"group": {"id": "group-1"}})) as opened:
+        result = RadarClient("https://radar-api.example.test", "account:secret").update_group_nodes(
+            "group-1", ["de-h"]
+        )
+    request = opened.call_args.args[0]
+    assert result == {"id": "group-1"}
+    assert request.method == "PATCH"
+    assert request.full_url.endswith("/v1/probe-groups/group-1")
+    assert json.loads(request.data) == {"nodeIds": ["de-h"]}

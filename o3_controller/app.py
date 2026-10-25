@@ -4323,6 +4323,24 @@ exec sudo "$tmp"
                             raise RadarError(f"Radar did not return a group id for {scope_id}")
                         scope["radar_group_id"] = group_id
                         remote_groups[group_id] = {"id": group_id}
+            # A selected Radar node is a durable placement policy, not a
+            # creation-time hint.  Reconcile it on every sync: an operator
+            # may have edited a Radar group directly, and older controller
+            # releases only pinned groups when first adopting them.
+            # Subscription sources inherit their group's node policy, so one
+            # correction also repairs every materialized configuration.
+            if node_id and group_id:
+                group = remote_groups.get(group_id) or {}
+                current_node_ids = {str(item) for item in group.get("node_ids") or []}
+                group_uses_all_nodes = bool(group.get("uses_all_nodes", False))
+                if group_uses_all_nodes or current_node_ids != {node_id}:
+                    actions.append({"action": "pin_group_nodes", "scope_id": scope_id,
+                                    "group_id": group_id, "node_id": node_id})
+                    if not dry_run:
+                        updated_group = client.update_group_nodes(group_id, [node_id])
+                        remote_groups[group_id] = updated_group or {
+                            "id": group_id, "node_ids": [node_id], "uses_all_nodes": False,
+                        }
             probe_ids = dict(scope.get("probe_ids") or {})
             for panel_id in scope.get("panel_ids") or []:
                 panel = known_panels.get(str(panel_id))
