@@ -208,10 +208,10 @@ def test_registration_reuses_one_panel_session_and_verifies_once(tmp_path, monke
     registrations = tmp_path / "registrations.json"
     registrations.write_text(json.dumps([
         {"panel_id": "p", "container": "p-a", "kind": "pasarguard",
-         "body": {"name": "O3 a", "address": "node.test", "port": 61001},
+         "body": {"name": "o3-sv1-a", "address": "node.test", "port": 61001},
          "management_ports": []},
         {"panel_id": "p", "container": "p-b", "kind": "pasarguard",
-         "body": {"name": "O3 b", "address": "node.test", "port": 61002},
+         "body": {"name": "o3-sv1-b", "address": "node.test", "port": 61002},
          "management_ports": []},
     ]))
     db = sqlite3.connect(database)

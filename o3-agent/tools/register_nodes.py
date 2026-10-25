@@ -943,10 +943,15 @@ def main() -> None:
                 "status": "error", "detail": str(exc),
             })
             continue
+        # A panel can legitimately have a node listening on the same address
+        # or even the same management port.  Those records are not ours to
+        # repair.  Only a record bearing this zone's O3 ownership marker may
+        # ever be adopted or updated by this reconciliation path.
         existing = next(
             (
                 node for node in nodes
-                if node.get("name") == body["name"]
+                if is_owned_node(node, args.zone_id)
+                and node.get("name") == body["name"]
                 and node.get("address") == body["address"]
                 and int(node.get("port", 0)) == int(body["port"])
             ),
@@ -954,15 +959,26 @@ def main() -> None:
         )
         desired_slot = node_slot(body["name"])
         tracked_node = next(
-            (node for node in nodes if str(node.get("id")) == tracked_id), None
+            (
+                node for node in nodes
+                if str(node.get("id")) == tracked_id
+                and is_owned_node(node, args.zone_id)
+            ),
+            None,
         )
         same_name = next(
-            (node for node in nodes if node_slot(node.get("name")) == desired_slot), None
+            (
+                node for node in nodes
+                if is_owned_node(node, args.zone_id)
+                and node_slot(node.get("name")) == desired_slot
+            ),
+            None,
         )
         same_endpoint = next(
             (
                 node for node in nodes
-                if node.get("address") == body["address"]
+                if is_owned_node(node, args.zone_id)
+                and node.get("address") == body["address"]
                 and int(node.get("port", 0)) == int(body["port"])
             ),
             None,
@@ -1186,6 +1202,24 @@ def main() -> None:
                             "status": "error", "detail": "panel unavailable for node retirement"})
             continue
         panel = session["panel"]
+        live_tracked = next(
+            (node for node in session["nodes"]
+             if str(node.get("id")) == str(tracked["remote_node_id"])),
+            None,
+        )
+        if live_tracked is not None and not is_owned_node(live_tracked, args.zone_id):
+            # A remote ID may be reused by a panel after O3's old record was
+            # deleted.  Removing it based only on our stale ledger would be a
+            # destructive cross-ownership mutation.  Forget the ledger entry
+            # and leave the panel-owned node untouched.
+            db.execute(
+                "DELETE FROM o3_panel_node_registrations WHERE zone_id=? AND panel_id=? AND container_name=?",
+                (args.zone_id, tracked["panel_id"], tracked["container_name"]),
+            )
+            results.append({"panel_id": panel["panel_id"], "container": tracked["container_name"],
+                            "status": "ownership-lost", "node_id": tracked["remote_node_id"],
+                            "detail": "tracked remote ID belongs to a non-O3 panel node"})
+            continue
         try:
             request(
                 panel["base_url"], session["token"],
