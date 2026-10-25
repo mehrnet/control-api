@@ -4259,7 +4259,21 @@ exec sudo "$tmp"
         value["api_url"] = str(value.get("api_url") or "https://radar-api.mehrnet.com").rstrip("/")
         value["mode"] = str(value.get("mode") or "shadow")
         value["enabled"] = bool(value.get("enabled", False))
-        value["node_id"] = str(value.get("node_id") or "")
+        # A monitoring group is intentionally placed on several independent
+        # operators.  `node_id` was the original single-node setting; retain
+        # it as a read-compatible alias but never let it collapse a durable
+        # multi-node policy on a later sync.
+        configured_node_ids = value.get("node_ids")
+        if not isinstance(configured_node_ids, list):
+            configured_node_ids = []
+        legacy_node_id = str(value.get("node_id") or "").strip()
+        node_ids: list[str] = []
+        for candidate in [*configured_node_ids, legacy_node_id]:
+            node_id = str(candidate or "").strip()
+            if node_id and node_id not in node_ids:
+                node_ids.append(node_id)
+        value["node_ids"] = node_ids
+        value["node_id"] = node_ids[0] if node_ids else ""
         value["scopes"] = scopes
         return value
 
@@ -4268,7 +4282,8 @@ exec sudo "$tmp"
             "enabled": bool(value.get("enabled")), "mode": str(value.get("mode") or "shadow"),
             "api_url": str(value.get("api_url") or ""),
             "token_configured": bool(value.get("api_token")),
-            "node_id": str(value.get("node_id") or ""),
+            "node_id": str(value.get("node_id") or ""),  # legacy clients
+            "node_ids": list(value.get("node_ids") or []),
             "scopes": [{
                 "scope_id": str(scope.get("scope_id") or ""),
                 "name": str(scope.get("name") or ""),
@@ -4291,15 +4306,16 @@ exec sudo "$tmp"
         # inherits all account nodes is useless for a subscription if none of
         # those nodes has Radar's fetch module.  This used to be discovered by
         # POST /v1/probes after a group was already created.
-        node_id = str(value.get("node_id") or "").strip()
-        if node_id:
-            public_probers = client.node_public_probers(node_id)
-            missing = {"fetch", "xray"} - public_probers
-            if missing:
-                raise ValueError(
-                    f"Radar node {node_id} cannot run this shadow group; missing public "
-                    + ", ".join(sorted(missing)) + " prober(s)"
-                )
+        node_ids = [str(item).strip() for item in value.get("node_ids") or [] if str(item).strip()]
+        if node_ids:
+            for node_id in node_ids:
+                public_probers = client.node_public_probers(node_id)
+                missing = {"fetch", "xray"} - public_probers
+                if missing:
+                    raise ValueError(
+                        f"Radar node {node_id} cannot run this shadow group; missing public "
+                        + ", ".join(sorted(missing)) + " prober(s)"
+                    )
         elif not client.nodes_with_prober("fetch"):
             raise ValueError(
                 'Radar has no active node with the "fetch" prober; install it '
@@ -4323,14 +4339,14 @@ exec sudo "$tmp"
                                     "group_id": group_id})
                     if not dry_run:
                         scope["radar_group_id"] = group_id
-                        if node_id:
-                            client.update_group_nodes(group_id, [node_id])
+                        if node_ids:
+                            client.update_group_nodes(group_id, node_ids)
                 else:
                     actions.append({"action": "create_group", "scope_id": scope_id,
                                     "name": scope["name"]})
                     if not dry_run:
                         group_id = str(client.create_group(
-                            str(scope["name"]), node_ids=[node_id] if node_id else None,
+                            str(scope["name"]), node_ids=node_ids or None,
                         ).get("id") or "")
                         if not group_id:
                             raise RadarError(f"Radar did not return a group id for {scope_id}")
@@ -4351,17 +4367,17 @@ exec sudo "$tmp"
                         updated_group = client.rename_group(group_id, str(scope["name"]))
                         remote_groups[group_id] = updated_group or {"id": group_id, "name": scope["name"]}
                         group = remote_groups[group_id]
-            if node_id and group_id:
+            if node_ids and group_id:
                 group = remote_groups.get(group_id) or {}
-                current_node_ids = {str(item) for item in group.get("node_ids") or []}
+                current_node_ids = {str(item) for item in (group.get("node_ids") or group.get("nodeIds") or [])}
                 group_uses_all_nodes = bool(group.get("uses_all_nodes", False))
-                if group_uses_all_nodes or current_node_ids != {node_id}:
+                if group_uses_all_nodes or current_node_ids != set(node_ids):
                     actions.append({"action": "pin_group_nodes", "scope_id": scope_id,
-                                    "group_id": group_id, "node_id": node_id})
+                                    "group_id": group_id, "node_ids": node_ids})
                     if not dry_run:
-                        updated_group = client.update_group_nodes(group_id, [node_id])
+                        updated_group = client.update_group_nodes(group_id, node_ids)
                         remote_groups[group_id] = updated_group or {
-                            "id": group_id, "node_ids": [node_id], "uses_all_nodes": False,
+                            "id": group_id, "node_ids": node_ids, "uses_all_nodes": False,
                         }
             probe_ids = dict(scope.get("probe_ids") or {})
             for panel_id in scope.get("panel_ids") or []:
@@ -4382,14 +4398,14 @@ exec sudo "$tmp"
                     if not dry_run:
                         client.update_subscription_probe(
                             probe_id, group_id, panel.id, subscription_url,
-                            node_ids=[node_id] if node_id else None,
+                            node_ids=node_ids or None,
                         )
                 else:
                     actions.append({"action": "create_subscription", "scope_id": scope_id, "panel_id": panel.id})
                     if not dry_run:
                         probe_id = str(client.create_subscription_probe(
                             group_id, panel.id, subscription_url,
-                            node_ids=[node_id] if node_id else None,
+                            node_ids=node_ids or None,
                         ).get("id") or "")
                         if not probe_id:
                             raise RadarError(f"Radar did not return a probe id for {panel.id}")
@@ -4464,6 +4480,11 @@ exec sudo "$tmp"
             value["mode"] = mode
         if "node_id" in data:
             value["node_id"] = str(data.get("node_id") or "").strip()
+        if "node_ids" in data:
+            raw_node_ids = data.get("node_ids")
+            if not isinstance(raw_node_ids, list):
+                raise HTTPException(status_code=400, detail="Radar node IDs must be a list")
+            value["node_ids"] = [str(item).strip() for item in raw_node_ids if str(item).strip()]
         store.save_controller_setting(radar_setting_key, value)
         store.record_audit_event(actor_id=str(principal.get("account_id") or "root"), actor_role="root",
                                  action="radar.monitoring.configure", resource_type="radar_monitoring",
