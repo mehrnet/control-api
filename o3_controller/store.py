@@ -645,6 +645,32 @@ class Store:
                         "ALTER TABLE o3_zones "
                         "ADD COLUMN edge_enabled INTEGER NOT NULL DEFAULT 1"
                     )
+                # Audit rows are used by root settings, reconciliation and
+                # secret-reveal endpoints.  Early PostgreSQL cutovers carried
+                # the SQLite table but missed this additive migration, which
+                # turned an otherwise successful administrative action into a
+                # 500 only when it attempted its audit write.
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS controller_audit_events (
+                           id BIGSERIAL PRIMARY KEY,
+                           actor_id TEXT NOT NULL,
+                           actor_role TEXT NOT NULL,
+                           action TEXT NOT NULL,
+                           resource_type TEXT NOT NULL,
+                           resource_id TEXT NOT NULL,
+                           reason TEXT,
+                           details_json TEXT NOT NULL DEFAULT '{}',
+                           created_at TEXT NOT NULL
+                       )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS controller_audit_events_recent
+                       ON controller_audit_events(created_at DESC,id DESC)"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS controller_audit_events_resource
+                       ON controller_audit_events(resource_type,resource_id,created_at DESC)"""
+                )
                 # PostgreSQL is authoritative after cutover, but Store.init()
                 # historically only validated its bootstrap tables. Keep
                 # additive online migrations here so a blue/green promotion
