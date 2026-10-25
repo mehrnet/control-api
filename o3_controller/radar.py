@@ -102,10 +102,11 @@ class RadarClient:
             if isinstance(module, dict) and module.get("public") is True
         }
 
-    def create_subscription_probe(self, group_id: str, panel_id: str, url: str) -> dict[str, Any]:
+    def create_subscription_probe(self, group_id: str, panel_id: str, url: str,
+                                  *, node_ids: list[str] | None = None) -> dict[str, Any]:
         # The fetch module returns the exact body.  Radar then materializes
         # Xray configurations and runs its native Xray checks for us.
-        value = self.request("POST", "/v1/probes", {
+        payload: dict[str, Any] = {
             "groupId": group_id,
             "name": f"MehrControl subscription · {panel_id}",
             "target": url,
@@ -115,14 +116,18 @@ class RadarClient:
                 "fields": {"content": {"parser": "base64"}},
                 "mehrcontrol": {"managed": True, "panel_id": panel_id},
             },
-        })
+        }
+        if node_ids is not None:
+            payload["nodeIds"] = node_ids
+        value = self.request("POST", "/v1/probes", payload)
         # Radar intentionally returns a compact creation acknowledgement.
         # Do not expect a serialized probe object here.
         probe_id = str(value.get("probe_id") or "")
         return {"id": probe_id} if probe_id else {}
 
-    def update_subscription_probe(self, probe_id: str, group_id: str, panel_id: str, url: str) -> dict[str, Any]:
-        value = self.request("PATCH", f"/v1/probes/{probe_id}", {
+    def update_subscription_probe(self, probe_id: str, group_id: str, panel_id: str, url: str,
+                                  *, node_ids: list[str] | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "groupId": group_id,
             "name": f"MehrControl subscription · {panel_id}",
             "target": url,
@@ -131,7 +136,10 @@ class RadarClient:
                 "fields": {"content": {"parser": "base64"}},
                 "mehrcontrol": {"managed": True, "panel_id": panel_id},
             },
-        })
+        }
+        if node_ids is not None:
+            payload["nodeIds"] = node_ids
+        value = self.request("PATCH", f"/v1/probes/{probe_id}", payload)
         # PATCH currently returns the same compact acknowledgement on Radar
         # deployments; the caller already has the durable probe id.
         return dict(value.get("probe") or {"id": probe_id})

@@ -4340,11 +4340,17 @@ exec sudo "$tmp"
                 if probe_id and probe_id in remote_probes:
                     actions.append({"action": "update_subscription", "scope_id": scope_id, "panel_id": panel.id, "probe_id": probe_id})
                     if not dry_run:
-                        client.update_subscription_probe(probe_id, group_id, panel.id, subscription_url)
+                        client.update_subscription_probe(
+                            probe_id, group_id, panel.id, subscription_url,
+                            node_ids=[node_id] if node_id else None,
+                        )
                 else:
                     actions.append({"action": "create_subscription", "scope_id": scope_id, "panel_id": panel.id})
                     if not dry_run:
-                        probe_id = str(client.create_subscription_probe(group_id, panel.id, subscription_url).get("id") or "")
+                        probe_id = str(client.create_subscription_probe(
+                            group_id, panel.id, subscription_url,
+                            node_ids=[node_id] if node_id else None,
+                        ).get("id") or "")
                         if not probe_id:
                             raise RadarError(f"Radar did not return a probe id for {panel.id}")
                         probe_ids[panel.id] = probe_id
