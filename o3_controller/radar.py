@@ -116,7 +116,10 @@ class RadarClient:
                 "mehrcontrol": {"managed": True, "panel_id": panel_id},
             },
         })
-        return dict(value.get("probe") or {})
+        # Radar intentionally returns a compact creation acknowledgement.
+        # Do not expect a serialized probe object here.
+        probe_id = str(value.get("probe_id") or "")
+        return {"id": probe_id} if probe_id else {}
 
     def update_subscription_probe(self, probe_id: str, group_id: str, panel_id: str, url: str) -> dict[str, Any]:
         value = self.request("PATCH", f"/v1/probes/{probe_id}", {
@@ -129,4 +132,6 @@ class RadarClient:
                 "mehrcontrol": {"managed": True, "panel_id": panel_id},
             },
         })
-        return dict(value.get("probe") or {})
+        # PATCH currently returns the same compact acknowledgement on Radar
+        # deployments; the caller already has the durable probe id.
+        return dict(value.get("probe") or {"id": probe_id})

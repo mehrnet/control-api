@@ -29,7 +29,7 @@ def test_radar_client_uses_service_identity_and_bearer_token():
 
 
 def test_subscription_probe_is_a_fetch_source_with_radar_materialization_params():
-    with patch("o3_controller.radar.urllib.request.urlopen", return_value=Response({"probe": {"id": "probe-1"}})) as opened:
+    with patch("o3_controller.radar.urllib.request.urlopen", return_value=Response({"probe_id": "probe-1"})) as opened:
         result = RadarClient("https://radar-api.example.test", "account:secret").create_subscription_probe(
             "group-1", "fardad", "https://subscription.example.test/secret"
         )
