@@ -4256,6 +4256,11 @@ exec sudo "$tmp"
                 # editable Radar labels.  Migrate old Cloudflare-prefixed
                 # names in place while retaining their Radar ids/probes.
                 scope["name"], _panels, scope["domain_provider_name"] = default
+            # A Radar group represents exactly one monitored subscription.
+            # Keep its desired display name independent from the customer
+            # scope name so legacy single-subscription groups can migrate
+            # without a later sync renaming them back to the account label.
+            scope["group_name"] = str(scope.get("group_name") or scope.get("name") or "")
         value["api_url"] = str(value.get("api_url") or "https://radar-api.mehrnet.com").rstrip("/")
         value["mode"] = str(value.get("mode") or "shadow")
         value["enabled"] = bool(value.get("enabled", False))
@@ -4287,6 +4292,7 @@ exec sudo "$tmp"
             "scopes": [{
                 "scope_id": str(scope.get("scope_id") or ""),
                 "name": str(scope.get("name") or ""),
+                "group_name": str(scope.get("group_name") or ""),
                 "panel_ids": list(scope.get("panel_ids") or []),
                 "domain_provider_name": str(scope.get("domain_provider_name") or ""),
                 "radar_group_id": str(scope.get("radar_group_id") or ""),
@@ -4332,7 +4338,7 @@ exec sudo "$tmp"
             scope_id = str(scope.get("scope_id") or "")
             group_id = str(scope.get("radar_group_id") or "")
             if not group_id or group_id not in remote_groups:
-                matching = groups_by_name.get(str(scope["name"]) or "", [])
+                matching = groups_by_name.get(str(scope["group_name"]) or "", [])
                 if len(matching) == 1:
                     group_id = matching[0]
                     actions.append({"action": "adopt_exact_named_group", "scope_id": scope_id,
@@ -4343,10 +4349,10 @@ exec sudo "$tmp"
                             client.update_group_nodes(group_id, node_ids)
                 else:
                     actions.append({"action": "create_group", "scope_id": scope_id,
-                                    "name": scope["name"]})
+                                    "name": scope["group_name"]})
                     if not dry_run:
                         group_id = str(client.create_group(
-                            str(scope["name"]), node_ids=node_ids or None,
+                            str(scope["group_name"]), node_ids=node_ids or None,
                         ).get("id") or "")
                         if not group_id:
                             raise RadarError(f"Radar did not return a group id for {scope_id}")
@@ -4360,12 +4366,12 @@ exec sudo "$tmp"
             # correction also repairs every materialized configuration.
             if group_id:
                 group = remote_groups.get(group_id) or {}
-                if str(group.get("name") or "") != str(scope["name"]):
+                if str(group.get("name") or "") != str(scope["group_name"]):
                     actions.append({"action": "rename_group", "scope_id": scope_id,
-                                    "group_id": group_id, "name": scope["name"]})
+                                    "group_id": group_id, "name": scope["group_name"]})
                     if not dry_run:
-                        updated_group = client.rename_group(group_id, str(scope["name"]))
-                        remote_groups[group_id] = updated_group or {"id": group_id, "name": scope["name"]}
+                        updated_group = client.rename_group(group_id, str(scope["group_name"]))
+                        remote_groups[group_id] = updated_group or {"id": group_id, "name": scope["group_name"]}
                         group = remote_groups[group_id]
             if node_ids and group_id:
                 group = remote_groups.get(group_id) or {}
