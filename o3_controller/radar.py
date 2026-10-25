@@ -64,10 +64,18 @@ class RadarClient:
     def groups(self) -> list[dict[str, Any]]:
         return list(self.request("GET", "/v1/probe-groups").get("groups") or [])
 
-    def create_group(self, name: str) -> dict[str, Any]:
-        return dict(self.request("POST", "/v1/probe-groups", {
+    def create_group(self, name: str, *, node_ids: list[str] | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "name": name, "probeCount": 2, "timeoutMs": 12_000,
             "schedule": {"type": "interval", "intervalSeconds": 300},
+        }
+        if node_ids is not None:
+            payload["nodeIds"] = node_ids
+        return dict(self.request("POST", "/v1/probe-groups", payload).get("group") or {})
+
+    def update_group_nodes(self, group_id: str, node_ids: list[str]) -> dict[str, Any]:
+        return dict(self.request("PATCH", f"/v1/probe-groups/{group_id}", {
+            "nodeIds": node_ids,
         }).get("group") or {})
 
     def probes(self) -> list[dict[str, Any]]:
@@ -86,6 +94,13 @@ class RadarClient:
             str(module.get("prober_id") or "") == prober_id
             for module in list(by_node.get(node_id) or []) if isinstance(module, dict)
         )]
+
+    def node_public_probers(self, node_id: str) -> set[str]:
+        modules = self.request("GET", f"/v1/nodes/{node_id}/modules").get("modules") or []
+        return {
+            str(module.get("prober_id") or "") for module in modules
+            if isinstance(module, dict) and module.get("public") is True
+        }
 
     def create_subscription_probe(self, group_id: str, panel_id: str, url: str) -> dict[str, Any]:
         # The fetch module returns the exact body.  Radar then materializes

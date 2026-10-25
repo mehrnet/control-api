@@ -4247,6 +4247,7 @@ exec sudo "$tmp"
         value["api_url"] = str(value.get("api_url") or "https://radar-api.mehrnet.com").rstrip("/")
         value["mode"] = str(value.get("mode") or "shadow")
         value["enabled"] = bool(value.get("enabled", False))
+        value["node_id"] = str(value.get("node_id") or "")
         value["scopes"] = scopes
         return value
 
@@ -4255,6 +4256,7 @@ exec sudo "$tmp"
             "enabled": bool(value.get("enabled")), "mode": str(value.get("mode") or "shadow"),
             "api_url": str(value.get("api_url") or ""),
             "token_configured": bool(value.get("api_token")),
+            "node_id": str(value.get("node_id") or ""),
             "scopes": [{
                 "scope_id": str(scope.get("scope_id") or ""),
                 "name": str(scope.get("name") or ""),
@@ -4276,7 +4278,16 @@ exec sudo "$tmp"
         # inherits all account nodes is useless for a subscription if none of
         # those nodes has Radar's fetch module.  This used to be discovered by
         # POST /v1/probes after a group was already created.
-        if not client.nodes_with_prober("fetch"):
+        node_id = str(value.get("node_id") or "").strip()
+        if node_id:
+            public_probers = client.node_public_probers(node_id)
+            missing = {"fetch", "xray"} - public_probers
+            if missing:
+                raise ValueError(
+                    f"Radar node {node_id} cannot run this shadow group; missing public "
+                    + ", ".join(sorted(missing)) + " prober(s)"
+                )
+        elif not client.nodes_with_prober("fetch"):
             raise ValueError(
                 'Radar has no active node with the "fetch" prober; install it '
                 "on at least one eligible Radar node before synchronizing subscriptions"
@@ -4299,11 +4310,15 @@ exec sudo "$tmp"
                                     "group_id": group_id})
                     if not dry_run:
                         scope["radar_group_id"] = group_id
+                        if node_id:
+                            client.update_group_nodes(group_id, [node_id])
                 else:
                     actions.append({"action": "create_group", "scope_id": scope_id,
                                     "name": scope["name"]})
                     if not dry_run:
-                        group_id = str(client.create_group(str(scope["name"])).get("id") or "")
+                        group_id = str(client.create_group(
+                            str(scope["name"]), node_ids=[node_id] if node_id else None,
+                        ).get("id") or "")
                         if not group_id:
                             raise RadarError(f"Radar did not return a group id for {scope_id}")
                         scope["radar_group_id"] = group_id
@@ -4376,6 +4391,8 @@ exec sudo "$tmp"
             if mode == "authoritative":
                 raise HTTPException(status_code=409, detail="Radar result ingestion is not ready for authoritative mode")
             value["mode"] = mode
+        if "node_id" in data:
+            value["node_id"] = str(data.get("node_id") or "").strip()
         store.save_controller_setting(radar_setting_key, value)
         store.record_audit_event(actor_id=str(principal.get("account_id") or "root"), actor_role="root",
                                  action="radar.monitoring.configure", resource_type="radar_monitoring",
