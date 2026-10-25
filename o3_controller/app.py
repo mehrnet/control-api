@@ -4272,7 +4272,19 @@ exec sudo "$tmp"
         identity = client.identity()
         if str(identity.get("role") or "") not in {"user", "root"}:
             raise ValueError("Radar credential cannot manage probe groups")
+        # Preflight before the first mutation.  In particular, a group that
+        # inherits all account nodes is useless for a subscription if none of
+        # those nodes has Radar's fetch module.  This used to be discovered by
+        # POST /v1/probes after a group was already created.
+        if not client.nodes_with_prober("fetch"):
+            raise ValueError(
+                'Radar has no active node with the "fetch" prober; install it '
+                "on at least one eligible Radar node before synchronizing subscriptions"
+            )
         remote_groups = {str(group.get("id") or ""): group for group in client.groups()}
+        groups_by_name: dict[str, list[str]] = {}
+        for group_id, group in remote_groups.items():
+            groups_by_name.setdefault(str(group.get("name") or ""), []).append(group_id)
         remote_probes = {str(probe.get("id") or ""): probe for probe in client.probes()}
         known_panels = {panel.id: panel for panel in store.panel_configs()}
         actions: list[dict[str, Any]] = []
@@ -4280,14 +4292,22 @@ exec sudo "$tmp"
             scope_id = str(scope.get("scope_id") or "")
             group_id = str(scope.get("radar_group_id") or "")
             if not group_id or group_id not in remote_groups:
-                actions.append({"action": "create_group", "scope_id": scope_id,
-                                "name": scope["name"]})
-                if not dry_run:
-                    group_id = str(client.create_group(str(scope["name"])).get("id") or "")
-                    if not group_id:
-                        raise RadarError(f"Radar did not return a group id for {scope_id}")
-                    scope["radar_group_id"] = group_id
-                    remote_groups[group_id] = {"id": group_id}
+                matching = groups_by_name.get(str(scope["name"]) or "", [])
+                if len(matching) == 1:
+                    group_id = matching[0]
+                    actions.append({"action": "adopt_exact_named_group", "scope_id": scope_id,
+                                    "group_id": group_id})
+                    if not dry_run:
+                        scope["radar_group_id"] = group_id
+                else:
+                    actions.append({"action": "create_group", "scope_id": scope_id,
+                                    "name": scope["name"]})
+                    if not dry_run:
+                        group_id = str(client.create_group(str(scope["name"])).get("id") or "")
+                        if not group_id:
+                            raise RadarError(f"Radar did not return a group id for {scope_id}")
+                        scope["radar_group_id"] = group_id
+                        remote_groups[group_id] = {"id": group_id}
             probe_ids = dict(scope.get("probe_ids") or {})
             for panel_id in scope.get("panel_ids") or []:
                 panel = known_panels.get(str(panel_id))

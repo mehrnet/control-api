@@ -73,6 +73,20 @@ class RadarClient:
     def probes(self) -> list[dict[str, Any]]:
         return list(self.request("GET", "/v1/probes").get("probes") or [])
 
+    def nodes_with_prober(self, prober_id: str) -> list[str]:
+        """Return active account nodes that have the required module loaded."""
+        nodes = list(self.request("GET", "/v1/nodes").get("nodes") or [])
+        ids = [str(node.get("id") or "") for node in nodes
+               if str(node.get("status") or "") == "active" and node.get("id")]
+        if not ids:
+            return []
+        inventory = self.request("GET", "/v1/nodes/modules?ids=" + ",".join(ids))
+        by_node = inventory.get("nodes") if isinstance(inventory.get("nodes"), dict) else {}
+        return [node_id for node_id in ids if any(
+            str(module.get("prober_id") or "") == prober_id
+            for module in list(by_node.get(node_id) or []) if isinstance(module, dict)
+        )]
+
     def create_subscription_probe(self, group_id: str, panel_id: str, url: str) -> dict[str, Any]:
         # The fetch module returns the exact body.  Radar then materializes
         # Xray configurations and runs its native Xray checks for us.

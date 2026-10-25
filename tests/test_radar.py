@@ -39,3 +39,14 @@ def test_subscription_probe_is_a_fetch_source_with_radar_materialization_params(
     assert payload["prober"] == "fetch"
     assert payload["params"]["subscription_type"] == "base64-xray"
     assert payload["params"]["mehrcontrol"] == {"managed": True, "panel_id": "fardad"}
+
+
+def test_nodes_with_prober_uses_batched_module_inventory():
+    responses = iter([
+        Response({"nodes": [{"id": "node-a", "status": "active"}, {"id": "node-b", "status": "suspended"}]}),
+        Response({"nodes": {"node-a": [{"prober_id": "fetch"}]}}),
+    ])
+    with patch("o3_controller.radar.urllib.request.urlopen", side_effect=responses) as opened:
+        assert RadarClient("https://radar-api.example.test", "account:secret").nodes_with_prober("fetch") == ["node-a"]
+    assert opened.call_count == 2
+    assert opened.call_args_list[1].args[0].full_url.endswith("/v1/nodes/modules?ids=node-a")
