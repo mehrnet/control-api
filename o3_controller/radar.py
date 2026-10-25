@@ -78,6 +78,11 @@ class RadarClient:
             "nodeIds": node_ids,
         }).get("group") or {})
 
+    def rename_group(self, group_id: str, name: str) -> dict[str, Any]:
+        return dict(self.request("PATCH", f"/v1/probe-groups/{group_id}", {
+            "name": name,
+        }).get("group") or {})
+
     def probes(self) -> list[dict[str, Any]]:
         return list(self.request("GET", "/v1/probes").get("probes") or [])
 

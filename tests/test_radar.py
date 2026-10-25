@@ -75,3 +75,12 @@ def test_probe_status_transition_is_narrow_and_explicit():
     assert request.method == "POST"
     assert request.full_url.endswith("/v1/probes/probe-1/status")
     assert json.loads(request.data) == {"status": "deactivated"}
+
+
+def test_group_rename_does_not_change_node_policy():
+    with patch("o3_controller.radar.urllib.request.urlopen", return_value=Response({"group": {"id": "group-1", "name": "aex"}})) as opened:
+        result = RadarClient("https://radar-api.example.test", "account:secret").rename_group("group-1", "aex")
+    request = opened.call_args.args[0]
+    assert result == {"id": "group-1", "name": "aex"}
+    assert request.method == "PATCH"
+    assert json.loads(request.data) == {"name": "aex"}

@@ -4226,12 +4226,15 @@ exec sudo "$tmp"
     # its own panel health, but never the shared Radar account credential.
     radar_setting_key = "radar.monitoring.integration.v1"
     radar_scope_defaults = (
-        ("aex", "Cloudflare - aex", ("aex", "aedark-tun")),
-        ("fardad", "Cloudflare - fardad", ("fardad", "premium")),
-        ("n9ne", "Cloudflare - n9ne", ("n9ne",)),
-        ("kovira", "Cloudflare - kovira", ("kovira",)),
-        ("sanly", "Cloudflare - sanly-iramyusho", ("sanly", "sanly-iramyusho")),
-        ("root", "Cloudflare - netping", ("netping",)),
+        # Group names are customer identities.  The domain-provider label is
+        # separate metadata used to link DNS ownership; it must never become
+        # the customer name in Radar or the control UI.
+        ("aex", "aex", ("aex", "aedark-tun"), "Cloudflare · aex"),
+        ("fardad", "fardad", ("fardad", "premium"), "Cloudflare · fardad"),
+        ("n9ne", "n9ne", ("n9ne",), "Cloudflare · n9ne"),
+        ("kovira", "kovira", ("kovira",), "Cloudflare · kovira"),
+        ("sanly", "sanly", ("sanly", "sanly-iramyusho"), "Cloudflare · sanly-iramyusho"),
+        ("root", "netping", ("netping",), "Cloudflare · netping"),
     )
 
     def radar_monitoring_setting() -> dict[str, Any]:
@@ -4239,11 +4242,20 @@ exec sudo "$tmp"
         value = dict(raw) if isinstance(raw, dict) else {}
         known = {str(row.get("scope_id") or "") for row in value.get("scopes") or [] if isinstance(row, dict)}
         scopes = [dict(row) for row in value.get("scopes") or [] if isinstance(row, dict)]
-        for scope_id, name, panels in radar_scope_defaults:
+        defaults = {scope_id: (name, panels, provider_name)
+                    for scope_id, name, panels, provider_name in radar_scope_defaults}
+        for scope_id, name, panels, provider_name in radar_scope_defaults:
             if scope_id not in known:
                 scopes.append({"scope_id": scope_id, "name": name,
                                "panel_ids": list(panels), "radar_group_id": "",
-                               "probe_ids": {}})
+                               "probe_ids": {}, "domain_provider_name": provider_name})
+        for scope in scopes:
+            default = defaults.get(str(scope.get("scope_id") or ""))
+            if default:
+                # These are controller-defined ownership scopes, not user
+                # editable Radar labels.  Migrate old Cloudflare-prefixed
+                # names in place while retaining their Radar ids/probes.
+                scope["name"], _panels, scope["domain_provider_name"] = default
         value["api_url"] = str(value.get("api_url") or "https://radar-api.mehrnet.com").rstrip("/")
         value["mode"] = str(value.get("mode") or "shadow")
         value["enabled"] = bool(value.get("enabled", False))
@@ -4261,6 +4273,7 @@ exec sudo "$tmp"
                 "scope_id": str(scope.get("scope_id") or ""),
                 "name": str(scope.get("name") or ""),
                 "panel_ids": list(scope.get("panel_ids") or []),
+                "domain_provider_name": str(scope.get("domain_provider_name") or ""),
                 "radar_group_id": str(scope.get("radar_group_id") or ""),
                 "probe_ids": dict(scope.get("probe_ids") or {}),
             } for scope in value.get("scopes") or []],
@@ -4329,6 +4342,15 @@ exec sudo "$tmp"
             # releases only pinned groups when first adopting them.
             # Subscription sources inherit their group's node policy, so one
             # correction also repairs every materialized configuration.
+            if group_id:
+                group = remote_groups.get(group_id) or {}
+                if str(group.get("name") or "") != str(scope["name"]):
+                    actions.append({"action": "rename_group", "scope_id": scope_id,
+                                    "group_id": group_id, "name": scope["name"]})
+                    if not dry_run:
+                        updated_group = client.rename_group(group_id, str(scope["name"]))
+                        remote_groups[group_id] = updated_group or {"id": group_id, "name": scope["name"]}
+                        group = remote_groups[group_id]
             if node_id and group_id:
                 group = remote_groups.get(group_id) or {}
                 current_node_ids = {str(item) for item in group.get("node_ids") or []}
