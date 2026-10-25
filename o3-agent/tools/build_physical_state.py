@@ -857,19 +857,32 @@ exec /app/DockerEntrypoint.sh
                 token = authenticate(panel)
                 client_certificate = panel_get(panel, token, "/api/node/settings")["certificate"]
 
+        profile_rows = db.execute(
+            """SELECT * FROM panel_node_profiles
+               WHERE panel_id=? AND enabled=1
+               ORDER BY is_default DESC,profile_id""",
+            (panel_id,),
+        ).fetchall()
         if is_pasarguard:
+            # PasarGuard registers one worker per core rather than one worker
+            # per inbound/profile.  A panel default therefore applies to every
+            # O3-managed inbound carried by those core workers.  Keeping this
+            # in the same persisted profile model as Marzban prevents a later
+            # reconciliation from silently restoring the old hard-coded 1.0.
+            defaults = [row for row in profile_rows if bool(row["is_default"])]
+            if profile_rows and len(defaults) != 1:
+                raise SystemExit(
+                    f"panel {panel_id} must have exactly one default usage profile"
+                )
+            usage_coefficient = (
+                float(defaults[0]["usage_coefficient"]) if defaults else 1.0
+            )
             workloads = [
                 {"id": core_id, "core_id": core_id, "name": f"core {core_id}",
-                 "usage_coefficient": 1.0, "inbound_tags": [], "is_default": True}
+                 "usage_coefficient": usage_coefficient, "inbound_tags": [], "is_default": True}
                 for core_id in core_ids
             ]
         else:
-            profile_rows = db.execute(
-                """SELECT * FROM panel_node_profiles
-                   WHERE panel_id=? AND enabled=1
-                   ORDER BY is_default DESC,profile_id""",
-                (panel_id,),
-            ).fetchall()
             if profile_rows:
                 workloads = [
                     {
@@ -968,7 +981,7 @@ exec /app/DockerEntrypoint.sh
                         "name": f"{panel_node_name} · core {core_id}",
                         "address": args.node_address,
                         "port": management_port,
-                        "usage_coefficient": 1,
+                        "usage_coefficient": workload["usage_coefficient"],
                         "connection_type": "grpc",
                         "server_ca": server_ca,
                         "keep_alive": 60,
@@ -991,7 +1004,7 @@ exec /app/DockerEntrypoint.sh
                         "name": f"{panel_node_name} · core {core_id}",
                         "address": args.node_address,
                         "port": legacy_management_port,
-                        "usage_coefficient": 1,
+                        "usage_coefficient": workload["usage_coefficient"],
                         "connection_type": "grpc",
                         "server_ca": server_ca,
                         "keep_alive": 60,
