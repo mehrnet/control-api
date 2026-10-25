@@ -124,7 +124,10 @@ class RadarClient:
             "prober": "fetch",
             "params": {
                 "subscription_type": "base64-xray",
-                "fields": {"content": {"parser": "base64"}},
+                # radar-node's generic fetch prober publishes parsed fields
+                # under their requested field name. `decoded` is the raw
+                # base64-decoded subscription string consumed by Radar.
+                "fields": {"decoded": {"parser": "base64"}},
                 "mehrcontrol": {"managed": True, "panel_id": panel_id},
             },
         }
@@ -144,7 +147,7 @@ class RadarClient:
             "target": url,
             "params": {
                 "subscription_type": "base64-xray",
-                "fields": {"content": {"parser": "base64"}},
+                "fields": {"decoded": {"parser": "base64"}},
                 "mehrcontrol": {"managed": True, "panel_id": panel_id},
             },
         }

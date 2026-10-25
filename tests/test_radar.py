@@ -39,6 +39,7 @@ def test_subscription_probe_is_a_fetch_source_with_radar_materialization_params(
     assert payload["prober"] == "fetch"
     assert payload["params"]["subscription_type"] == "base64-xray"
     assert payload["params"]["mehrcontrol"] == {"managed": True, "panel_id": "fardad"}
+    assert payload["params"]["fields"] == {"decoded": {"parser": "base64"}}
     assert payload["nodeIds"] == ["de-h"]
 
 
