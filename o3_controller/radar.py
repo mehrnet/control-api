@@ -85,7 +85,20 @@ class RadarClient:
         }).get("group") or {})
 
     def probes(self) -> list[dict[str, Any]]:
-        return list(self.request("GET", "/v1/probes").get("probes") or [])
+        # Radar's normal UI endpoint is paginated. Import/sync correctness
+        # must not silently depend on the first page when a subscription
+        # materializes hundreds of configurations.
+        probes: list[dict[str, Any]] = []
+        offset = 0
+        limit = 500
+        while True:
+            page = self.request("GET", f"/v1/probes?limit={limit}&offset={offset}")
+            items = list(page.get("probes") or [])
+            probes.extend(item for item in items if isinstance(item, dict))
+            total = int(page.get("total") or 0)
+            offset += len(items)
+            if not items or offset >= total:
+                return probes
 
     def nodes(self) -> list[dict[str, Any]]:
         return list(self.request("GET", "/v1/nodes").get("nodes") or [])
