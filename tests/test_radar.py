@@ -1,7 +1,11 @@
 import json
 from unittest.mock import patch
 
-from o3_controller.radar import RadarClient
+from o3_controller.radar import (
+    RadarClient,
+    current_subscription_config_probes,
+    skipped_subscription_config,
+)
 
 
 class Response:
@@ -85,3 +89,53 @@ def test_group_rename_does_not_change_node_policy():
     assert result == {"id": "group-1", "name": "aex"}
     assert request.method == "PATCH"
     assert json.loads(request.data) == {"name": "aex"}
+
+
+def _config_probe(probe_id: str, *, source: str | None, order: int,
+                  created_at: int, address: str = "edge.example.com") -> dict:
+    return {
+        "id": probe_id, "group_id": "group-1", "content_hash": probe_id,
+        "subscription_source_probe_id": source, "subscription_order": order,
+        "created_at": created_at, "status": "active", "auto_archived_at": None,
+        "params": {"config": {"outbounds": [{"settings": {
+            "vnext": [{"address": address, "port": 443}],
+        }}]}},
+    }
+
+
+def test_current_subscription_configs_keep_newest_materialization_per_position():
+    probes = [
+        _config_probe("old", source="source-1", order=0, created_at=10),
+        _config_probe("new", source="source-1", order=0, created_at=20),
+        _config_probe("second", source="source-1", order=1, created_at=15),
+        _config_probe("legacy", source=None, order=0, created_at=30),
+    ]
+    selected = current_subscription_config_probes(
+        probes, {"source-1": ("aex", "group-1")},
+        {"group-1": [("source-1", "aex")]},
+    )
+    assert selected == {"new": "aex", "second": "aex"}
+
+
+def test_current_subscription_configs_allow_legacy_only_group():
+    selected = current_subscription_config_probes(
+        [_config_probe("legacy", source=None, order=0, created_at=10)],
+        {"source-1": ("aex", "group-1")},
+        {"group-1": [("source-1", "aex")]},
+    )
+    assert selected == {"legacy": "aex"}
+
+
+def test_subscription_decoration_addresses_are_skipped():
+    assert skipped_subscription_config(
+        _config_probe("loopback", source="source-1", order=0,
+                      created_at=10, address="127.0.0.1")
+    )
+    assert skipped_subscription_config(
+        _config_probe("fake", source="source-1", order=0,
+                      created_at=10, address="always.update.please")
+    )
+    assert not skipped_subscription_config(
+        _config_probe("real", source="source-1", order=0,
+                      created_at=10, address="edge.example.com")
+    )

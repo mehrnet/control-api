@@ -7,6 +7,7 @@ recorded in the integration mapping.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import urllib.error
 import urllib.parse
@@ -17,6 +18,81 @@ from typing import Any
 
 class RadarError(RuntimeError):
     pass
+
+
+def _subscription_config_address(probe: dict[str, Any]) -> str:
+    """Return the customer-facing address embedded in one Xray probe."""
+    try:
+        outbound = (probe.get("params") or {})["config"]["outbounds"][0]
+        settings = outbound.get("settings") or {}
+        endpoint = (settings.get("vnext") or settings.get("servers") or [])[0]
+        return str(endpoint.get("address") or "").strip()
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
+def skipped_subscription_config(probe: dict[str, Any]) -> bool:
+    """Exclude subscription decoration and deliberately non-routable rows."""
+    address = _subscription_config_address(probe).strip("[]").rstrip(".").lower()
+    if not address:
+        return False
+    if address in {"localhost", "localhost.localdomain", "always.update.please"}:
+        return True
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return parsed.is_loopback or parsed.is_unspecified
+
+
+def current_subscription_config_probes(
+    probes: list[dict[str, Any]],
+    subscriptions: dict[str, tuple[str, str]],
+    group_sources: dict[str, list[tuple[str, str]]],
+) -> dict[str, str]:
+    """Select one live materialization for each subscription position.
+
+    Radar retains old materializations long enough for history and safe
+    replacement. They can carry the same source id and subscription order as
+    their successor, so importing every active row makes stale credentials
+    look like current outages. Prefer exact source provenance, use legacy
+    group inference only when that group has no exact rows, and retain the
+    newest probe for each source/order tuple.
+    """
+    exact_groups = {
+        str(probe.get("group_id") or "")
+        for probe in probes
+        if probe.get("content_hash")
+        and str(probe.get("subscription_source_probe_id") or "") in subscriptions
+    }
+    selected: dict[tuple[str, str], tuple[tuple[int, str], str, str]] = {}
+    for probe in probes:
+        if not probe.get("content_hash"):
+            continue
+        if str(probe.get("status") or "active") == "deactivated":
+            continue
+        if probe.get("auto_archived_at") is not None:
+            continue
+        group_id = str(probe.get("group_id") or "")
+        source_id = str(probe.get("subscription_source_probe_id") or "")
+        panel_id = subscriptions.get(source_id, ("", ""))[0]
+        if not panel_id:
+            sources = group_sources.get(group_id) or []
+            if group_id in exact_groups or len(sources) != 1:
+                continue
+            source_id, panel_id = sources[0]
+        if skipped_subscription_config(probe):
+            continue
+        order = probe.get("subscription_order")
+        position = str(order) if order is not None else str(probe.get("content_hash") or "")
+        probe_id = str(probe.get("id") or "")
+        if not probe_id:
+            continue
+        rank = (int(probe.get("created_at") or 0), probe_id)
+        key = (source_id, position)
+        if key not in selected or rank > selected[key][0]:
+            selected[key] = (rank, probe_id, panel_id)
+    return {probe_id: panel_id for _, probe_id, panel_id in selected.values()}
 
 
 @dataclass(frozen=True)

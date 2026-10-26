@@ -87,7 +87,7 @@ from .admin_read_models import build_intent_divergence
 from .drill_monitor import monitor_recovery_drills
 from .admin_system import build_admin_system
 from .monitoring_image import render_monitoring_html, screenshot_monitoring_html
-from .radar import RadarClient, RadarError
+from .radar import RadarClient, RadarError, current_subscription_config_probes
 
 
 logger = logging.getLogger("o3.controller")
@@ -4591,19 +4591,9 @@ exec sudo "$tmp"
                     group_sources.setdefault(group_id, []).append((source_id, str(panel_id)))
         if not subscriptions:
             return {"enabled": True, "imported": 0, "reason": "no_subscription_registry"}
-        config_to_panel: dict[str, str] = {}
-        for probe_id, probe in remote_probes.items():
-            if not probe.get("content_hash"):
-                continue
-            group_id = str(probe.get("group_id") or "")
-            source_id = str(probe.get("subscription_source_probe_id") or "")
-            panel_id = subscriptions.get(source_id, ("", ""))[0]
-            # Legacy discoveries predate source provenance.  They are safe to
-            # import only when their group has exactly one registered source.
-            if not panel_id and len(group_sources.get(group_id) or []) == 1:
-                panel_id = group_sources[group_id][0][1]
-            if panel_id:
-                config_to_panel[probe_id] = panel_id
+        config_to_panel = current_subscription_config_probes(
+            list(remote_probes.values()), subscriptions, group_sources,
+        )
         if not config_to_panel:
             return {"enabled": True, "imported": 0, "reason": "no_materialized_configs"}
         cursor_key = "radar.monitoring.import.cursor.v1"
