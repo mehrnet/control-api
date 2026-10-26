@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
@@ -86,6 +87,21 @@ class RadarClient:
     def probes(self) -> list[dict[str, Any]]:
         return list(self.request("GET", "/v1/probes").get("probes") or [])
 
+    def nodes(self) -> list[dict[str, Any]]:
+        return list(self.request("GET", "/v1/nodes").get("nodes") or [])
+
+    def checks(self, probe_ids: list[str], *, since_ms: int | None = None,
+               latest_only: bool = False) -> list[dict[str, Any]]:
+        if not probe_ids:
+            return []
+        query: dict[str, str] = {"probe_ids": ",".join(probe_ids)}
+        if since_ms is not None:
+            query["since"] = str(max(0, int(since_ms)))
+        if latest_only:
+            query["latest_only"] = "1"
+        path = "/v1/accounts/me/checks?" + urllib.parse.urlencode(query)
+        return list(self.request("GET", path).get("checks") or [])
+
     def set_probe_status(self, probe_id: str, status: str) -> dict[str, Any]:
         """Transition one probe without touching any other Radar object."""
         return dict(self.request("POST", f"/v1/probes/{probe_id}/status", {
@@ -111,6 +127,19 @@ class RadarClient:
         return {
             str(module.get("prober_id") or "") for module in modules
             if isinstance(module, dict) and module.get("public") is True
+        }
+
+    def node_probers(self, node_id: str) -> set[str]:
+        """Installed modules for an account-owned node.
+
+        Public visibility is only an access-control property for strangers.
+        MehrControl's private MCI/MTN nodes are owned by this Radar account,
+        so their installed modules are the correct capability evidence.
+        """
+        modules = self.request("GET", f"/v1/nodes/{node_id}/modules").get("modules") or []
+        return {
+            str(module.get("prober_id") or "") for module in modules
+            if isinstance(module, dict) and str(module.get("prober_id") or "")
         }
 
     def create_subscription_probe(self, group_id: str, panel_id: str, url: str,

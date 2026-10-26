@@ -3712,6 +3712,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         app.state.o3_server_provider_cache = worker
         worker = start_worker("probe-availability", probe_availability_loop)
         app.state.o3_probe_availability = worker
+        worker = start_worker("radar-monitoring-import", radar_monitoring_import_loop)
+        app.state.o3_radar_monitoring_import = worker
         worker = start_worker("recovery-drill-monitor", recovery_drill_monitor_loop)
         app.state.o3_recovery_drill_monitor = worker
         if settings.scan_interval_seconds > 0:
@@ -4261,6 +4263,22 @@ exec sudo "$tmp"
             # scope name so legacy single-subscription groups can migrate
             # without a later sync renaming them back to the account label.
             scope["group_name"] = str(scope.get("group_name") or scope.get("name") or "")
+            # Subscription is the durable monitoring unit.  Adopt the
+            # short-lived `subscription_groups` spelling used by the first
+            # rollout, then safely translate legacy one-group scopes without
+            # guessing about panels that never had a source probe.
+            subscriptions = scope.get("subscriptions")
+            if not isinstance(subscriptions, dict):
+                subscriptions = dict(scope.get("subscription_groups") or {})
+            legacy_probe_ids = dict(scope.get("probe_ids") or {})
+            for panel_id, probe_id in legacy_probe_ids.items():
+                panel_key = str(panel_id)
+                current = dict(subscriptions.get(panel_key) or {})
+                current.setdefault("radar_group_id", str(scope.get("radar_group_id") or ""))
+                current.setdefault("probe_id", str(probe_id or ""))
+                current.setdefault("group_name", f"{scope.get('scope_id') or 'scope'} / {panel_key}")
+                subscriptions[panel_key] = current
+            scope["subscriptions"] = subscriptions
         value["api_url"] = str(value.get("api_url") or "https://radar-api.mehrnet.com").rstrip("/")
         value["mode"] = str(value.get("mode") or "shadow")
         value["enabled"] = bool(value.get("enabled", False))
@@ -4297,6 +4315,15 @@ exec sudo "$tmp"
                 "domain_provider_name": str(scope.get("domain_provider_name") or ""),
                 "radar_group_id": str(scope.get("radar_group_id") or ""),
                 "probe_ids": dict(scope.get("probe_ids") or {}),
+                "subscriptions": {
+                    str(panel_id): {
+                        "radar_group_id": str((entry or {}).get("radar_group_id") or ""),
+                        "probe_id": str((entry or {}).get("probe_id") or ""),
+                        "group_name": str((entry or {}).get("group_name") or ""),
+                    }
+                    for panel_id, entry in dict(scope.get("subscriptions") or {}).items()
+                    if isinstance(entry, dict)
+                },
             } for scope in value.get("scopes") or []],
         }
 
@@ -4315,11 +4342,11 @@ exec sudo "$tmp"
         node_ids = [str(item).strip() for item in value.get("node_ids") or [] if str(item).strip()]
         if node_ids:
             for node_id in node_ids:
-                public_probers = client.node_public_probers(node_id)
-                missing = {"fetch", "xray"} - public_probers
+                installed_probers = client.node_probers(node_id)
+                missing = {"fetch", "xray"} - installed_probers
                 if missing:
                     raise ValueError(
-                        f"Radar node {node_id} cannot run this shadow group; missing public "
+                        f"Radar node {node_id} cannot run this shadow group; missing installed "
                         + ", ".join(sorted(missing)) + " prober(s)"
                     )
         elif not client.nodes_with_prober("fetch"):
@@ -4336,6 +4363,92 @@ exec sudo "$tmp"
         actions: list[dict[str, Any]] = []
         for scope in value["scopes"]:
             scope_id = str(scope.get("scope_id") or "")
+            subscriptions = dict(scope.get("subscriptions") or {})
+            for panel_id in scope.get("panel_ids") or []:
+                panel = known_panels.get(str(panel_id))
+                if panel is None:
+                    actions.append({"action": "skip_missing_panel", "scope_id": scope_id, "panel_id": panel_id})
+                    continue
+                subscription_url = store.monitored_subscription_url(panel.id).strip()
+                if not subscription_url:
+                    actions.append({"action": "skip_no_subscription", "scope_id": scope_id, "panel_id": panel.id})
+                    continue
+                entry = dict(subscriptions.get(panel.id) or {})
+                group_name = str(entry.get("group_name") or f"{scope_id} / {panel.id}")
+                group_id = str(entry.get("radar_group_id") or "")
+                probe_id = str(entry.get("probe_id") or "")
+                if not group_id or group_id not in remote_groups:
+                    matching = groups_by_name.get(group_name, [])
+                    if len(matching) == 1:
+                        group_id = matching[0]
+                        actions.append({"action": "adopt_exact_named_group", "scope_id": scope_id,
+                                        "panel_id": panel.id, "group_id": group_id})
+                        if not dry_run and node_ids:
+                            client.update_group_nodes(group_id, node_ids)
+                    else:
+                        actions.append({"action": "create_group", "scope_id": scope_id,
+                                        "panel_id": panel.id, "name": group_name})
+                        if not dry_run:
+                            group_id = str(client.create_group(group_name, node_ids=node_ids or None).get("id") or "")
+                            if not group_id:
+                                raise RadarError(f"Radar did not return a group id for {scope_id}/{panel.id}")
+                            remote_groups[group_id] = {"id": group_id, "name": group_name}
+                if group_id:
+                    group = remote_groups.get(group_id) or {}
+                    if str(group.get("name") or "") != group_name:
+                        actions.append({"action": "rename_group", "scope_id": scope_id, "panel_id": panel.id,
+                                        "group_id": group_id, "name": group_name})
+                        if not dry_run:
+                            remote_groups[group_id] = client.rename_group(group_id, group_name) or {"id": group_id, "name": group_name}
+                    group = remote_groups.get(group_id) or {}
+                    current_node_ids = {str(item) for item in (group.get("node_ids") or group.get("nodeIds") or [])}
+                    if node_ids and (bool(group.get("uses_all_nodes", False)) or current_node_ids != set(node_ids)):
+                        actions.append({"action": "pin_group_nodes", "scope_id": scope_id, "panel_id": panel.id,
+                                        "group_id": group_id, "node_ids": node_ids})
+                        if not dry_run:
+                            remote_groups[group_id] = client.update_group_nodes(group_id, node_ids) or {"id": group_id, "node_ids": node_ids}
+                if probe_id and probe_id in remote_probes:
+                    actions.append({"action": "update_subscription", "scope_id": scope_id, "panel_id": panel.id, "probe_id": probe_id})
+                    if not dry_run:
+                        client.update_subscription_probe(probe_id, group_id, panel.id, subscription_url, node_ids=node_ids or None)
+                else:
+                    actions.append({"action": "create_subscription", "scope_id": scope_id, "panel_id": panel.id})
+                    if not dry_run:
+                        probe_id = str(client.create_subscription_probe(group_id, panel.id, subscription_url, node_ids=node_ids or None).get("id") or "")
+                        if not probe_id:
+                            raise RadarError(f"Radar did not return a probe id for {panel.id}")
+                # Only clean a duplicate we can prove this controller owns:
+                # same subscription-specific group, fetch module, and the
+                # managed panel marker. Human-created Radar probes remain
+                # completely outside this reconciliation contract.
+                duplicates = []
+                for remote_probe in remote_probes.values():
+                    params = remote_probe.get("params") or {}
+                    managed = params.get("mehrcontrol") if isinstance(params, dict) else {}
+                    if (
+                        str(remote_probe.get("id") or "") != probe_id
+                        and str(remote_probe.get("group_id") or "") == group_id
+                        and str(remote_probe.get("prober") or "") == "fetch"
+                        and isinstance(managed, dict) and managed.get("managed") is True
+                        and str(managed.get("panel_id") or "") == panel.id
+                        and str(remote_probe.get("status") or "") != "deactivated"
+                    ):
+                        duplicates.append(str(remote_probe.get("id") or ""))
+                for duplicate_id in duplicates:
+                    actions.append({"action": "deactivate_duplicate_subscription", "scope_id": scope_id,
+                                    "panel_id": panel.id, "probe_id": duplicate_id,
+                                    "retained_probe_id": probe_id})
+                    if not dry_run:
+                        client.set_probe_status(duplicate_id, "deactivated")
+                entry.update({"radar_group_id": group_id, "probe_id": probe_id, "group_name": group_name})
+                subscriptions[panel.id] = entry
+            scope["subscriptions"] = subscriptions
+            # Legacy scope-wide fields are read-compatible only. New state is
+            # exclusively subscription-scoped so two subscriptions can never
+            # share materialization provenance by accident.
+            scope["probe_ids"] = {}
+            scope["radar_group_id"] = ""
+            continue
             group_id = str(scope.get("radar_group_id") or "")
             if not group_id or group_id not in remote_groups:
                 matching = groups_by_name.get(str(scope["group_name"]) or "", [])
@@ -4450,10 +4563,136 @@ exec sudo "$tmp"
                 "dry_run": dry_run, "mode": value.get("mode"), "actions": actions,
                 "configuration": radar_public_setting(value)}
 
+    def import_radar_monitoring_results() -> dict[str, Any]:
+        """Import Radar checks as shadow evidence without touching routing.
+
+        Radar remains the executor.  MehrControl merely materializes its
+        account-owned Xray observations into the existing per-operator
+        history tables, preserving one source subscription per Radar group.
+        """
+        value = radar_monitoring_setting()
+        if not value.get("enabled"):
+            return {"enabled": False, "imported": 0}
+        token = str(value.get("api_token") or "").strip()
+        if not token:
+            return {"enabled": True, "imported": 0, "reason": "token_missing"}
+        client = RadarClient(str(value["api_url"]), token)
+        remote_probes = {str(item.get("id") or ""): item for item in client.probes()}
+        subscriptions: dict[str, tuple[str, str]] = {}
+        group_sources: dict[str, list[tuple[str, str]]] = {}
+        for scope in value.get("scopes") or []:
+            for panel_id, entry in dict(scope.get("subscriptions") or {}).items():
+                if not isinstance(entry, dict):
+                    continue
+                group_id = str(entry.get("radar_group_id") or "")
+                source_id = str(entry.get("probe_id") or "")
+                if group_id and source_id:
+                    subscriptions[source_id] = (str(panel_id), group_id)
+                    group_sources.setdefault(group_id, []).append((source_id, str(panel_id)))
+        if not subscriptions:
+            return {"enabled": True, "imported": 0, "reason": "no_subscription_registry"}
+        config_to_panel: dict[str, str] = {}
+        for probe_id, probe in remote_probes.items():
+            if not probe.get("content_hash"):
+                continue
+            group_id = str(probe.get("group_id") or "")
+            source_id = str(probe.get("subscription_source_probe_id") or "")
+            panel_id = subscriptions.get(source_id, ("", ""))[0]
+            # Legacy discoveries predate source provenance.  They are safe to
+            # import only when their group has exactly one registered source.
+            if not panel_id and len(group_sources.get(group_id) or []) == 1:
+                panel_id = group_sources[group_id][0][1]
+            if panel_id:
+                config_to_panel[probe_id] = panel_id
+        if not config_to_panel:
+            return {"enabled": True, "imported": 0, "reason": "no_materialized_configs"}
+        cursor_key = "radar.monitoring.import.cursor.v1"
+        cursor = store.controller_setting(cursor_key, {})
+        since_ms = int((cursor or {}).get("received_at_ms") or 0)
+        if since_ms <= 0:
+            since_ms = int(time.time() * 1000) - 15 * 60_000
+        checks = client.checks(list(config_to_panel), since_ms=max(0, since_ms - 1_000))
+        node_names = {str(node.get("id") or ""): str(node.get("name") or "Radar node")
+                      for node in client.nodes()}
+        configured = {str(row.get("vantage_id") or ""): row for row in store.probe_vantages()}
+        operators = dict(value.get("radar_operator_vantages") or {})
+        batches: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        newest = since_ms
+        for check in checks:
+            probe_id = str(check.get("probe_id") or "")
+            panel_id = config_to_panel.get(probe_id)
+            node_id = str(check.get("node_id") or "")
+            received_at = int(check.get("received_at") or 0)
+            if not panel_id or not node_id or received_at <= 0:
+                continue
+            newest = max(newest, received_at)
+            vantage_id = str(operators.get(node_id) or "")
+            if not vantage_id:
+                vantage_id = "radar-" + hashlib.sha256(node_id.encode()).hexdigest()[:16]
+                operators[node_id] = vantage_id
+            if vantage_id not in configured:
+                name = node_names.get(node_id, "Radar node")
+                lower_name = name.lower()
+                color = "blue" if "mci" in lower_name else "yellow" if "mtn" in lower_name or "irancell" in lower_name else "teal"
+                store.create_probe_vantage(name=name, vantage_id=vantage_id, color=color)
+                configured[vantage_id] = {"vantage_id": vantage_id}
+            latency = check.get("latency_ms")
+            ok = check.get("ok") is True
+            batches.setdefault((vantage_id, received_at), []).append({
+                "panel_id": panel_id, "config_id": probe_id,
+                "status": "ok" if ok else "failed",
+                "warm_ttfb_ms": float(latency) if isinstance(latency, (int, float)) else None,
+                "cold_ttfb_ms": None,
+                "error": str(check.get("error") or "") or None,
+                "target_url": str(check.get("target") or "") or None,
+                "radar": {"check_id": str(check.get("id") or ""), "node_id": node_id},
+            })
+        imported = 0
+        for (vantage_id, checked_at_ms), rows in batches.items():
+            store.save_probe_vantage_report(
+                vantage_id=vantage_id, checked_at_ms=checked_at_ms,
+                state="healthy" if all(row["status"] == "ok" for row in rows) else "degraded",
+                authoritative=False, suppressed_reason="radar_shadow_mode",
+                duration_ms=None, controller_latency_ms=None,
+                payload={"source": "radar", "xray_results": rows, "results": []},
+                replace_snapshot=False,
+            )
+            imported += len(rows)
+        if checks:
+            value["radar_operator_vantages"] = operators
+            store.save_controller_setting(radar_setting_key, value)
+            store.save_controller_setting(cursor_key, {"received_at_ms": newest})
+        return {"enabled": True, "imported": imported, "checks": len(checks), "through_ms": newest}
+
+    def radar_monitoring_import_loop() -> None:
+        while not stop_event.is_set():
+            started = time.monotonic()
+            try:
+                report = import_radar_monitoring_results()
+                store.record_worker_health("radar-monitoring-import", success=True,
+                                           duration_ms=round((time.monotonic() - started) * 1000), details=report)
+            except Exception as exc:
+                logger.exception("Radar monitoring import failed")
+                store.record_worker_health("radar-monitoring-import", success=False,
+                                           duration_ms=round((time.monotonic() - started) * 1000), error=str(exc))
+            if stop_event.wait(60):
+                return
+
     @app.get(prefix + "/api/v1/admin/radar-monitoring")
     def admin_radar_monitoring(request: Request) -> dict[str, Any]:
         require_root_session(request)
         return radar_public_setting(radar_monitoring_setting())
+
+    @app.post(prefix + "/api/v1/admin/radar-monitoring/import")
+    def import_admin_radar_monitoring(request: Request) -> dict[str, Any]:
+        principal = require_root_session(request)
+        report = import_radar_monitoring_results()
+        store.record_audit_event(
+            actor_id=str(principal.get("account_id") or "root"), actor_role="root",
+            action="radar.monitoring.import", resource_type="radar_monitoring",
+            resource_id="integration", reason="root requested a Radar shadow-result import",
+        )
+        return report
 
     @app.put(prefix + "/api/v1/admin/radar-monitoring")
     async def update_admin_radar_monitoring(request: Request) -> dict[str, Any]:
