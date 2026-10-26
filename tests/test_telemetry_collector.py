@@ -13,7 +13,14 @@ def test_public_zone_never_contains_control_plane_secrets() -> None:
         "zone_id": "sv1", "api_token": "agent-secret",
         "bedrock_secret": "recovery-secret", "bedrock_id": "public-identity",
     })
-    assert value == {"zone_id": "sv1", "bedrock_id": "public-identity"}
+    assert value == {
+        "zone_id": "sv1",
+        "bedrock_id": "public-identity",
+        "server_id": "sv1",
+        "server_alias": None,
+    }
+    assert "api_token" not in value
+    assert "bedrock_secret" not in value
 
 
 def test_compact_pull_preserves_route_and_data_plane_health(tmp_path: Path) -> None:
