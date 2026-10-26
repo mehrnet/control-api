@@ -11634,6 +11634,21 @@ class Store:
             ).fetchall()
         return [self._public_managed_host_intent(row) for row in rows]
 
+    def desired_managed_host_keys(self) -> set[tuple[str, str]]:
+        """Return hosts explicitly retained in O3 scope, including disabled hosts.
+
+        Upstream panels may disable a host temporarily while an operator still
+        expects its DNS and route to remain promotion-ready.  Routing uses this
+        compact projection instead of treating every disabled panel host as an
+        O3 workload.
+        """
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT panel_id,host_id FROM managed_host_intents
+                   WHERE desired_managed=1"""
+            ).fetchall()
+        return {(str(row["panel_id"]), str(row["host_id"])) for row in rows}
+
     def request_managed_host_intents(
         self, panel_id: str, host_ids: list[str], desired_managed: bool, *,
         requested_by: str | None = None, reason: str | None = None,

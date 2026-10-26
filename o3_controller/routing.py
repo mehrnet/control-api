@@ -620,11 +620,13 @@ class RoutingOrchestrator:
         inbound_by_tag = {
             (row["panel_id"], row["tag"]): row for row in inventory["inbounds"]
         }
+        desired_managed_hosts = self.store.desired_managed_host_keys()
         managed = []
         excluded = Counter()
         for host in inventory["hosts"]:
             payload = json.loads(host["payload"])
-            if payload.get("is_disabled"):
+            host_key = (str(host["panel_id"]), str(host["host_id"]))
+            if payload.get("is_disabled") and host_key not in desired_managed_hosts:
                 excluded["disabled"] += 1
                 continue
             inbound = inbound_by_tag.get((host["panel_id"], host["inbound_tag"]))

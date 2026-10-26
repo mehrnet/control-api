@@ -48,15 +48,6 @@ class HostManagementWorkflow:
                 )
                 results.append({"host_id": host_id, "state": "suspended", "reason": error})
                 continue
-            disabled = bool(host.get("is_disabled") or host.get("isDisabled"))
-            if desired and disabled:
-                error = "upstream host is disabled; managed intent is retained"
-                self.store.transition_managed_host_intent(
-                    panel_id, host_id, generation, "suspended", error=error,
-                    operation_id=operation_id,
-                )
-                results.append({"host_id": host_id, "state": "suspended", "reason": error})
-                continue
             if desired and self.store.route_assignment(panel_id, host_id) is None:
                 error = "host is awaiting a routing assignment"
                 self.store.transition_managed_host_intent(

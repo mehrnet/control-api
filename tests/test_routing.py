@@ -414,6 +414,33 @@ def test_removing_routes_does_not_reshuffle_healthy_existing_ingress(tmp_path):
         ]
 
 
+def test_explicitly_managed_disabled_host_remains_promotion_ready(tmp_path):
+    store, run_id = seed(tmp_path)
+    with store.connect() as db:
+        row = db.execute(
+            "SELECT payload FROM hosts WHERE panel_id='panel' AND host_id='1'"
+        ).fetchone()
+        payload = json.loads(row[0])
+        payload["is_disabled"] = True
+        db.execute(
+            "UPDATE hosts SET payload=? WHERE panel_id='panel' AND host_id='1'",
+            (json.dumps(payload),),
+        )
+    store.request_managed_host_intents(
+        "panel", ["1"], True, requested_by="operator",
+        reason="keep disabled managed host promotion-ready",
+    )
+
+    result = RoutingOrchestrator(store).build_plan(run_id)
+
+    assignment = next(
+        row for row in result["assignments"]
+        if row["panel_id"] == "panel" and row["host_id"] == "1"
+    )
+    assert assignment["route_host"]
+    assert len(result["assignments"]) == 12
+
+
 def test_plan_can_remove_every_o3_scope(tmp_path):
     store, run_id = seed(tmp_path)
     store.set_core_o3_enabled("panel", "1", False)
