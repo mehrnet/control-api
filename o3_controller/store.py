@@ -9096,6 +9096,193 @@ class Store:
             result.append(item)
         return result
 
+    def radar_panel_monitoring(self, panel_id: str) -> dict[str, Any]:
+        """Return a Radar-native, multi-operator current monitoring view.
+
+        Each operator remains independent. A stale or missing MCI sample must
+        never overwrite MTN or DE-H, and configuration failures never imply
+        that the operator itself stopped reporting.
+        """
+        now_ms = int(time.time() * 1000)
+        with self.connect() as db:
+            identities = [dict(row) for row in db.execute(
+                """SELECT * FROM probe_vantages
+                   WHERE enabled=1 AND vantage_id LIKE 'radar-%'
+                   ORDER BY name,vantage_id"""
+            ).fetchall()]
+            rows = [dict(row) for row in db.execute(
+                """SELECT * FROM probe_subscription_latest
+                   WHERE panel_id=? AND vantage_id LIKE 'radar-%'
+                   ORDER BY config_id,vantage_id""",
+                (panel_id,),
+            ).fetchall()]
+            report_rows = [dict(row) for row in db.execute(
+                """SELECT vantage_id,checked_at_ms FROM probe_vantage_reports
+                   WHERE checked_at_ms>=? AND vantage_id LIKE 'radar-%'
+                   ORDER BY vantage_id,checked_at_ms DESC""",
+                (now_ms - 24 * 3_600_000,),
+            ).fetchall()]
+
+        report_times: dict[str, list[int]] = {}
+        for row in report_rows:
+            values = report_times.setdefault(str(row["vantage_id"]), [])
+            checked = int(row["checked_at_ms"])
+            if checked not in values and len(values) < 128:
+                values.append(checked)
+
+        operators = []
+        operator_by_id: dict[str, dict[str, Any]] = {}
+        for identity in identities:
+            vantage_id = str(identity["vantage_id"])
+            times = sorted(report_times.get(vantage_id, []))
+            gaps = [right - left for left, right in zip(times, times[1:]) if right > left]
+            expected_ms = int(self._probe_percentile([float(gap) for gap in gaps], 0.95) or 300_000)
+            stale_after_ms = max(5 * 60_000, min(30 * 60_000, expected_ms * 4))
+            last_seen = int(identity.get("last_seen_at_ms") or 0)
+            age_ms = max(0, now_ms - last_seen) if last_seen else None
+            name = str(identity.get("name") or vantage_id)
+            lower_name = name.lower()
+            code = (
+                "MCI" if "mci" in lower_name or "همراه" in name
+                else "MTN" if "mtn" in lower_name or "irancell" in lower_name or "ایرانسل" in name
+                else "DE-H" if "de-h" in lower_name or "🇩🇪" in name
+                else name
+            )
+            operator = {
+                "vantage_id": vantage_id,
+                "name": name,
+                "code": code,
+                "color": str(identity.get("color") or "teal"),
+                "last_seen_at_ms": last_seen or None,
+                "age_ms": age_ms,
+                "expected_interval_ms": expected_ms,
+                "stale_after_ms": stale_after_ms,
+                "freshness": (
+                    "awaiting" if age_ms is None
+                    else "stale" if age_ms > stale_after_ms
+                    else "fresh"
+                ),
+            }
+            operators.append(operator)
+            operator_by_id[vantage_id] = operator
+        operator_order = {"MCI": 0, "MTN": 1, "DE-H": 2}
+        operators.sort(key=lambda row: (
+            operator_order.get(str(row.get("code") or ""), 99),
+            str(row.get("name") or "").lower(),
+        ))
+
+        configurations: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            try:
+                payload = json.loads(row.get("payload_json") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            status = str(payload.get("status") or "unknown").lower()
+            if status in {"ignored", "skipped"}:
+                continue
+            config_id = str(row.get("config_id") or "")
+            if not config_id:
+                continue
+            item = configurations.setdefault(config_id, {
+                "config_id": config_id,
+                "remark": str(payload.get("remark") or ""),
+                "protocol": str(payload.get("protocol") or ""),
+                "transport": str(payload.get("transport") or ""),
+                "security": str(payload.get("security") or ""),
+                "endpoint_host": str(payload.get("endpoint_host") or ""),
+                "endpoint_port": payload.get("endpoint_port"),
+                "subscription_index": payload.get("subscription_index"),
+                "content_hash": str(payload.get("content_hash") or ""),
+                "backend_alias": payload.get("backend_alias"),
+                "relay_zone": payload.get("relay_zone"),
+                "physical_zone": payload.get("physical_zone"),
+                "path_mode": payload.get("path_mode"),
+                "attribution_state": payload.get("attribution_state"),
+                "operators": {},
+            })
+            # Newer materializations carry richer metadata; retain it without
+            # letting an empty observation erase an earlier useful value.
+            for field in ("remark", "protocol", "transport", "security",
+                          "endpoint_host", "endpoint_port", "subscription_index",
+                          "content_hash", "backend_alias", "relay_zone",
+                          "physical_zone", "path_mode", "attribution_state"):
+                if payload.get(field) not in (None, ""):
+                    item[field] = payload[field]
+            vantage_id = str(row.get("vantage_id") or "")
+            checked_at = int(row.get("checked_at_ms") or 0)
+            operator = operator_by_id.get(vantage_id)
+            item["operators"][vantage_id] = {
+                "code": (operator or {}).get("code"),
+                "status": status,
+                "latency_ms": payload.get("warm_ttfb_ms"),
+                "checked_at_ms": checked_at or None,
+                "age_ms": max(0, now_ms - checked_at) if checked_at else None,
+                "error": payload.get("error"),
+                "freshness": (operator or {}).get("freshness", "unknown"),
+                "radar": payload.get("radar") or {},
+            }
+
+        items = list(configurations.values())
+        items.sort(key=lambda row: (
+            int(row["subscription_index"])
+            if str(row.get("subscription_index", "")).isdigit() else 2_147_483_647,
+            str(row.get("remark") or "").lower(), str(row["config_id"]),
+        ))
+        for item in items:
+            samples = list(item["operators"].values())
+            passing = sum(row.get("status") == "ok" for row in samples)
+            failing = sum(row.get("status") == "failed" for row in samples)
+            item["summary"] = {
+                "passing": passing, "failing": failing,
+                "pending": max(0, len(operators) - len(samples)),
+                "operators": len(operators),
+            }
+        for operator in operators:
+            vantage_id = str(operator["vantage_id"])
+            samples = [
+                row["operators"][vantage_id] for row in items
+                if vantage_id in row["operators"]
+            ]
+            attempted = [row for row in samples if row.get("status") in {"ok", "failed"}]
+            passing = [row for row in attempted if row.get("status") == "ok"]
+            latencies = [
+                float(row["latency_ms"]) for row in passing
+                if isinstance(row.get("latency_ms"), (int, float))
+            ]
+            operator["coverage"] = {
+                "passing": len(passing), "attempted": len(attempted),
+                "configurations": len(items),
+                "success_percent": round(100 * len(passing) / len(attempted), 1)
+                if attempted else None,
+                "latency_p50_ms": self._probe_percentile(latencies, 0.50),
+                "latency_p95_ms": self._probe_percentile(latencies, 0.95),
+            }
+        return {
+            "source": "radar", "panel_id": panel_id,
+            "generated_at_ms": now_ms, "operators": operators,
+            "configurations": items,
+            "summary": {
+                "operators": len(operators),
+                "configurations": len(items),
+                "passing": sum(bool(row["summary"]["passing"]) for row in items),
+                "unanimous": sum(
+                    row["summary"]["passing"] == len(operators) and not row["summary"]["pending"]
+                    for row in items
+                ),
+                "disagreement": sum(
+                    bool(row["summary"]["passing"])
+                    and bool(row["summary"]["failing"] or row["summary"]["pending"])
+                    for row in items
+                ),
+                "failed_everywhere": sum(
+                    bool(operators)
+                    and row["summary"]["failing"] == len(operators)
+                    and not row["summary"]["pending"]
+                    for row in items
+                ),
+            },
+        }
+
     @staticmethod
     def _probe_percentile(values: list[float], percentile: float) -> float | None:
         if not values:

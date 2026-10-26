@@ -37,3 +37,20 @@ def test_server_monitoring_renderer_distinguishes_failed_from_pending():
     )
     assert 'class="failed">Executed failure -1' in rendered
     assert 'class="pending">Not measured Pending' in rendered
+
+
+def test_server_monitoring_renderer_preserves_three_radar_operators():
+    template = """<!doctype html><html><body><main class="monitor">
+    {{#items}}<p>{{mci_label}}|{{mtn_label}}|{{de_h_label}}|{{latency_label}}</p>{{/items}}
+    </main></body></html>"""
+    rendered = render_monitoring_html(
+        template, {"name": "Panel"}, {"passing": 1, "total": 1}, [{
+            "config_id": "radar-a", "protocol": "vless",
+            "operators": {
+                "radar-mci": {"code": "MCI", "status": "ok", "latency_ms": 91},
+                "radar-mtn": {"code": "MTN", "status": "failed"},
+                "radar-de": {"code": "DE-H", "status": "ok", "latency_ms": 34},
+            },
+        }],
+    )
+    assert "91 ms|-1|34 ms|34 ms" in rendered

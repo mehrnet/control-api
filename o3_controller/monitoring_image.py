@@ -11,6 +11,29 @@ def _escape(value: Any) -> str:
     return html.escape(str(value if value is not None else ""), quote=True)
 
 
+def _operator_observation(value: Any) -> dict[str, Any]:
+    row = value if isinstance(value, dict) else {}
+    raw = str(row.get("status") or "pending").lower()
+    measured = row.get("latency_ms", row.get("warm_ttfb_ms"))
+    try:
+        latency = round(float(measured))
+        latency = latency if math.isfinite(latency) and latency >= 0 else None
+    except (TypeError, ValueError):
+        latency = None
+    freshness = str(row.get("freshness") or "").lower()
+    if freshness == "stale" or raw == "stale":
+        state = "stale"
+    elif raw in {"ok", "healthy", "reachable", "success", "passing", "passed"} and latency is not None:
+        state = "healthy"
+    elif raw in {"failed", "failing", "error", "unreachable", "timeout"}:
+        state = "failed"
+    else:
+        state = "pending"
+    label = f"{latency} ms" if state == "healthy" else "-1" if state == "failed" else "Stale" if state == "stale" else "Pending"
+    tier = state if state != "healthy" else "good" if latency < 350 else "warning" if latency < 1000 else "bad"
+    return {"state": state, "latency": latency, "label": label, "tier": tier}
+
+
 def _item(row: dict[str, Any], panel_name: str) -> dict[str, Any]:
     host = row.get("endpoint_host") or row.get("address") or ""
     port = row.get("endpoint_port", row.get("port", ""))
@@ -37,8 +60,36 @@ def _item(row: dict[str, Any], panel_name: str) -> dict[str, Any]:
         parts.append(network.upper())
     if security not in {"", "none"}:
         parts.append(security.upper())
+    observations: dict[str, dict[str, Any]] = {}
+    raw_operators = row.get("operators") if isinstance(row.get("operators"), dict) else {}
+    for vantage_id, value in raw_operators.items():
+        if not isinstance(value, dict):
+            continue
+        code = str(value.get("code") or vantage_id).lower().replace("_", "-")
+        if "mci" in code or "hamrah" in code or "همراه" in code:
+            code = "mci"
+        elif "mtn" in code or "irancell" in code or "ایرانسل" in code:
+            code = "mtn"
+        elif code in {"de", "deh", "de-h"} or "germany" in code:
+            code = "de-h"
+        observations[code] = _operator_observation(value)
+    completed = [value for value in observations.values() if value["state"] in {"healthy", "failed"}]
+    reachable = [value for value in completed if value["state"] == "healthy"]
+    if observations:
+        if reachable:
+            best = min(reachable, key=lambda value: value["latency"])
+            latency, healthy, status = best["latency"], True, "healthy"
+        elif completed and len(completed) == len(observations):
+            latency, healthy, status = None, False, "failed"
+        else:
+            latency, healthy, status = None, False, "pending"
     latency_label = "—" if skipped else "Pending" if status == "pending" else f"{latency} ms" if healthy else "-1"
     tier = "skipped" if skipped else "pending" if status == "pending" else "failed" if not healthy else "good" if latency < 350 else "warning" if latency < 1000 else "bad"
+    operator_values = {
+        "mci": observations.get("mci", {"label": "—", "tier": "missing"}),
+        "mtn": observations.get("mtn", {"label": "—", "tier": "missing"}),
+        "de_h": observations.get("de-h", {"label": "—", "tier": "missing"}),
+    }
     return {
         "name": row.get("remark") or row.get("name") or row.get("config_id") or "Configuration",
         "address": host, "host": host, "port": port,
@@ -50,6 +101,11 @@ def _item(row: dict[str, Any], panel_name: str) -> dict[str, Any]:
         "status_label": "Skipped" if skipped else "Reachable" if healthy else "Not tested" if pending else "Failed",
         "relay_zone": row.get("relay_zone") or "", "physical_zone": row.get("physical_zone") or "",
         "config_id": row.get("config_id") or "", "panel_name": panel_name,
+        **{
+            f"{code}_{field}": value[field]
+            for code, value in operator_values.items()
+            for field in ("label", "tier")
+        },
     }
 
 

@@ -7,6 +7,7 @@ recorded in the integration mapping.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import urllib.error
@@ -29,6 +30,46 @@ def _subscription_config_address(probe: dict[str, Any]) -> str:
         return str(endpoint.get("address") or "").strip()
     except (KeyError, IndexError, TypeError):
         return ""
+
+
+def subscription_config_metadata(probe: dict[str, Any]) -> dict[str, Any]:
+    """Normalize one Radar-materialized Xray probe for MehrControl.
+
+    Radar probe ids are materialization ids and can change whenever a source
+    subscription is refreshed.  Monitoring history instead follows the
+    durable source/position tuple.  The raw Radar id and content hash remain
+    attached as provenance, never as the customer-facing identity.
+    """
+    source_id = str(probe.get("subscription_source_probe_id") or "").strip()
+    order = probe.get("subscription_order")
+    position = str(order) if order is not None else str(probe.get("content_hash") or probe.get("id") or "")
+    durable_seed = f"{source_id}:{position}"
+    config_id = "radar-" + hashlib.sha256(durable_seed.encode()).hexdigest()[:24]
+
+    params = probe.get("params") if isinstance(probe.get("params"), dict) else {}
+    config = params.get("config") if isinstance(params.get("config"), dict) else {}
+    outbounds = config.get("outbounds") if isinstance(config.get("outbounds"), list) else []
+    outbound = next((row for row in outbounds if isinstance(row, dict)), {})
+    protocol = str(outbound.get("protocol") or "").lower()
+    settings = outbound.get("settings") if isinstance(outbound.get("settings"), dict) else {}
+    candidates = settings.get("vnext") or settings.get("servers") or []
+    endpoint = next((row for row in candidates if isinstance(row, dict)), {})
+    stream = outbound.get("streamSettings") if isinstance(outbound.get("streamSettings"), dict) else {}
+    transport = str(stream.get("network") or "").lower()
+    security = str(stream.get("security") or "").lower()
+    return {
+        "config_id": config_id,
+        "remark": str(probe.get("name") or "").strip(),
+        "protocol": protocol,
+        "transport": transport,
+        "security": security,
+        "endpoint_host": str(endpoint.get("address") or "").strip(),
+        "endpoint_port": int(endpoint.get("port") or 0) or None,
+        "subscription_index": int(order) if isinstance(order, int) else None,
+        "radar_probe_id": str(probe.get("id") or ""),
+        "radar_source_probe_id": source_id,
+        "content_hash": str(probe.get("content_hash") or ""),
+    }
 
 
 def skipped_subscription_config(probe: dict[str, Any]) -> bool:

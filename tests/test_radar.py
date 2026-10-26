@@ -1,11 +1,14 @@
 import json
+import time
 from unittest.mock import patch
 
 from o3_controller.radar import (
     RadarClient,
     current_subscription_config_probes,
     skipped_subscription_config,
+    subscription_config_metadata,
 )
+from o3_controller.store import Store
 
 
 class Response:
@@ -139,3 +142,49 @@ def test_subscription_decoration_addresses_are_skipped():
         _config_probe("real", source="source-1", order=0,
                       created_at=10, address="edge.example.com")
     )
+
+
+def test_subscription_metadata_uses_stable_source_position_identity():
+    first = _config_probe("materialization-a", source="source-1", order=4, created_at=10)
+    second = _config_probe("materialization-b", source="source-1", order=4, created_at=20)
+    first.update({"name": "France", "params": {"config": {"outbounds": [{
+        "protocol": "vless",
+        "settings": {"vnext": [{"address": "edge.example.com", "port": 443}]},
+        "streamSettings": {"network": "tcp", "security": "reality"},
+    }]}}})
+    second["params"] = first["params"]
+    left = subscription_config_metadata(first)
+    right = subscription_config_metadata(second)
+    assert left["config_id"] == right["config_id"]
+    assert left["remark"] == "France"
+    assert (left["protocol"], left["transport"], left["security"]) == (
+        "vless", "tcp", "reality",
+    )
+    assert (left["endpoint_host"], left["endpoint_port"]) == ("edge.example.com", 443)
+
+
+def test_radar_panel_monitoring_keeps_operators_independent(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    now = int(time.time() * 1000)
+    mci = store.create_probe_vantage(name="MCI", vantage_id="radar-mci", color="blue")
+    mtn = store.create_probe_vantage(name="MTN", vantage_id="radar-mtn", color="yellow")
+    for identity, status, latency in ((mci, "failed", None), (mtn, "ok", 92)):
+        store.save_probe_vantage_report(
+            vantage_id=identity["vantage_id"], checked_at_ms=now,
+            state="healthy", authoritative=True, suppressed_reason=None,
+            duration_ms=None, controller_latency_ms=None,
+            payload={"source": "radar", "results": [], "xray_results": [{
+                "panel_id": "aex", "config_id": "radar-config-1",
+                "remark": "Germany", "protocol": "vless", "transport": "tcp",
+                "security": "reality", "endpoint_host": "edge.example.com",
+                "endpoint_port": 443, "subscription_index": 0,
+                "status": status, "warm_ttfb_ms": latency,
+                "radar": {"node_id": identity["vantage_id"]},
+            }]},
+        )
+    value = store.radar_panel_monitoring("aex")
+    assert [row["code"] for row in value["operators"]] == ["MCI", "MTN"]
+    item = value["configurations"][0]
+    assert item["operators"]["radar-mci"]["status"] == "failed"
+    assert item["operators"]["radar-mtn"]["latency_ms"] == 92
+    assert item["summary"] == {"passing": 1, "failing": 1, "pending": 0, "operators": 2}
