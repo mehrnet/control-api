@@ -5,8 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from control_api.flows import (
-    FlowExecutor, FlowRepository, FlowService, OperationRegistry, PanelFlowServices,
-    build_module_catalog, register_controller_operations,
+    FlowExecutor, FlowRepository, FlowService, MaintenanceFlowServices,
+    OperationRegistry, PanelFlowServices, build_module_catalog,
+    register_controller_operations,
 )
 from o3_controller.store import Store
 
@@ -307,6 +308,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     verify_registrations = Mock(return_value={
         "panel_id": "a", "zone_id": "server-a", "status": "healthy",
     })
+    certificates = Mock()
+    certificates.issue.return_value = {"status": "issued"}
+    cleanup_orphans = Mock(return_value={"removed": 2, "failures": []})
     operations = OperationRegistry()
     register_controller_operations(
         operations,
@@ -328,6 +332,11 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             ensure_fleet_manifest_current=ensure_manifest,
             refresh_node_registrations=refresh_registrations,
             verify_node_registrations=verify_registrations,
+        ),
+        maintenance=MaintenanceFlowServices(
+            store=store,
+            certificates=certificates,
+            cleanup_orphan_panel_nodes=cleanup_orphans,
         ),
     )
     repository = FlowRepository(Store(tmp_path / "panel-jobs.sqlite3").connect)
@@ -399,6 +408,19 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         },
     }, "operation", lambda phase, details: None)
     assert handled and superseded["status"] == "superseded"
+    handled, certificate = executor.dispatch_job({
+        "kind": "certificate.issue", "work_key": "certificate:a:test.example",
+        "claimed_generation": 1,
+        "payload": {
+            "panel_id": "a", "domain": "test.example", "force": True,
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and certificate["status"] == "issued"
+    handled, cleanup = executor.dispatch_job({
+        "kind": "cleanup.orphans", "work_key": "cleanup:orphans",
+        "claimed_generation": 1, "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and cleanup["removed"] == 2
     scan_inventory.assert_called_once_with(
         wait_seconds=120, panel_id="a", operation_id="operation",
     )
@@ -422,3 +444,5 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "items": [{"container_name": "panel-a", "core": 1}],
         "operation_id": "operation",
     }
+    certificates.issue.assert_called_once_with("a", "test.example", force=True)
+    cleanup_orphans.assert_called_once_with(store)

@@ -94,8 +94,9 @@ from .radar import (
     subscription_config_metadata,
 )
 from control_api.flows import (
-    FlowExecutor, FlowRepository, FlowService, OperationRegistry, PanelFlowServices,
-    build_module_catalog, create_flow_router, register_controller_operations,
+    FlowExecutor, FlowRepository, FlowService, MaintenanceFlowServices,
+    OperationRegistry, PanelFlowServices, build_module_catalog,
+    create_flow_router, register_controller_operations,
 )
 
 
@@ -1788,21 +1789,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 else:
                     store.finish_inbound_o3_change(panel_id, str(core_id), str(tag), enabled, error=True)
                 raise
-        if kind == "certificate.issue":
-            panel_id = str(payload["panel_id"])
-            domain = str(payload["domain"])
-            checkpoint("acme-issuance", {
-                "panel_id": panel_id, "domain": domain,
-            })
-            return certificates.issue(
-                panel_id, domain, force=bool(payload.get("force"))
-            )
-        if kind == "cleanup.orphans":
-            checkpoint("panel-cleanup", {})
-            result = cleanup_orphan_panel_nodes(store)
-            if result.get("failures"):
-                raise RuntimeError(str(result["failures"][0].get("error")))
-            return result
         if kind == "zone.reconcile":
             zone_id = str(payload["zone_id"])
             zone = store.zone_connection(zone_id)
@@ -5960,6 +5946,11 @@ exec sudo "$tmp"
             ensure_fleet_manifest_current=ensure_fleet_manifest_current,
             refresh_node_registrations=refresh_node_registrations,
             verify_node_registrations=verify_node_registrations,
+        ),
+        maintenance=MaintenanceFlowServices(
+            store=store,
+            certificates=certificates,
+            cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
         ),
     )
 

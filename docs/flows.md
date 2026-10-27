@@ -29,6 +29,8 @@ application composition root:
 - `panel.node-repair`
 - `panel.node-verify`
 - `host.manage`
+- `certificate.issue`
+- `cleanup.orphans`
 
 Retained jobs created by an older release remain compatible: the executor maps
 their stable job kind to the corresponding typed operation before execution.
