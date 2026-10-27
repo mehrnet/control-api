@@ -11,6 +11,7 @@ class MaintenanceFlowServices:
     store: Any
     certificates: Any
     cleanup_orphan_panel_nodes: Callable[..., dict[str, Any]]
+    run_maintenance: Callable[..., dict[str, Any]]
 
 
 def register_maintenance_operations(
@@ -42,12 +43,20 @@ def register_maintenance_operations(
             raise RuntimeError(str(result["failures"][0].get("error")))
         return result
 
+    def run_maintenance(context: OperationContext,
+                        payload: dict[str, Any]) -> dict[str, Any]:
+        force_deep = bool(payload.get("force_deep"))
+        context.mark("maintenance-run", {"force_deep": force_deep})
+        return services.run_maintenance(force_deep=force_deep)
+
     registry.register("certificates", "issue", issue_certificate)
     registry.register("maintenance", "cleanup-orphans", cleanup_orphans)
+    registry.register("maintenance", "run", run_maintenance)
     registry.bind_job_kind("certificate.issue", "certificates", "issue")
     registry.bind_job_kind(
         "cleanup.orphans", "maintenance", "cleanup-orphans",
     )
+    registry.bind_job_kind("maintenance.run", "maintenance", "run")
 
 
 __all__ = ["MaintenanceFlowServices", "register_maintenance_operations"]

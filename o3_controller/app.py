@@ -95,7 +95,8 @@ from .radar import (
 )
 from control_api.flows import (
     DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
-    MaintenanceFlowServices, OperationRegistry, PanelFlowServices,
+    MaintenanceFlowServices, MaintenanceScheduleRunner,
+    MaintenanceScheduleServices, OperationRegistry, PanelFlowServices,
     PanelScheduleRunner, PanelScheduleServices, RoutingFlowServices,
     ScopeFlowServices, ServerFlowServices, build_module_catalog,
     create_flow_router, register_controller_operations,
@@ -2341,18 +2342,14 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         finally:
             system_remediation_lock.release()
 
-    def maintenance_loop() -> None:
-        # Let startup scans and telemetry settle before the first repair pass.
-        first_delay = min(60, settings.maintenance_interval_seconds)
-        if stop_event.wait(first_delay):
-            return
-        while True:
-            try:
-                maintenance_once()
-            except Exception:
-                pass
-            if stop_event.wait(settings.maintenance_interval_seconds):
-                return
+    maintenance_schedules = MaintenanceScheduleRunner(
+        MaintenanceScheduleServices(
+            store=store,
+            settings=settings,
+            stop_event=stop_event,
+            enqueue_certificate=enqueue_certificate,
+        )
+    )
 
     def recovery_drill_monitor_loop() -> None:
         histories = {
@@ -2563,35 +2560,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         for row in store.due_certificates(10):
             enqueue_certificate(str(row["panel_id"]), str(row["domain"]))
 
-    def certificate_loop() -> None:
-        # Pending issuance is durable. A short initial delay lets migrations
-        # and the HTTP listener finish before invoking the external ACME client.
-        if stop_event.wait(10):
-            return
-        while True:
-            started = time.monotonic()
-            store.record_worker_health(
-                "certificates", started_at=datetime.now(timezone.utc).isoformat()
-            )
-            try:
-                queued = 0
-                for row in store.due_certificates(3):
-                    enqueue_certificate(str(row["panel_id"]), str(row["domain"]))
-                    queued += 1
-                store.record_worker_health(
-                    "certificates", success=True,
-                    duration_ms=round((time.monotonic() - started) * 1000),
-                    details={"queued": queued},
-                )
-            except Exception as exc:
-                store.record_worker_health(
-                    "certificates", success=False,
-                    duration_ms=round((time.monotonic() - started) * 1000),
-                    error=str(exc),
-                )
-            if stop_event.wait(60):
-                return
-
     def access_log_compiler_loop() -> None:
         # Minute rows are intentionally short-lived. The compiler is isolated
         # from request ingestion so a slow rollup never delays agent ACKs.
@@ -2701,7 +2669,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             return
         worker = start_worker("versioning", version_loop)
         app.state.o3_versioning = worker
-        worker = start_worker("certificates", certificate_loop)
+        worker = start_worker(
+            "certificates", maintenance_schedules.certificates,
+        )
         app.state.o3_certificates = worker
         worker = start_worker("server-provider-cache", server_provider_cache_loop)
         app.state.o3_server_provider_cache = worker
@@ -2727,7 +2697,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             )
             app.state.o3_panel_node_health = worker
         if settings.maintenance_interval_seconds > 0:
-            worker = start_worker("maintenance", maintenance_loop)
+            worker = start_worker(
+                "maintenance-scheduler", maintenance_schedules.maintenance,
+            )
             app.state.o3_maintenance = worker
 
     def stop_scanner() -> bool:
@@ -2893,6 +2865,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "inventory": max(900, settings.scan_interval_seconds * 3),
             "panel-fingerprints": max(300, settings.scan_interval_seconds * 3),
             "maintenance": max(300, settings.maintenance_interval_seconds * 3),
+            "maintenance-scheduler": max(
+                300, settings.maintenance_interval_seconds * 3,
+            ),
         }
         cadence.update({f"reconciliation-{lane}": 90 for lane in RECONCILIATION_LANES})
         if settings.observation_only:
@@ -2912,6 +2887,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 required_workers.add("panel-fingerprints")
             if settings.maintenance_interval_seconds > 0:
                 required_workers.add("maintenance")
+                required_workers.add("maintenance-scheduler")
         worker_fresh, missing_workers = evaluate_worker_freshness(
             worker_rows, required_workers=required_workers,
             cadence=cadence, now=now,
@@ -5203,6 +5179,7 @@ exec sudo "$tmp"
             store=store,
             certificates=certificates,
             cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
+            run_maintenance=maintenance_once,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns),
         servers=ServerFlowServices(

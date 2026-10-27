@@ -312,6 +312,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     certificates = Mock()
     certificates.issue.return_value = {"status": "issued"}
     cleanup_orphans = Mock(return_value={"removed": 2, "failures": []})
+    run_maintenance = Mock(return_value={"status": "ok"})
     server_record = {
         "zone_id": "server-a", "role": "physical", "node_number": 1,
         "api_token": "agent-token", "api_url": "https://server-a.test",
@@ -404,6 +405,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             store=store,
             certificates=certificates,
             cleanup_orphan_panel_nodes=cleanup_orphans,
+            run_maintenance=run_maintenance,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns),
         servers=ServerFlowServices(
@@ -568,6 +570,13 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "claimed_generation": 1, "payload": {},
     }, "operation", lambda phase, details: None)
     assert handled and cleanup["removed"] == 2
+    handled, maintained = executor.dispatch_job({
+        "kind": "maintenance.run", "work_key": "maintenance:periodic",
+        "claimed_generation": 1, "scope_id": "maintenance",
+        "payload": {"force_deep": False},
+    }, "operation", lambda phase, details: None)
+    assert handled and maintained["status"] == "ok"
+    run_maintenance.assert_called_once_with(force_deep=False)
     handled, provider_dns = executor.dispatch_job({
         "kind": "provider.dns", "work_key": "dns-provider:o3",
         "claimed_generation": 1,

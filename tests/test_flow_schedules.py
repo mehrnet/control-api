@@ -1,7 +1,12 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from control_api.flows import PanelScheduleRunner, PanelScheduleServices
+from control_api.flows import (
+    MaintenanceScheduleRunner,
+    MaintenanceScheduleServices,
+    PanelScheduleRunner,
+    PanelScheduleServices,
+)
 
 
 class OneCycleStop:
@@ -76,3 +81,36 @@ def test_fingerprint_and_node_health_schedules_only_enqueue_typed_jobs() -> None
     assert health_store.enqueue_reconciliation.call_args.args[:2] == (
         "panel-node-audit:panel-a", "panel.node-audit",
     )
+
+
+def test_maintenance_scheduler_only_enqueues_typed_job() -> None:
+    store = Mock()
+    store.enqueue_reconciliation.return_value = {
+        "work_key": "maintenance:periodic",
+    }
+    value = MaintenanceScheduleRunner(MaintenanceScheduleServices(
+        store=store,
+        settings=SimpleNamespace(maintenance_interval_seconds=60),
+        stop_event=OneCycleStop(),
+        enqueue_certificate=Mock(),
+    ))
+    value.maintenance()
+    assert store.enqueue_reconciliation.call_args.args[:2] == (
+        "maintenance:periodic", "maintenance.run",
+    )
+
+
+def test_certificate_scheduler_only_enqueues_due_certificate_jobs() -> None:
+    store = Mock()
+    store.due_certificates.return_value = [{
+        "panel_id": "panel-a", "domain": "panel.example",
+    }]
+    enqueue = Mock(return_value={"work_key": "certificate:panel-a"})
+    value = MaintenanceScheduleRunner(MaintenanceScheduleServices(
+        store=store,
+        settings=SimpleNamespace(maintenance_interval_seconds=60),
+        stop_event=OneCycleStop(),
+        enqueue_certificate=enqueue,
+    ))
+    value.certificates()
+    enqueue.assert_called_once_with("panel-a", "panel.example")
