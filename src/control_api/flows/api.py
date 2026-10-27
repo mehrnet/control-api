@@ -103,10 +103,32 @@ def create_flow_router(
         except ValueError as exc:
             raise invalid(exc) from exc
 
+    @router.post("/flows/{flow_id}/run", status_code=202)
+    async def execute_flow(flow_id: str, request: Request) -> dict[str, Any]:
+        account = principal(request, write=True)
+        body = await document(request)
+        inputs = body.get("inputs") or {}
+        if not isinstance(inputs, dict):
+            raise HTTPException(status_code=400, detail="inputs must be an object")
+        try:
+            return missing(service.run(account, flow_id, inputs))
+        except (RuntimeError, ValueError) as exc:
+            raise invalid(exc) from exc
+
     @router.get("/flows/{flow_id}/runs")
     def flow_runs(flow_id: str, request: Request, limit: int = 25) -> dict[str, Any]:
         account = principal(request)
         missing(service.get(account, flow_id))
         return {"runs": service.repository.runs(service.account_id(account), flow_id, limit)}
+
+    @router.get("/flows/{flow_id}/runs/{run_id}")
+    def flow_run(flow_id: str, run_id: str, request: Request) -> dict[str, Any]:
+        account = principal(request)
+        missing(service.get(account, flow_id))
+        run = service.repository.run(run_id)
+        if run is None or run["account_id"] != service.account_id(account) \
+                or run["flow_id"] != flow_id:
+            raise HTTPException(status_code=404, detail="flow run not found")
+        return {**run, "steps": service.repository.step_runs(run_id)}
 
     return router

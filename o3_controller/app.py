@@ -94,7 +94,8 @@ from .radar import (
     subscription_config_metadata,
 )
 from control_api.flows import (
-    FlowRepository, FlowService, build_module_catalog, create_flow_router,
+    FlowExecutor, FlowRepository, FlowService, OperationRegistry,
+    build_module_catalog, create_flow_router, register_controller_operations,
 )
 
 
@@ -1157,6 +1158,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             details={"work_key": job["work_key"], "generation": job["claimed_generation"],
                      "scope_type": job["scope_type"], "scope_id": job["scope_id"]},
         )
+        flow_handled, flow_result = flow_executor.dispatch_job(
+            job, operation_id, checkpoint,
+        )
+        if flow_handled:
+            return flow_result or {}
         if kind == "zone.ip-change":
             zone_id = str(payload["zone_id"])
             identity = {
@@ -1432,26 +1438,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 store=store, job=job, payload=payload, checkpoint=checkpoint,
                 enqueue_panel_scan=enqueue_panel_scan,
             )
-        if kind == "panel.inventory":
-            panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
-            if not panel_id:
-                raise ValueError("panel inventory job has no panel id")
-            route_job = store.enqueue_reconciliation(
-                "routing:plan", "routing.plan", scope_type="routing",
-                scope_id="global", trigger="panel.inventory", priority=85,
-                payload={
-                    "panel_ids": [panel_id],
-                    "scan_ids": ([int(payload["scan_id"])]
-                                 if payload.get("scan_id") is not None else []),
-                },
-                reason=f"published inventory changed for {panel_id}",
-                lane="edge", exclusion_key="routing:global",
-            )
-            return {
-                "panel_id": panel_id, "status": "published",
-                "routing_work_key": route_job["work_key"],
-                "routing_generation": route_job["generation"],
-            }
         if kind == "routing.plan":
             trigger_panels = sorted({
                 str(value) for value in payload.get("panel_ids") or [] if str(value)
@@ -6177,12 +6163,52 @@ exec sudo "$tmp"
         return connections
 
     flow_repository = FlowRepository(store.connect)
+    flow_operations = OperationRegistry()
+    register_controller_operations(
+        flow_operations, store=store, retained_inventory=retained_inventory,
+        enqueue_panel_scan=enqueue_panel_scan,
+    )
+
+    def flow_principal(account_id: str) -> dict[str, Any] | None:
+        if account_id == settings.account_id:
+            return root_principal()
+        account = store.control_account(account_id)
+        if account is None:
+            return None
+        return {
+            "authenticated": True,
+            "account_id": account_id,
+            "account_name": account.get("name"),
+            "role": account.get("role"),
+            "capabilities": list(account.get("capabilities") or []),
+            "panel_ids": list(account.get("panel_ids") or []),
+        }
+
+    flow_executor = FlowExecutor(
+        flow_repository, flow_operations,
+        lambda principal: build_module_catalog(
+            principal=principal, connections=flow_connections(principal),
+        ),
+        flow_principal,
+    )
+
+    def enqueue_flow_run(run: dict[str, Any]) -> dict[str, Any]:
+        return store.enqueue_reconciliation(
+            f"flow-run:{run['run_id']}", "flow.run",
+            scope_type="flow", scope_id=str(run["flow_id"]),
+            trigger="flow.manual", priority=60,
+            payload={"run_id": run["run_id"]},
+            reason=f"execute published flow {run['flow_id']} version {run['flow_version']}",
+            lane="maintenance", exclusion_key=f"flow:{run['flow_id']}",
+        )
+
     flow_service = FlowService(
         flow_repository,
         lambda principal: build_module_catalog(
             principal=principal,
             connections=flow_connections(principal),
         ),
+        enqueue_flow_run,
     )
     app.include_router(create_flow_router(
         prefix=prefix, service=flow_service,

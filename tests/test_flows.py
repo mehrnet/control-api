@@ -1,6 +1,10 @@
+import sqlite3
 from pathlib import Path
 
-from control_api.flows import FlowRepository, FlowService, build_module_catalog
+from control_api.flows import (
+    FlowExecutor, FlowRepository, FlowService, OperationRegistry,
+    build_module_catalog,
+)
 from o3_controller.store import Store
 
 
@@ -168,3 +172,86 @@ def test_condition_branches_are_structured_and_reference_earlier_steps(tmp_path:
     run = flows.dry_run(principal(), created["flow_id"])
     assert run is not None
     assert run["plan"]["steps"][2]["when"] == {"step": "is_down", "equals": True}
+
+
+def test_published_flow_executes_through_durable_queue_and_persists_steps(
+        tmp_path: Path) -> None:
+    store = Store(tmp_path / "execute.sqlite3")
+    repository = FlowRepository(store.connect)
+    queued = []
+    flows = FlowService(repository, catalog_for, lambda run: queued.append(run) or {
+        "work_key": f"flow-run:{run['run_id']}",
+    })
+    created = flows.create(principal(), definition())
+    flows.set_status(principal(), created["flow_id"], "published")
+    run = flows.run(principal(), created["flow_id"], {"request": "test"})
+    assert run is not None
+    assert run["status"] == "queued"
+    assert queued[0]["run_id"] == run["run_id"]
+
+    operations = OperationRegistry()
+    operations.register(
+        "panels", "inventory.read",
+        lambda context, config: {
+            "status": "healthy", "connection_id": context.connection_id,
+        },
+    )
+    executor = FlowExecutor(
+        repository, operations, catalog_for,
+        lambda account_id: principal(account_id),
+    )
+    checkpoints = []
+    result = executor.execute_run(
+        run["run_id"], "operation-1",
+        lambda phase, details: checkpoints.append((phase, details)),
+    )
+    assert result["steps"]["inventory"]["output"] == {
+        "status": "healthy", "connection_id": "panel:a",
+    }
+    persisted = repository.run(run["run_id"])
+    assert persisted is not None
+    assert persisted["status"] == "complete"
+    assert repository.step_runs(run["run_id"])[0]["status"] == "complete"
+    assert any(phase == "flow-step" for phase, _ in checkpoints)
+
+
+def test_registered_legacy_job_uses_generic_flow_operation_dispatch(tmp_path: Path) -> None:
+    store = Store(tmp_path / "jobs.sqlite3")
+    repository = FlowRepository(store.connect)
+    operations = OperationRegistry()
+    operations.register(
+        "panels", "inventory.published",
+        lambda context, payload: {
+            "panel_id": payload["panel_id"], "work_key": context.job["work_key"],
+        },
+    )
+    operations.bind_job_kind(
+        "panel.inventory", "panels", "inventory.published",
+    )
+    executor = FlowExecutor(
+        repository, operations, catalog_for,
+        lambda account_id: principal(account_id),
+    )
+    handled, result = executor.dispatch_job({
+        "kind": "panel.inventory", "work_key": "panel-inventory:a",
+        "payload": {"panel_id": "a"},
+    }, "operation-2", lambda phase, details: None)
+    assert handled is True
+    assert result == {"panel_id": "a", "work_key": "panel-inventory:a"}
+
+
+def test_flow_repository_adds_execution_result_to_existing_run_table(tmp_path: Path) -> None:
+    path = tmp_path / "old-flows.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute(
+            """CREATE TABLE control_flow_runs (
+               run_id TEXT PRIMARY KEY,flow_id TEXT NOT NULL,flow_version INTEGER NOT NULL,
+               account_id TEXT NOT NULL,mode TEXT NOT NULL,status TEXT NOT NULL,
+               input_json TEXT NOT NULL,plan_json TEXT NOT NULL,error TEXT,
+               created_by TEXT NOT NULL,created_at TEXT NOT NULL,finished_at TEXT)"""
+        )
+    store = Store(path)
+    FlowRepository(store.connect)
+    with store.connect() as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(control_flow_runs)")}
+    assert "result_json" in columns

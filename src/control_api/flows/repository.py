@@ -53,6 +53,7 @@ class FlowRepository:
                     status TEXT NOT NULL,
                     input_json TEXT NOT NULL,
                     plan_json TEXT NOT NULL,
+                    result_json TEXT NOT NULL DEFAULT '{}',
                     error TEXT,
                     created_by TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -60,7 +61,30 @@ class FlowRepository:
                 );
                 CREATE INDEX IF NOT EXISTS control_flow_runs_flow_created
                     ON control_flow_runs(account_id,flow_id,created_at);
+                CREATE TABLE IF NOT EXISTS control_flow_step_runs (
+                    run_id TEXT NOT NULL,
+                    step_id TEXT NOT NULL,
+                    step_index INTEGER NOT NULL,
+                    module TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    connection_id TEXT,
+                    status TEXT NOT NULL,
+                    output_json TEXT NOT NULL DEFAULT '{}',
+                    error TEXT,
+                    started_at TEXT,
+                    finished_at TEXT,
+                    PRIMARY KEY(run_id,step_id)
+                );
+                CREATE INDEX IF NOT EXISTS control_flow_step_runs_order
+                    ON control_flow_step_runs(run_id,step_index);
             """)
+            columns = {
+                str(row[1]) for row in db.execute("PRAGMA table_info(control_flow_runs)")
+            }
+            if "result_json" not in columns:
+                db.execute(
+                    "ALTER TABLE control_flow_runs ADD COLUMN result_json TEXT NOT NULL DEFAULT '{}'"
+                )
 
     @staticmethod
     def _flow(row: Any, definition_row: Any | None = None) -> dict[str, Any]:
@@ -174,6 +198,114 @@ class FlowRepository:
             "plan": plan, "created_by": actor, "created_at": now, "finished_at": now,
         }
 
+    def create_execution_run(self, account_id: str, flow: dict[str, Any], actor: str,
+                             inputs: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
+        run_id = "run_" + secrets.token_hex(10)
+        now = utc_now()
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO control_flow_runs
+                   (run_id,flow_id,flow_version,account_id,mode,status,input_json,
+                    plan_json,error,created_by,created_at,finished_at)
+                   VALUES (?,?,?,?, 'execute','queued',?,?,NULL,?,?,NULL)""",
+                (run_id, flow["flow_id"], int(flow["current_version"]), account_id,
+                 canonical_json(inputs), canonical_json(plan), actor, now),
+            )
+        return self.run(run_id) or {}
+
+    @staticmethod
+    def _run(row: Any) -> dict[str, Any]:
+        value = dict(row)
+        value["input"] = json.loads(value.pop("input_json") or "{}")
+        value["plan"] = json.loads(value.pop("plan_json") or "{}")
+        result_json = value.pop("result_json", None)
+        value["result"] = json.loads(result_json or "{}")
+        return value
+
+    def run(self, run_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM control_flow_runs WHERE run_id=?", (str(run_id),),
+            ).fetchone()
+        return self._run(row) if row is not None else None
+
+    def version(self, account_id: str, flow_id: str, version: int) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT v.definition_json FROM control_flow_versions v
+                   JOIN control_flows f ON f.flow_id=v.flow_id
+                   WHERE f.account_id=? AND v.flow_id=? AND v.version=?""",
+                (account_id, flow_id, int(version)),
+            ).fetchone()
+        return json.loads(row["definition_json"]) if row is not None else None
+
+    def start_run(self, run_id: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                """UPDATE control_flow_runs SET status='running',error=NULL
+                   WHERE run_id=? AND status IN ('queued','running','failed')""",
+                (str(run_id),),
+            )
+
+    def finish_run(self, run_id: str, status: str, *, result: dict[str, Any] | None = None,
+                   error: str | None = None) -> None:
+        with self.connect() as db:
+            db.execute(
+                """UPDATE control_flow_runs SET status=?,result_json=?,error=?,finished_at=?
+                   WHERE run_id=?""",
+                (str(status), canonical_json(result or {}),
+                 str(error)[:2000] if error else None, utc_now(), str(run_id)),
+            )
+
+    def start_step(self, run_id: str, step_id: str, step_index: int,
+                   module: str, operation: str, connection_id: str | None) -> None:
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO control_flow_step_runs
+                   (run_id,step_id,step_index,module,operation,connection_id,status,
+                    output_json,error,started_at,finished_at)
+                   VALUES (?,?,?,?,?,?,'running','{}',NULL,?,NULL)
+                   ON CONFLICT(run_id,step_id) DO UPDATE SET
+                    status='running',error=NULL,started_at=excluded.started_at,
+                    finished_at=NULL""",
+                (run_id, step_id, int(step_index), module, operation,
+                 connection_id, utc_now()),
+            )
+
+    def finish_step(self, run_id: str, step_id: str, step_index: int, status: str,
+                    *, output: dict[str, Any] | None = None,
+                    error: str | None = None) -> None:
+        with self.connect() as db:
+            row = db.execute(
+                """UPDATE control_flow_step_runs SET status=?,output_json=?,error=?,
+                   finished_at=? WHERE run_id=? AND step_id=?""",
+                (status, canonical_json(output or {}), str(error)[:2000] if error else None,
+                 utc_now(), run_id, step_id),
+            )
+            if not row.rowcount:
+                db.execute(
+                    """INSERT INTO control_flow_step_runs
+                       (run_id,step_id,step_index,module,operation,status,output_json,
+                        error,started_at,finished_at)
+                       VALUES (?,?,?,'core','skip',?,?,?,?,?)""",
+                    (run_id, step_id, int(step_index), status,
+                     canonical_json(output or {}), str(error)[:2000] if error else None,
+                     utc_now(), utc_now()),
+                )
+
+    def step_runs(self, run_id: str) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM control_flow_step_runs WHERE run_id=?
+                   ORDER BY step_index,step_id""", (str(run_id),),
+            ).fetchall()
+        result = []
+        for row in rows:
+            value = dict(row)
+            value["output"] = json.loads(value.pop("output_json") or "{}")
+            result.append(value)
+        return result
+
     def runs(self, account_id: str, flow_id: str, limit: int = 25) -> list[dict[str, Any]]:
         with self.connect() as db:
             rows = db.execute(
@@ -183,9 +315,5 @@ class FlowRepository:
             ).fetchall()
         result = []
         for row in rows:
-            value = dict(row)
-            value["input"] = json.loads(value.pop("input_json"))
-            value["plan"] = json.loads(value.pop("plan_json"))
-            result.append(value)
+            result.append(self._run(row))
         return result
-

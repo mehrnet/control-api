@@ -10,6 +10,8 @@ def _operation(
     *,
     mutating: bool = False,
     description: str = "",
+    executable: bool = False,
+    idempotency: str | None = None,
 ) -> dict[str, Any]:
     return {
         "id": operation_id,
@@ -17,6 +19,12 @@ def _operation(
         "kind": kind,
         "mutating": mutating,
         "dry_run": True,
+        "executable": executable,
+        "execution": ({
+            "idempotency": idempotency or "read-only",
+            "leased": True,
+            "retry": "durable-queue",
+        } if executable else None),
         "description": description,
     }
 
@@ -31,8 +39,8 @@ CORE_MODULES: tuple[dict[str, Any], ...] = (
             _operation("manual", "Manual start", "trigger"),
             _operation("schedule", "Schedule", "trigger"),
             _operation("event", "Event", "trigger"),
-            _operation("compare", "Compare values", "condition"),
-            _operation("delay", "Wait", "control"),
+            _operation("compare", "Compare values", "condition", executable=True),
+            _operation("delay", "Wait", "control", executable=True),
         ),
     },
     {
@@ -42,9 +50,12 @@ CORE_MODULES: tuple[dict[str, Any], ...] = (
         "required_scopes": ("panels", "panels:admin"),
         "mutation_scopes": ("panels:admin",),
         "operations": (
-            _operation("inventory.read", "Read retained inventory", "query"),
-            _operation("resource.read", "Read panel resource", "query"),
-            _operation("scan.request", "Request inventory scan", "action", mutating=True),
+            _operation("inventory.read", "Read retained inventory", "query", executable=True),
+            _operation("resource.read", "Read panel resource", "query", executable=True),
+            _operation(
+                "scan.request", "Request inventory scan", "action", mutating=True,
+                executable=True, idempotency="coalesced-panel-generation",
+            ),
             _operation("resource.mutate", "Mutate panel resource", "action", mutating=True),
         ),
     },

@@ -4,10 +4,16 @@ Flows are account-owned automation documents. They connect modules already
 available to an account; they do not grant access to a panel, provider,
 server, notification destination, or Radar subscription.
 
-The first production slice intentionally runs in **dry-run mode**. It stores
-versioned definitions, validates their module/connection references, publishes
-reviewed definitions, and records deterministic execution plans. It does not
-call an external adapter or mutate infrastructure yet.
+Flows store versioned definitions, validate module and connection references,
+publish reviewed definitions, and record deterministic dry-run plans. Published
+flows may also be submitted to the controller's durable leased queue.
+
+Execution is deliberately incremental. Runtime bindings currently cover
+retained panel inventory/resource reads and coalesced panel scan requests.
+Operations without a trusted runtime binding fail closed. Every run is pinned
+to its submitted flow version, revalidates current account permissions before
+execution, and persists individual step state so a leased retry can resume
+after completed steps.
 
 ## Definition v1
 
@@ -48,7 +54,9 @@ User-authored Python or JavaScript is never evaluated by the controller.
 - `POST /app/api/v1/flows/validate` validates without storing.
 - `POST /app/api/v1/flows/{flow_id}/status` publishes or disables a flow.
 - `POST /app/api/v1/flows/{flow_id}/dry-run` records a mutation-free plan.
-- `GET /app/api/v1/flows/{flow_id}/runs` returns recent plans.
+- `POST /app/api/v1/flows/{flow_id}/run` queues a published flow.
+- `GET /app/api/v1/flows/{flow_id}/runs` returns recent plans and executions.
+- `GET /app/api/v1/flows/{flow_id}/runs/{run_id}` returns persisted step state.
 
 Read endpoints require `flows`; authoring and dry runs require `flows:admin`.
 Root accounts implicitly have every module. Scoped accounts see only assigned
