@@ -101,7 +101,7 @@ from control_api.flows import (
     PanelScheduleRunner, PanelScheduleServices, RoutingFlowServices,
     RadarImportServices, RadarMonitoringImporter,
     ScopeFlowServices, ServerFlowServices, build_module_catalog,
-    create_flow_router, enqueue_housekeeping_graph,
+    create_flow_router, enqueue_housekeeping_graph, enqueue_routing_operation,
     register_controller_operations,
 )
 
@@ -4638,62 +4638,60 @@ exec sudo "$tmp"
             store.finish_operation(operation_id, "failed", error=str(exc))
             raise
 
+    def routing_probe_payload(data: dict[str, Any]) -> dict[str, int]:
+        try:
+            samples = int(data.get("samples", 7))
+            timeout_ms = int(data.get("timeout_ms", 1500))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="samples and timeout_ms must be integers",
+            ) from exc
+        if not 3 <= samples <= 20:
+            raise HTTPException(
+                status_code=400, detail="samples must be between 3 and 20",
+            )
+        if not 100 <= timeout_ms <= 5000:
+            raise HTTPException(
+                status_code=400,
+                detail="timeout_ms must be between 100 and 5000",
+            )
+        return {"samples": samples, "timeout_ms": timeout_ms}
+
     @app.post(prefix + "/api/v1/routing/probe")
     def routing_probe(data: dict[str, Any]) -> dict[str, Any]:
-        if not routing_lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="routing job already running")
-        try:
-            return routing.run_probes(int(data.get("samples", 7)), int(data.get("timeout_ms", 1500)))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        finally:
-            routing_lock.release()
+        payload = routing_probe_payload(data)
+        job = enqueue_routing_operation(store, "probe", payload=payload)
+        return JSONResponse({"status": "accepted", "job": job}, status_code=202)
 
     @app.post(prefix + "/api/v1/routing/plan")
     def routing_plan(data: dict[str, Any]) -> dict[str, Any]:
-        if not routing_lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="routing job already running")
-        try:
-            run_id = data.get("probe_run_id")
-            return routing.build_plan(
-                int(run_id) if run_id is not None else None,
-                rebalance=bool(data.get("rebalance", False)),
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        finally:
-            routing_lock.release()
+        job = enqueue_routing_operation(
+            store, "plan", payload={
+                "probe_run_id": data.get("probe_run_id"),
+                "rebalance": bool(data.get("rebalance", False)),
+            },
+        )
+        return JSONResponse({"status": "accepted", "job": job}, status_code=202)
 
     @app.post(prefix + "/api/v1/routing/refresh")
     def routing_refresh(data: dict[str, Any]) -> dict[str, Any]:
-        if not routing_lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="routing job already running")
-        try:
-            return routing.refresh(int(data.get("samples", 7)), int(data.get("timeout_ms", 1500)))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        finally:
-            routing_lock.release()
+        payload = {
+            **routing_probe_payload(data),
+            "rebalance": bool(data.get("rebalance", False)),
+        }
+        job = enqueue_routing_operation(store, "refresh", payload=payload)
+        return JSONResponse({"status": "accepted", "job": job}, status_code=202)
 
     @app.post(prefix + "/api/v1/routing/reconcile-managed")
     def reconcile_managed_diversity() -> dict[str, Any]:
-        if not host_management_lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="another host management operation is running")
-        try:
-            return managed_hosts.reconcile_diversity()
-        except HostManagementError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        finally:
-            host_management_lock.release()
+        job = enqueue_routing_operation(store, "reconcile-managed")
+        return JSONResponse({"status": "accepted", "job": job}, status_code=202)
 
     @app.post(prefix + "/api/v1/routing/migrate-short-aliases")
     def migrate_short_aliases() -> dict[str, Any]:
-        if not host_management_lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="another host management operation is running")
-        try:
-            return managed_hosts.migrate_legacy_aliases()
-        finally:
-            host_management_lock.release()
+        job = enqueue_routing_operation(store, "migrate-aliases")
+        return JSONResponse({"status": "accepted", "job": job}, status_code=202)
 
     @app.post(prefix + "/api/v1/panels/{panel_id}/hosts/rotate-aliases")
     async def rotate_managed_host_aliases(panel_id: str, request: Request) -> dict[str, Any]:
@@ -4712,30 +4710,19 @@ exec sudo "$tmp"
         mode = str(data.get("mode") or "retain").strip().lower()
         if mode not in {"retain", "replace"}:
             raise HTTPException(status_code=400, detail="mode must be retain or replace")
-        if not host_management_lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="another host management operation is running")
-        try:
-            result = managed_hosts.rotate_additive_aliases(
-                panel_id, host_ids=host_ids, retain_previous=(mode == "retain"),
-            )
-            # Observability must never turn an already-applied DNS/panel
-            # mutation into an API error on installations that predate the
-            # optional audit-event relation.
-            try:
-                store.record_audit_event(
-                    actor_id=str(principal.get("account_id") or principal.get("role") or "account"),
-                    actor_role=str(principal.get("role") or "user"),
-                    action="host.management.rotate_aliases", resource_type="panel", resource_id=panel_id,
-                    details={"host_ids": sorted(host_ids), "mode": mode,
-                             "rotated_hosts": result["rotated_hosts"], "new_aliases": result["new_aliases"]},
-                )
-            except Exception:
-                pass
-            return result
-        except HostManagementError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        finally:
-            host_management_lock.release()
+        job = enqueue_routing_operation(
+            store, "rotate-aliases", panel_id=panel_id, payload={
+                "panel_id": panel_id,
+                "host_ids": sorted(host_ids),
+                "mode": mode,
+                "actor_id": str(
+                    principal.get("account_id")
+                    or principal.get("role") or "account"
+                ),
+                "actor_role": str(principal.get("role") or "user"),
+            },
+        )
+        return JSONResponse({"status": "accepted", "job": job}, status_code=202)
 
     @app.post(prefix + "/api/v1/dns/preview")
     def preview_dns(data: dict[str, Any]) -> dict[str, Any]:

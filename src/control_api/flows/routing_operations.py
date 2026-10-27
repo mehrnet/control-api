@@ -6,6 +6,79 @@ from typing import Any, Callable
 from .executor import OperationContext, OperationRegistry
 
 
+ROUTING_JOB_SPECS: dict[str, dict[str, Any]] = {
+    "probe": {
+        "kind": "routing.probe", "priority": 100,
+        "trigger": "operator.routing-probe",
+        "reason": "operator requested route probes",
+    },
+    "plan": {
+        "kind": "routing.plan", "priority": 100,
+        "trigger": "operator.routing-plan",
+        "reason": "operator requested route planning",
+    },
+    "refresh": {
+        "kind": "routing.refresh", "priority": 105,
+        "trigger": "operator.routing-refresh",
+        "reason": "operator requested probe and route refresh",
+    },
+    "reconcile-managed": {
+        "kind": "routing.reconcile-managed", "priority": 105,
+        "trigger": "operator.host-reconciliation",
+        "reason": "operator requested managed-host reconciliation",
+    },
+    "migrate-aliases": {
+        "kind": "routing.migrate-aliases", "priority": 100,
+        "trigger": "operator.alias-migration",
+        "reason": "operator requested managed-host alias migration",
+    },
+    "rotate-aliases": {
+        "kind": "routing.rotate-aliases", "priority": 110,
+        "trigger": "operator.alias-rotation",
+        "reason": "operator requested managed-host alias rotation",
+    },
+}
+
+
+def enqueue_routing_operation(
+    store: Any,
+    operation: str,
+    *,
+    payload: dict[str, Any] | None = None,
+    panel_id: str | None = None,
+) -> dict[str, Any]:
+    spec = ROUTING_JOB_SPECS.get(operation)
+    if spec is None:
+        raise ValueError(f"unsupported routing operation: {operation}")
+    scope_id = panel_id or (
+        "managed-hosts"
+        if operation in {"reconcile-managed", "migrate-aliases"}
+        else "global"
+    )
+    work_key = (
+        f"routing:{operation}:{panel_id}"
+        if panel_id else f"routing:{operation}"
+    )
+    return store.enqueue_reconciliation(
+        work_key,
+        str(spec["kind"]),
+        scope_type="panel" if panel_id else "routing",
+        scope_id=scope_id,
+        trigger=str(spec["trigger"]),
+        priority=int(spec["priority"]),
+        payload=dict(payload or {}),
+        reason=str(spec["reason"]),
+        lane="edge",
+        exclusion_key=(
+            f"host-management:{panel_id or 'global'}"
+            if operation in {
+                "reconcile-managed", "migrate-aliases", "rotate-aliases",
+            }
+            else "routing:global"
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class RoutingFlowServices:
     store: Any
@@ -275,7 +348,11 @@ def register_routing_operations(
         before_rows = active_before.get("assignments") or []
         context.mark("route-plan", {"panel_id": panel_id})
         with services.routing_lock:
-            plan = services.routing.build_plan()
+            probe_run_id = payload.get("probe_run_id")
+            plan = services.routing.build_plan(
+                int(probe_run_id) if probe_run_id is not None else None,
+                rebalance=bool(payload.get("rebalance", False)),
+            )
         after_rows = plan.get("assignments") or []
 
         def assignment_state(rows: list[dict[str, Any]]) -> dict[tuple[str, str], tuple[Any, ...]]:
@@ -550,6 +627,88 @@ def register_routing_operations(
         })
         return {"plan": plan, "hosts": hosts}
 
+    def probe_routes(context: OperationContext,
+                     payload: dict[str, Any]) -> dict[str, Any]:
+        samples = int(payload.get("samples", 7))
+        timeout_ms = int(payload.get("timeout_ms", 1500))
+        context.mark("route-probes", {
+            "samples": samples, "timeout_ms": timeout_ms,
+        })
+        with services.routing_lock:
+            return services.routing.run_probes(samples, timeout_ms)
+
+    def refresh_routes(context: OperationContext,
+                       payload: dict[str, Any]) -> dict[str, Any]:
+        probe = probe_routes(context, payload)
+        plan = build_plan(context, {
+            **payload,
+            "probe_run_id": probe.get("run_id"),
+        })
+        return {"probe": probe, **plan}
+
+    def reconcile_managed_hosts(
+        context: OperationContext,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        context.mark("managed-host-reconciliation", {
+            "panel_ids": payload.get("panel_ids") or [],
+        })
+        panel_ids = {
+            str(value) for value in payload.get("panel_ids") or []
+            if str(value)
+        }
+        return reconcile_hosts(
+            context,
+            **({"panel_ids": panel_ids} if panel_ids else {}),
+        )
+
+    def migrate_aliases(context: OperationContext,
+                        payload: dict[str, Any]) -> dict[str, Any]:
+        context.mark("managed-host-aliases", {"mode": "legacy-migration"})
+        with services.host_management_lock:
+            return services.managed_hosts.migrate_legacy_aliases()
+
+    def rotate_aliases(context: OperationContext,
+                       payload: dict[str, Any]) -> dict[str, Any]:
+        panel_id = str(payload.get("panel_id") or "")
+        host_ids = {
+            str(value).strip() for value in payload.get("host_ids") or []
+            if str(value).strip()
+        }
+        mode = str(payload.get("mode") or "retain")
+        if not panel_id or not host_ids:
+            raise ValueError("managed alias rotation requires panel and hosts")
+        if mode not in {"retain", "replace"}:
+            raise ValueError("managed alias rotation mode is invalid")
+        context.mark("managed-host-aliases", {
+            "panel_id": panel_id,
+            "host_ids": sorted(host_ids),
+            "mode": mode,
+        })
+        with services.host_management_lock:
+            result = services.managed_hosts.rotate_additive_aliases(
+                panel_id,
+                host_ids=host_ids,
+                retain_previous=mode == "retain",
+            )
+        try:
+            services.store.record_audit_event(
+                actor_id=str(payload.get("actor_id") or "account"),
+                actor_role=str(payload.get("actor_role") or "user"),
+                action="host.management.rotate_aliases",
+                resource_type="panel",
+                resource_id=panel_id,
+                details={
+                    "host_ids": sorted(host_ids),
+                    "mode": mode,
+                    "rotated_hosts": result.get("rotated_hosts"),
+                    "new_aliases": result.get("new_aliases"),
+                },
+            )
+        except Exception:
+            pass
+        return result
+
     def replace(context: OperationContext,
                 payload: dict[str, Any]) -> dict[str, Any]:
         replacements = payload.get("replacements") or {}
@@ -650,6 +809,13 @@ def register_routing_operations(
     registry.register("routing", "promotion.apply", promote)
     registry.register("routing", "rollback.apply", rollback)
     registry.register("routing", "replan.apply", replan)
+    registry.register("routing", "probe.execute", probe_routes)
+    registry.register("routing", "refresh.execute", refresh_routes)
+    registry.register(
+        "routing", "managed-hosts.reconcile", reconcile_managed_hosts,
+    )
+    registry.register("routing", "aliases.migrate", migrate_aliases)
+    registry.register("routing", "aliases.rotate", rotate_aliases)
     registry.register("routing", "replacement.apply", replace)
     registry.register("routing", "rollback.drill", drill_rollback)
     registry.bind_job_kind("routing.health", "routing", "health.evaluate")
@@ -657,10 +823,24 @@ def register_routing_operations(
     registry.bind_job_kind("routing.promote", "routing", "promotion.apply")
     registry.bind_job_kind("routing.rollback", "routing", "rollback.apply")
     registry.bind_job_kind("routing.replan", "routing", "replan.apply")
+    registry.bind_job_kind("routing.probe", "routing", "probe.execute")
+    registry.bind_job_kind("routing.refresh", "routing", "refresh.execute")
+    registry.bind_job_kind(
+        "routing.reconcile-managed", "routing", "managed-hosts.reconcile",
+    )
+    registry.bind_job_kind(
+        "routing.migrate-aliases", "routing", "aliases.migrate",
+    )
+    registry.bind_job_kind(
+        "routing.rotate-aliases", "routing", "aliases.rotate",
+    )
     registry.bind_job_kind("routing.replace", "routing", "replacement.apply")
     registry.bind_job_kind(
         "routing.rollback-drill", "routing", "rollback.drill",
     )
 
 
-__all__ = ["RoutingFlowServices", "register_routing_operations"]
+__all__ = [
+    "RoutingFlowServices", "enqueue_routing_operation",
+    "register_routing_operations",
+]

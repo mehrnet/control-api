@@ -8,7 +8,7 @@ from control_api.flows import (
     DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, OperationRegistry, PanelFlowServices,
     RoutingFlowServices, ScopeFlowServices, ServerFlowServices, build_module_catalog,
-    register_controller_operations,
+    enqueue_routing_operation, register_controller_operations,
 )
 from o3_controller.store import Store
 
@@ -72,6 +72,32 @@ def test_catalog_filters_root_connections_from_scoped_account() -> None:
     assert {connection["id"] for connection in root["connections"]} == {
         "panel:a", "compute:root",
     }
+
+
+def test_routing_intents_use_coalesced_edge_jobs() -> None:
+    store = Mock()
+    store.enqueue_reconciliation.return_value = {
+        "work_key": "routing:rotate-aliases:panel-a", "generation": 3,
+    }
+
+    job = enqueue_routing_operation(
+        store, "rotate-aliases", panel_id="panel-a",
+        payload={"host_ids": ["host-a"]},
+    )
+
+    assert job["generation"] == 3
+    store.enqueue_reconciliation.assert_called_once_with(
+        "routing:rotate-aliases:panel-a",
+        "routing.rotate-aliases",
+        scope_type="panel",
+        scope_id="panel-a",
+        trigger="operator.alias-rotation",
+        priority=110,
+        payload={"host_ids": ["host-a"]},
+        reason="operator requested managed-host alias rotation",
+        lane="edge",
+        exclusion_key="host-management:panel-a",
+    )
 
 
 def test_catalog_filters_modules_and_mutations_by_explicit_scope() -> None:
@@ -409,8 +435,15 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     routing = Mock()
     routing.build_plan.return_value = {"plan": {"id": 12}}
     routing.build_replacement_plan.return_value = {"plan": {"id": 14}}
+    routing.run_probes.return_value = {"run_id": 21, "status": "complete"}
     managed_hosts = Mock()
     managed_hosts.reconcile_diversity.return_value = {"status": "converged"}
+    managed_hosts.migrate_legacy_aliases.return_value = {
+        "status": "ok", "migrated_hosts": 2,
+    }
+    managed_hosts.rotate_additive_aliases.return_value = {
+        "status": "ok", "rotated_hosts": 2, "new_aliases": 2,
+    }
     job_context = SimpleNamespace(work_key=None, phase=None)
     suspend_server_runtime = Mock(return_value={"status": "stopped"})
     retire_registrations = Mock(return_value={"removed": 1})
@@ -554,6 +587,41 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     }, "operation", lambda phase, details: None)
     assert handled and health["status"] == "unchanged"
     assert health["affected_panel_ids"] == []
+    handled, probes = executor.dispatch_job({
+        "kind": "routing.probe", "work_key": "routing:probe",
+        "claimed_generation": 1, "scope_id": "global",
+        "payload": {"samples": 5, "timeout_ms": 900},
+    }, "operation", lambda phase, details: None)
+    assert handled and probes["run_id"] == 21
+    handled, refresh = executor.dispatch_job({
+        "kind": "routing.refresh", "work_key": "routing:refresh",
+        "claimed_generation": 1, "scope_id": "global",
+        "payload": {"samples": 5, "timeout_ms": 900},
+    }, "operation", lambda phase, details: None)
+    assert handled and refresh["probe"]["run_id"] == 21
+    handled, managed = executor.dispatch_job({
+        "kind": "routing.reconcile-managed",
+        "work_key": "routing:reconcile-managed",
+        "claimed_generation": 1, "scope_id": "managed-hosts", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and managed["status"] == "converged"
+    handled, aliases = executor.dispatch_job({
+        "kind": "routing.migrate-aliases",
+        "work_key": "routing:migrate-aliases",
+        "claimed_generation": 1, "scope_id": "managed-hosts", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and aliases["migrated_hosts"] == 2
+    handled, rotated = executor.dispatch_job({
+        "kind": "routing.rotate-aliases",
+        "work_key": "routing:rotate-aliases:a",
+        "claimed_generation": 1, "scope_id": "a",
+        "payload": {
+            "panel_id": "a", "host_ids": ["host-a", "host-b"],
+            "mode": "retain", "actor_id": "account-a",
+            "actor_role": "operator",
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and rotated["rotated_hosts"] == 2
     handled, drill = executor.dispatch_job({
         "kind": "routing.rollback-drill",
         "work_key": "routing.rollback-drill:11",
@@ -903,8 +971,13 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     server_routing_digit.assert_called_once_with(
         {"zone_id": "server-a", "role": "relay"}, "relay", 1,
     )
-    assert routing.build_plan.call_count == 5
-    assert managed_hosts.reconcile_diversity.call_count == 6
+    assert routing.build_plan.call_count == 6
+    assert routing.run_probes.call_count == 2
+    assert managed_hosts.reconcile_diversity.call_count == 8
+    managed_hosts.migrate_legacy_aliases.assert_called_once_with()
+    managed_hosts.rotate_additive_aliases.assert_called_once_with(
+        "a", host_ids={"host-a", "host-b"}, retain_previous=True,
+    )
     suspend_server_runtime.assert_called_once()
     retire_registrations.assert_called_once()
     cleanup_server_orphans.assert_called_once_with(store, set())
