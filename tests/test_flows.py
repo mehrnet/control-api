@@ -354,7 +354,14 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             },
         },
     })
-    process_probe_availability = Mock(return_value={"actions": 1, "failures": []})
+    publish_system_step = Mock(return_value={
+        "deliveries": [{"status": "success"}],
+    })
+    store.claim_probe_vantage_notifications.return_value = [{
+        "incident_id": "incident-a", "action": "recovered",
+        "vantage_id": "mci", "vantage_name": "MCI",
+        "outage_started_at_ms": 0,
+    }]
     import_radar_monitoring = Mock(return_value={"enabled": True, "imported": 4})
     server_record = {
         "zone_id": "server-a", "role": "physical", "node_number": 1,
@@ -462,9 +469,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             notification_service=notification_service,
             drill_histories={"api_failover": Path("failure-drills.jsonl")},
             monitor_recovery_drills_impl=monitor_recovery_drills,
+            publish_system_step=publish_system_step,
             cleanup_orphan_panel_nodes=cleanup_orphans,
             enqueue_infrastructure_dns=enqueue_infrastructure_dns,
-            process_probe_availability=process_probe_availability,
             import_radar_monitoring=import_radar_monitoring,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns),
@@ -700,7 +707,10 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "claimed_generation": 1, "scope_id": "probe-availability", "payload": {},
     }, "operation", lambda phase, details: None)
     assert handled and probe_notifications["actions"] == 1
-    process_probe_availability.assert_called_once_with()
+    publish_system_step.assert_called_once()
+    store.acknowledge_probe_vantage_notification.assert_called_once_with(
+        "incident-a", "recovered", delivered=True, error=None,
+    )
     handled, radar_import = executor.dispatch_job({
         "kind": "radar-monitoring.import",
         "work_key": "radar-monitoring:import",
