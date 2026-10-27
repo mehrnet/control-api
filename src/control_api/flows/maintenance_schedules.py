@@ -90,5 +90,53 @@ class MaintenanceScheduleRunner:
             if service.stop_event.wait(60):
                 return
 
+    def _periodic_job(self, *, worker: str, work_key: str, kind: str,
+                      scope_id: str, trigger: str, reason: str,
+                      interval_seconds: int, priority: int = 10) -> None:
+        service = self.services
+        while not service.stop_event.is_set():
+            started = time.monotonic()
+            try:
+                job = service.store.enqueue_reconciliation(
+                    work_key, kind, scope_type="controller", scope_id=scope_id,
+                    trigger=trigger, priority=priority, payload={},
+                    reason=reason, max_attempts=3,
+                )
+                service.store.record_worker_health(
+                    worker, success=True,
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                    details={"work_key": job["work_key"]},
+                )
+            except Exception as exc:
+                service.store.record_worker_health(
+                    worker, success=False,
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                    error=str(exc),
+                )
+            if service.stop_event.wait(interval_seconds):
+                return
+
+    def provider_cache(self) -> None:
+        self._periodic_job(
+            worker="server-provider-cache-scheduler",
+            work_key="provider-cache:refresh",
+            kind="provider-cache.refresh",
+            scope_id="providers",
+            trigger="scheduled.provider-cache",
+            reason="refresh due provider catalogs and metrics",
+            interval_seconds=30,
+        )
+
+    def recovery_drills(self) -> None:
+        self._periodic_job(
+            worker="recovery-drill-monitor-scheduler",
+            work_key="recovery-drills:monitor",
+            kind="recovery-drills.monitor",
+            scope_id="recovery-drills",
+            trigger="scheduled.recovery-drill-monitor",
+            reason="verify scheduled recovery drill freshness",
+            interval_seconds=15 * 60,
+        )
+
 
 __all__ = ["MaintenanceScheduleRunner", "MaintenanceScheduleServices"]

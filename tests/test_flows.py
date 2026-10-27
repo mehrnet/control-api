@@ -313,6 +313,8 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     certificates.issue.return_value = {"status": "issued"}
     cleanup_orphans = Mock(return_value={"removed": 2, "failures": []})
     run_maintenance = Mock(return_value={"status": "ok"})
+    refresh_provider_cache = Mock(return_value={"failures": []})
+    monitor_recovery_drills = Mock(return_value={"healthy": True})
     server_record = {
         "zone_id": "server-a", "role": "physical", "node_number": 1,
         "api_token": "agent-token", "api_url": "https://server-a.test",
@@ -406,6 +408,8 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             certificates=certificates,
             cleanup_orphan_panel_nodes=cleanup_orphans,
             run_maintenance=run_maintenance,
+            refresh_provider_cache=refresh_provider_cache,
+            monitor_recovery_drills=monitor_recovery_drills,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns),
         servers=ServerFlowServices(
@@ -577,6 +581,18 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     }, "operation", lambda phase, details: None)
     assert handled and maintained["status"] == "ok"
     run_maintenance.assert_called_once_with(force_deep=False)
+    handled, refreshed = executor.dispatch_job({
+        "kind": "provider-cache.refresh", "work_key": "provider-cache:refresh",
+        "claimed_generation": 1, "scope_id": "providers", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and refreshed["failures"] == []
+    refresh_provider_cache.assert_called_once_with()
+    handled, monitored = executor.dispatch_job({
+        "kind": "recovery-drills.monitor", "work_key": "recovery-drills:monitor",
+        "claimed_generation": 1, "scope_id": "recovery-drills", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and monitored["healthy"] is True
+    monitor_recovery_drills.assert_called_once_with()
     handled, provider_dns = executor.dispatch_job({
         "kind": "provider.dns", "work_key": "dns-provider:o3",
         "claimed_generation": 1,

@@ -114,3 +114,20 @@ def test_certificate_scheduler_only_enqueues_due_certificate_jobs() -> None:
     ))
     value.certificates()
     enqueue.assert_called_once_with("panel-a", "panel.example")
+
+
+def test_platform_schedulers_only_enqueue_typed_jobs() -> None:
+    for method, work_key, kind in (
+        ("provider_cache", "provider-cache:refresh", "provider-cache.refresh"),
+        ("recovery_drills", "recovery-drills:monitor", "recovery-drills.monitor"),
+    ):
+        store = Mock()
+        store.enqueue_reconciliation.return_value = {"work_key": work_key}
+        value = MaintenanceScheduleRunner(MaintenanceScheduleServices(
+            store=store,
+            settings=SimpleNamespace(maintenance_interval_seconds=60),
+            stop_event=OneCycleStop(stop_after=0),
+            enqueue_certificate=Mock(),
+        ))
+        getattr(value, method)()
+        assert store.enqueue_reconciliation.call_args.args[:2] == (work_key, kind)

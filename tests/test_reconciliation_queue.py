@@ -24,6 +24,8 @@ def test_reconciliation_kinds_have_isolated_lanes():
     assert reconciliation_lane("panel.xui-client-audit") == "maintenance"
     assert reconciliation_lane("cleanup.orphans") == "maintenance"
     assert reconciliation_lane("maintenance.run") == "maintenance"
+    assert reconciliation_lane("provider-cache.refresh") == "maintenance"
+    assert reconciliation_lane("recovery-drills.monitor") == "maintenance"
 
 
 def test_deferred_panel_mutation_commits_by_exact_generation(tmp_path):

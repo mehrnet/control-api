@@ -12,6 +12,8 @@ class MaintenanceFlowServices:
     certificates: Any
     cleanup_orphan_panel_nodes: Callable[..., dict[str, Any]]
     run_maintenance: Callable[..., dict[str, Any]]
+    refresh_provider_cache: Callable[[], dict[str, Any]]
+    monitor_recovery_drills: Callable[[], dict[str, Any]]
 
 
 def register_maintenance_operations(
@@ -49,14 +51,32 @@ def register_maintenance_operations(
         context.mark("maintenance-run", {"force_deep": force_deep})
         return services.run_maintenance(force_deep=force_deep)
 
+    def refresh_provider_cache(context: OperationContext,
+                               payload: dict[str, Any]) -> dict[str, Any]:
+        context.mark("provider-cache-refresh", {})
+        return services.refresh_provider_cache()
+
+    def monitor_recovery_drills(context: OperationContext,
+                                payload: dict[str, Any]) -> dict[str, Any]:
+        context.mark("recovery-drill-monitor", {})
+        return services.monitor_recovery_drills()
+
     registry.register("certificates", "issue", issue_certificate)
     registry.register("maintenance", "cleanup-orphans", cleanup_orphans)
     registry.register("maintenance", "run", run_maintenance)
+    registry.register("maintenance", "provider-cache.refresh", refresh_provider_cache)
+    registry.register("maintenance", "recovery-drills.monitor", monitor_recovery_drills)
     registry.bind_job_kind("certificate.issue", "certificates", "issue")
     registry.bind_job_kind(
         "cleanup.orphans", "maintenance", "cleanup-orphans",
     )
     registry.bind_job_kind("maintenance.run", "maintenance", "run")
+    registry.bind_job_kind(
+        "provider-cache.refresh", "maintenance", "provider-cache.refresh",
+    )
+    registry.bind_job_kind(
+        "recovery-drills.monitor", "maintenance", "recovery-drills.monitor",
+    )
 
 
 __all__ = ["MaintenanceFlowServices", "register_maintenance_operations"]
