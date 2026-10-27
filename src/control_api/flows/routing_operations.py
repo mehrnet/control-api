@@ -14,9 +14,10 @@ class RoutingFlowServices:
     managed_hosts: Any
     routing_lock: Any
     host_management_lock: Any
+    system_remediation_lock: Any
     job_context: Any
-    remediate_reachability: Callable[..., dict[str, Any]]
     operation_event: Callable[..., Any]
+    publish_system_step: Callable[..., dict[str, Any]]
     publish_promotion_decision: Callable[..., dict[str, Any]]
     apply_promotion_decision: Callable[..., dict[str, Any]]
 
@@ -43,11 +44,209 @@ def register_routing_operations(
             "vantage_id": vantage_id,
             "transition_count": len(transitions),
         })
-        return services.remediate_reachability(
-            transitions,
-            vantage_id,
-            operation_id=context.operation_id,
-        )
+        blocked = [row for row in transitions if row.get("state") == "blocked"]
+        if not services.system_remediation_lock.acquire(blocking=False):
+            services.publish_system_step(
+                "system.remediation.deferred", title="Route remediation queued",
+                step="2/4 · planning", status="deferred",
+                details=(
+                    "Another remediation is already running. The periodic "
+                    "reconciler will include this state."
+                ), icon="🕒",
+            )
+            return {"status": "busy", "transitions": len(transitions)}
+        try:
+            before = services.store.routing_overview()
+            before_rows = before.get("assignments") or []
+            transitioned_zones = {
+                str(row.get("zone_id")) for row in transitions
+                if row.get("zone_id")
+            }
+            if transitioned_zones and blocked and len(blocked) == len(transitions) and not any(
+                str(row.get("relay_zone")) in transitioned_zones
+                or str(row.get("physical_zone")) in transitioned_zones
+                for row in before_rows
+            ):
+                return {
+                    "status": "unchanged", "zones": [], "dns": [],
+                    "failures": [], "affected_panel_ids": [],
+                    "reason": "transitioned zones own no active assignments",
+                }
+            if not services.routing_lock.acquire(blocking=False):
+                services.publish_system_step(
+                    "system.remediation.deferred", title="Route remediation deferred",
+                    step="2/4 · planning", status="busy",
+                    details=(
+                        "The scheduled maintenance pass already owns the "
+                        "reconciliation lock."
+                    ), icon="🕒",
+                )
+                return {
+                    "status": "busy", "zones": [], "dns": [],
+                    "failures": [{
+                        "scope": "routing-plan", "error": "routing job busy",
+                    }],
+                }
+            try:
+                plan = services.routing.build_plan()
+            finally:
+                services.routing_lock.release()
+
+            report: dict[str, Any] = {
+                "status": "ok", "zones": [], "dns": [], "failures": [],
+                "plan": plan,
+            }
+            after_rows = plan.get("assignments") or []
+            previous = assignment_state(before_rows)
+            current = assignment_state(after_rows)
+            changed = {
+                key for key in set(previous) | set(current)
+                if previous.get(key) != current.get(key)
+            }
+            affected_panels = {key[0] for key in changed}
+            report["affected_panel_ids"] = sorted(affected_panels)
+            report["changed_assignments"] = len(changed)
+            if not affected_panels:
+                report["status"] = "unchanged"
+                return report
+            report["status"] = "preview"
+
+            allowed, disposition, override = (
+                services.edge_lifecycle.automation_disposition(transitions)
+            )
+            decision = services.edge_lifecycle.evaluate_candidate(
+                before, plan, trigger=f"reachability:{vantage_id}",
+                operation_id=context.operation_id,
+            )
+            report["decision"] = decision
+            report["operator_override"] = override
+            outcome_override, outcome_changed = (
+                services.edge_lifecycle.record_override_outcome(transitions)
+            )
+            if outcome_changed and outcome_override:
+                outcome = str(
+                    outcome_override.get("last_outcome") or "attention"
+                )
+                services.publish_system_step(
+                    "system.operator-override.outcome",
+                    title="Operator route override reassessed",
+                    step="stateful comparison", status=outcome,
+                    details=(
+                        f"Override: {outcome_override['id']}\n"
+                        f"Plan: #{outcome_override['plan_id']}\n"
+                        f"Outcome: {outcome}\n"
+                        "Automation retained the operator-owned history and "
+                        "compared the new path evidence with its previous outcome."
+                    ),
+                    icon=(
+                        "⚠️" if outcome in {"broke", "issue-persists"} else "🟢"
+                    ),
+                )
+
+            mode = str(decision.get("mode") or "dry-run")
+            should_apply = bool(
+                allowed and mode == "guarded"
+                and decision.get("status") not in {"unchanged", "blocked"}
+                and int(decision.get("changed_assignments") or 0) > 0
+            )
+            candidate_plan_id = int(decision.get("candidate_plan_id") or 0)
+            active_plan_id = int(decision.get("source_plan_id") or 0)
+            if candidate_plan_id and candidate_plan_id != active_plan_id and not should_apply:
+                services.store.hold_route_plan(
+                    candidate_plan_id,
+                    reason=services.edge_lifecycle.retention_reason(
+                        mode=mode, automation_allowed=allowed,
+                        disposition=disposition,
+                        failed_gates=(
+                            services.edge_lifecycle.failed_required_gates(decision)
+                        ),
+                    ),
+                )
+            promoted = False
+            if should_apply:
+                try:
+                    report["hosts"] = services.apply_promotion_decision(
+                        decision,
+                        operator_override_id=(
+                            str(override["id"]) if override else None
+                        ),
+                    )
+                    promoted = True
+                    decision = services.store.update_edge_promotion_decision(
+                        str(decision["id"]), "promoted",
+                        rationale=(
+                            "Staging, verification, DNS write, panel verification, "
+                            "and atomic promotion succeeded."
+                        ),
+                        operation_id=context.operation_id, completed=True,
+                    )
+                    if override:
+                        services.store.release_operator_route_override(
+                            str(override["id"]),
+                            actor="automation:confirmed-protected-edge-failure",
+                        )
+                    report["decision"] = decision
+                    report["status"] = "ok"
+                except Exception as exc:
+                    decision = services.store.update_edge_promotion_decision(
+                        str(decision["id"]), "failed",
+                        rationale=(
+                            f"Guarded promotion failed: {type(exc).__name__}: "
+                            f"{str(exc)[:1000]}"
+                        ),
+                        operation_id=context.operation_id, completed=True,
+                    )
+                    report["decision"] = decision
+                    report["failures"].append({
+                        "scope": "guarded-promotion", "error": str(exc),
+                    })
+                    report["status"] = "partial"
+            elif not allowed and int(decision.get("changed_assignments") or 0) > 0:
+                decision = services.store.update_edge_promotion_decision(
+                    str(decision["id"]), "suppressed-by-override",
+                    rationale=disposition, operation_id=context.operation_id,
+                    completed=True,
+                )
+                report["decision"] = decision
+                report["status"] = "suppressed"
+
+            services.publish_promotion_decision(
+                decision,
+                title=(
+                    "Route promotion completed" if promoted else
+                    "Route promotion dry-run" if mode == "dry-run" else
+                    "Route promotion decision"
+                ),
+                step="plan and readiness",
+                status=(
+                    "healthy" if promoted
+                    else str(decision.get("status") or "observed")
+                ),
+                disposition=disposition if override else None,
+                icon="✅" if promoted else "🧭",
+            )
+            return report
+        except Exception as exc:
+            services.publish_system_step(
+                "system.remediation.failed", title="Route remediation failed",
+                step="4/4 · reconcile", status="failed",
+                details=f"{type(exc).__name__}: {str(exc)[:500]}", icon="❌",
+            )
+            raise
+        finally:
+            services.system_remediation_lock.release()
+
+    def assignment_state(
+        rows: list[dict[str, Any]],
+    ) -> dict[tuple[str, str], tuple[Any, ...]]:
+        return {
+            (str(row.get("panel_id")), str(row.get("host_id"))): (
+                row.get("route_host"), row.get("relay_zone"),
+                row.get("physical_zone"), row.get("public_port"),
+                row.get("path_mode"),
+            )
+            for row in rows
+        }
 
     def reconcile_hosts(context: OperationContext, **kwargs: Any) -> dict[str, Any]:
         job = context.job or {}

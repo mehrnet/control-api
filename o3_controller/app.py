@@ -1643,93 +1643,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         enqueue_panel_scan=enqueue_panel_scan,
     ))
 
-    def reachability_remediation_once(
-        transitions: list[dict[str, Any]] | None = None,
-        *, apply: bool = True,
-    ) -> dict[str, Any]:
-        """Re-plan and move managed ingress without walking the whole fleet.
-
-        A reachability transition is latency-sensitive.  The normal maintenance
-        pass deliberately reconciles every zone one at a time and can therefore
-        take several minutes when old or unreachable agents time out.  Route
-        preparation is already scoped by ``reconcile_diversity`` to the changed
-        assignments, so use that fast path here and leave unrelated container,
-        alias and cleanup work to scheduled maintenance.
-        """
-        report: dict[str, Any] = {
-            "status": "ok", "zones": [], "dns": [], "failures": [],
-        }
-        transitioned_zones = {
-            str(row.get("zone_id")) for row in transitions or []
-            if row.get("zone_id")
-        }
-        before = store.routing_overview()
-        before_rows = before.get("assignments") or []
-        # A newly blocked zone that owns no active assignment cannot affect
-        # current traffic. Recovery remains eligible for planning because the
-        # restored capacity may improve an existing route.
-        if transitioned_zones and transitions and all(
-            str(row.get("state")) == "blocked" for row in transitions
-        ) and not any(
-            str(row.get("relay_zone")) in transitioned_zones
-            or str(row.get("physical_zone")) in transitioned_zones
-            for row in before_rows
-        ):
-            return {
-                **report, "status": "unchanged", "affected_panel_ids": [],
-                "reason": "transitioned zones own no active assignments",
-            }
-        if not routing_lock.acquire(blocking=False):
-            return {**report, "status": "busy", "failures": [
-                {"scope": "routing-plan", "error": "routing job busy"},
-            ]}
-        try:
-            report["plan"] = routing.build_plan()
-        except Exception as exc:
-            report["failures"].append({"scope": "routing-plan", "error": str(exc)})
-            report["status"] = "partial"
-            return report
-        finally:
-            routing_lock.release()
-
-        after_rows = (report.get("plan") or {}).get("assignments") or []
-        previous = _assignment_state(before_rows)
-        current = _assignment_state(after_rows)
-        changed = {
-            key for key in set(previous) | set(current)
-            if previous.get(key) != current.get(key)
-        }
-        affected_panels = {key[0] for key in changed}
-        report["affected_panel_ids"] = sorted(affected_panels)
-        report["changed_assignments"] = len(changed)
-        if not affected_panels:
-            report["status"] = "unchanged"
-            report["finished_at"] = datetime.now(timezone.utc).isoformat()
-            return report
-
-        if not apply:
-            report["status"] = "preview"
-            report["finished_at"] = datetime.now(timezone.utc).isoformat()
-            return report
-
-        if not host_management_lock.acquire(blocking=False):
-            report["failures"].append({
-                "scope": "managed-hosts", "error": "host management job busy",
-            })
-        else:
-            try:
-                report["hosts"] = managed_hosts.reconcile_diversity(
-                    panel_ids=affected_panels,
-                    plan_id=int(((report.get("plan") or {}).get("plan") or {})["id"]),
-                )
-            except Exception as exc:
-                report["failures"].append({"scope": "managed-hosts", "error": str(exc)})
-            finally:
-                host_management_lock.release()
-        report["status"] = "partial" if report["failures"] else "ok"
-        report["finished_at"] = datetime.now(timezone.utc).isoformat()
-        return report
-
     def publish_system_step(event_type: str, *, title: str, step: str,
                             status: str, details: str, icon: str = "ℹ️",
                             zone_id: str = "", zone_name: str = "",
@@ -1748,15 +1661,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "_telegram_photo_png": telegram_photo_png,
             "_telegram_caption": telegram_caption,
         })
-
-    def _assignment_state(rows: list[dict[str, Any]]) -> dict[tuple[str, str], tuple[Any, ...]]:
-        return {
-            (str(row.get("panel_id")), str(row.get("host_id"))): (
-                row.get("route_host"), row.get("relay_zone"), row.get("physical_zone"),
-                row.get("public_port"), row.get("path_mode"),
-            )
-            for row in rows
-        }
 
     def _publish_promotion_decision(decision: dict[str, Any], *, title: str,
                                     step: str, status: str,
@@ -1795,137 +1699,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 f"candidate plan #{candidate_plan_id} did not become active"
             )
         return hosts
-
-    def remediate_reachability(transitions: list[dict[str, Any]],
-                               vantage_id: str, *,
-                               operation_id: str | None = None) -> dict[str, Any]:
-        blocked = [row for row in transitions if row["state"] == "blocked"]
-        recovered = [row for row in transitions if row["state"] == "recovered"]
-        if not system_remediation_lock.acquire(blocking=False):
-            publish_system_step(
-                "system.remediation.deferred", title="Route remediation queued",
-                step="2/4 · planning", status="deferred",
-                details="Another remediation is already running. The periodic reconciler will include this state.",
-                icon="🕒",
-            )
-            return {"status": "busy", "transitions": len(transitions)}
-        try:
-            before = store.routing_overview()
-            allowed, disposition, override = edge_lifecycle.automation_disposition(transitions)
-            report = reachability_remediation_once(transitions, apply=False)
-            if report.get("status") == "busy":
-                publish_system_step(
-                    "system.remediation.deferred", title="Route remediation deferred",
-                    step="2/4 · planning", status="busy",
-                    details="The scheduled maintenance pass already owns the reconciliation lock.",
-                    icon="🕒",
-                )
-                return report
-            after = report.get("plan") or store.routing_overview()
-            decision = edge_lifecycle.evaluate_candidate(
-                before, after, trigger=f"reachability:{vantage_id}",
-                operation_id=operation_id,
-            )
-            report["decision"] = decision
-            report["operator_override"] = override
-            outcome_override, outcome_changed = edge_lifecycle.record_override_outcome(
-                transitions
-            )
-            if outcome_changed and outcome_override:
-                outcome = str(outcome_override.get("last_outcome") or "attention")
-                publish_system_step(
-                    "system.operator-override.outcome",
-                    title="Operator route override reassessed",
-                    step="stateful comparison", status=outcome,
-                    details=(
-                        f"Override: {outcome_override['id']}\n"
-                        f"Plan: #{outcome_override['plan_id']}\n"
-                        f"Outcome: {outcome}\n"
-                        "Automation retained the operator-owned history and compared the "
-                        "new path evidence with its previous outcome."
-                    ), icon="⚠️" if outcome in {"broke", "issue-persists"} else "🟢",
-                )
-
-            mode = str(decision.get("mode") or "dry-run")
-            should_apply = bool(
-                allowed and mode == "guarded"
-                and decision.get("status") not in {"unchanged", "blocked"}
-                and int(decision.get("changed_assignments") or 0) > 0
-            )
-            candidate_plan_id = int(decision.get("candidate_plan_id") or 0)
-            active_plan_id = int(decision.get("source_plan_id") or 0)
-            if (candidate_plan_id and candidate_plan_id != active_plan_id
-                    and not should_apply):
-                store.hold_route_plan(
-                    candidate_plan_id,
-                    reason=edge_lifecycle.retention_reason(
-                        mode=mode, automation_allowed=allowed,
-                        disposition=disposition,
-                        failed_gates=edge_lifecycle.failed_required_gates(decision),
-                    ),
-                )
-            promoted = False
-            if should_apply:
-                try:
-                    report["hosts"] = _apply_promotion_decision(
-                        decision,
-                        operator_override_id=(str(override["id"]) if override else None),
-                    )
-                    promoted = True
-                    decision = store.update_edge_promotion_decision(
-                        str(decision["id"]), "promoted",
-                        rationale="Staging, verification, DNS write, panel verification, and atomic promotion succeeded.",
-                        operation_id=operation_id, completed=True,
-                    )
-                    if override:
-                        store.release_operator_route_override(
-                            str(override["id"]), actor="automation:confirmed-protected-edge-failure"
-                        )
-                    report["decision"] = decision
-                    report["status"] = "ok"
-                except Exception as exc:
-                    decision = store.update_edge_promotion_decision(
-                        str(decision["id"]), "failed",
-                        rationale=f"Guarded promotion failed: {type(exc).__name__}: {str(exc)[:1000]}",
-                        operation_id=operation_id, completed=True,
-                    )
-                    report["decision"] = decision
-                    report.setdefault("failures", []).append({
-                        "scope": "guarded-promotion", "error": str(exc),
-                    })
-                    report["status"] = "partial"
-            elif not allowed and int(decision.get("changed_assignments") or 0) > 0:
-                decision = store.update_edge_promotion_decision(
-                    str(decision["id"]), "suppressed-by-override",
-                    rationale=disposition, operation_id=operation_id, completed=True,
-                )
-                report["decision"] = decision
-                report["status"] = "suppressed"
-
-            notification_title = (
-                "Route promotion completed" if promoted else
-                "Route promotion dry-run" if mode == "dry-run" else
-                "Route promotion decision"
-            )
-            _publish_promotion_decision(
-                decision,
-                title=notification_title,
-                step="plan and readiness", status=(
-                    "healthy" if promoted else str(decision.get("status") or "observed")
-                ),
-                disposition=disposition if override else None,
-                icon="✅" if promoted else "🧭",
-            )
-            return report
-        except Exception as exc:
-            publish_system_step(
-                "system.remediation.failed", title="Route remediation failed",
-                step="4/4 · reconcile", status="failed",
-                details=f"{type(exc).__name__}: {str(exc)[:500]}", icon="❌",
-            )
-            raise
-        finally:
-            system_remediation_lock.release()
 
     maintenance_schedules = MaintenanceScheduleRunner(
         MaintenanceScheduleServices(
@@ -4509,9 +4282,10 @@ exec sudo "$tmp"
             managed_hosts=managed_hosts,
             routing_lock=routing_lock,
             host_management_lock=host_management_lock,
+            system_remediation_lock=system_remediation_lock,
             job_context=job_context,
-            remediate_reachability=remediate_reachability,
             operation_event=operation_event,
+            publish_system_step=publish_system_step,
             publish_promotion_decision=_publish_promotion_decision,
             apply_promotion_decision=_apply_promotion_decision,
         ),

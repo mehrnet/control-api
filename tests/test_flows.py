@@ -407,7 +407,6 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     retire_registrations = Mock(return_value={"removed": 1})
     cleanup_server_orphans = Mock(return_value={"removed": 1, "failures": []})
     cleanup_scope_orphans = Mock(return_value={"removed": 1, "failures": []})
-    remediate_reachability = Mock(return_value={"status": "observed"})
     edge_lifecycle = Mock()
     edge_lifecycle.evaluate_candidate.return_value = {
         "id": "decision-a", "gates": [],
@@ -511,9 +510,10 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             managed_hosts=managed_hosts,
             routing_lock=threading.Lock(),
             host_management_lock=threading.Lock(),
+            system_remediation_lock=threading.Lock(),
             job_context=job_context,
-            remediate_reachability=remediate_reachability,
             operation_event=Mock(),
+            publish_system_step=publish_system_step,
             publish_promotion_decision=Mock(return_value={"status": "sent"}),
             apply_promotion_decision=Mock(return_value={"status": "converged"}),
         ),
@@ -537,10 +537,8 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "claimed_generation": 1, "scope_id": "a",
         "payload": {"vantage_id": "mci", "transitions": [{"id": "one"}]},
     }, "operation", lambda phase, details: None)
-    assert handled and health == {"status": "observed"}
-    remediate_reachability.assert_called_once_with(
-        [{"id": "one"}], "mci", operation_id="operation",
-    )
+    assert handled and health["status"] == "unchanged"
+    assert health["affected_panel_ids"] == []
     handled, drill = executor.dispatch_job({
         "kind": "routing.rollback-drill",
         "work_key": "routing.rollback-drill:11",
@@ -890,7 +888,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     server_routing_digit.assert_called_once_with(
         {"zone_id": "server-a", "role": "relay"}, "relay", 1,
     )
-    assert routing.build_plan.call_count == 4
+    assert routing.build_plan.call_count == 5
     assert managed_hosts.reconcile_diversity.call_count == 6
     suspend_server_runtime.assert_called_once()
     retire_registrations.assert_called_once()
