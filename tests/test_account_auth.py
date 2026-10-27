@@ -977,6 +977,16 @@ def test_zone_lifecycle_actions_are_guarded_and_durable(tmp_path: Path) -> None:
     session = sign_in(app)
     headers = {"cookie": f"o3_session={session}"}
     status, _, body = request(
+        app, "POST", "/app/api/v1/servers/sv1/bedrock/exec",
+        headers={**headers, "idempotency-key": "server-command-1"},
+        body={"argv": ["systemctl", "is-active", "docker"]},
+    )
+    assert status == 202
+    command = json.loads(body)["job"]
+    assert command["kind"] == "server.command"
+    assert command["max_attempts"] == 1
+    assert command["exclusion_key"] == "server:sv1"
+    status, _, body = request(
         app, "POST", "/app/api/v1/zones/sv1/drain", headers=headers,
     )
     assert status == 200

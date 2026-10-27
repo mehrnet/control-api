@@ -108,6 +108,7 @@ from control_api.flows import (
     enqueue_housekeeping_graph,
     enqueue_panel_reality_operation,
     enqueue_routing_operation,
+    enqueue_server_command,
     enqueue_server_delete,
     register_controller_operations,
 )
@@ -3923,6 +3924,7 @@ exec sudo "$tmp"
             suspend_server_runtime=suspend_zone_runtime,
             retire_node_registrations=retire_node_registrations,
             cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
+            execute_agent_command=bedrock.execute,
         ),
         scopes=ScopeFlowServices(
             store=store,
@@ -5176,7 +5178,14 @@ exec sudo "$tmp"
             payload = await request.json()
             if not isinstance(payload, dict):
                 raise ValueError("JSON body must be an object")
-            return await run_in_threadpool(bedrock.execute, zone, payload)
+            job = enqueue_server_command(
+                store, zone_id, payload,
+                idempotency_key=request.headers.get("idempotency-key")
+                or request.headers.get("x-request-id"),
+            )
+            return JSONResponse({
+                "status": "accepted", "server_id": zone_id, "job": job,
+            }, status_code=202)
         except (ValueError, json.JSONDecodeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except bedrock.BedrockError as exc:

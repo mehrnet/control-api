@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import secrets
 from typing import Any, Callable
 import urllib.error
 
@@ -21,6 +22,39 @@ def enqueue_server_delete(store: Any, server_id: str) -> dict[str, Any]:
         payload={"zone_id": selected},
         reason=f"delete retired server {selected} and its managed DNS records",
         max_attempts=3, lane="node", exclusion_key=f"server:{selected}",
+    )
+
+
+def enqueue_server_command(
+    store: Any,
+    server_id: str,
+    command: dict[str, Any],
+    *,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Queue an operator command without ever implicitly replaying it."""
+
+    selected = str(server_id or "").strip()
+    if not selected or store.zone_connection(selected) is None:
+        raise KeyError(selected)
+    if not isinstance(command, dict):
+        raise ValueError("command must be an object")
+    request_key = str(idempotency_key or secrets.token_hex(16)).strip()
+    if not request_key or len(request_key) > 200:
+        raise ValueError(
+            "command idempotency key must contain 1 to 200 characters"
+        )
+    return store.enqueue_reconciliation(
+        f"server-command:{selected}:{request_key}", "server.command",
+        scope_type="zone", scope_id=selected,
+        trigger="operator.server-command", priority=110,
+        payload={
+            "zone_id": selected, "command": dict(command),
+            "idempotency_key": request_key,
+        },
+        reason=f"execute an explicit operator command on server {selected}",
+        # A transport timeout cannot prove whether an arbitrary command ran.
+        max_attempts=1, lane="node", exclusion_key=f"server:{selected}",
     )
 
 
@@ -45,6 +79,7 @@ class ServerFlowServices:
     suspend_server_runtime: Callable[..., dict[str, Any]]
     retire_node_registrations: Callable[..., dict[str, Any]]
     cleanup_orphan_panel_nodes: Callable[..., dict[str, Any]]
+    execute_agent_command: Callable[..., dict[str, Any]]
 
 
 def register_server_operations(
@@ -498,6 +533,29 @@ def register_server_operations(
             "remote_state_preserved": True,
         }
 
+    def execute_server_command(context: OperationContext,
+                               payload: dict[str, Any]) -> dict[str, Any]:
+        server_id = str(payload.get("zone_id") or "").strip()
+        command = payload.get("command")
+        if not server_id or not isinstance(command, dict):
+            raise ValueError("server command job is incomplete")
+        server = services.store.zone_connection(server_id)
+        if server is None:
+            raise RuntimeError(f"server {server_id} no longer exists")
+        context.mark("agent-command", {
+            "server_id": server_id,
+            "argv": list(command.get("argv") or [])[:20],
+        })
+        try:
+            result = services.execute_agent_command(server, dict(command))
+            services.store.save_bedrock_probe(server_id, ok=True)
+            return result
+        except Exception as exc:
+            services.store.save_bedrock_probe(
+                server_id, ok=False, error=str(exc),
+            )
+            raise
+
     registry.register("servers", "endpoint.apply", apply_endpoint)
     registry.register("servers", "classify", classify_server)
     registry.register("servers", "agent.release", release_agent)
@@ -507,6 +565,7 @@ def register_server_operations(
     registry.register("servers", "drain", drain_server)
     registry.register("servers", "retire", retire_server)
     registry.register("servers", "delete", delete_server)
+    registry.register("servers", "command.execute", execute_server_command)
     registry.bind_job_kind("zone.ip-change", "servers", "endpoint.apply")
     registry.bind_job_kind("zone.classify", "servers", "classify")
     registry.bind_job_kind("agent.release", "servers", "agent.release")
@@ -518,8 +577,10 @@ def register_server_operations(
     registry.bind_job_kind("zone.drain", "servers", "drain")
     registry.bind_job_kind("zone.retire", "servers", "retire")
     registry.bind_job_kind("zone.delete", "servers", "delete")
+    registry.bind_job_kind("server.command", "servers", "command.execute")
 
 
 __all__ = [
-    "ServerFlowServices", "enqueue_server_delete", "register_server_operations",
+    "ServerFlowServices", "enqueue_server_command", "enqueue_server_delete",
+    "register_server_operations",
 ]
