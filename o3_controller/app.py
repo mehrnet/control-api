@@ -1127,6 +1127,13 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             store.upsert_zone({**old, "id": zone_id}, zone_id)
             raise
 
+        # Heartbeats remain writable in observation-only mode so usage and
+        # liveness continue to be retained.  An observed address change is
+        # evidence only in this mode; it must not fan out to server, panel, or
+        # DNS convergence.
+        if settings.observation_only:
+            return
+
         # Downstream work is durable and ordered by priority. Repeated
         # heartbeats or route events coalesce by key instead of spawning more
         # fleet-wide threads.
@@ -1180,9 +1187,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             details={"work_key": job["work_key"], "generation": job["claimed_generation"],
                      "scope_type": job["scope_type"], "scope_id": job["scope_id"]},
         )
-        if settings.observation_only and kind not in {
-            "panel.scan", "panel.fingerprint",
-        }:
+        if settings.observation_only and kind != "panel.scan":
             operation_event(
                 operation_id,
                 "reconcile.suppressed",
@@ -1851,7 +1856,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 slow_threshold_ms=settings.panel_slow_threshold_ms,
             )
             scan_id = int(publication["scan_id"])
-            if not failures and publication["routing_changed"]:
+            if (
+                not settings.observation_only
+                and not failures
+                and publication["routing_changed"]
+            ):
                 store.enqueue_reconciliation(
                     f"panel-inventory:{panel_id}", "panel.inventory",
                     scope_type="panel", scope_id=panel_id,
@@ -1879,26 +1888,38 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                          "publication_held": bool(publication.get("held")),
                          "evidence": publication.get("evidence", {})},
             )
-            resumable = []
-            for intent in store.managed_host_intents(panel_id, actionable_only=True):
-                host = store.published_panel_host(panel_id, str(intent["host_id"]))
-                if host is None:
-                    continue
-                disabled = bool(host.get("is_disabled") or host.get("isDisabled"))
-                if not bool(intent["desired_managed"]) or not disabled:
-                    resumable.append(str(intent["host_id"]))
-            if resumable:
-                store.enqueue_reconciliation(
-                    f"host-manage:{panel_id}", "host.manage",
-                    scope_type="panel", scope_id=panel_id,
-                    trigger="panel.inventory.published", priority=80,
-                    payload={"panel_id": panel_id},
-                    reason=("published inventory made managed-host intent actionable: "
-                            + ", ".join(resumable[:20])),
+            # Observation-only scans retain current inventory and usage, but
+            # must never fan out into convergence work or a control-plane
+            # node audit against the upstream panel.
+            if not settings.observation_only:
+                resumable = []
+                for intent in store.managed_host_intents(
+                    panel_id, actionable_only=True,
+                ):
+                    host = store.published_panel_host(
+                        panel_id, str(intent["host_id"]),
+                    )
+                    if host is None:
+                        continue
+                    disabled = bool(
+                        host.get("is_disabled") or host.get("isDisabled")
+                    )
+                    if not bool(intent["desired_managed"]) or not disabled:
+                        resumable.append(str(intent["host_id"]))
+                if resumable:
+                    store.enqueue_reconciliation(
+                        f"host-manage:{panel_id}", "host.manage",
+                        scope_type="panel", scope_id=panel_id,
+                        trigger="panel.inventory.published", priority=80,
+                        payload={"panel_id": panel_id},
+                        reason=(
+                            "published inventory made managed-host intent "
+                            "actionable: " + ", ".join(resumable[:20])
+                        ),
+                    )
+                run_panel_node_audit(
+                    panel_id, scan_id=scan_id, operation_id=operation_id,
                 )
-            run_panel_node_audit(
-                panel_id, scan_id=scan_id, operation_id=operation_id,
-            )
             return scan_id
         except Exception as exc:
             store.fail_panel_inventory(panel_id, str(exc))
@@ -3164,15 +3185,13 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         if settings.observation_only:
             worker = start_worker("scanner", scan_loop)
             app.state.o3_scanner = worker
-            worker = start_worker("panel-fingerprints", fingerprint_loop)
-            app.state.o3_panel_fingerprints = worker
             worker = start_worker("panel-freshness", panel_freshness_loop)
             app.state.o3_panel_freshness = worker
             store.record_worker_health(
                 "observation-only", success=True,
                 details={
                     "mutations": "disabled",
-                    "allowed_jobs": ["panel.scan", "panel.fingerprint"],
+                    "allowed_jobs": ["panel.scan"],
                     "telemetry": "enabled",
                     "usage_collection": "enabled",
                 },
@@ -3371,7 +3390,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         if settings.observation_only:
             required_workers = {
                 "telemetry", "access-log-compiler", "reconciliation-panel",
-                "panel-fingerprints", "observation-only",
+                "panel-freshness", "observation-only",
             }
         else:
             required_workers = {

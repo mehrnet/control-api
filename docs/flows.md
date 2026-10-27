@@ -104,9 +104,10 @@ types have explicit account ownership.
 
 `O3_OBSERVATION_ONLY=1` freezes control-plane mutations while retaining agent
 telemetry, metering, access-log compilation, and read-only panel inventory and
-fingerprint collection. Reconciliation jobs outside `panel.scan` and
-`panel.fingerprint` are recorded as suppressed dry runs; DNS, provider, panel,
-server, routing, certificate, versioning, and O³ scope writes are not executed.
+usage collection. Fingerprint polling, inline node audits, and scan-triggered
+convergence are disabled. Reconciliation jobs outside `panel.scan` are recorded
+as suppressed dry runs; DNS, provider, panel, server, routing, certificate,
+versioning, and O³ scope writes are not executed.
 Authenticated API reads, Flow validation, and Flow dry runs remain available,
 while control-plane write endpoints return HTTP 423.
 
