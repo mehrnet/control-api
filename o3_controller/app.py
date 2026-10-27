@@ -4863,6 +4863,18 @@ exec sudo "$tmp"
         data["api_token"] = data.get("api_token") or (old["api_token"] if old else secrets.token_hex(32))
         try:
             zone = store.upsert_zone(data)
+            reconcile_job = store.enqueue_reconciliation(
+                f"zone:{zone['zone_id']}", "zone.reconcile",
+                scope_type="zone", scope_id=zone["zone_id"],
+                trigger="zone.created", priority=90,
+                payload={
+                    "zone_id": zone["zone_id"],
+                    "force_node_refresh": zone.get("role") == "physical",
+                },
+                reason=f"server {zone['zone_id']} desired state created",
+                lane="node", exclusion_key=f"zone:{zone['zone_id']}",
+                max_attempts=10,
+            )
             route_numbers = [
                 int(route["route_number"])
                 for route in store.routes_targeting_zone(zone["zone_id"])
@@ -4870,9 +4882,14 @@ exec sudo "$tmp"
             job = enqueue_infrastructure_dns(
                 zone_ids=[zone["zone_id"]], route_numbers=route_numbers,
                 trigger="zone.created", reason=f"zone {zone['zone_id']} created",
+                depends_on=[str(reconcile_job["work_key"])],
             )
-            return {"server": zone, "zone": zone, "dns_records": [], "dns_job": job["work_key"],
-                    "bootstrap_command": bootstrap_command(zone["zone_id"])}
+            return {
+                "server": zone, "zone": zone, "dns_records": [],
+                "reconcile_job": reconcile_job["work_key"],
+                "dns_job": job["work_key"],
+                "bootstrap_command": bootstrap_command(zone["zone_id"]),
+            }
         except ZoneDNSError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         except (ValueError, KeyError, sqlite3.IntegrityError) as exc:
@@ -4919,15 +4936,24 @@ exec sudo "$tmp"
         })
         try:
             zone = store.upsert_zone(data, zone_id)
-            try:
-                registrations = None
-                if role == "physical" and _node_connect_ipv4(old) != _node_connect_ipv4(
-                    store.zone_connection(zone_id) or zone
-                ):
-                    registrations = refresh_node_registrations(settings, store, zone_id)
-            except Exception:
-                store.upsert_zone({**old, "id": old["zone_id"]}, old["zone_id"])
-                raise
+            endpoint_changed = (
+                _node_connect_ipv4(old)
+                != _node_connect_ipv4(store.zone_connection(zone_id) or zone)
+            )
+            reconcile_job = store.enqueue_reconciliation(
+                f"zone:{zone_id}", "zone.reconcile",
+                scope_type="zone", scope_id=zone_id,
+                trigger="zone.changed", priority=95,
+                payload={
+                    "zone_id": zone_id,
+                    "force_node_refresh": bool(
+                        role == "physical" and endpoint_changed
+                    ),
+                },
+                reason=f"server {zone_id} desired state changed",
+                lane="node", exclusion_key=f"zone:{zone_id}",
+                max_attempts=10,
+            )
             route_numbers = [
                 int(route["route_number"])
                 for route in store.routes_targeting_zone(zone["zone_id"])
@@ -4935,17 +4961,14 @@ exec sudo "$tmp"
             dns_job = enqueue_infrastructure_dns(
                 zone_ids=[zone["zone_id"]], route_numbers=route_numbers,
                 trigger="zone.changed", reason=f"zone {zone['zone_id']} changed",
-            )
-            reconcile_job = store.enqueue_reconciliation(
-                f"zone:{zone_id}", "zone.reconcile", scope_type="zone",
-                scope_id=zone_id, trigger="zone.changed", priority=75,
-                payload={"zone_id": zone_id, "force_node_refresh": False},
-                reason=f"zone {zone_id} settings changed",
+                depends_on=[str(reconcile_job["work_key"])],
             )
             return {"server": zone, "zone": zone, "dns_records": [],
                     "dns_job": dns_job["work_key"],
                     "reconcile_job": reconcile_job["work_key"],
-                    "node_registrations": registrations,
+                    "node_registrations": {
+                        "status": "queued" if endpoint_changed else "unchanged",
+                    },
                     "bootstrap_command": bootstrap_command(zone_id)}
         except ZoneDNSError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc

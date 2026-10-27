@@ -112,6 +112,39 @@ def test_observation_only_blocks_control_plane_writes_but_allows_reads(
     assert status == 200
 
 
+def test_server_edits_queue_reconciliation_before_dns(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    server = {
+        "id": "sv1", "name": "Server 1", "role": "physical",
+        "address": "192.0.2.10", "node_number": 1,
+    }
+    status, _, body = request(
+        app, "POST", f"/{ROOT_UUID}/api/v1/servers",
+        body=server, headers=root_authorization(),
+    )
+    assert status == 200
+    created = json.loads(body)
+    assert created["reconcile_job"] == "zone:sv1"
+    assert created["dns_job"] == "dns-provider:o3"
+
+    store = app.state.o3_store
+    dns_job = store.reconciliation_job("dns-provider:o3")
+    assert dns_job["depends_on"] == ["zone:sv1"]
+    reconcile = store.reconciliation_job("zone:sv1")
+    assert reconcile["lane"] == "node"
+    assert reconcile["payload"]["force_node_refresh"] is True
+
+    status, _, body = request(
+        app, "PUT", f"/{ROOT_UUID}/api/v1/servers/sv1",
+        body={"address": "192.0.2.11"}, headers=root_authorization(),
+    )
+    assert status == 200
+    changed = json.loads(body)
+    assert changed["node_registrations"] == {"status": "queued"}
+    reconcile = store.reconciliation_job("zone:sv1")
+    assert reconcile["payload"]["force_node_refresh"] is True
+
+
 def test_root_is_credential_free_api_metadata(tmp_path: Path) -> None:
     app = create_app(settings(tmp_path))
     status, headers, body = request(app, "GET", "/", headers={"accept": "text/html"})
