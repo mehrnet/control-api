@@ -597,6 +597,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def account_session_alias(request: Request, call_next):
         path = request.scope.get("path", "")
+        if settings.observation_only and request.method not in {"GET", "HEAD", "OPTIONS"}:
+            safe_observation_write = (
+                path.startswith("/auth/")
+                or path == "/internal/deployment/drain"
+                or path.startswith(prefix + "/agent/")
+                or path == prefix + "/api/v1/reachability/report"
+                or path.endswith("/flows/validate")
+                or ("/flows/" in path and path.endswith("/dry-run"))
+                or path == prefix + "/api/v1/scan"
+                or (path.startswith(prefix + "/api/v1/panels/")
+                    and path.endswith("/scan"))
+            )
+            if not safe_observation_write:
+                return JSONResponse({
+                    "detail": (
+                        "MehrControl is in observation-only mode; writes and "
+                        "remote mutations are disabled"
+                    ),
+                    "mode": "observation-only",
+                }, status_code=423)
         if (
             request.method == "OPTIONS"
             and request.headers.get("origin")
@@ -1160,6 +1180,30 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             details={"work_key": job["work_key"], "generation": job["claimed_generation"],
                      "scope_type": job["scope_type"], "scope_id": job["scope_id"]},
         )
+        if settings.observation_only and kind not in {
+            "panel.scan", "panel.fingerprint",
+        }:
+            operation_event(
+                operation_id,
+                "reconcile.suppressed",
+                f"Observation-only mode suppressed {kind}",
+                level="warning",
+                details={
+                    "work_key": job["work_key"],
+                    "kind": kind,
+                    "would_execute": True,
+                },
+            )
+            checkpoint("observation-only", {
+                "kind": kind,
+                "status": "suppressed",
+            })
+            return {
+                "status": "dry-run",
+                "mode": "observation-only",
+                "kind": kind,
+                "would_execute": True,
+            }
         flow_handled, flow_result = flow_executor.dispatch_job(
             job, operation_id, checkpoint,
         )
@@ -3100,14 +3144,13 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             background_workers.append(worker)
             return worker
 
-        worker = start_worker("versioning", version_loop)
-        app.state.o3_versioning = worker
-        worker = start_worker("certificates", certificate_loop)
-        app.state.o3_certificates = worker
         worker = start_worker("access-log-compiler", access_log_compiler_loop)
         app.state.o3_access_log_compiler = worker
         reconciliation_workers = {}
-        for lane in RECONCILIATION_LANES:
+        active_lanes = (
+            ("panel",) if settings.observation_only else RECONCILIATION_LANES
+        )
+        for lane in active_lanes:
             count = 4 if lane == "recovery" else 3 if lane == "panel" else 1
             workers = []
             for index in range(count):
@@ -3118,6 +3161,27 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 workers.append(worker)
             reconciliation_workers[lane] = tuple(workers)
         app.state.o3_reconciliation = reconciliation_workers
+        if settings.observation_only:
+            worker = start_worker("scanner", scan_loop)
+            app.state.o3_scanner = worker
+            worker = start_worker("panel-fingerprints", fingerprint_loop)
+            app.state.o3_panel_fingerprints = worker
+            worker = start_worker("panel-freshness", panel_freshness_loop)
+            app.state.o3_panel_freshness = worker
+            store.record_worker_health(
+                "observation-only", success=True,
+                details={
+                    "mutations": "disabled",
+                    "allowed_jobs": ["panel.scan", "panel.fingerprint"],
+                    "telemetry": "enabled",
+                    "usage_collection": "enabled",
+                },
+            )
+            return
+        worker = start_worker("versioning", version_loop)
+        app.state.o3_versioning = worker
+        worker = start_worker("certificates", certificate_loop)
+        app.state.o3_certificates = worker
         worker = start_worker("server-provider-cache", server_provider_cache_loop)
         app.state.o3_server_provider_cache = worker
         worker = start_worker("probe-availability", probe_availability_loop)
@@ -3304,17 +3368,23 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "maintenance": max(300, settings.maintenance_interval_seconds * 3),
         }
         cadence.update({f"reconciliation-{lane}": 90 for lane in RECONCILIATION_LANES})
-        required_workers = {
-            "telemetry", "versioning", "certificates",
-            "access-log-compiler",
-            "server-provider-cache",
-            "recovery-drill-monitor",
-            *(f"reconciliation-{lane}" for lane in RECONCILIATION_LANES),
-        }
-        if settings.scan_interval_seconds > 0:
-            required_workers.add("panel-fingerprints")
-        if settings.maintenance_interval_seconds > 0:
-            required_workers.add("maintenance")
+        if settings.observation_only:
+            required_workers = {
+                "telemetry", "access-log-compiler", "reconciliation-panel",
+                "panel-fingerprints", "observation-only",
+            }
+        else:
+            required_workers = {
+                "telemetry", "versioning", "certificates",
+                "access-log-compiler",
+                "server-provider-cache",
+                "recovery-drill-monitor",
+                *(f"reconciliation-{lane}" for lane in RECONCILIATION_LANES),
+            }
+            if settings.scan_interval_seconds > 0:
+                required_workers.add("panel-fingerprints")
+            if settings.maintenance_interval_seconds > 0:
+                required_workers.add("maintenance")
         worker_fresh, missing_workers = evaluate_worker_freshness(
             worker_rows, required_workers=required_workers,
             cadence=cadence, now=now,
@@ -3336,6 +3406,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "draining": bool(app.state.o3_draining),
             "leader": leadership.owned, "worker_state": app.state.o3_worker_state,
             "threads": thread_rows,
+            "mode": (
+                "observation-only" if settings.observation_only else "active"
+            ),
         }
         if detailed:
             value.update({

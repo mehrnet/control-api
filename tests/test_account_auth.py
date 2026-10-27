@@ -29,6 +29,14 @@ def settings(tmp_path: Path) -> Settings:
     )
 
 
+def observation_settings(tmp_path: Path) -> Settings:
+    value = settings(tmp_path)
+    return Settings(**{
+        **value.__dict__,
+        "observation_only": True,
+    })
+
+
 async def asgi_request(app, method: str, path: str, *, body: dict | None = None,
                        headers: dict[str, str] | None = None,
                        client: tuple[str, int] = ("198.51.100.20", 4242)):
@@ -85,6 +93,23 @@ def sign_in(app) -> str:
 
 def root_authorization() -> dict[str, str]:
     return {"authorization": f"Bearer {ACCOUNT_ID}:{ACCOUNT_SECRET}"}
+
+
+def test_observation_only_blocks_control_plane_writes_but_allows_reads(
+        tmp_path: Path) -> None:
+    app = create_app(observation_settings(tmp_path))
+    status, _, body = request(
+        app, "POST", f"/{ROOT_UUID}/api/v1/servers",
+        body={"name": "must-not-exist"}, headers=root_authorization(),
+    )
+    assert status == 423
+    assert json.loads(body)["mode"] == "observation-only"
+
+    status, _, _ = request(
+        app, "GET", f"/{ROOT_UUID}/api/v1/servers",
+        headers=root_authorization(),
+    )
+    assert status == 200
 
 
 def test_root_is_credential_free_api_metadata(tmp_path: Path) -> None:

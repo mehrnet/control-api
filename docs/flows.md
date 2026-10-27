@@ -100,6 +100,16 @@ only permits authoring and never grants infrastructure mutation authority.
 Compute and managed-server connections remain root-only until those resource
 types have explicit account ownership.
 
+## Observation-only production mode
+
+`O3_OBSERVATION_ONLY=1` freezes control-plane mutations while retaining agent
+telemetry, metering, access-log compilation, and read-only panel inventory and
+fingerprint collection. Reconciliation jobs outside `panel.scan` and
+`panel.fingerprint` are recorded as suppressed dry runs; DNS, provider, panel,
+server, routing, certificate, versioning, and O³ scope writes are not executed.
+Authenticated API reads, Flow validation, and Flow dry runs remain available,
+while control-plane write endpoints return HTTP 423.
+
 ## Live execution gate
 
 An adapter operation is not eligible for live execution until its contract

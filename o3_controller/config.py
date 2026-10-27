@@ -58,6 +58,7 @@ class Settings:
     panel_slow_threshold_ms: int = 5_000
     panel_slow_cooldown_seconds: int = 120
     telegram_proxy_url: str = ""
+    observation_only: bool = False
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
@@ -201,4 +202,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
         telegram_proxy_url=str(os.getenv(
             "O3_TELEGRAM_PROXY_URL", raw.get("telegram_proxy_url", "")
         )).strip(),
+        observation_only=env_bool(
+            "O3_OBSERVATION_ONLY",
+            bool(raw.get("observation_only", False)),
+        ),
     )
