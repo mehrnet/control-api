@@ -150,5 +150,17 @@ class MaintenanceScheduleRunner:
             priority=20,
         )
 
+    def radar_monitoring(self) -> None:
+        self._periodic_job(
+            worker="radar-monitoring-import-scheduler",
+            work_key="radar-monitoring:import",
+            kind="radar-monitoring.import",
+            scope_id="radar-monitoring",
+            trigger="scheduled.radar-monitoring",
+            reason="import new Mehr Radar monitoring observations",
+            interval_seconds=60,
+            priority=20,
+        )
+
 
 __all__ = ["MaintenanceScheduleRunner", "MaintenanceScheduleServices"]

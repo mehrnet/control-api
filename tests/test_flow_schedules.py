@@ -124,6 +124,10 @@ def test_platform_schedulers_only_enqueue_typed_jobs() -> None:
             "probe_availability", "probe-availability:process",
             "probe-availability.process",
         ),
+        (
+            "radar_monitoring", "radar-monitoring:import",
+            "radar-monitoring.import",
+        ),
     ):
         store = Mock()
         store.enqueue_reconciliation.return_value = {"work_key": work_key}

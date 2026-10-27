@@ -15,6 +15,7 @@ class MaintenanceFlowServices:
     refresh_provider_cache: Callable[[], dict[str, Any]]
     monitor_recovery_drills: Callable[[], dict[str, Any]]
     process_probe_availability: Callable[[], dict[str, Any]]
+    import_radar_monitoring: Callable[[], dict[str, Any]]
 
 
 def register_maintenance_operations(
@@ -67,6 +68,11 @@ def register_maintenance_operations(
         context.mark("probe-availability", {"status": "processing"})
         return services.process_probe_availability()
 
+    def import_radar_monitoring(context: OperationContext,
+                                payload: dict[str, Any]) -> dict[str, Any]:
+        context.mark("radar-monitoring-import", {"status": "importing"})
+        return services.import_radar_monitoring()
+
     registry.register("certificates", "issue", issue_certificate)
     registry.register("maintenance", "cleanup-orphans", cleanup_orphans)
     registry.register("maintenance", "run", run_maintenance)
@@ -74,6 +80,9 @@ def register_maintenance_operations(
     registry.register("maintenance", "recovery-drills.monitor", monitor_recovery_drills)
     registry.register(
         "maintenance", "probe-availability.process", process_probe_availability,
+    )
+    registry.register(
+        "maintenance", "radar-monitoring.import", import_radar_monitoring,
     )
     registry.bind_job_kind("certificate.issue", "certificates", "issue")
     registry.bind_job_kind(
@@ -88,6 +97,9 @@ def register_maintenance_operations(
     )
     registry.bind_job_kind(
         "probe-availability.process", "maintenance", "probe-availability.process",
+    )
+    registry.bind_job_kind(
+        "radar-monitoring.import", "maintenance", "radar-monitoring.import",
     )
 
 

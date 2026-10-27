@@ -2649,7 +2649,10 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "probe-availability-scheduler", maintenance_schedules.probe_availability,
         )
         app.state.o3_probe_availability = worker
-        worker = start_worker("radar-monitoring-import", radar_monitoring_import_loop)
+        worker = start_worker(
+            "radar-monitoring-import-scheduler",
+            maintenance_schedules.radar_monitoring,
+        )
         app.state.o3_radar_monitoring_import = worker
         worker = start_worker(
             "recovery-drill-monitor-scheduler", maintenance_schedules.recovery_drills,
@@ -2840,6 +2843,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "recovery-drill-monitor-scheduler": 30 * 60,
             "probe-availability": 120,
             "probe-availability-scheduler": 120,
+            "radar-monitoring-import": 180,
+            "radar-monitoring-import-scheduler": 180,
             "inventory": max(900, settings.scan_interval_seconds * 3),
             "panel-fingerprints": max(300, settings.scan_interval_seconds * 3),
             "maintenance": max(300, settings.maintenance_interval_seconds * 3),
@@ -2862,6 +2867,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 "recovery-drill-monitor",
                 "recovery-drill-monitor-scheduler",
                 "probe-availability", "probe-availability-scheduler",
+                "radar-monitoring-import", "radar-monitoring-import-scheduler",
                 *(f"reconciliation-{lane}" for lane in RECONCILIATION_LANES),
             }
             if settings.scan_interval_seconds > 0:
@@ -3575,35 +3581,48 @@ exec sudo "$tmp"
             store.save_controller_setting(cursor_key, {"received_at_ms": newest})
         return {"enabled": True, "imported": imported, "checks": len(checks), "through_ms": newest}
 
-    def radar_monitoring_import_loop() -> None:
-        while not stop_event.is_set():
-            started = time.monotonic()
-            try:
-                report = import_radar_monitoring_results()
-                store.record_worker_health("radar-monitoring-import", success=True,
-                                           duration_ms=round((time.monotonic() - started) * 1000), details=report)
-            except Exception as exc:
-                logger.exception("Radar monitoring import failed")
-                store.record_worker_health("radar-monitoring-import", success=False,
-                                           duration_ms=round((time.monotonic() - started) * 1000), error=str(exc))
-            if stop_event.wait(60):
-                return
+    def import_radar_monitoring_once() -> dict[str, Any]:
+        started = time.monotonic()
+        try:
+            report = import_radar_monitoring_results()
+            store.record_worker_health(
+                "radar-monitoring-import", success=True,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                details=report,
+            )
+            return report
+        except Exception as exc:
+            logger.exception("Radar monitoring import failed")
+            store.record_worker_health(
+                "radar-monitoring-import", success=False,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error=str(exc),
+            )
+            raise
 
     @app.get(prefix + "/api/v1/admin/radar-monitoring")
     def admin_radar_monitoring(request: Request) -> dict[str, Any]:
         require_root_session(request)
         return radar_public_setting(radar_monitoring_setting())
 
-    @app.post(prefix + "/api/v1/admin/radar-monitoring/import")
+    @app.post(prefix + "/api/v1/admin/radar-monitoring/import", status_code=202)
     def import_admin_radar_monitoring(request: Request) -> dict[str, Any]:
         principal = require_root_session(request)
-        report = import_radar_monitoring_results()
+        job = store.enqueue_reconciliation(
+            "radar-monitoring:import", "radar-monitoring.import",
+            scope_type="controller", scope_id="radar-monitoring",
+            trigger="operator.radar-monitoring", priority=90, payload={},
+            reason="root requested a Radar monitoring import", max_attempts=3,
+        )
         store.record_audit_event(
             actor_id=str(principal.get("account_id") or "root"), actor_role="root",
             action="radar.monitoring.import", resource_type="radar_monitoring",
             resource_id="integration", reason="root requested a Radar shadow-result import",
         )
-        return report
+        return {
+            "status": "queued", "work_key": job["work_key"],
+            "generation": job["generation"],
+        }
 
     @app.put(prefix + "/api/v1/admin/radar-monitoring")
     async def update_admin_radar_monitoring(request: Request) -> dict[str, Any]:
@@ -5165,6 +5184,7 @@ exec sudo "$tmp"
             refresh_provider_cache=refresh_server_provider_cache_once,
             monitor_recovery_drills=monitor_recovery_drills_once,
             process_probe_availability=process_probe_availability_once,
+            import_radar_monitoring=import_radar_monitoring_once,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns),
         servers=ServerFlowServices(
