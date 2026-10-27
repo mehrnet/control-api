@@ -79,7 +79,7 @@ def reconciliation_lane(kind: str) -> str:
     }:
         return "edge"
     if value in {
-        "zone.ip-change", "agent.release", "zone.reconcile", "zone.drain",
+        "zone.ip-change", "agent.release", "zone.reconcile", "zone.audit", "zone.drain",
         "zone.retire", "zone.classify", "zone.role-transition",
     }:
         return "node"
@@ -1052,7 +1052,7 @@ class Store:
                                        'routing.replace','routing.promote','routing.plan','provider.dns',
                                        'zone.dns','route.dns')
                            THEN 'edge'
-                         WHEN kind IN ('zone.ip-change','agent.release','zone.reconcile',
+                         WHEN kind IN ('zone.ip-change','agent.release','zone.reconcile','zone.audit',
                                        'zone.drain','zone.retire')
                            THEN 'node'
                          WHEN kind='panel.node-repair'
@@ -3318,7 +3318,7 @@ class Store:
                                        'routing.replace','routing.promote','routing.plan','provider.dns',
                                        'zone.dns','route.dns')
                        THEN 'edge'
-                     WHEN kind IN ('zone.ip-change','agent.release','zone.reconcile',
+                     WHEN kind IN ('zone.ip-change','agent.release','zone.reconcile','zone.audit',
                                    'zone.drain','zone.retire')
                        THEN 'node'
                      WHEN kind='panel.node-repair'

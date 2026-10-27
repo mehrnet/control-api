@@ -78,6 +78,39 @@ class MaintenanceScheduleRunner:
             priority=15,
         )
 
+    def server_audits(self) -> None:
+        """Schedule isolated, leased audits instead of probing a fleet inline."""
+        service = self.services
+        interval = max(300, int(service.settings.deep_audit_interval_seconds))
+        while not service.stop_event.is_set():
+            started = time.monotonic()
+            try:
+                queued = []
+                for server in service.store.zone_connections():
+                    server_id = str(server["zone_id"])
+                    job = service.store.enqueue_reconciliation(
+                        f"zone-audit:{server_id}", "zone.audit",
+                        scope_type="zone", scope_id=server_id,
+                        trigger="scheduled.server-audit", priority=20,
+                        payload={"zone_id": server_id},
+                        reason="scheduled independent server drift audit",
+                        max_attempts=3,
+                    )
+                    queued.append(str(job["work_key"]))
+                service.store.record_worker_health(
+                    "server-audit-scheduler", success=True,
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                    details={"queued": len(queued), "work_keys": queued},
+                )
+            except Exception as exc:
+                service.store.record_worker_health(
+                    "server-audit-scheduler", success=False,
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                    error=str(exc),
+                )
+            if service.stop_event.wait(interval):
+                return
+
     def certificates(self) -> None:
         service = self.services
         if service.stop_event.wait(10):

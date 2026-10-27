@@ -121,6 +121,27 @@ def test_maintenance_audit_scheduler_uses_persisted_cadence() -> None:
     )
 
 
+def test_server_audit_scheduler_enqueues_one_leased_job_per_server() -> None:
+    store = Mock()
+    store.zone_connections.return_value = [
+        {"zone_id": "server-a"}, {"zone_id": "server-b"},
+    ]
+    store.enqueue_reconciliation.side_effect = lambda key, kind, **kwargs: {
+        "work_key": key,
+    }
+    value = MaintenanceScheduleRunner(MaintenanceScheduleServices(
+        store=store,
+        settings=SimpleNamespace(deep_audit_interval_seconds=300),
+        stop_event=OneCycleStop(stop_after=0),
+        enqueue_certificate=Mock(),
+    ))
+    value.server_audits()
+    assert [call.args[:2] for call in store.enqueue_reconciliation.call_args_list] == [
+        ("zone-audit:server-a", "zone.audit"),
+        ("zone-audit:server-b", "zone.audit"),
+    ]
+
+
 def test_certificate_scheduler_only_enqueues_due_certificate_jobs() -> None:
     store = Mock()
     store.due_certificates.return_value = [{

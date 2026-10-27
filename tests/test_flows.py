@@ -355,6 +355,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "status": "current", "transport": "agent-webhook",
     })
     ensure_server_manifest = Mock()
+    verify_server_current = Mock(return_value={
+        "zone_id": "server-a", "status": "verified-clean",
+    })
     reconcile_server = Mock(return_value={"status": "converged"})
     server_routing_digit = Mock(return_value=None)
     routing = Mock()
@@ -438,6 +441,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             dispatch_agent_update=dispatch_agent_update,
             settings=SimpleNamespace(),
             ensure_fleet_manifest_current=ensure_server_manifest,
+            verify_server_current=verify_server_current,
             reconcile_server=reconcile_server,
             zone_dns=zone_dns,
             routing_digit=server_routing_digit,
@@ -698,6 +702,20 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "payload": {"zone_id": "server-a", "force_node_refresh": True},
     }, "operation", lambda phase, details: None)
     assert handled and reconciled["status"] == "converged"
+    store.reachability.return_value = {}
+    handled, audited = executor.dispatch_job({
+        "kind": "zone.audit", "work_key": "zone-audit:server-a",
+        "claimed_generation": 1, "scope_id": "server-a", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and audited["status"] == "verified-clean"
+    verify_server_current.assert_called_once_with(store, server_record)
+    verify_server_current.return_value = None
+    handled, drift = executor.dispatch_job({
+        "kind": "zone.audit", "work_key": "zone-audit:server-a",
+        "claimed_generation": 2, "scope_id": "server-a", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and drift["status"] == "drift-confirmed"
+    assert drift["work_key"] == "zone-reconcile:server-a"
     handled, transitioned = executor.dispatch_job({
         "kind": "zone.role-transition", "work_key": "zone-role:server-a",
         "claimed_generation": 1,

@@ -1721,159 +1721,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "warnings": [], "timings_ms": {},
         }
         try:
-            # Stage independent servers concurrently, then expose their
-            # acknowledged state through relays. Healthy unchanged agents use
-            # the verified no-op path, while changed servers retain the strict
-            # physical-before-relay dependency barrier.
-            zones = store.zone_connections()
-            reachability = store.reachability()
-            now_ms = int(time.time() * 1000)
-
-            def offline_backoff(zone: dict[str, Any]) -> dict[str, Any] | None:
-                zone_id = str(zone["zone_id"])
-                report = reachability.get(zone_id)
-                if not report or int(report.get("consecutive_failures") or 0) < 3:
-                    return None
-                checked_at = int(report.get("checked_at_ms") or 0)
-                if now_ms - checked_at > 15 * 60 * 1000:
-                    return None
-                heartbeat = str(zone.get("last_heartbeat_at") or "")
-                if heartbeat:
-                    try:
-                        heartbeat_ms = int(datetime.fromisoformat(
-                            heartbeat.replace("Z", "+00:00")
-                        ).timestamp() * 1000)
-                        if heartbeat_ms > checked_at:
-                            return None
-                    except ValueError:
-                        pass
-                return {
-                    "zone_id": zone_id,
-                    "role": "server" if zone["role"] == "physical" else "relay",
-                    "status": "unreachable", "agent_action": "backoff",
-                    "registration_action": "skipped",
-                    "error": "agent probe suppressed after repeated reachability failures",
-                }
-
-            stage_started = time.monotonic()
-            clean_results: list[dict[str, Any]] = []
-            dirty_zone_ids: set[str] = set()
-            if zones:
-                with ThreadPoolExecutor(max_workers=min(10, len(zones))) as executor:
-                    checks = {}
-                    for zone in zones:
-                        skipped = offline_backoff(zone)
-                        if skipped is not None:
-                            clean_results.append(skipped)
-                            report["warnings"].append({
-                                "scope": str(zone["zone_id"]), "error": skipped["error"],
-                            })
-                            continue
-                        checks[executor.submit(verify_zone_current, store, zone)] = zone
-                    for future in as_completed(checks):
-                        zone = checks[future]
-                        try:
-                            clean = future.result()
-                        except Exception:
-                            clean = None
-                        if clean is None:
-                            dirty_zone_ids.add(str(zone["zone_id"]))
-                        elif clean.get("status") == "unreachable":
-                            clean_results.append(clean)
-                            report["failures"].append({
-                                "scope": str(zone["zone_id"]),
-                                "error": str(clean.get("error") or "agent unreachable"),
-                            })
-                        else:
-                            clean_results.append(clean)
-            report["zones"].extend(clean_results)
-            report["verified_clean"] = sum(
-                row.get("status") == "verified-clean" for row in clean_results
-            )
-            report["unreachable"] = sum(
-                row.get("status") == "unreachable" for row in clean_results
-            )
-            report["timings_ms"]["agent_preflight"] = round(
-                (time.monotonic() - stage_started) * 1000
-            )
-
-            def reconcile_phase(phase: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                completed: list[dict[str, Any]] = []
-                for zone in phase:
-                    zone_id = str(zone["zone_id"])
-                    queued = store.enqueue_reconciliation(
-                        f"zone-reconcile:{zone_id}", "zone.reconcile",
-                        scope_type="zone", scope_id=zone_id,
-                        trigger="maintenance.dirty-zone", priority=45,
-                        payload={"zone_id": zone_id},
-                        reason="maintenance detected local agent drift",
-                    )
-                    completed.append({
-                        "zone_id": zone_id, "status": "queued",
-                        "work_key": queued["work_key"],
-                    })
-                return completed
-
-            physical = [
-                zone for zone in zones
-                if zone["role"] == "physical" and str(zone["zone_id"]) in dirty_zone_ids
-            ]
-            relays = [
-                zone for zone in zones
-                if zone["role"] == "relay" and str(zone["zone_id"]) in dirty_zone_ids
-            ]
-            manifest_ready = True
-            stage_started = time.monotonic()
-            if physical:
-                try:
-                    report["fleet_manifest"] = refresh_fleet_manifest(settings)
-                except Exception as exc:
-                    manifest_ready = False
-                    report["failures"].append({
-                        "scope": "fleet-manifest", "error": str(exc),
-                    })
-            report["timings_ms"]["fleet_manifest"] = round(
-                (time.monotonic() - stage_started) * 1000
-            )
-            stage_started = time.monotonic()
-            physical_results = reconcile_phase(physical) if manifest_ready else []
-            report["timings_ms"]["physical_reconcile"] = round(
-                (time.monotonic() - stage_started) * 1000
-            )
-            report["zones"].extend(physical_results)
-            physical_failures = {
-                str(row["scope"]) for row in report["failures"]
-                if str(row.get("scope")) in {str(zone["zone_id"]) for zone in physical}
-            }
-            if not manifest_ready:
-                report["failures"].append({
-                    "scope": "relay-stage",
-                    "error": "relay staging skipped because the fleet manifest failed",
-                })
-            else:
-                dependencies = store.relay_route_dependencies()
-                ready_relays = []
-                for relay in relays:
-                    relay_id = str(relay["zone_id"])
-                    failed_dependencies = sorted(
-                        dependencies.get(relay_id, set()) & physical_failures
-                    )
-                    if failed_dependencies:
-                        report["failures"].append({
-                            "scope": relay_id,
-                            "error": (
-                                "relay staging skipped; physical dependencies failed: "
-                                + ", ".join(failed_dependencies)
-                            ),
-                        })
-                    else:
-                        ready_relays.append(relay)
-                stage_started = time.monotonic()
-                report["zones"].extend(reconcile_phase(ready_relays))
-                report["timings_ms"]["relay_reconcile"] = round(
-                    (time.monotonic() - stage_started) * 1000
-                )
-
             # Routing owns plan construction, candidate evaluation, panel
             # writes and verification. DNS follows that retained generation.
             stage_started = time.monotonic()
@@ -2579,6 +2426,10 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 "maintenance-audit-scheduler", maintenance_schedules.audit,
             )
             app.state.o3_maintenance_audit = worker
+            worker = start_worker(
+                "server-audit-scheduler", maintenance_schedules.server_audits,
+            )
+            app.state.o3_server_audit = worker
             worker = start_worker(
                 "orphan-cleanup-scheduler", maintenance_schedules.orphan_cleanup,
             )
@@ -5120,6 +4971,7 @@ exec sudo "$tmp"
             dispatch_agent_update=dispatch_agent_update,
             settings=settings,
             ensure_fleet_manifest_current=ensure_fleet_manifest_current,
+            verify_server_current=verify_zone_current,
             reconcile_server=reconcile_zone,
             zone_dns=zone_dns,
             routing_digit=routing_digit,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Callable
 import urllib.error
 
@@ -16,6 +17,7 @@ class ServerFlowServices:
     dispatch_agent_update: Callable[[str, str], dict[str, Any]]
     settings: Any
     ensure_fleet_manifest_current: Callable[..., Any]
+    verify_server_current: Callable[..., dict[str, Any] | None]
     reconcile_server: Callable[..., dict[str, Any]]
     zone_dns: Any
     routing_digit: Callable[[dict[str, Any], str, Any], int | None]
@@ -133,6 +135,73 @@ def register_server_operations(
             force_node_refresh=bool(payload.get("force_node_refresh")),
             operation_id=context.operation_id,
         )
+
+    def audit_server(context: OperationContext,
+                     payload: dict[str, Any]) -> dict[str, Any]:
+        """Verify one server and queue convergence only for confirmed drift."""
+        job = context.job or {}
+        server_id = str(payload.get("zone_id") or job.get("scope_id") or "")
+        if not server_id:
+            raise ValueError("server audit job has no server id")
+        server = services.store.zone_connection(server_id)
+        if server is None:
+            return {"server_id": server_id, "status": "missing"}
+
+        reachability = services.store.reachability().get(server_id) or {}
+        checked_at = int(reachability.get("checked_at_ms") or 0)
+        recent_failure = (
+            int(reachability.get("consecutive_failures") or 0) >= 3
+            and checked_at > 0
+            and int(datetime.now().timestamp() * 1000) - checked_at <= 15 * 60 * 1000
+        )
+        heartbeat_after_failure = False
+        heartbeat = str(server.get("last_heartbeat_at") or "")
+        if heartbeat and recent_failure:
+            try:
+                heartbeat_after_failure = int(datetime.fromisoformat(
+                    heartbeat.replace("Z", "+00:00")
+                ).timestamp() * 1000) > checked_at
+            except ValueError:
+                heartbeat_after_failure = False
+        if recent_failure and not heartbeat_after_failure:
+            context.mark("server-backoff", {
+                "server_id": server_id,
+                "consecutive_failures": int(
+                    reachability.get("consecutive_failures") or 0
+                ),
+            })
+            return {
+                "server_id": server_id,
+                "status": "unreachable",
+                "agent_action": "backoff",
+                "registration_action": "skipped",
+                "error": (
+                    "agent probe suppressed after repeated reachability failures"
+                ),
+            }
+
+        context.mark("server-verify", {"server_id": server_id})
+        verified = services.verify_server_current(services.store, server)
+        if verified is not None:
+            return verified
+
+        queued = services.store.enqueue_reconciliation(
+            f"zone-reconcile:{server_id}", "zone.reconcile",
+            scope_type="zone", scope_id=server_id,
+            trigger="server.audit", priority=45,
+            payload={"zone_id": server_id},
+            reason="server audit confirmed local agent drift",
+        )
+        context.mark("server-reconcile-queued", {
+            "server_id": server_id,
+            "work_key": queued["work_key"],
+        })
+        return {
+            "server_id": server_id,
+            "status": "drift-confirmed",
+            "reconciliation": "queued",
+            "work_key": queued["work_key"],
+        }
 
     def transition_role(context: OperationContext,
                         payload: dict[str, Any]) -> dict[str, Any]:
@@ -378,6 +447,7 @@ def register_server_operations(
     registry.register("servers", "classify", classify_server)
     registry.register("servers", "agent.release", release_agent)
     registry.register("servers", "reconcile", reconcile_server)
+    registry.register("servers", "audit", audit_server)
     registry.register("servers", "role.transition", transition_role)
     registry.register("servers", "drain", drain_server)
     registry.register("servers", "retire", retire_server)
@@ -385,6 +455,7 @@ def register_server_operations(
     registry.bind_job_kind("zone.classify", "servers", "classify")
     registry.bind_job_kind("agent.release", "servers", "agent.release")
     registry.bind_job_kind("zone.reconcile", "servers", "reconcile")
+    registry.bind_job_kind("zone.audit", "servers", "audit")
     registry.bind_job_kind(
         "zone.role-transition", "servers", "role.transition",
     )
