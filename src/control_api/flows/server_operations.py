@@ -142,6 +142,7 @@ class ServerFlowServices:
     retire_node_registrations: Callable[..., dict[str, Any]]
     cleanup_orphan_panel_nodes: Callable[..., dict[str, Any]]
     execute_agent_command: Callable[..., dict[str, Any]]
+    read_agent_status: Callable[[dict[str, Any]], dict[str, Any]]
     write_agent_file: Callable[..., dict[str, Any]]
     blob_spool: Any
 
@@ -152,6 +153,26 @@ def register_server_operations(
     services: ServerFlowServices,
 ) -> None:
     """Register agent-driven managed-server operations."""
+
+    def connection_server(context: OperationContext) -> tuple[str, dict[str, Any]]:
+        connection_id = str(context.connection_id or "")
+        if not connection_id.startswith("server:"):
+            raise ValueError("server flow operation requires a server connection")
+        server_id = connection_id.split(":", 1)[1].strip()
+        if not server_id:
+            raise ValueError("server connection has no server id")
+        server = services.store.zone_connection(server_id)
+        if server is None:
+            raise ValueError("managed server no longer exists")
+        return server_id, server
+
+    def read_server_status(context: OperationContext,
+                           config: dict[str, Any]) -> dict[str, Any]:
+        server_id, server = connection_server(context)
+        return {
+            "server_id": server_id,
+            "status": services.read_agent_status(server),
+        }
 
     def apply_endpoint(context: OperationContext,
                        payload: dict[str, Any]) -> dict[str, Any]:
@@ -648,6 +669,7 @@ def register_server_operations(
         })
         return result
 
+    registry.register("servers", "status.read", read_server_status)
     registry.register("servers", "endpoint.apply", apply_endpoint)
     registry.register("servers", "classify", classify_server)
     registry.register("servers", "agent.release", release_agent)

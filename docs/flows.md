@@ -10,7 +10,8 @@ flows may also be submitted to the controller's durable leased queue.
 
 Execution is deliberately incremental. Runtime bindings cover retained panel
 reads, direct account-scoped Radar reads, coalesced scans, panel mutations,
-and evidence-gated node recovery.
+provider-scoped DNS and compute reads, managed-server agent status, and
+evidence-gated node recovery.
 Operations without a trusted runtime binding fail closed. Every run is pinned
 to its submitted flow version, revalidates current account permissions before
 execution, and persists individual step state so a leased retry can resume

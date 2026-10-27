@@ -97,6 +97,31 @@ def register_compute_operations(
 ) -> None:
     """Bind provider I/O to the generic leased Flow executor."""
 
+    def connection_provider(context: OperationContext) -> str:
+        connection_id = str(context.connection_id or "")
+        if not connection_id.startswith("compute:"):
+            raise ValueError("compute flow operation requires a compute connection")
+        provider_id = connection_id.split(":", 1)[1].strip()
+        if not provider_id:
+            raise ValueError("compute connection has no provider id")
+        if not any(
+            str(item.get("id") or "") == provider_id
+            for item in services.server_providers.list()
+        ):
+            raise ValueError("compute provider no longer exists")
+        return provider_id
+
+    def list_instances(
+        context: OperationContext, config: dict[str, Any],
+    ) -> dict[str, Any]:
+        provider_id = connection_provider(context)
+        result = services.server_providers.resources(provider_id, "servers")
+        return {
+            "provider_id": provider_id,
+            **dict(result),
+            "instances": list(result.get("resources") or []),
+        }
+
     def sync_provider(
         context: OperationContext, payload: dict[str, Any],
     ) -> dict[str, Any]:
@@ -247,6 +272,7 @@ def register_compute_operations(
                 )
         return result
 
+    registry.register("compute", "instances.list", list_instances)
     registry.register("compute", "provider.sync", sync_provider)
     registry.register("compute", "provider.action", execute_action)
     registry.register("compute", "floating-ip.recover", recover_floating_ip)

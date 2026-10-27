@@ -3735,6 +3735,7 @@ exec sudo "$tmp"
             retire_node_registrations=retire_node_registrations,
             cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
             execute_agent_command=bedrock.execute,
+            read_agent_status=bedrock.status,
             write_agent_file=bedrock.write_file,
             blob_spool=flow_blob_spool,
         ),

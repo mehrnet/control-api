@@ -87,7 +87,7 @@ CORE_MODULES: tuple[dict[str, Any], ...] = (
         "required_scopes": ("domains", "domains:admin", "providers:admin"),
         "mutation_scopes": ("domains:admin", "providers:admin"),
         "operations": (
-            _operation("records.list", "List DNS records", "query"),
+            _operation("records.list", "List DNS records", "query", executable=True),
             _operation("records.upsert", "Create or update record", "action", mutating=True),
             _operation("records.delete", "Delete record", "action", mutating=True),
         ),
@@ -101,7 +101,7 @@ CORE_MODULES: tuple[dict[str, Any], ...] = (
         ),
         "mutation_scopes": ("compute:admin", "servers:admin", "providers:admin"),
         "operations": (
-            _operation("instances.list", "List instances", "query"),
+            _operation("instances.list", "List instances", "query", executable=True),
             _operation("instances.power", "Change power state", "action", mutating=True),
             _operation("ipv4.rotate", "Rotate primary IPv4", "action", mutating=True),
             _operation("floating-ip.allocate", "Allocate floating IPv4", "action", mutating=True),
@@ -114,7 +114,7 @@ CORE_MODULES: tuple[dict[str, Any], ...] = (
         "required_scopes": ("fleet:admin", "o3:admin", "servers:admin"),
         "mutation_scopes": ("fleet:admin", "o3:admin", "servers:admin"),
         "operations": (
-            _operation("status.read", "Read agent status", "query"),
+            _operation("status.read", "Read agent status", "query", executable=True),
             _operation("reconcile.request", "Request reconciliation", "action", mutating=True),
         ),
     },

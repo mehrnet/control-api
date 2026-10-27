@@ -197,6 +197,31 @@ def register_dns_operations(
 ) -> None:
     """Register retained DNS-intent application jobs."""
 
+    def connection_provider(context: OperationContext) -> str:
+        connection_id = str(context.connection_id or "")
+        if not connection_id.startswith("domain:"):
+            raise ValueError("DNS flow operation requires a domain connection")
+        provider_id = connection_id.split(":", 1)[1].strip()
+        if not provider_id:
+            raise ValueError("domain connection has no provider id")
+        _require_domain_provider(services.providers, provider_id)
+        return provider_id
+
+    def list_records(context: OperationContext,
+                     config: dict[str, Any]) -> dict[str, Any]:
+        provider_id = connection_provider(context)
+        zone_id = str(config.get("zone_id") or "").strip()
+        if not zone_id:
+            raise ValueError("DNS record listing requires a zone_id")
+        _require_provider_zone(services.providers, provider_id, zone_id)
+        records = services.providers.records(provider_id, zone_id)
+        return {
+            "provider_id": provider_id,
+            "zone_id": zone_id,
+            "records": records,
+            "read_only": True,
+        }
+
     def apply_provider_batch(context: OperationContext,
                              payload: dict[str, Any]) -> dict[str, Any]:
         zone_ids = {
@@ -293,6 +318,7 @@ def register_dns_operations(
         services.providers.delete_record(provider_id, zone_id, record_id)
         return {"status": "deleted", "deleted": True, "record_id": record_id}
 
+    registry.register("domains", "records.list", list_records)
     registry.register("domains", "provider.apply", apply_provider_batch)
     registry.register("domains", "zone.apply", apply_zone)
     registry.register("domains", "route.apply", apply_route)

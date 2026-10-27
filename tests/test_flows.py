@@ -6,7 +6,8 @@ from unittest.mock import Mock
 
 from control_api.flows import (
     ComputeFlowServices, DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
-    MaintenanceFlowServices, NotificationFlowServices, OperationRegistry,
+    MaintenanceFlowServices, NotificationFlowServices, OperationContext,
+    OperationRegistry,
     PanelFlowServices, RadarFlowServices,
     RoutingFlowServices, ScopeFlowServices, ServerFlowServices, build_module_catalog,
     enqueue_routing_operation, register_controller_operations,
@@ -476,6 +477,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     cleanup_server_orphans = Mock(return_value={"removed": 1, "failures": []})
     cleanup_scope_orphans = Mock(return_value={"removed": 1, "failures": []})
     execute_agent_command = Mock()
+    read_agent_status = Mock(return_value={
+        "node_id": "server-a", "version": "v1.2.3", "status": "ok",
+    })
     write_agent_file = Mock()
     blob_spool = Mock()
     edge_lifecycle = Mock()
@@ -584,6 +588,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             retire_node_registrations=retire_registrations,
             cleanup_orphan_panel_nodes=cleanup_server_orphans,
             execute_agent_command=execute_agent_command,
+            read_agent_status=read_agent_status,
             write_agent_file=write_agent_file,
             blob_spool=blob_spool,
         ),
@@ -627,6 +632,23 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         repository, operations, catalog_for,
         lambda account_id: principal(account_id),
     )
+
+    server_status = operations.execute(
+        "servers", "status.read",
+        OperationContext(
+            account_id="root", actor="root", operation_id="operation",
+            run_id="run", step_id="status",
+            connection_id="server:server-a",
+        ),
+        {},
+    )
+    assert server_status == {
+        "server_id": "server-a",
+        "status": {
+            "node_id": "server-a", "version": "v1.2.3", "status": "ok",
+        },
+    }
+    read_agent_status.assert_called_once_with(server_record)
 
     def dispatch(kind: str):
         return executor.dispatch_job({
