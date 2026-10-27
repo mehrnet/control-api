@@ -7,7 +7,7 @@ from unittest.mock import Mock
 from control_api.flows import (
     ComputeFlowServices, DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, NotificationFlowServices, OperationRegistry,
-    PanelFlowServices,
+    PanelFlowServices, RadarFlowServices,
     RoutingFlowServices, ScopeFlowServices, ServerFlowServices, build_module_catalog,
     enqueue_routing_operation, register_controller_operations,
 )
@@ -615,6 +615,11 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         ),
         notifications=NotificationFlowServices(
             store=store, notification_service=notification_service,
+        ),
+        radar=RadarFlowServices(
+            load_setting=Mock(return_value={"enabled": False}),
+            client_factory=Mock(),
+            current_config_probes=Mock(),
         ),
     )
     repository = FlowRepository(Store(tmp_path / "panel-jobs.sqlite3").connect)

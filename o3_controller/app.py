@@ -103,6 +103,7 @@ from control_api.flows import (
     PanelScheduleRunner, PanelScheduleServices, RoutingFlowServices,
     RadarImportServices, RadarMonitoringImporter,
     RadarIntegrationServices, RadarMonitoringIntegration,
+    RadarFlowServices,
     ScopeFlowServices, ServerFlowServices, build_module_catalog,
     accept_domain_record_operation, accept_notification_operation,
     create_flow_router,
@@ -3765,6 +3766,11 @@ exec sudo "$tmp"
         ),
         notifications=NotificationFlowServices(
             store=store, notification_service=notification_service,
+        ),
+        radar=RadarFlowServices(
+            load_setting=radar_monitoring_setting,
+            client_factory=RadarClient,
+            current_config_probes=current_subscription_config_probes,
         ),
     )
 

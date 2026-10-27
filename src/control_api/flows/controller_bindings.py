@@ -12,6 +12,7 @@ from .notification_operations import (
     register_notification_operations,
 )
 from .panel_operations import PanelFlowServices, register_panel_operations
+from .radar_operations import RadarFlowServices, register_radar_operations
 from .routing_operations import RoutingFlowServices, register_routing_operations
 from .server_operations import ServerFlowServices, register_server_operations
 from .scope_operations import ScopeFlowServices, register_scope_operations
@@ -28,6 +29,7 @@ def register_controller_operations(
     routing: RoutingFlowServices,
     compute: ComputeFlowServices,
     notifications: NotificationFlowServices,
+    radar: RadarFlowServices,
 ) -> None:
     """Compose controller-backed operations into the generic Flow engine.
 
@@ -44,6 +46,7 @@ def register_controller_operations(
     register_routing_operations(registry, services=routing)
     register_compute_operations(registry, services=compute)
     register_notification_operations(registry, services=notifications)
+    register_radar_operations(registry, services=radar)
 
 
 __all__ = [
@@ -52,6 +55,7 @@ __all__ = [
     "MaintenanceFlowServices",
     "NotificationFlowServices",
     "PanelFlowServices",
+    "RadarFlowServices",
     "RoutingFlowServices",
     "ServerFlowServices",
     "ScopeFlowServices",

@@ -65,9 +65,9 @@ CORE_MODULES: tuple[dict[str, Any], ...] = (
         "icon": "activity",
         "required_scopes": ("monitoring", "radar"),
         "operations": (
-            _operation("checks.latest", "Read latest checks", "query"),
-            _operation("checks.window", "Read a check window", "query"),
-            _operation("probe.status", "Read probe status", "query"),
+            _operation("checks.latest", "Read latest checks", "query", executable=True),
+            _operation("checks.window", "Read a check window", "query", executable=True),
+            _operation("probe.status", "Read probe status", "query", executable=True),
         ),
     },
     {
