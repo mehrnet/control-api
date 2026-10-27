@@ -265,7 +265,8 @@ def test_flow_repository_adds_execution_result_to_existing_run_table(tmp_path: P
 def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -> None:
     store = Mock()
     store.panel_config.return_value = SimpleNamespace(
-        id="a", panel_type="xui", version_host_id="revision-host",
+        id="a", name="Panel A", base_url="https://panel-a.test",
+        panel_type="xui", version_host_id="revision-host",
     )
     store.controller_setting.side_effect = lambda key, default=None: (
         0 if key in {
@@ -285,11 +286,19 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             "diagnosis": "panel_node_disconnected", "agent_state": "online",
         }]},
     }
+    store.record_panel_node_health_evidence.return_value = {
+        "observed": 1, "confirmed": 0, "incidents": [],
+    }
+    store.publish_panel_inventory.return_value = {
+        "scan_id": 17, "routing_changed": False, "held": False,
+        "evidence": {},
+    }
     enqueue_scan = Mock(return_value={"work_key": "panel:a", "generation": 2})
-    scan_inventory = Mock(return_value=17)
     record_budget = Mock()
-    node_audit = Mock(return_value={"panel_id": "a", "status": "healthy"})
     client = Mock()
+    client.return_value.scan.return_value = {
+        "hosts": [], "inbounds": [], "nodes": [], "errors": [],
+    }
     client.return_value.fingerprint.return_value = "new"
     client.return_value.audit_native_inbound_clients.return_value = {
         "changed": 2, "errors": [],
@@ -443,21 +452,25 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             store=store,
             retained_inventory=Mock(),
             enqueue_panel_scan=enqueue_scan,
-            scan_panel_inventory=scan_inventory,
             panel_nonessential_deferred=lambda panel_id: 0,
             record_panel_budget=record_budget,
             panel_client=client,
-            run_panel_node_audit=node_audit,
             execute_panel_action=execute_action,
             host_workflow=host_workflow,
             operation_event=Mock(),
             versioning=versioning,
             backend_versioning=backend_versioning,
-            settings=SimpleNamespace(),
+            settings=SimpleNamespace(
+                observation_only=True,
+                scan_interval_seconds=300,
+                panel_slow_threshold_ms=1_000,
+            ),
             fleet_manifest_lock=threading.Lock(),
             ensure_fleet_manifest_current=ensure_manifest,
             refresh_node_registrations=refresh_registrations,
             verify_node_registrations=verify_registrations,
+            snapshot_lock=threading.Lock(),
+            inventory_scan_guard=threading.Lock(),
         ),
         maintenance=MaintenanceFlowServices(
             store=store,
@@ -573,7 +586,8 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     assert handled and fingerprint["changed"] is True
     assert fingerprint["scan_job"] == "panel:a"
     handled, audit = dispatch("panel.node-audit")
-    assert handled and audit["status"] == "healthy"
+    assert handled and audit["panel_id"] == "a"
+    assert audit["audit"]["observed"] == 1
     handled, xui = dispatch("panel.xui-client-audit")
     assert handled and xui["changed"] == 2
     handled, hosts = dispatch("host.manage")
@@ -841,11 +855,10 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         },
     }, "operation", lambda phase, details: None)
     assert handled and finalized["status"] == "converged"
-    scan_inventory.assert_called_once_with(
-        wait_seconds=120, panel_id="a", operation_id="operation",
-    )
+    client.return_value.scan.assert_called_once_with()
+    store.publish_panel_inventory.assert_called_once()
     store.save_controller_setting.assert_any_call("panel_fingerprint:a", "new")
-    node_audit.assert_called_once_with("a", operation_id="operation")
+    assert store.record_panel_node_health_evidence.call_count == 1
     host_workflow.run.assert_called_once_with("a", "operation")
     assert execute_action.call_args.kwargs["payload"] == {"panel_id": "a"}
     assert versioning.process_due.call_count == 2

@@ -1296,83 +1296,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         store.request_panel_inventory(panel_id)
         return job
 
-    def run_panel_node_audit(panel_id: str, *, scan_id: int | None = None,
-                             allow_repair: bool = True,
-                             operation_id: str | None = None) -> dict[str, Any]:
-        """Correlate retained panel state with fresh agent telemetry.
-
-        This read-only audit runs independently from inventory fetching. Only
-        confirmed registration failures create a narrowly scoped mutation.
-        Container/listener recovery remains owned by the affected agent.
-        """
-        health = store.panel_node_registration_health(panel_id).get(panel_id, {})
-        audit = store.record_panel_node_health_evidence(
-            panel_id, health, scan_id=scan_id,
-        )
-        queued: list[str] = []
-        panel_type = str(health.get("panel_type") or "managed")
-        repair_batch_id = f"{panel_id}:{int(time.time() * 1000)}"
-        if allow_repair and health.get("authoritative"):
-            for incident in audit.get("incidents") or []:
-                if not incident.get("confirmed") or incident.get("event_type") not in {
-                    "node.health.panel_registration_missing",
-                    "node.health.panel_node_disconnected",
-                    "node.health.local_data_plane_unhealthy",
-                }:
-                    continue
-                evidence = incident.get("evidence") or {}
-                if evidence.get("agent_state") != "online":
-                    continue
-                zone_id = str(evidence.get("zone_id") or "")
-                container_name = str(evidence.get("container_name") or "")
-                if not zone_id:
-                    continue
-                job = store.enqueue_reconciliation(
-                    f"panel-node-repair:{panel_id}:{zone_id}:{container_name or 'default'}",
-                    "panel.node-repair", scope_type="panel-node",
-                    scope_id=f"{panel_id}:{zone_id}:{container_name}",
-                    trigger="panel.node-health", priority=105, max_attempts=3,
-                    lane="recovery", exclusion_key=(
-                        f"panel-repair:{panel_id}" if panel_type == "xui"
-                        else f"panel-node:{panel_id}:{zone_id}"
-                    ),
-                    payload={
-                        "panel_id": panel_id, "zone_id": zone_id,
-                        "container_name": container_name,
-                        "panel_type": panel_type,
-                        "repair_batch_id": repair_batch_id,
-                        "repair_strategy": (
-                            "serialized-panel" if panel_type == "xui"
-                            else "parallel-independent-tuples"
-                        ),
-                        "incident_key": incident.get("incident_key"),
-                        "deadline_at_ms": int(time.time() * 1000) + 10 * 60_000,
-                    },
-                    reason=(
-                        f"confirmed targeted registration recovery for {panel_id}/"
-                        f"{zone_id}/{container_name or 'default'}"
-                    ),
-                )
-                queued.append(str(job["work_key"]))
-        operation_event(
-            operation_id, "panel.node-health",
-            f"Correlated master and agent evidence for {panel_id}",
-            level="warning" if audit.get("observed") else "info",
-            details={
-                "panel_id": panel_id, "scan_id": scan_id,
-                "expected": health.get("expected", 0),
-                "healthy": sum(
-                    item.get("diagnosis") == "healthy"
-                    for item in health.get("evidence", [])
-                ),
-                "observed_incidents": audit.get("observed", 0),
-                "confirmed_incidents": audit.get("confirmed", 0),
-                "queued_repairs": queued, "evidence": health.get("evidence", []),
-            },
-        )
-        return {"panel_id": panel_id, "scan_id": scan_id, "health": health,
-                "audit": audit, "queued_repairs": queued}
-
     def host_management_authority(panel_id: str) -> tuple[bool, str | None]:
         config = store.panel_config(panel_id)
         if config is None:
@@ -1419,222 +1342,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             payload={"panel_id": panel_id, "domain": domain, "force": force},
             reason=f"certificate issuance requested for {domain}", max_attempts=3,
         )
-
-    def scan_panel_inventory(*, panel_id: str, wait_seconds: float = 0,
-                             operation_id: str | None = None) -> int:
-        """Fetch one panel independently, then commit a fleet snapshot briefly.
-
-        Network I/O deliberately happens before the snapshot lock. An offline
-        panel therefore cannot block another panel's fetch, DNS work, or edge
-        remediation, and a failed fetch leaves the latest good snapshot intact.
-        """
-        panel = store.panel_config(panel_id)
-        if panel is None:
-            raise KeyError(panel_id)
-        store.start_panel_inventory(panel_id)
-        started = time.monotonic()
-        operation_event(
-            operation_id, "scan.panel", f"Scanning {panel.name}",
-            details={"panel_id": panel.id, "phase": "fetch"},
-        )
-        try:
-            result = panel_client(panel).scan()
-        except Exception as exc:
-            failure_duration_ms = round((time.monotonic() - started) * 1000)
-            record_panel_budget(
-                panel_id, "scan", failure_duration_ms,
-                success=False,
-            )
-            store.fail_panel_inventory(panel_id, str(exc))
-            store.record_panel_scan_failure_evidence(
-                panel_id, str(exc), duration_ms=failure_duration_ms,
-            )
-            store.record_worker_health(
-                f"inventory-{panel.id}", success=False,
-                duration_ms=failure_duration_ms,
-                error=str(exc), details={"panel_id": panel.id, "phase": "fetch"},
-            )
-            operation_event(
-                operation_id, "scan.panel.failed",
-                f"Inventory failed for {panel.name}", level="error",
-                details={"panel_id": panel.id, "error": str(exc),
-                         "preserved_last_good": True},
-            )
-            # The panel transport failed, but agent-side evidence remains
-            # valuable. Correlate it with the retained last-good master
-            # snapshot without scheduling mutations from stale inventory.
-            run_panel_node_audit(
-                panel_id, scan_id=None, allow_repair=False,
-                operation_id=operation_id,
-            )
-            raise
-
-        fetch_duration_ms = round((time.monotonic() - started) * 1000)
-        record_panel_budget(
-            panel_id, "scan", fetch_duration_ms,
-            success=not bool(result.get("errors") or []),
-        )
-
-        wait_seconds = max(0.0, float(wait_seconds))
-        wait_started = time.monotonic()
-        acquired = (
-            lock.acquire(timeout=wait_seconds)
-            if wait_seconds else lock.acquire(blocking=False)
-        )
-        if not acquired:
-            raise HTTPException(status_code=409, detail="snapshot commit busy")
-        remaining_wait = max(0.0, wait_seconds - (time.monotonic() - wait_started))
-        distributed_acquired = False
-        scan_id: int | None = None
-        try:
-            distributed_acquired = inventory_scan_guard.acquire(timeout=remaining_wait)
-            if not distributed_acquired:
-                raise HTTPException(status_code=409, detail="snapshot commit busy")
-            config = {
-                "id": panel.id, "name": panel.name, "base_url": panel.base_url,
-            }
-            failures = [str(value) for value in result.get("errors") or []]
-            canonical = json.dumps(result, sort_keys=True, separators=(",", ":"),
-                                   ensure_ascii=False, default=str)
-            routing_value = {
-                key: result.get(key)
-                for key in ("hosts", "inbounds", "nodes", "egress_outbounds",
-                            "inbound_egress_bindings")
-                if key in result
-            }
-            routing_canonical = json.dumps(
-                routing_value, sort_keys=True, separators=(",", ":"),
-                ensure_ascii=False, default=str,
-            )
-            publication = store.publish_panel_inventory(
-                config, result,
-                content_hash=hashlib.sha256(canonical.encode()).hexdigest(),
-                routing_hash=hashlib.sha256(routing_canonical.encode()).hexdigest(),
-                next_due_seconds=max(60, settings.scan_interval_seconds),
-                duration_ms=fetch_duration_ms,
-                slow_threshold_ms=settings.panel_slow_threshold_ms,
-            )
-            scan_id = int(publication["scan_id"])
-            if (
-                not settings.observation_only
-                and not failures
-                and publication["routing_changed"]
-            ):
-                store.enqueue_reconciliation(
-                    f"panel-inventory:{panel_id}", "panel.inventory",
-                    scope_type="panel", scope_id=panel_id,
-                    trigger="inventory.scan", priority=70,
-                    payload={"panel_id": panel_id, "scan_id": scan_id},
-                    reason=f"forwarding inventory changed in scan {scan_id}",
-                )
-            duration_ms = round((time.monotonic() - started) * 1000)
-            store.record_worker_health(
-                f"inventory-{panel.id}", success=not failures,
-                duration_ms=duration_ms, error="\n".join(failures) or None,
-                details={"panel_id": panel.id, "scan_id": scan_id,
-                         "phase": "complete",
-                         "status": "held" if publication.get("held") else (
-                             "degraded" if failures else "ok"
-                         ),
-                         "evidence": publication.get("evidence", {})},
-            )
-            operation_event(
-                operation_id, "scan.panel.complete",
-                f"Inventory received from {panel.name}",
-                level="warning" if failures or publication.get("held") else "info",
-                details={"scan_id": scan_id, "panel_id": panel.id,
-                         "warnings": len(failures),
-                         "publication_held": bool(publication.get("held")),
-                         "evidence": publication.get("evidence", {})},
-            )
-            # Observation-only scans retain current inventory and usage, but
-            # must never fan out into convergence work or a control-plane
-            # node audit against the upstream panel.
-            if not settings.observation_only:
-                resumable = []
-                for intent in store.managed_host_intents(
-                    panel_id, actionable_only=True,
-                ):
-                    host = store.published_panel_host(
-                        panel_id, str(intent["host_id"]),
-                    )
-                    if host is None:
-                        continue
-                    disabled = bool(
-                        host.get("is_disabled") or host.get("isDisabled")
-                    )
-                    if not bool(intent["desired_managed"]) or not disabled:
-                        resumable.append(str(intent["host_id"]))
-                if resumable:
-                    store.enqueue_reconciliation(
-                        f"host-manage:{panel_id}", "host.manage",
-                        scope_type="panel", scope_id=panel_id,
-                        trigger="panel.inventory.published", priority=80,
-                        payload={"panel_id": panel_id},
-                        reason=(
-                            "published inventory made managed-host intent "
-                            "actionable: " + ", ".join(resumable[:20])
-                        ),
-                    )
-                run_panel_node_audit(
-                    panel_id, scan_id=scan_id, operation_id=operation_id,
-                )
-            return scan_id
-        except Exception as exc:
-            store.fail_panel_inventory(panel_id, str(exc))
-            raise
-        finally:
-            if distributed_acquired:
-                inventory_scan_guard.release()
-            lock.release()
-
-    def scan_all(*, wait_seconds: float = 0,
-                 panel_id: str | None = None,
-                 operation_id: str | None = None) -> int:
-        """Compatibility wrapper over atomic per-panel publication.
-
-        A fleet request is intentionally a sequence of independent retained
-        generations. One unavailable panel cannot roll back or hide successful
-        publications from the others, and no network request runs while the
-        snapshot publication lock is held.
-        """
-        started = time.monotonic()
-        panels = store.panel_configs()
-        if panel_id is not None:
-            panels = [panel for panel in panels if panel.id == panel_id]
-            if not panels:
-                raise KeyError(panel_id)
-        failures: list[str] = []
-        published: list[int] = []
-        for panel in panels:
-            try:
-                published.append(scan_panel_inventory(
-                    panel_id=panel.id, wait_seconds=wait_seconds,
-                    operation_id=operation_id,
-                ))
-            except Exception as exc:
-                failures.append(f"{panel.id}: {exc}")
-                if panel_id is not None:
-                    raise
-        if not published:
-            raise RuntimeError("no panel inventory generation was published")
-        scan_id = published[-1]
-        store.record_worker_health(
-            "inventory", success=not failures,
-            duration_ms=round((time.monotonic() - started) * 1000),
-            error="\n".join(failures) or None,
-            details={"scan_id": scan_id, "published_scan_ids": published,
-                     "status": "degraded" if failures else "ok",
-                     "scope": panel_id or "all"},
-        )
-        operation_event(
-            operation_id, "scan.complete", "Fresh inventory scan completed",
-            level="warning" if failures else "info",
-            details={"scan_id": scan_id, "published_scan_ids": published,
-                     "status": "degraded" if failures else "ok",
-                     "failure_count": len(failures)},
-        )
-        return scan_id
 
     panel_schedules = PanelScheduleRunner(PanelScheduleServices(
         store=store,
@@ -4206,11 +3913,9 @@ exec sudo "$tmp"
             store=store,
             retained_inventory=retained_inventory,
             enqueue_panel_scan=enqueue_panel_scan,
-            scan_panel_inventory=scan_panel_inventory,
             panel_nonessential_deferred=panel_nonessential_deferred,
             record_panel_budget=record_panel_budget,
             panel_client=panel_client,
-            run_panel_node_audit=run_panel_node_audit,
             execute_panel_action=execute_panel_action,
             host_workflow=host_workflow,
             operation_event=operation_event,
@@ -4221,6 +3926,8 @@ exec sudo "$tmp"
             ensure_fleet_manifest_current=ensure_fleet_manifest_current,
             refresh_node_registrations=refresh_node_registrations,
             verify_node_registrations=verify_node_registrations,
+            snapshot_lock=lock,
+            inventory_scan_guard=inventory_scan_guard,
         ),
         maintenance=MaintenanceFlowServices(
             store=store,
@@ -7156,7 +6863,6 @@ exec sudo "$tmp"
     app.state.o3_settings = settings
     app.state.o3_store = store
     app.state.o3_incarnations = incarnations
-    app.state.o3_scan = scan_all
     @asynccontextmanager
     async def lifespan_context(_: FastAPI):
         nonlocal worker_supervisor

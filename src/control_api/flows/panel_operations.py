@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -12,11 +14,9 @@ class PanelFlowServices:
     store: Any
     retained_inventory: Any
     enqueue_panel_scan: Callable[..., dict[str, Any]]
-    scan_panel_inventory: Callable[..., int]
     panel_nonessential_deferred: Callable[[str], int]
     record_panel_budget: Callable[..., None]
     panel_client: Callable[[Any], Any]
-    run_panel_node_audit: Callable[..., dict[str, Any]]
     execute_panel_action: Callable[..., dict[str, Any]]
     host_workflow: Any
     operation_event: Callable[..., Any]
@@ -27,6 +27,8 @@ class PanelFlowServices:
     ensure_fleet_manifest_current: Callable[..., Any]
     refresh_node_registrations: Callable[..., dict[str, Any]]
     verify_node_registrations: Callable[..., dict[str, Any]]
+    snapshot_lock: Any
+    inventory_scan_guard: Any
 
 
 def register_panel_operations(
@@ -101,6 +103,318 @@ def register_panel_operations(
             "routing_generation": route_job["generation"],
         }
 
+    def run_node_audit(
+        context: OperationContext,
+        selected: str,
+        *,
+        scan_id: int | None = None,
+        allow_repair: bool = True,
+    ) -> dict[str, Any]:
+        """Correlate retained panel state with current agent evidence."""
+        health = panels.store.panel_node_registration_health(selected).get(
+            selected, {},
+        )
+        audit = panels.store.record_panel_node_health_evidence(
+            selected, health, scan_id=scan_id,
+        )
+        queued: list[str] = []
+        panel_type = str(health.get("panel_type") or "managed")
+        repair_batch_id = f"{selected}:{int(time.time() * 1000)}"
+        if allow_repair and health.get("authoritative"):
+            for incident in audit.get("incidents") or []:
+                if (
+                    not incident.get("confirmed")
+                    or incident.get("event_type") not in {
+                        "node.health.panel_registration_missing",
+                        "node.health.panel_node_disconnected",
+                        "node.health.local_data_plane_unhealthy",
+                    }
+                ):
+                    continue
+                evidence = incident.get("evidence") or {}
+                if evidence.get("agent_state") != "online":
+                    continue
+                zone_id = str(evidence.get("zone_id") or "")
+                container_name = str(evidence.get("container_name") or "")
+                if not zone_id:
+                    continue
+                job = panels.store.enqueue_reconciliation(
+                    (
+                        f"panel-node-repair:{selected}:{zone_id}:"
+                        f"{container_name or 'default'}"
+                    ),
+                    "panel.node-repair",
+                    scope_type="panel-node",
+                    scope_id=f"{selected}:{zone_id}:{container_name}",
+                    trigger="panel.node-health",
+                    priority=105,
+                    max_attempts=3,
+                    lane="recovery",
+                    exclusion_key=(
+                        f"panel-repair:{selected}"
+                        if panel_type == "xui"
+                        else f"panel-node:{selected}:{zone_id}"
+                    ),
+                    payload={
+                        "panel_id": selected,
+                        "zone_id": zone_id,
+                        "container_name": container_name,
+                        "panel_type": panel_type,
+                        "repair_batch_id": repair_batch_id,
+                        "repair_strategy": (
+                            "serialized-panel"
+                            if panel_type == "xui"
+                            else "parallel-independent-tuples"
+                        ),
+                        "incident_key": incident.get("incident_key"),
+                        "deadline_at_ms": (
+                            int(time.time() * 1000) + 10 * 60_000
+                        ),
+                    },
+                    reason=(
+                        "confirmed targeted registration recovery for "
+                        f"{selected}/{zone_id}/{container_name or 'default'}"
+                    ),
+                )
+                queued.append(str(job["work_key"]))
+        panels.operation_event(
+            context.operation_id,
+            "panel.node-health",
+            f"Correlated master and agent evidence for {selected}",
+            level="warning" if audit.get("observed") else "info",
+            details={
+                "panel_id": selected,
+                "scan_id": scan_id,
+                "expected": health.get("expected", 0),
+                "healthy": sum(
+                    item.get("diagnosis") == "healthy"
+                    for item in health.get("evidence", [])
+                ),
+                "observed_incidents": audit.get("observed", 0),
+                "confirmed_incidents": audit.get("confirmed", 0),
+                "queued_repairs": queued,
+                "evidence": health.get("evidence", []),
+            },
+        )
+        return {
+            "panel_id": selected,
+            "scan_id": scan_id,
+            "health": health,
+            "audit": audit,
+            "queued_repairs": queued,
+        }
+
+    def publish_panel_scan(
+        context: OperationContext,
+        selected: str,
+        *,
+        wait_seconds: float,
+    ) -> int:
+        """Fetch and atomically publish one panel inventory generation."""
+        panel = panels.store.panel_config(selected)
+        if panel is None:
+            raise RuntimeError(f"panel {selected} no longer exists")
+        panels.store.start_panel_inventory(selected)
+        started = time.monotonic()
+        panels.operation_event(
+            context.operation_id,
+            "scan.panel",
+            f"Scanning {panel.name}",
+            details={"panel_id": panel.id, "phase": "fetch"},
+        )
+        try:
+            result = panels.panel_client(panel).scan()
+        except Exception as exc:
+            failure_duration_ms = round((time.monotonic() - started) * 1000)
+            panels.record_panel_budget(
+                selected, "scan", failure_duration_ms, success=False,
+            )
+            panels.store.fail_panel_inventory(selected, str(exc))
+            panels.store.record_panel_scan_failure_evidence(
+                selected, str(exc), duration_ms=failure_duration_ms,
+            )
+            panels.store.record_worker_health(
+                f"inventory-{panel.id}",
+                success=False,
+                duration_ms=failure_duration_ms,
+                error=str(exc),
+                details={"panel_id": panel.id, "phase": "fetch"},
+            )
+            panels.operation_event(
+                context.operation_id,
+                "scan.panel.failed",
+                f"Inventory failed for {panel.name}",
+                level="error",
+                details={
+                    "panel_id": panel.id,
+                    "error": str(exc),
+                    "preserved_last_good": True,
+                },
+            )
+            run_node_audit(
+                context, selected, scan_id=None, allow_repair=False,
+            )
+            raise
+
+        fetch_duration_ms = round((time.monotonic() - started) * 1000)
+        failures = [str(value) for value in result.get("errors") or []]
+        panels.record_panel_budget(
+            selected, "scan", fetch_duration_ms,
+            success=not bool(failures),
+        )
+
+        timeout = max(0.0, float(wait_seconds))
+        wait_started = time.monotonic()
+        acquired = (
+            panels.snapshot_lock.acquire(timeout=timeout)
+            if timeout
+            else panels.snapshot_lock.acquire(blocking=False)
+        )
+        if not acquired:
+            raise RuntimeError("snapshot commit busy")
+        remaining = max(0.0, timeout - (time.monotonic() - wait_started))
+        distributed_acquired = False
+        try:
+            distributed_acquired = panels.inventory_scan_guard.acquire(
+                timeout=remaining,
+            )
+            if not distributed_acquired:
+                raise RuntimeError("snapshot commit busy")
+            config = {
+                "id": panel.id,
+                "name": panel.name,
+                "base_url": panel.base_url,
+            }
+            canonical = json.dumps(
+                result,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                default=str,
+            )
+            routing_value = {
+                key: result.get(key)
+                for key in (
+                    "hosts",
+                    "inbounds",
+                    "nodes",
+                    "egress_outbounds",
+                    "inbound_egress_bindings",
+                )
+                if key in result
+            }
+            routing_canonical = json.dumps(
+                routing_value,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                default=str,
+            )
+            publication = panels.store.publish_panel_inventory(
+                config,
+                result,
+                content_hash=hashlib.sha256(canonical.encode()).hexdigest(),
+                routing_hash=hashlib.sha256(
+                    routing_canonical.encode(),
+                ).hexdigest(),
+                next_due_seconds=max(
+                    60, panels.settings.scan_interval_seconds,
+                ),
+                duration_ms=fetch_duration_ms,
+                slow_threshold_ms=panels.settings.panel_slow_threshold_ms,
+            )
+            scan_id = int(publication["scan_id"])
+            if (
+                not panels.settings.observation_only
+                and not failures
+                and publication["routing_changed"]
+            ):
+                panels.store.enqueue_reconciliation(
+                    f"panel-inventory:{selected}",
+                    "panel.inventory",
+                    scope_type="panel",
+                    scope_id=selected,
+                    trigger="inventory.scan",
+                    priority=70,
+                    payload={"panel_id": selected, "scan_id": scan_id},
+                    reason=(
+                        f"forwarding inventory changed in scan {scan_id}"
+                    ),
+                )
+            duration_ms = round((time.monotonic() - started) * 1000)
+            panels.store.record_worker_health(
+                f"inventory-{panel.id}",
+                success=not failures,
+                duration_ms=duration_ms,
+                error="\n".join(failures) or None,
+                details={
+                    "panel_id": panel.id,
+                    "scan_id": scan_id,
+                    "phase": "complete",
+                    "status": (
+                        "held"
+                        if publication.get("held")
+                        else "degraded" if failures else "ok"
+                    ),
+                    "evidence": publication.get("evidence", {}),
+                },
+            )
+            panels.operation_event(
+                context.operation_id,
+                "scan.panel.complete",
+                f"Inventory received from {panel.name}",
+                level=(
+                    "warning"
+                    if failures or publication.get("held")
+                    else "info"
+                ),
+                details={
+                    "scan_id": scan_id,
+                    "panel_id": panel.id,
+                    "warnings": len(failures),
+                    "publication_held": bool(publication.get("held")),
+                    "evidence": publication.get("evidence", {}),
+                },
+            )
+            if not panels.settings.observation_only:
+                resumable = []
+                for intent in panels.store.managed_host_intents(
+                    selected, actionable_only=True,
+                ):
+                    host = panels.store.published_panel_host(
+                        selected, str(intent["host_id"]),
+                    )
+                    if host is None:
+                        continue
+                    disabled = bool(
+                        host.get("is_disabled") or host.get("isDisabled")
+                    )
+                    if not bool(intent["desired_managed"]) or not disabled:
+                        resumable.append(str(intent["host_id"]))
+                if resumable:
+                    panels.store.enqueue_reconciliation(
+                        f"host-manage:{selected}",
+                        "host.manage",
+                        scope_type="panel",
+                        scope_id=selected,
+                        trigger="panel.inventory.published",
+                        priority=80,
+                        payload={"panel_id": selected},
+                        reason=(
+                            "published inventory made managed-host intent "
+                            "actionable: " + ", ".join(resumable[:20])
+                        ),
+                    )
+                run_node_audit(context, selected, scan_id=scan_id)
+            return scan_id
+        except Exception as exc:
+            panels.store.fail_panel_inventory(selected, str(exc))
+            raise
+        finally:
+            if distributed_acquired:
+                panels.inventory_scan_guard.release()
+            panels.snapshot_lock.release()
+
     def execute_panel_scan(context: OperationContext,
                            payload: dict[str, Any]) -> dict[str, Any]:
         job = context.job or {}
@@ -122,10 +436,7 @@ def register_panel_operations(
                 "reason": "panel-api-cooldown", "retry_after_ms": cooldown_ms,
             }
         context.mark("inventory-read", {"panel_id": selected})
-        scan_id = panels.scan_panel_inventory(
-            wait_seconds=120, panel_id=selected,
-            operation_id=context.operation_id,
-        )
+        scan_id = publish_panel_scan(context, selected, wait_seconds=120)
         context.mark(
             "inventory-complete", {"panel_id": selected, "scan_id": scan_id},
         )
@@ -184,9 +495,7 @@ def register_panel_operations(
         selected = str(payload.get("panel_id") or job.get("scope_id") or "")
         if not selected:
             raise ValueError("panel node audit job has no panel id")
-        return panels.run_panel_node_audit(
-            selected, operation_id=context.operation_id,
-        )
+        return run_node_audit(context, selected)
 
     def audit_xui_clients(context: OperationContext,
                           payload: dict[str, Any]) -> dict[str, Any]:
