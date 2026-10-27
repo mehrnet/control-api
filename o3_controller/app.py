@@ -393,7 +393,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     scope_lock = threading.Lock()
     maintenance_lock = threading.Lock()
     system_remediation_lock = threading.Lock()
-    certificate_worker_lock = threading.Lock()
     # SQLite has one durable writer and therefore retains a fleet-wide gate.
     # PostgreSQL can safely ingest different nodes concurrently; use a small
     # per-node gate there so retries for one cursor stay ordered without a busy
@@ -2515,14 +2514,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 error=str(exc),
             )
             raise
-
-    def process_certificates(limit: int = 10) -> None:
-        if not certificate_worker_lock.acquire(blocking=False):
-            return
-        try:
-            certificates.process_due(limit=limit)
-        finally:
-            certificate_worker_lock.release()
 
     def kick_certificate_worker() -> None:
         for row in store.due_certificates(10):
