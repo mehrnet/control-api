@@ -26,7 +26,10 @@ from .dns_operations import (
     enqueue_domain_provider_discovery,
     enqueue_domain_provider_operation,
 )
-from .maintenance_operations import enqueue_housekeeping_graph
+from .maintenance_operations import (
+    enqueue_housekeeping_graph,
+    enqueue_radar_monitoring_sync,
+)
 from .notification_operations import (
     NotificationResourceNotFound,
     accept_notification_operation,
@@ -60,6 +63,7 @@ __all__ = [
     "MaintenanceScheduleRunner",
     "MaintenanceScheduleServices",
     "enqueue_housekeeping_graph",
+    "enqueue_radar_monitoring_sync",
     "enqueue_panel_reality_operation",
     "accept_notification_operation",
     "enqueue_compute_operation",

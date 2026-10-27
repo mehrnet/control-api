@@ -508,6 +508,10 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "plan": {"id": plan_id or 12}, "assignments": [],
     }
     operations = OperationRegistry()
+    radar_monitoring_setting = Mock(return_value={"enabled": True})
+    sync_radar_monitoring = Mock(return_value={
+        "dry_run": True, "actions": [{"action": "create_group"}],
+    })
     register_controller_operations(
         operations,
         panels=PanelFlowServices(
@@ -552,6 +556,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             enqueue_infrastructure_dns=enqueue_infrastructure_dns,
             radar_importer=radar_importer,
             blob_spool=blob_spool,
+            radar_setting_key="radar.monitoring.integration.v1",
+            radar_monitoring_setting=radar_monitoring_setting,
+            sync_radar_monitoring=sync_radar_monitoring,
         ),
         dns=DNSFlowServices(
             store=store, zone_dns=zone_dns, providers=domain_providers,
@@ -962,6 +969,18 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     }, "operation", lambda phase, details: None)
     assert handled and radar_import["imported"] == 4
     radar_importer.run.assert_called_once_with()
+    handled, radar_sync = executor.dispatch_job({
+        "kind": "radar-monitoring.sync",
+        "work_key": "radar-monitoring:sync:request-a",
+        "claimed_generation": 1, "scope_id": "radar-monitoring",
+        "payload": {"dry_run": True},
+    }, "operation", lambda phase, details: None)
+    assert handled and radar_sync["dry_run"] is True
+    assert len(radar_sync["actions"]) == 1
+    radar_monitoring_setting.assert_called_once_with()
+    sync_radar_monitoring.assert_called_once_with(
+        {"enabled": True}, dry_run=True,
+    )
     handled, rollback_schedule = executor.dispatch_job({
         "kind": "maintenance.rollback-drill.schedule",
         "work_key": "maintenance:rollback-drill",

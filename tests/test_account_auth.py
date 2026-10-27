@@ -657,6 +657,49 @@ def test_root_session_exposes_admin_capability_and_protects_admin_apis(tmp_path:
         assert status == 200
 
 
+def test_radar_monitoring_sync_is_durably_queued_and_coalesced(
+    tmp_path: Path,
+) -> None:
+    app = create_app(settings(tmp_path))
+    session = sign_in(app)
+    headers = {
+        "cookie": f"o3_session={session}",
+        "idempotency-key": "radar-sync-1",
+    }
+
+    status, _, body = request(
+        app, "POST", "/app/api/v1/admin/radar-monitoring/sync",
+        headers=headers, body={"dry_run": True},
+    )
+    assert status == 202
+    first = json.loads(body)
+    assert first["status"] == "accepted"
+    assert first["job"]["kind"] == "radar-monitoring.sync"
+    assert first["job"]["work_key"] == "radar-monitoring:sync:radar-sync-1"
+    assert first["job"]["lane"] == "maintenance"
+    assert first["job"]["exclusion_key"] == "radar-monitoring:sync"
+    assert first["job"]["max_attempts"] == 3
+    assert first["job"]["payload"]["dry_run"] is True
+
+    status, _, body = request(
+        app, "POST", "/app/api/v1/admin/radar-monitoring/sync",
+        headers=headers, body={"dry_run": True},
+    )
+    assert status == 202
+    second = json.loads(body)
+    assert second["job"]["work_key"] == first["job"]["work_key"]
+
+    status, _, body = request(
+        app, "POST", "/app/api/v1/admin/radar-monitoring/sync",
+        headers={**headers, "idempotency-key": "radar-sync-apply"},
+        body={"dry_run": False},
+    )
+    assert status == 202
+    applied = json.loads(body)
+    assert applied["job"]["max_attempts"] == 1
+    assert applied["job"]["payload"]["dry_run"] is False
+
+
 def test_account_bearer_authenticates_session_and_app_alias(tmp_path: Path) -> None:
     app = create_app(settings(tmp_path))
     authorization = {"authorization": f"Bearer {ACCOUNT_ID}:{ACCOUNT_SECRET}"}

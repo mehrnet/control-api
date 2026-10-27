@@ -107,6 +107,7 @@ from control_api.flows import (
     create_flow_router,
     enqueue_compute_operation, enqueue_domain_provider_discovery,
     enqueue_housekeeping_graph,
+    enqueue_radar_monitoring_sync,
     enqueue_panel_reality_operation,
     enqueue_routing_operation,
     enqueue_server_command,
@@ -2389,18 +2390,19 @@ exec sudo "$tmp"
         principal = require_root_session(request)
         data = await request.json()
         dry_run = bool(data.get("dry_run", True)) if isinstance(data, dict) else True
-        value = radar_monitoring_setting()
         try:
-            result = await run_in_threadpool(sync_radar_monitoring, value, dry_run=dry_run)
-        except (ValueError, RadarError) as exc:
-            value["last_sync_status"] = "failed"
-            value["last_sync_error"] = str(exc)
-            store.save_controller_setting(radar_setting_key, value)
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            job = enqueue_radar_monitoring_sync(
+                store,
+                dry_run=dry_run,
+                idempotency_key=(request.headers.get("idempotency-key")
+                                 or request.headers.get("x-request-id")),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         store.record_audit_event(actor_id=str(principal.get("account_id") or "root"), actor_role="root",
                                  action="radar.monitoring.sync", resource_type="radar_monitoring",
-                                 resource_id="integration", reason="dry run" if dry_run else "synchronized Radar groups and subscriptions")
-        return result
+                                 resource_id="integration", reason="queued dry run" if dry_run else "queued Radar group and subscription synchronization")
+        return JSONResponse({"status": "accepted", "job": job}, status_code=202)
 
     @app.get(prefix + "/api/v1/admin/intent-divergence")
     def admin_intent_divergence(request: Request) -> dict[str, Any]:
@@ -3911,6 +3913,9 @@ exec sudo "$tmp"
                 resolve_endpoint=resolve_probe_endpoint,
             )),
             blob_spool=flow_blob_spool,
+            radar_setting_key=radar_setting_key,
+            radar_monitoring_setting=radar_monitoring_setting,
+            sync_radar_monitoring=sync_radar_monitoring,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns, providers=providers),
         servers=ServerFlowServices(

@@ -1,12 +1,41 @@
 from __future__ import annotations
 
 import json
+import secrets
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .executor import OperationContext, OperationRegistry
+
+
+def enqueue_radar_monitoring_sync(
+    store: Any,
+    *,
+    dry_run: bool,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Queue one Radar topology synchronization behind a global lease."""
+    request_key = str(idempotency_key or secrets.token_hex(16)).strip()
+    if not request_key or len(request_key) > 200:
+        raise ValueError("Radar sync idempotency key must contain 1 to 200 characters")
+    return store.enqueue_reconciliation(
+        f"radar-monitoring:sync:{request_key}",
+        "radar-monitoring.sync",
+        scope_type="controller",
+        scope_id="radar-monitoring",
+        trigger="operator.radar-monitoring-sync",
+        priority=45,
+        payload={"dry_run": bool(dry_run), "idempotency_key": request_key},
+        reason="operator requested Radar monitoring synchronization",
+        # A real sync can create or update remote objects. Until that remote
+        # transaction is resumable, an ambiguous failure requires an explicit
+        # operator retry. Read-only dry runs are safe to retry automatically.
+        max_attempts=3 if dry_run else 1,
+        lane="maintenance",
+        exclusion_key="radar-monitoring:sync",
+    )
 
 
 def enqueue_housekeeping_graph(
@@ -68,6 +97,9 @@ class MaintenanceFlowServices:
     enqueue_infrastructure_dns: Callable[..., dict[str, Any]]
     radar_importer: Any
     blob_spool: Any
+    radar_setting_key: str
+    radar_monitoring_setting: Callable[[], dict[str, Any]]
+    sync_radar_monitoring: Callable[..., dict[str, Any]]
 
 
 def register_maintenance_operations(
@@ -444,6 +476,31 @@ def register_maintenance_operations(
             )
             raise
 
+    def sync_radar_integration(context: OperationContext,
+                               payload: dict[str, Any]) -> dict[str, Any]:
+        dry_run = bool(payload.get("dry_run", True))
+        context.mark("radar-monitoring-sync", {
+            "status": "planning" if dry_run else "synchronizing",
+            "dry_run": dry_run,
+        })
+        value = services.radar_monitoring_setting()
+        try:
+            result = services.sync_radar_monitoring(value, dry_run=dry_run)
+        except Exception as exc:
+            if not dry_run:
+                value["last_sync_status"] = "failed"
+                value["last_sync_error"] = str(exc)
+                services.store.save_controller_setting(
+                    services.radar_setting_key, value,
+                )
+            raise
+        context.mark("radar-monitoring-sync", {
+            "status": "planned" if dry_run else "synchronized",
+            "dry_run": dry_run,
+            "actions": len(result.get("actions") or []),
+        })
+        return result
+
     def schedule_route_rollback_drill(context: OperationContext,
                                       payload: dict[str, Any]) -> dict[str, Any]:
         context.mark("route-rollback-drill", {"status": "evaluating"})
@@ -501,6 +558,9 @@ def register_maintenance_operations(
         "maintenance", "radar-monitoring.import", import_radar_monitoring,
     )
     registry.register(
+        "maintenance", "radar-monitoring.sync", sync_radar_integration,
+    )
+    registry.register(
         "maintenance", "rollback-drill.schedule", schedule_route_rollback_drill,
     )
     registry.bind_job_kind("certificate.issue", "certificates", "issue")
@@ -530,12 +590,16 @@ def register_maintenance_operations(
         "radar-monitoring.import", "maintenance", "radar-monitoring.import",
     )
     registry.bind_job_kind(
+        "radar-monitoring.sync", "maintenance", "radar-monitoring.sync",
+    )
+    registry.bind_job_kind(
         "maintenance.rollback-drill.schedule",
         "maintenance", "rollback-drill.schedule",
     )
 
 
 __all__ = [
-    "MaintenanceFlowServices", "enqueue_housekeeping_graph", "human_elapsed",
+    "MaintenanceFlowServices", "enqueue_housekeeping_graph",
+    "enqueue_radar_monitoring_sync", "human_elapsed",
     "register_maintenance_operations",
 ]
