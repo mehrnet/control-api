@@ -183,5 +183,31 @@ class MaintenanceScheduleRunner:
             priority=20,
         )
 
+    def orphan_cleanup(self) -> None:
+        self._periodic_job(
+            worker="orphan-cleanup-scheduler",
+            work_key="cleanup:panel-nodes",
+            kind="cleanup.orphans",
+            scope_id="panels",
+            trigger="scheduled.orphan-cleanup",
+            reason="scheduled orphan panel-node audit",
+            interval_seconds=max(
+                300, int(self.services.settings.deep_audit_interval_seconds),
+            ),
+            priority=10,
+        )
+
+    def rollback_drill(self) -> None:
+        self._periodic_job(
+            worker="route-rollback-drill-scheduler",
+            work_key="maintenance:rollback-drill",
+            kind="maintenance.rollback-drill.schedule",
+            scope_id="routing",
+            trigger="scheduled.rollback-drill-evaluation",
+            reason="evaluate weekly retained route rollback readiness drill",
+            interval_seconds=60 * 60,
+            priority=5,
+        )
+
 
 __all__ = ["MaintenanceScheduleRunner", "MaintenanceScheduleServices"]

@@ -325,6 +325,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     monitor_recovery_drills = Mock(return_value={"healthy": True})
     process_probe_availability = Mock(return_value={"actions": 1, "failures": []})
     import_radar_monitoring = Mock(return_value={"enabled": True, "imported": 4})
+    schedule_route_rollback_drill = Mock(return_value={
+        "status": "queued", "work_key": "routing:rollback-drill:11",
+    })
     server_record = {
         "zone_id": "server-a", "role": "physical", "node_number": 1,
         "api_token": "agent-token", "api_url": "https://server-a.test",
@@ -424,6 +427,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             monitor_recovery_drills=monitor_recovery_drills,
             process_probe_availability=process_probe_availability,
             import_radar_monitoring=import_radar_monitoring,
+            schedule_route_rollback_drill=schedule_route_rollback_drill,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns),
         servers=ServerFlowServices(
@@ -643,6 +647,13 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     }, "operation", lambda phase, details: None)
     assert handled and radar_import["imported"] == 4
     import_radar_monitoring.assert_called_once_with()
+    handled, rollback_schedule = executor.dispatch_job({
+        "kind": "maintenance.rollback-drill.schedule",
+        "work_key": "maintenance:rollback-drill",
+        "claimed_generation": 1, "scope_id": "routing", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and rollback_schedule["status"] == "queued"
+    schedule_route_rollback_drill.assert_called_once_with()
     handled, provider_dns = executor.dispatch_job({
         "kind": "provider.dns", "work_key": "dns-provider:o3",
         "claimed_generation": 1,

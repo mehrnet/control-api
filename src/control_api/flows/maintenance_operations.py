@@ -17,6 +17,7 @@ class MaintenanceFlowServices:
     monitor_recovery_drills: Callable[[], dict[str, Any]]
     process_probe_availability: Callable[[], dict[str, Any]]
     import_radar_monitoring: Callable[[], dict[str, Any]]
+    schedule_route_rollback_drill: Callable[[], dict[str, Any]]
 
 
 def register_maintenance_operations(
@@ -78,6 +79,11 @@ def register_maintenance_operations(
         context.mark("radar-monitoring-import", {"status": "importing"})
         return services.import_radar_monitoring()
 
+    def schedule_route_rollback_drill(context: OperationContext,
+                                      payload: dict[str, Any]) -> dict[str, Any]:
+        context.mark("route-rollback-drill", {"status": "evaluating"})
+        return services.schedule_route_rollback_drill()
+
     registry.register("certificates", "issue", issue_certificate)
     registry.register("maintenance", "cleanup-orphans", cleanup_orphans)
     registry.register("maintenance", "housekeeping", run_housekeeping)
@@ -89,6 +95,9 @@ def register_maintenance_operations(
     )
     registry.register(
         "maintenance", "radar-monitoring.import", import_radar_monitoring,
+    )
+    registry.register(
+        "maintenance", "rollback-drill.schedule", schedule_route_rollback_drill,
     )
     registry.bind_job_kind("certificate.issue", "certificates", "issue")
     registry.bind_job_kind(
@@ -109,6 +118,10 @@ def register_maintenance_operations(
     )
     registry.bind_job_kind(
         "radar-monitoring.import", "maintenance", "radar-monitoring.import",
+    )
+    registry.bind_job_kind(
+        "maintenance.rollback-drill.schedule",
+        "maintenance", "rollback-drill.schedule",
     )
 
 

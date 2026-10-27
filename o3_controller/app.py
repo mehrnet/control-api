@@ -1963,71 +1963,14 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             report["timings_ms"]["managed_hosts"] = round(
                 (time.monotonic() - stage_started) * 1000
             )
-            stage_started = time.monotonic()
-            if deep_audit:
-                # Native 3x-ui installations own a PostgreSQL LISTEN/NOTIFY
-                # synchronizer beside the panel. It already performs a
-                # bounded full drift audit every 30 minutes. Scheduling the
-                # controller's legacy fleet-wide audit as well duplicated the
-                # same work and could submit one enormous bulkDetach request
-                # while bots were creating users. Keep the durable job kind
-                # for explicit operator recovery, but do not enqueue it from
-                # routine maintenance.
-                report["xui_client_audits"] = {
-                    "status": "delegated",
-                    "owner": "panel-local-o3-xui-client-sync",
-                }
-                cleanup_job = store.enqueue_reconciliation(
-                    "cleanup:panel-nodes", "cleanup.orphans",
-                    scope_type="fleet", scope_id="panels",
-                    trigger="maintenance.audit", priority=10,
-                    payload={}, reason="scheduled orphan-node audit",
-                )
-                report["cleanup"] = {
-                    "status": "queued", "work_key": cleanup_job["work_key"]
-                }
-                # Exercise retained rollback eligibility weekly without
-                # staging, promoting, or changing DNS. Coalescing keeps one
-                # drill per source plan even across worker leadership changes.
-                now_ms = int(time.time() * 1000)
-                last_drill_ms = int(store.controller_setting(
-                    "last_route_rollback_drill_ms", 0
-                ) or 0)
-                if now_ms - last_drill_ms >= 7 * 24 * 60 * 60 * 1000:
-                    active_plan_id = store.active_route_plan_id()
-                    source_plan = next((
-                        row for row in store.route_plan_history(limit=20)["plans"]
-                        if int(row["id"]) != int(active_plan_id or 0)
-                        and bool(row.get("healthy"))
-                    ), None)
-                    if source_plan:
-                        drill_job = store.enqueue_reconciliation(
-                            f"routing:rollback-drill:{source_plan['id']}",
-                            "routing.rollback-drill", scope_type="routing",
-                            scope_id=str(source_plan["id"]),
-                            trigger="scheduled.rollback-drill", priority=5,
-                            payload={"source_plan_id": int(source_plan["id"])},
-                            reason="weekly retained route rollback readiness drill",
-                        )
-                        report["rollback_drill"] = {
-                            "status": "queued", "work_key": drill_job["work_key"],
-                            "source_plan_id": int(source_plan["id"]),
-                        }
-                        store.save_controller_setting(
-                            "last_route_rollback_drill_ms", now_ms
-                        )
-                    else:
-                        report["rollback_drill"] = {
-                            "status": "deferred",
-                            "reason": "no healthy retained non-active plan",
-                        }
-                store.save_controller_setting(
-                    "last_deep_audit_ms", int(time.time() * 1000)
-                )
-            else:
-                report["cleanup"] = {"status": "deferred"}
-            report["timings_ms"]["cleanup"] = round(
-                (time.monotonic() - stage_started) * 1000
+            # Native 3x-ui installations own client synchronization. Orphan
+            # cleanup and rollback drills are independent leased Flow jobs.
+            report["xui_client_audits"] = {
+                "status": "delegated",
+                "owner": "panel-local-o3-xui-client-sync",
+            }
+            store.save_controller_setting(
+                "last_deep_audit_ms", int(time.time() * 1000)
             )
             report["status"] = "partial" if report["failures"] else "ok"
             report["finished_at"] = datetime.now(timezone.utc).isoformat()
@@ -2051,6 +1994,38 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             raise
         finally:
             maintenance_lock.release()
+
+    def schedule_route_rollback_drill_once() -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        last_drill_ms = int(store.controller_setting(
+            "last_route_rollback_drill_ms", 0
+        ) or 0)
+        if now_ms - last_drill_ms < 7 * 24 * 60 * 60 * 1000:
+            return {"status": "deferred", "reason": "weekly cadence not due"}
+        active_plan_id = store.active_route_plan_id()
+        source_plan = next((
+            row for row in store.route_plan_history(limit=20)["plans"]
+            if int(row["id"]) != int(active_plan_id or 0)
+            and bool(row.get("healthy"))
+        ), None)
+        if source_plan is None:
+            return {
+                "status": "deferred",
+                "reason": "no healthy retained non-active plan",
+            }
+        drill_job = store.enqueue_reconciliation(
+            f"routing:rollback-drill:{source_plan['id']}",
+            "routing.rollback-drill", scope_type="routing",
+            scope_id=str(source_plan["id"]),
+            trigger="scheduled.rollback-drill", priority=5,
+            payload={"source_plan_id": int(source_plan["id"])},
+            reason="weekly retained route rollback readiness drill",
+        )
+        store.save_controller_setting("last_route_rollback_drill_ms", now_ms)
+        return {
+            "status": "queued", "work_key": drill_job["work_key"],
+            "source_plan_id": int(source_plan["id"]),
+        }
 
     def reachability_remediation_once(
         transitions: list[dict[str, Any]] | None = None,
@@ -2669,6 +2644,14 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 "maintenance-audit-scheduler", maintenance_schedules.audit,
             )
             app.state.o3_maintenance_audit = worker
+            worker = start_worker(
+                "orphan-cleanup-scheduler", maintenance_schedules.orphan_cleanup,
+            )
+            app.state.o3_orphan_cleanup = worker
+            worker = start_worker(
+                "route-rollback-drill-scheduler", maintenance_schedules.rollback_drill,
+            )
+            app.state.o3_route_rollback_drill = worker
 
     def stop_scanner() -> bool:
         app.state.o3_draining = True
@@ -2838,7 +2821,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "radar-monitoring-import-scheduler": 180,
             "inventory": max(900, settings.scan_interval_seconds * 3),
             "panel-fingerprints": max(300, settings.scan_interval_seconds * 3),
-            "maintenance": max(300, settings.maintenance_interval_seconds * 3),
+            "maintenance": max(900, settings.deep_audit_interval_seconds * 3),
             "maintenance-housekeeping": max(
                 300, settings.maintenance_interval_seconds * 3,
             ),
@@ -2848,6 +2831,10 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "maintenance-audit-scheduler": max(
                 900, settings.deep_audit_interval_seconds * 3,
             ),
+            "orphan-cleanup-scheduler": max(
+                900, settings.deep_audit_interval_seconds * 3,
+            ),
+            "route-rollback-drill-scheduler": 4 * 60 * 60,
         }
         cadence.update({f"reconciliation-{lane}": 90 for lane in RECONCILIATION_LANES})
         if settings.observation_only:
@@ -2874,6 +2861,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 required_workers.add("maintenance-housekeeping")
                 required_workers.add("maintenance-scheduler")
                 required_workers.add("maintenance-audit-scheduler")
+                required_workers.add("orphan-cleanup-scheduler")
+                required_workers.add("route-rollback-drill-scheduler")
         worker_fresh, missing_workers = evaluate_worker_freshness(
             worker_rows, required_workers=required_workers,
             cadence=cadence, now=now,
@@ -5185,6 +5174,7 @@ exec sudo "$tmp"
             monitor_recovery_drills=monitor_recovery_drills_once,
             process_probe_availability=process_probe_availability_once,
             import_radar_monitoring=import_radar_monitoring_once,
+            schedule_route_rollback_drill=schedule_route_rollback_drill_once,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns),
         servers=ServerFlowServices(

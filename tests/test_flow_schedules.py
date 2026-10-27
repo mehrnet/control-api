@@ -149,12 +149,20 @@ def test_platform_schedulers_only_enqueue_typed_jobs() -> None:
             "radar_monitoring", "radar-monitoring:import",
             "radar-monitoring.import",
         ),
+        ("orphan_cleanup", "cleanup:panel-nodes", "cleanup.orphans"),
+        (
+            "rollback_drill", "maintenance:rollback-drill",
+            "maintenance.rollback-drill.schedule",
+        ),
     ):
         store = Mock()
         store.enqueue_reconciliation.return_value = {"work_key": work_key}
         value = MaintenanceScheduleRunner(MaintenanceScheduleServices(
             store=store,
-            settings=SimpleNamespace(maintenance_interval_seconds=60),
+            settings=SimpleNamespace(
+                maintenance_interval_seconds=60,
+                deep_audit_interval_seconds=300,
+            ),
             stop_event=OneCycleStop(stop_after=0),
             enqueue_certificate=Mock(),
         ))
