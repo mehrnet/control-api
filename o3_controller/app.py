@@ -96,7 +96,7 @@ from .radar import (
 from control_api.flows import (
     DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, OperationRegistry, PanelFlowServices,
-    ScopeFlowServices, ServerFlowServices, build_module_catalog,
+    RoutingFlowServices, ScopeFlowServices, ServerFlowServices, build_module_catalog,
     create_flow_router, register_controller_operations,
 )
 
@@ -1337,14 +1337,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             })
             return {"plan": plan, "hosts": hosts,
                     "affected_panel_ids": sorted(affected_panels)}
-        if kind == "routing.health":
-            transitions = payload.get("transitions") or []
-            if not isinstance(transitions, list):
-                raise ValueError("routing health transitions must be a list")
-            vantage_id = str(payload.get("vantage_id") or "unknown")
-            return remediate_reachability(
-                transitions, vantage_id, operation_id=operation_id,
-            )
         if kind == "routing.promote":
             decision_id = str(payload.get("decision_id") or job.get("scope_id") or "")
             decision = store.edge_promotion_decision(decision_id)
@@ -1455,52 +1447,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 "active_plan_id": store.active_route_plan_id(),
                 "preview": preview,
                 "hosts": hosts,
-            }
-        if kind == "routing.rollback-drill":
-            source_plan_id = int(payload.get("source_plan_id") or 0)
-            if source_plan_id <= 0:
-                raise ValueError("rollback drill has no retained source plan")
-            preview = store.rollback_plan_preview(source_plan_id)
-            if preview.get("active_plan_id") == source_plan_id:
-                raise ValueError("rollback drill requires a non-active retained plan")
-            checkpoint("rollback-drill-archive", {
-                "source_plan_id": source_plan_id, "preview": preview,
-            })
-            archive = store.route_plan_archive(source_plan_id)
-            active = store.routing_overview()
-            # ``clone_route_plan_for_rollback`` is deliberately not called:
-            # it records a real candidate plan.  A drill must prove rollback
-            # eligibility without adding a plan that an operator could mistake
-            # for an actual staged remediation.
-            candidate = store.routing_overview(source_plan_id)
-            decision = edge_lifecycle.evaluate_candidate(
-                active, candidate, trigger="scheduled.rollback-drill",
-                operation_id=operation_id,
-            )
-            checkpoint("rollback-drill-gates", {
-                "source_plan_id": source_plan_id,
-                "decision_id": decision.get("id"),
-                "healthy_source": bool(archive.get("healthy")),
-            })
-            ready = bool(preview.get("healthy")) and not any(
-                gate.get("required") and gate.get("status") == "failed"
-                for gate in decision.get("gates") or []
-            )
-            operation_event(
-                operation_id, "routing.rollback.drill",
-                "Retained route rollback drill completed",
-                level="info" if ready else "warning",
-                details={"source_plan_id": source_plan_id, "ready": ready,
-                         "decision_id": decision.get("id"), "preview": preview},
-            )
-            return {
-                "status": "ready" if ready else "attention",
-                "dry_run": True,
-                "source_plan_id": source_plan_id,
-                "preview": preview,
-                "decision": decision,
-                "snapshot_sha256": archive.get("snapshot_sha256"),
-                "would_mutate": [],
             }
         if kind == "routing.replan":
             checkpoint("route-plan", {"reason": payload.get("reason")})
@@ -5723,6 +5669,12 @@ exec sudo "$tmp"
             managed_hosts=managed_hosts,
             cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
             enqueue_panel_scan=enqueue_panel_scan,
+        ),
+        routing=RoutingFlowServices(
+            store=store,
+            edge_lifecycle=edge_lifecycle,
+            remediate_reachability=remediate_reachability,
+            operation_event=operation_event,
         ),
     )
 

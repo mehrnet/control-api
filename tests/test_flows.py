@@ -7,7 +7,7 @@ from unittest.mock import Mock
 from control_api.flows import (
     DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, OperationRegistry, PanelFlowServices,
-    ScopeFlowServices, ServerFlowServices, build_module_catalog,
+    RoutingFlowServices, ScopeFlowServices, ServerFlowServices, build_module_catalog,
     register_controller_operations,
 )
 from o3_controller.store import Store
@@ -350,6 +350,20 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     retire_registrations = Mock(return_value={"removed": 1})
     cleanup_server_orphans = Mock(return_value={"removed": 1, "failures": []})
     cleanup_scope_orphans = Mock(return_value={"removed": 1, "failures": []})
+    remediate_reachability = Mock(return_value={"status": "observed"})
+    edge_lifecycle = Mock()
+    edge_lifecycle.evaluate_candidate.return_value = {
+        "id": "decision-a", "gates": [],
+    }
+    store.rollback_plan_preview.return_value = {
+        "active_plan_id": 12, "healthy": True,
+    }
+    store.route_plan_archive.return_value = {
+        "healthy": True, "snapshot_sha256": "abc123",
+    }
+    store.routing_overview.side_effect = lambda plan_id=None: {
+        "plan": {"id": plan_id or 12}, "assignments": [],
+    }
     operations = OperationRegistry()
     register_controller_operations(
         operations,
@@ -405,6 +419,12 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             cleanup_orphan_panel_nodes=cleanup_scope_orphans,
             enqueue_panel_scan=enqueue_scan,
         ),
+        routing=RoutingFlowServices(
+            store=store,
+            edge_lifecycle=edge_lifecycle,
+            remediate_reachability=remediate_reachability,
+            operation_event=Mock(),
+        ),
     )
     repository = FlowRepository(Store(tmp_path / "panel-jobs.sqlite3").connect)
     executor = FlowExecutor(
@@ -420,6 +440,24 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
 
     handled, scan = dispatch("panel.scan")
     assert handled and scan == {"panel_id": "a", "scan_id": 17}
+    handled, health = executor.dispatch_job({
+        "kind": "routing.health", "work_key": "routing.health:a",
+        "claimed_generation": 1, "scope_id": "a",
+        "payload": {"vantage_id": "mci", "transitions": [{"id": "one"}]},
+    }, "operation", lambda phase, details: None)
+    assert handled and health == {"status": "observed"}
+    remediate_reachability.assert_called_once_with(
+        [{"id": "one"}], "mci", operation_id="operation",
+    )
+    handled, drill = executor.dispatch_job({
+        "kind": "routing.rollback-drill",
+        "work_key": "routing.rollback-drill:11",
+        "claimed_generation": 1, "scope_id": "11",
+        "payload": {"source_plan_id": 11},
+    }, "operation", lambda phase, details: None)
+    assert handled and drill["status"] == "ready"
+    assert drill["dry_run"] is True
+    assert drill["would_mutate"] == []
     handled, fingerprint = dispatch("panel.fingerprint")
     assert handled and fingerprint["changed"] is True
     assert fingerprint["scan_job"] == "panel:a"

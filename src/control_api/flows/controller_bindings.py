@@ -7,6 +7,7 @@ from .maintenance_operations import (
     register_maintenance_operations,
 )
 from .panel_operations import PanelFlowServices, register_panel_operations
+from .routing_operations import RoutingFlowServices, register_routing_operations
 from .server_operations import ServerFlowServices, register_server_operations
 from .scope_operations import ScopeFlowServices, register_scope_operations
 
@@ -19,6 +20,7 @@ def register_controller_operations(
     dns: DNSFlowServices,
     servers: ServerFlowServices,
     scopes: ScopeFlowServices,
+    routing: RoutingFlowServices,
 ) -> None:
     """Compose controller-backed operations into the generic Flow engine.
 
@@ -32,12 +34,14 @@ def register_controller_operations(
     register_dns_operations(registry, services=dns)
     register_server_operations(registry, services=servers)
     register_scope_operations(registry, services=scopes)
+    register_routing_operations(registry, services=routing)
 
 
 __all__ = [
     "DNSFlowServices",
     "MaintenanceFlowServices",
     "PanelFlowServices",
+    "RoutingFlowServices",
     "ServerFlowServices",
     "ScopeFlowServices",
     "register_controller_operations",
