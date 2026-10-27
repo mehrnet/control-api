@@ -1025,6 +1025,87 @@ def test_provider_credentials_require_session_and_explicit_reveal(tmp_path):
     assert b'token_ciphertext' not in body
 
 
+def test_domain_provider_discovery_and_record_mutations_are_queued(tmp_path):
+    app = create_app(settings(tmp_path))
+    session = sign_in(app)
+    headers = {'cookie': f'o3_session={session}'}
+    status, _, body = request(
+        app, 'POST', '/app/api/v1/domain-providers', headers=headers,
+        body={
+            'name': 'DNS project', 'account_id': 'cloudflare-account',
+            'api_token': 'cloudflare-secret-token',
+        },
+    )
+    assert status == 200
+    provider_id = json.loads(body)['id']
+
+    status, _, body = request(
+        app, 'POST', f'/app/api/v1/domain-providers/{provider_id}/discover',
+        headers={**headers, 'idempotency-key': 'discover-1'}, body={},
+    )
+    assert status == 202
+    discovery = json.loads(body)['job']
+    assert discovery['kind'] == 'domain-provider.discover'
+    assert discovery['lane'] == 'maintenance'
+    assert discovery['exclusion_key'] == f'domain-provider:{provider_id}'
+
+    with app.state.o3_store.connect() as db:
+        db.execute(
+            '''INSERT INTO provider_domains
+               (provider_id,zone_id,name,status,present,discovered_at)
+               VALUES (?,?,?,?,1,?)''',
+            (provider_id, 'zone-a', 'example.test', 'active',
+             '2026-10-27T00:00:00+00:00'),
+        )
+
+    record_path = (
+        f'/app/api/v1/domain-providers/{provider_id}'
+        '/domains/zone-a/records'
+    )
+    status, _, body = request(
+        app, 'POST', record_path,
+        headers={**headers, 'idempotency-key': 'record-create-1'},
+        body={
+            'type': 'a', 'name': 'edge.example.test',
+            'content': '203.0.113.10', 'ttl': 60,
+        },
+    )
+    assert status == 202
+    created = json.loads(body)
+    assert created['job']['kind'] == 'domain-provider.record-create'
+    assert created['job']['lane'] == 'edge'
+    assert created['job']['max_attempts'] == 1
+    assert created['job']['payload']['data']['type'] == 'A'
+
+    duplicate_status, _, duplicate_body = request(
+        app, 'POST', record_path,
+        headers={**headers, 'idempotency-key': 'record-create-1'},
+        body={
+            'type': 'a', 'name': 'edge.example.test',
+            'content': '203.0.113.10', 'ttl': 60,
+        },
+    )
+    assert duplicate_status == 202
+    duplicate = json.loads(duplicate_body)
+    assert duplicate['duplicate'] is True
+    assert duplicate['operation_id'] == created['operation_id']
+
+    status, _, body = request(
+        app, 'PATCH', record_path + '/record-a',
+        headers={**headers, 'idempotency-key': 'record-update-1'},
+        body={'content': '203.0.113.20'},
+    )
+    assert status == 202
+    assert json.loads(body)['job']['kind'] == 'domain-provider.record-update'
+
+    status, _, body = request(
+        app, 'DELETE', record_path + '/record-a',
+        headers={**headers, 'idempotency-key': 'record-delete-1'},
+    )
+    assert status == 202
+    assert json.loads(body)['job']['kind'] == 'domain-provider.record-delete'
+
+
 def test_panel_credentials_are_root_only_explicit_and_never_listed(tmp_path):
     app = create_app(settings(tmp_path))
     store = app.state.o3_store

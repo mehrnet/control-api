@@ -93,14 +93,17 @@ from .radar import (
     subscription_config_metadata,
 )
 from control_api.flows import (
-    ComputeFlowServices, DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
+    ComputeFlowServices, DNSFlowServices, DomainProviderResourceNotFound,
+    FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, MaintenanceScheduleRunner,
     MaintenanceScheduleServices, OperationRegistry, PanelAPIBudget,
     PanelFlowServices,
     PanelScheduleRunner, PanelScheduleServices, RoutingFlowServices,
     RadarImportServices, RadarMonitoringImporter,
     ScopeFlowServices, ServerFlowServices, build_module_catalog,
-    create_flow_router, enqueue_compute_operation, enqueue_housekeeping_graph,
+    accept_domain_record_operation, create_flow_router,
+    enqueue_compute_operation, enqueue_domain_provider_discovery,
+    enqueue_housekeeping_graph,
     enqueue_routing_operation,
     register_controller_operations,
 )
@@ -3894,7 +3897,7 @@ exec sudo "$tmp"
                 resolve_endpoint=resolve_probe_endpoint,
             )),
         ),
-        dns=DNSFlowServices(store=store, zone_dns=zone_dns),
+        dns=DNSFlowServices(store=store, zone_dns=zone_dns, providers=providers),
         servers=ServerFlowServices(
             store=store,
             default_management_port=AGENT_API_PORT,
@@ -4214,35 +4217,52 @@ exec sudo "$tmp"
 
     @app.post(prefix + "/api/v1/domain-providers/{provider_id}/domains/{zone_id}/records")
     def create_provider_record(provider_id: str, zone_id: str, data: dict[str, Any], request: Request) -> dict[str, Any]:
-        require_account_session(request)
+        principal = require_account_session(request)
         try:
-            return providers.create_record(provider_id, zone_id, data)
+            accepted = accept_domain_record_operation(
+                store, providers, provider_id, zone_id, "create",
+                principal=principal, data=data,
+                idempotency_key=request.headers.get("idempotency-key")
+                or request.headers.get("x-request-id"),
+            )
+            return JSONResponse(accepted, status_code=202)
+        except DomainProviderResourceNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except CloudflareError as exc:
-            raise HTTPException(status_code=502, detail="Provider record could not be created") from exc
 
     @app.patch(prefix + "/api/v1/domain-providers/{provider_id}/domains/{zone_id}/records/{record_id}")
     def update_provider_record(provider_id: str, zone_id: str, record_id: str,
                                data: dict[str, Any], request: Request) -> dict[str, Any]:
-        require_account_session(request)
+        principal = require_account_session(request)
         try:
-            return providers.update_record(provider_id, zone_id, record_id, data)
+            accepted = accept_domain_record_operation(
+                store, providers, provider_id, zone_id, "update",
+                principal=principal, data=data, record_id=record_id,
+                idempotency_key=request.headers.get("idempotency-key")
+                or request.headers.get("x-request-id"),
+            )
+            return JSONResponse(accepted, status_code=202)
+        except DomainProviderResourceNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except CloudflareError as exc:
-            raise HTTPException(status_code=502, detail="Provider record could not be updated") from exc
 
     @app.delete(prefix + "/api/v1/domain-providers/{provider_id}/domains/{zone_id}/records/{record_id}")
     def delete_provider_record(provider_id: str, zone_id: str, record_id: str, request: Request) -> dict[str, Any]:
-        require_account_session(request)
+        principal = require_account_session(request)
         try:
-            providers.delete_record(provider_id, zone_id, record_id)
-            return {"deleted": True}
+            accepted = accept_domain_record_operation(
+                store, providers, provider_id, zone_id, "delete",
+                principal=principal, record_id=record_id,
+                idempotency_key=request.headers.get("idempotency-key")
+                or request.headers.get("x-request-id"),
+            )
+            return JSONResponse(accepted, status_code=202)
+        except DomainProviderResourceNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except CloudflareError as exc:
-            raise HTTPException(status_code=502, detail="Provider record could not be deleted") from exc
 
     @app.post(prefix + "/api/v1/domain-providers/{provider_id}/reveal-token")
     def reveal_provider_token(provider_id: str, request: Request) -> JSONResponse:
@@ -4270,11 +4290,16 @@ exec sudo "$tmp"
     def discover_provider_domains(provider_id: str, request: Request) -> dict[str, Any]:
         require_account_session(request)
         try:
-            return {"domains": providers.discover(provider_id)}
+            job = enqueue_domain_provider_discovery(
+                store, providers, provider_id,
+                idempotency_key=request.headers.get("idempotency-key")
+                or request.headers.get("x-request-id"),
+            )
+            return JSONResponse({"status": "accepted", "job": job}, status_code=202)
+        except DomainProviderResourceNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except CloudflareError as exc:
-            raise HTTPException(status_code=502, detail="Provider discovery failed; existing inventory retained") from exc
 
     @app.put(prefix + "/api/v1/domain-providers/{provider_id}/panels/{panel_id}")
     def connect_domain_provider(provider_id: str, panel_id: str, data: dict[str, Any], request: Request) -> dict[str, Any]:

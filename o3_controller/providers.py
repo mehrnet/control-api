@@ -199,6 +199,11 @@ class ProviderRegistry:
             raise ValueError('No supported DNS record fields were provided')
         return value
 
+    @classmethod
+    def validate_record(cls, data: dict[str, Any], *, partial: bool = False) -> dict[str, Any]:
+        """Validate and normalize record intent without contacting a provider."""
+        return cls._record_value(data, partial=partial)
+
     def records(self, provider_id: str, zone_id: str) -> list[dict[str, Any]]:
         return self._client_for_zone(provider_id, zone_id).list_records(zone_id)
 

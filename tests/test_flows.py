@@ -433,6 +433,13 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     }
     zone_dns.sync.return_value = [{"name": "server.example"}]
     zone_dns.sync_route.return_value = [{"name": "route.example"}]
+    domain_providers = Mock()
+    domain_providers.discover.return_value = [{
+        "zone_id": "zone-a", "name": "example.test", "present": True,
+    }]
+    domain_providers.create_record.return_value = {
+        "id": "record-a", "name": "edge.example.test",
+    }
     apply_endpoint = Mock()
     classify_server = Mock(return_value={
         "zone_id": "server-a", "status": "ready", "role": "physical",
@@ -536,7 +543,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             enqueue_infrastructure_dns=enqueue_infrastructure_dns,
             radar_importer=radar_importer,
         ),
-        dns=DNSFlowServices(store=store, zone_dns=zone_dns),
+        dns=DNSFlowServices(
+            store=store, zone_dns=zone_dns, providers=domain_providers,
+        ),
         servers=ServerFlowServices(
             store=store,
             default_management_port=63001,
@@ -647,6 +656,46 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     server_providers.rotate_native_ip.assert_called_once_with(
         "provider-a", {"server_id": "server-a", "dry_run": True},
         operation_id="operation-native",
+    )
+    handled, discovered = executor.dispatch_job({
+        "kind": "domain-provider.discover",
+        "work_key": "domain-provider:discover:provider-a:key",
+        "claimed_generation": 1, "scope_id": "provider-a",
+        "payload": {"provider_id": "provider-a", "idempotency_key": "key"},
+    }, "operation", lambda phase, details: None)
+    assert handled and discovered["domains"][0]["zone_id"] == "zone-a"
+    domain_providers.discover.assert_called_once_with("provider-a")
+    handled, created_record = executor.dispatch_job({
+        "kind": "domain-provider.record-create",
+        "work_key": "domain-provider:record-create:provider-a:create-key",
+        "claimed_generation": 1, "scope_id": "provider-a",
+        "payload": {
+            "provider_id": "provider-a", "zone_id": "zone-a",
+            "mutation": "create", "data": {
+                "type": "A", "name": "edge.example.test",
+                "content": "203.0.113.10",
+            },
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and created_record["status"] == "created"
+    domain_providers.create_record.assert_called_once_with(
+        "provider-a", "zone-a", {
+            "type": "A", "name": "edge.example.test",
+            "content": "203.0.113.10",
+        },
+    )
+    handled, deleted_record = executor.dispatch_job({
+        "kind": "domain-provider.record-delete",
+        "work_key": "domain-provider:record-delete:provider-a:delete-key",
+        "claimed_generation": 1, "scope_id": "provider-a",
+        "payload": {
+            "provider_id": "provider-a", "zone_id": "zone-a",
+            "mutation": "delete", "record_id": "record-a",
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and deleted_record["deleted"] is True
+    domain_providers.delete_record.assert_called_once_with(
+        "provider-a", "zone-a", "record-a",
     )
     handled, health = executor.dispatch_job({
         "kind": "routing.health", "work_key": "routing.health:a",

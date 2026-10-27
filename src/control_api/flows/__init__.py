@@ -18,6 +18,12 @@ from .maintenance_schedules import (
     MaintenanceScheduleRunner,
     MaintenanceScheduleServices,
 )
+from .dns_operations import (
+    DomainProviderResourceNotFound,
+    accept_domain_record_operation,
+    enqueue_domain_provider_discovery,
+    enqueue_domain_provider_operation,
+)
 from .maintenance_operations import enqueue_housekeeping_graph
 from .panel_schedules import PanelScheduleRunner, PanelScheduleServices
 from .panel_budget import PanelAPIBudget
@@ -29,6 +35,8 @@ from .service import FlowService
 __all__ = [
     "ComputeFlowServices",
     "DNSFlowServices",
+    "DomainProviderResourceNotFound",
+    "accept_domain_record_operation",
     "FlowRepository",
     "FlowService",
     "FlowExecutor",
@@ -39,6 +47,8 @@ __all__ = [
     "MaintenanceScheduleServices",
     "enqueue_housekeeping_graph",
     "enqueue_compute_operation",
+    "enqueue_domain_provider_operation",
+    "enqueue_domain_provider_discovery",
     "enqueue_routing_operation",
     "PanelFlowServices",
     "PanelAPIBudget",
