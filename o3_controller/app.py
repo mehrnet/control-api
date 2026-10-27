@@ -1396,7 +1396,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
 
     def enqueue_infrastructure_dns(*, zone_ids: list[str] | None = None,
                                    route_numbers: list[int] | None = None,
-                                   trigger: str, reason: str) -> dict[str, Any]:
+                                   trigger: str, reason: str,
+                                   depends_on: list[str] | None = None) -> dict[str, Any]:
         return store.enqueue_reconciliation(
             "dns-provider:o3", "provider.dns", scope_type="provider",
             scope_id="o3", trigger=trigger, priority=60,
@@ -1405,6 +1406,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 "route_numbers": sorted({int(value) for value in route_numbers or []}),
             },
             reason=reason,
+            depends_on=depends_on,
         )
 
     def enqueue_certificate(panel_id: str, domain: str, *, force: bool = False,
@@ -1719,23 +1721,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "warnings": [], "timings_ms": {},
         }
         try:
-            # Re-evaluate direct route placement from the latest inventory so
-            # newly added/removed servers are reflected without operator work.
-            stage_started = time.monotonic()
-            active_before_audit = store.routing_overview()
-            if routing_lock.acquire(blocking=False):
-                try:
-                    report["plan"] = routing.build_plan()
-                except Exception as exc:
-                    report["failures"].append({"scope": "routing-plan", "error": str(exc)})
-                finally:
-                    routing_lock.release()
-            else:
-                report["failures"].append({"scope": "routing-plan", "error": "routing job busy"})
-            report["timings_ms"]["routing_plan"] = round(
-                (time.monotonic() - stage_started) * 1000
-            )
-
             # Stage independent servers concurrently, then expose their
             # acknowledged state through relays. Healthy unchanged agents use
             # the verified no-op path, while changed servers retain the strict
@@ -1889,78 +1874,28 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     (time.monotonic() - stage_started) * 1000
                 )
 
-            # Repair the controller-owned node aliases and route aliases even
-            # when Cloudflare records were edited or removed out of band.
+            # Routing owns plan construction, candidate evaluation, panel
+            # writes and verification. DNS follows that retained generation.
             stage_started = time.monotonic()
-            if deep_audit or dirty_zone_ids:
-                dns_job = enqueue_infrastructure_dns(
-                    zone_ids=[str(zone["zone_id"]) for zone in store.zone_connections()],
-                    route_numbers=[
-                        int(route["route_number"]) for route in store.route_bindings()
-                    ],
-                    trigger="maintenance.audit",
-                    reason="scheduled infrastructure DNS drift audit",
-                )
-                report["dns_job"] = dns_job["work_key"]
-            else:
-                report["dns_audit"] = "deferred"
-            report["timings_ms"]["infrastructure_dns"] = round(
-                (time.monotonic() - stage_started) * 1000
+            route_job = store.enqueue_reconciliation(
+                "routing:plan", "routing.plan", scope_type="routing",
+                scope_id="global", trigger="maintenance.audit", priority=35,
+                payload={"panel_ids": [], "scan_ids": []},
+                reason="scheduled route-plan consistency audit",
+                lane="edge", exclusion_key="routing:global",
             )
-
-            stage_started = time.monotonic()
-            candidate_plan = ((report.get("plan") or {}).get("plan") or {})
-            managed_moves = int((candidate_plan.get("summary") or {}).get("managed_moves") or 0)
-            promotion_deferred = False
-            if candidate_plan.get("status") == "observed":
-                promotion_deferred = True
-                report["promotion_decision"] = (
-                    store.edge_promotion_decision_for_candidate(
-                        int(candidate_plan["id"])
-                    ) if candidate_plan.get("id") else None
-                )
-            elif candidate_plan.get("status") == "preview":
-                decision = edge_lifecycle.evaluate_candidate(
-                    active_before_audit, report["plan"], trigger="maintenance.deep-audit",
-                )
-                report["promotion_decision"] = decision
-                allowed, disposition, override = edge_lifecycle.automation_disposition([])
-                mode = str(decision.get("mode") or "dry-run")
-                failed_gates = edge_lifecycle.failed_required_gates(decision)
-                if mode != "guarded" or not allowed or failed_gates:
-                    candidate_id = int(decision.get("candidate_plan_id") or 0)
-                    if candidate_id:
-                        store.hold_route_plan(
-                            candidate_id,
-                            reason=edge_lifecycle.retention_reason(
-                                mode=mode, automation_allowed=allowed,
-                                disposition=disposition, failed_gates=failed_gates,
-                            ),
-                        )
-                    promotion_deferred = True
-                    _publish_promotion_decision(
-                        decision,
-                        title="Maintenance route promotion dry-run",
-                        step="deep audit plan", status=str(decision.get("status")),
-                        disposition=disposition if override else None,
-                    )
-            if promotion_deferred:
-                report["hosts"] = {
-                    "status": "deferred", "reason": "promotion policy retained candidate",
-                }
-            elif deep_audit or managed_moves or candidate_plan.get("status") == "preview":
-                try:
-                    report["hosts"] = managed_hosts.reconcile_diversity(
-                        verify_live=deep_audit,
-                        plan_id=(int(((report.get("plan") or {}).get("plan") or {})["id"])
-                                 if ((report.get("plan") or {}).get("plan") or {}).get("id")
-                                 else None),
-                    )
-                except Exception as exc:
-                    report["failures"].append({"scope": "managed-hosts", "error": str(exc)})
-            else:
-                report["hosts"] = {"status": "deferred", "reason": "no routing changes"}
-            report["timings_ms"]["managed_hosts"] = round(
+            dns_job = enqueue_infrastructure_dns(
+                zone_ids=[str(zone["zone_id"]) for zone in store.zone_connections()],
+                route_numbers=[
+                    int(route["route_number"]) for route in store.route_bindings()
+                ],
+                trigger="maintenance.audit",
+                reason="scheduled infrastructure DNS drift audit",
+                depends_on=[str(route_job["work_key"])],
+            )
+            report["routing_job"] = route_job["work_key"]
+            report["dns_job"] = dns_job["work_key"]
+            report["timings_ms"]["infrastructure_dns"] = round(
                 (time.monotonic() - stage_started) * 1000
             )
             # Native 3x-ui installations own client synchronization. Orphan
