@@ -66,7 +66,7 @@ class MaintenanceFlowServices:
     publish_system_step: Callable[..., dict[str, Any]]
     cleanup_orphan_panel_nodes: Callable[..., dict[str, Any]]
     enqueue_infrastructure_dns: Callable[..., dict[str, Any]]
-    import_radar_monitoring: Callable[[], dict[str, Any]]
+    radar_importer: Any
 
 
 def register_maintenance_operations(
@@ -422,7 +422,23 @@ def register_maintenance_operations(
     def import_radar_monitoring(context: OperationContext,
                                 payload: dict[str, Any]) -> dict[str, Any]:
         context.mark("radar-monitoring-import", {"status": "importing"})
-        return services.import_radar_monitoring()
+        started = time.monotonic()
+        try:
+            result = services.radar_importer.run()
+            services.store.record_worker_health(
+                "radar-monitoring-import", success=True,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                details=result,
+            )
+            context.mark("radar-monitoring-import", result)
+            return result
+        except Exception as exc:
+            services.store.record_worker_health(
+                "radar-monitoring-import", success=False,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error=str(exc),
+            )
+            raise
 
     def schedule_route_rollback_drill(context: OperationContext,
                                       payload: dict[str, Any]) -> dict[str, Any]:

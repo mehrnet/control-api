@@ -362,7 +362,8 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "vantage_id": "mci", "vantage_name": "MCI",
         "outage_started_at_ms": 0,
     }]
-    import_radar_monitoring = Mock(return_value={"enabled": True, "imported": 4})
+    radar_importer = Mock()
+    radar_importer.run.return_value = {"enabled": True, "imported": 4}
     server_record = {
         "zone_id": "server-a", "role": "physical", "node_number": 1,
         "api_token": "agent-token", "api_url": "https://server-a.test",
@@ -472,7 +473,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             publish_system_step=publish_system_step,
             cleanup_orphan_panel_nodes=cleanup_orphans,
             enqueue_infrastructure_dns=enqueue_infrastructure_dns,
-            import_radar_monitoring=import_radar_monitoring,
+            radar_importer=radar_importer,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns),
         servers=ServerFlowServices(
@@ -717,7 +718,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "claimed_generation": 1, "scope_id": "radar-monitoring", "payload": {},
     }, "operation", lambda phase, details: None)
     assert handled and radar_import["imported"] == 4
-    import_radar_monitoring.assert_called_once_with()
+    radar_importer.run.assert_called_once_with()
     handled, rollback_schedule = executor.dispatch_job({
         "kind": "maintenance.rollback-drill.schedule",
         "work_key": "maintenance:rollback-drill",
