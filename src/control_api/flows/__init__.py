@@ -16,6 +16,7 @@ from .maintenance_schedules import (
     MaintenanceScheduleRunner,
     MaintenanceScheduleServices,
 )
+from .maintenance_operations import enqueue_housekeeping_graph
 from .panel_schedules import PanelScheduleRunner, PanelScheduleServices
 from .repository import FlowRepository
 from .service import FlowService
@@ -30,6 +31,7 @@ __all__ = [
     "MaintenanceFlowServices",
     "MaintenanceScheduleRunner",
     "MaintenanceScheduleServices",
+    "enqueue_housekeeping_graph",
     "PanelFlowServices",
     "PanelScheduleRunner",
     "PanelScheduleServices",

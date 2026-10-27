@@ -267,7 +267,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     store.panel_config.return_value = SimpleNamespace(
         id="a", panel_type="xui", version_host_id="revision-host",
     )
-    store.controller_setting.return_value = "old"
+    store.controller_setting.side_effect = lambda key, default=None: (
+        0 if key == "storage_accounting_last_ms" else "old"
+    )
     store.reconciliation_job.return_value = {"checkpoint": {"scan_id": 17}}
     store.schedule_version_bump.return_value = True
     store.enqueue_reconciliation.side_effect = (
@@ -319,7 +321,18 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     certificates = Mock()
     certificates.issue.return_value = {"status": "issued"}
     cleanup_orphans = Mock(return_value={"removed": 2, "failures": []})
-    run_housekeeping = Mock(return_value={"status": "ok", "kind": "housekeeping"})
+    store.prune_operations.return_value = 2
+    store.prune_reconciliation_jobs.return_value = 3
+    store.prune_inventory.return_value = {"scans": 4, "inventory_rows": 5}
+    store.prune_event_journals.return_value = {
+        "notification_delivery_logs": 6, "certificate_events": 7,
+    }
+    store.prune_probe_observability.return_value = {
+        "reports": 8, "subscription_results": 9, "subscription_latest": 10,
+    }
+    store.refresh_storage_accounting.return_value = {
+        "status": "refreshed", "bytes": 1024,
+    }
     enqueue_infrastructure_dns = Mock(return_value={
         "work_key": "dns:infrastructure",
     })
@@ -425,9 +438,11 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         ),
         maintenance=MaintenanceFlowServices(
             store=store,
+            settings=SimpleNamespace(
+                inventory_detailed_hours=72, inventory_archive_days=30,
+            ),
             certificates=certificates,
             cleanup_orphan_panel_nodes=cleanup_orphans,
-            run_housekeeping=run_housekeeping,
             enqueue_infrastructure_dns=enqueue_infrastructure_dns,
             refresh_provider_cache=refresh_provider_cache,
             monitor_recovery_drills=monitor_recovery_drills,
@@ -619,8 +634,21 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "claimed_generation": 1, "scope_id": "maintenance",
         "payload": {},
     }, "operation", lambda phase, details: None)
-    assert handled and housekeeping["kind"] == "housekeeping"
-    run_housekeeping.assert_called_once_with()
+    assert handled and housekeeping["status"] == "queued"
+    assert housekeeping["retention_job"] == "maintenance:retention"
+    assert housekeeping["accounting_job"] == "maintenance:storage-accounting"
+    handled, retention = executor.dispatch_job({
+        "kind": "maintenance.retention", "work_key": "maintenance:retention",
+        "claimed_generation": 1, "scope_id": "storage-retention", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and retention["status"] == "ok"
+    assert retention["inventory"] == {"scans": 4, "inventory_rows": 5}
+    handled, accounting = executor.dispatch_job({
+        "kind": "maintenance.storage-accounting",
+        "work_key": "maintenance:storage-accounting",
+        "claimed_generation": 1, "scope_id": "storage-accounting", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and accounting["status"] == "refreshed"
     handled, audit_result = executor.dispatch_job({
         "kind": "maintenance.audit", "work_key": "maintenance:audit",
         "claimed_generation": 1, "scope_id": "maintenance-audit",

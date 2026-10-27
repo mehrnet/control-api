@@ -25,6 +25,8 @@ def test_reconciliation_kinds_have_isolated_lanes():
     assert reconciliation_lane("panel.xui-client-audit") == "maintenance"
     assert reconciliation_lane("cleanup.orphans") == "maintenance"
     assert reconciliation_lane("maintenance.housekeeping") == "maintenance"
+    assert reconciliation_lane("maintenance.retention") == "maintenance"
+    assert reconciliation_lane("maintenance.storage-accounting") == "maintenance"
     assert reconciliation_lane("maintenance.audit") == "maintenance"
     assert reconciliation_lane("provider-cache.refresh") == "maintenance"
     assert reconciliation_lane("recovery-drills.monitor") == "maintenance"

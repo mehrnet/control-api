@@ -8,12 +8,43 @@ from typing import Any, Callable
 from .executor import OperationContext, OperationRegistry
 
 
+def enqueue_housekeeping_graph(
+    store: Any, *, trigger: str, priority: int,
+    include_audit: bool = False,
+) -> list[dict[str, Any]]:
+    """Enqueue ordered housekeeping jobs without executing maintenance inline."""
+    retention = store.enqueue_reconciliation(
+        "maintenance:retention", "maintenance.retention",
+        scope_type="controller", scope_id="storage-retention",
+        trigger=trigger, priority=priority, payload={},
+        reason="prune controller data beyond configured retention",
+        max_attempts=3,
+    )
+    accounting = store.enqueue_reconciliation(
+        "maintenance:storage-accounting", "maintenance.storage-accounting",
+        scope_type="controller", scope_id="storage-accounting",
+        trigger=trigger, priority=max(1, priority - 5), payload={},
+        reason="refresh storage accounting after retention",
+        max_attempts=3, depends_on=[str(retention["work_key"])],
+    )
+    jobs = [retention, accounting]
+    if include_audit:
+        jobs.append(store.enqueue_reconciliation(
+            "maintenance:audit", "maintenance.audit",
+            scope_type="controller", scope_id="maintenance-audit",
+            trigger=trigger, priority=priority, payload={},
+            reason="run infrastructure consistency audit after housekeeping",
+            max_attempts=3, depends_on=[str(accounting["work_key"])],
+        ))
+    return jobs
+
+
 @dataclass(frozen=True)
 class MaintenanceFlowServices:
     store: Any
+    settings: Any
     certificates: Any
     cleanup_orphan_panel_nodes: Callable[..., dict[str, Any]]
-    run_housekeeping: Callable[[], dict[str, Any]]
     enqueue_infrastructure_dns: Callable[..., dict[str, Any]]
     refresh_provider_cache: Callable[[], dict[str, Any]]
     monitor_recovery_drills: Callable[[], dict[str, Any]]
@@ -53,8 +84,98 @@ def register_maintenance_operations(
 
     def run_housekeeping(context: OperationContext,
                          payload: dict[str, Any]) -> dict[str, Any]:
-        context.mark("maintenance-housekeeping", {})
-        return services.run_housekeeping()
+        """Create the ordered database-maintenance job graph."""
+        context.mark("maintenance-housekeeping", {"status": "planning"})
+        retention, accounting = enqueue_housekeeping_graph(
+            services.store, trigger="maintenance.housekeeping", priority=15,
+        )
+        result = {
+            "status": "queued",
+            "retention_job": str(retention["work_key"]),
+            "accounting_job": str(accounting["work_key"]),
+        }
+        context.mark("maintenance-housekeeping", result)
+        return result
+
+    def run_retention(context: OperationContext,
+                      payload: dict[str, Any]) -> dict[str, Any]:
+        started = time.monotonic()
+        context.mark("storage-retention", {"status": "pruning"})
+        try:
+            result: dict[str, Any] = {
+                "operations": services.store.prune_operations(
+                    retention_days=30, keep_latest=2000,
+                ),
+                "reconciliation_jobs": services.store.prune_reconciliation_jobs(
+                    retention_days=7, keep_latest=500,
+                ),
+                "inventory": services.store.prune_inventory(
+                    detailed_hours=services.settings.inventory_detailed_hours,
+                    archive_days=services.settings.inventory_archive_days,
+                    batch_size=20,
+                ),
+                "event_journals": services.store.prune_event_journals(),
+                "probe_observability": services.store.prune_probe_observability(
+                    retention_hours=24,
+                ),
+            }
+            services.store.record_storage_retention({
+                "main.controller_operations": result["operations"],
+                "main.reconciliation_jobs": result["reconciliation_jobs"],
+                "main.scans": result["inventory"]["scans"],
+                "main.inventory_resources": result["inventory"]["inventory_rows"],
+                "main.notification_delivery_logs":
+                    result["event_journals"]["notification_delivery_logs"],
+                "main.certificate_events":
+                    result["event_journals"]["certificate_events"],
+                "main.probe_vantage_reports": result["probe_observability"]["reports"],
+                "main.probe_subscription_results":
+                    result["probe_observability"]["subscription_results"],
+                "main.probe_subscription_latest":
+                    result["probe_observability"]["subscription_latest"],
+            })
+            result.update({
+                "status": "ok",
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            })
+            services.store.record_worker_health(
+                "maintenance-retention", success=True,
+                duration_ms=result["duration_ms"], details=result,
+            )
+            context.mark("storage-retention", result)
+            return result
+        except Exception as exc:
+            services.store.record_worker_health(
+                "maintenance-retention", success=False,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error=str(exc),
+            )
+            raise
+
+    def refresh_storage_accounting(context: OperationContext,
+                                   payload: dict[str, Any]) -> dict[str, Any]:
+        started = time.monotonic()
+        now_ms = int(time.time() * 1000)
+        last_ms = int(services.store.controller_setting(
+            "storage_accounting_last_ms", 0,
+        ) or 0)
+        if not bool(payload.get("force")) and now_ms - last_ms < 60 * 60 * 1000:
+            result = {"status": "cached", "last_refresh_ms": last_ms}
+        else:
+            context.mark("storage-accounting", {"status": "refreshing"})
+            result = dict(services.store.refresh_storage_accounting())
+            result.setdefault("status", "refreshed")
+            services.store.save_controller_setting(
+                "storage_accounting_last_ms", now_ms,
+            )
+        services.store.record_worker_health(
+            "maintenance-storage-accounting", success=True,
+            duration_ms=round((time.monotonic() - started) * 1000),
+            details=result,
+        )
+        context.mark("storage-accounting", result)
+        return result
 
     def run_audit(context: OperationContext,
                   payload: dict[str, Any]) -> dict[str, Any]:
@@ -137,6 +258,10 @@ def register_maintenance_operations(
     registry.register("certificates", "issue", issue_certificate)
     registry.register("maintenance", "cleanup-orphans", cleanup_orphans)
     registry.register("maintenance", "housekeeping", run_housekeeping)
+    registry.register("maintenance", "retention", run_retention)
+    registry.register(
+        "maintenance", "storage-accounting", refresh_storage_accounting,
+    )
     registry.register("maintenance", "audit", run_audit)
     registry.register("maintenance", "provider-cache.refresh", refresh_provider_cache)
     registry.register("maintenance", "recovery-drills.monitor", monitor_recovery_drills)
@@ -155,6 +280,12 @@ def register_maintenance_operations(
     )
     registry.bind_job_kind(
         "maintenance.housekeeping", "maintenance", "housekeeping",
+    )
+    registry.bind_job_kind(
+        "maintenance.retention", "maintenance", "retention",
+    )
+    registry.bind_job_kind(
+        "maintenance.storage-accounting", "maintenance", "storage-accounting",
     )
     registry.bind_job_kind("maintenance.audit", "maintenance", "audit")
     registry.bind_job_kind(
@@ -175,4 +306,7 @@ def register_maintenance_operations(
     )
 
 
-__all__ = ["MaintenanceFlowServices", "register_maintenance_operations"]
+__all__ = [
+    "MaintenanceFlowServices", "enqueue_housekeeping_graph",
+    "register_maintenance_operations",
+]

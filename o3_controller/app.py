@@ -99,7 +99,8 @@ from control_api.flows import (
     MaintenanceScheduleServices, OperationRegistry, PanelFlowServices,
     PanelScheduleRunner, PanelScheduleServices, RoutingFlowServices,
     ScopeFlowServices, ServerFlowServices, build_module_catalog,
-    create_flow_router, register_controller_operations,
+    create_flow_router, enqueue_housekeeping_graph,
+    register_controller_operations,
 )
 
 
@@ -1640,71 +1641,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         stop_event=stop_event,
         enqueue_panel_scan=enqueue_panel_scan,
     ))
-
-    def maintenance_housekeeping_once() -> dict[str, Any]:
-        started = time.monotonic()
-        store.record_worker_health(
-            "maintenance-housekeeping",
-            started_at=datetime.now(timezone.utc).isoformat(),
-        )
-        try:
-            report: dict[str, Any] = {}
-            report["operations_pruned"] = store.prune_operations(
-                retention_days=30, keep_latest=2000
-            )
-            report["reconciliation_jobs_pruned"] = store.prune_reconciliation_jobs(
-                retention_days=7, keep_latest=500
-            )
-            report["inventory_pruned"] = store.prune_inventory(
-                detailed_hours=settings.inventory_detailed_hours,
-                archive_days=settings.inventory_archive_days,
-                batch_size=20,
-            )
-            report["event_journals_pruned"] = store.prune_event_journals()
-            report["probe_observability_pruned"] = store.prune_probe_observability(
-                retention_hours=24
-            )
-            retention_deletions = {
-                "main.controller_operations": report["operations_pruned"],
-                "main.reconciliation_jobs": report["reconciliation_jobs_pruned"],
-                "main.scans": report["inventory_pruned"]["scans"],
-                "main.inventory_resources": report["inventory_pruned"]["inventory_rows"],
-                "main.notification_delivery_logs":
-                    report["event_journals_pruned"]["notification_delivery_logs"],
-                "main.certificate_events":
-                    report["event_journals_pruned"]["certificate_events"],
-                "main.probe_vantage_reports":
-                    report["probe_observability_pruned"]["reports"],
-                "main.probe_subscription_results":
-                    report["probe_observability_pruned"]["subscription_results"],
-                "main.probe_subscription_latest":
-                    report["probe_observability_pruned"]["subscription_latest"],
-            }
-            store.record_storage_retention(retention_deletions)
-            now_ms = int(time.time() * 1000)
-            last_accounting_ms = int(
-                store.controller_setting("storage_accounting_last_ms", 0) or 0
-            )
-            if now_ms - last_accounting_ms >= 60 * 60 * 1000:
-                report["storage_accounting"] = store.refresh_storage_accounting()
-                store.save_controller_setting("storage_accounting_last_ms", now_ms)
-            else:
-                report["storage_accounting"] = {"status": "cached"}
-            report["status"] = "ok"
-            report["finished_at"] = datetime.now(timezone.utc).isoformat()
-            duration_ms = round((time.monotonic() - started) * 1000)
-            store.record_worker_health(
-                "maintenance-housekeeping", success=True,
-                duration_ms=duration_ms, details=report,
-            )
-            return report
-        except Exception as exc:
-            store.record_worker_health(
-                "maintenance-housekeeping", success=False,
-                duration_ms=round((time.monotonic() - started) * 1000),
-                error=str(exc),
-            )
-            raise
 
     def schedule_route_rollback_drill_once() -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
@@ -4883,9 +4819,9 @@ exec sudo "$tmp"
         ),
         maintenance=MaintenanceFlowServices(
             store=store,
+            settings=settings,
             certificates=certificates,
             cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
-            run_housekeeping=maintenance_housekeeping_once,
             enqueue_infrastructure_dns=enqueue_infrastructure_dns,
             refresh_provider_cache=refresh_server_provider_cache_once,
             monitor_recovery_drills=monitor_recovery_drills_once,
@@ -6718,26 +6654,15 @@ exec sudo "$tmp"
 
     @app.post(prefix + "/api/v1/maintenance", status_code=202)
     def run_maintenance() -> dict[str, Any]:
-        housekeeping = store.enqueue_reconciliation(
-            "maintenance:housekeeping", "maintenance.housekeeping",
-            scope_type="controller", scope_id="maintenance",
-            trigger="operator.maintenance", priority=90, payload={},
-            reason="operator requested controller housekeeping", max_attempts=3,
-        )
-        audit = store.enqueue_reconciliation(
-            "maintenance:audit", "maintenance.audit",
-            scope_type="controller", scope_id="maintenance-audit",
-            trigger="operator.maintenance", priority=90, payload={},
-            reason="operator requested infrastructure consistency audit",
-            max_attempts=3, depends_on=[housekeeping["work_key"]],
+        jobs = enqueue_housekeeping_graph(
+            store, trigger="operator.maintenance", priority=90,
+            include_audit=True,
         )
         return {
             "status": "queued",
             "jobs": [
-                {"work_key": housekeeping["work_key"],
-                 "generation": housekeeping["generation"]},
-                {"work_key": audit["work_key"],
-                 "generation": audit["generation"]},
+                {"work_key": job["work_key"], "generation": job["generation"]}
+                for job in jobs
             ],
         }
 
