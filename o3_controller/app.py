@@ -1642,38 +1642,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         enqueue_panel_scan=enqueue_panel_scan,
     ))
 
-    def schedule_route_rollback_drill_once() -> dict[str, Any]:
-        now_ms = int(time.time() * 1000)
-        last_drill_ms = int(store.controller_setting(
-            "last_route_rollback_drill_ms", 0
-        ) or 0)
-        if now_ms - last_drill_ms < 7 * 24 * 60 * 60 * 1000:
-            return {"status": "deferred", "reason": "weekly cadence not due"}
-        active_plan_id = store.active_route_plan_id()
-        source_plan = next((
-            row for row in store.route_plan_history(limit=20)["plans"]
-            if int(row["id"]) != int(active_plan_id or 0)
-            and bool(row.get("healthy"))
-        ), None)
-        if source_plan is None:
-            return {
-                "status": "deferred",
-                "reason": "no healthy retained non-active plan",
-            }
-        drill_job = store.enqueue_reconciliation(
-            f"routing:rollback-drill:{source_plan['id']}",
-            "routing.rollback-drill", scope_type="routing",
-            scope_id=str(source_plan["id"]),
-            trigger="scheduled.rollback-drill", priority=5,
-            payload={"source_plan_id": int(source_plan["id"])},
-            reason="weekly retained route rollback readiness drill",
-        )
-        store.save_controller_setting("last_route_rollback_drill_ms", now_ms)
-        return {
-            "status": "queued", "work_key": drill_job["work_key"],
-            "source_plan_id": int(source_plan["id"]),
-        }
-
     def reachability_remediation_once(
         transitions: list[dict[str, Any]] | None = None,
         *, apply: bool = True,
@@ -4827,7 +4795,6 @@ exec sudo "$tmp"
             monitor_recovery_drills=monitor_recovery_drills_once,
             process_probe_availability=process_probe_availability_once,
             import_radar_monitoring=import_radar_monitoring_once,
-            schedule_route_rollback_drill=schedule_route_rollback_drill_once,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns),
         servers=ServerFlowServices(

@@ -268,7 +268,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         id="a", panel_type="xui", version_host_id="revision-host",
     )
     store.controller_setting.side_effect = lambda key, default=None: (
-        0 if key == "storage_accounting_last_ms" else "old"
+        0 if key in {
+            "storage_accounting_last_ms", "last_route_rollback_drill_ms",
+        } else "old"
     )
     store.reconciliation_job.return_value = {"checkpoint": {"scan_id": 17}}
     store.schedule_version_bump.return_value = True
@@ -340,9 +342,6 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     monitor_recovery_drills = Mock(return_value={"healthy": True})
     process_probe_availability = Mock(return_value={"actions": 1, "failures": []})
     import_radar_monitoring = Mock(return_value={"enabled": True, "imported": 4})
-    schedule_route_rollback_drill = Mock(return_value={
-        "status": "queued", "work_key": "routing:rollback-drill:11",
-    })
     server_record = {
         "zone_id": "server-a", "role": "physical", "node_number": 1,
         "api_token": "agent-token", "api_url": "https://server-a.test",
@@ -409,6 +408,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     )
     store.clone_route_plan_for_rollback.return_value = 13
     store.active_route_plan_id.return_value = 13
+    store.route_plan_history.return_value = {
+        "plans": [{"id": 11, "healthy": True}, {"id": 13, "healthy": True}],
+    }
     store.active_operator_route_override.return_value = None
     store.routing_overview.side_effect = lambda plan_id=None: {
         "plan": {"id": plan_id or 12}, "assignments": [],
@@ -448,7 +450,6 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             monitor_recovery_drills=monitor_recovery_drills,
             process_probe_availability=process_probe_availability,
             import_radar_monitoring=import_radar_monitoring,
-            schedule_route_rollback_drill=schedule_route_rollback_drill,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns),
         servers=ServerFlowServices(
@@ -690,7 +691,8 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "claimed_generation": 1, "scope_id": "routing", "payload": {},
     }, "operation", lambda phase, details: None)
     assert handled and rollback_schedule["status"] == "queued"
-    schedule_route_rollback_drill.assert_called_once_with()
+    assert rollback_schedule["source_plan_id"] == 11
+    assert rollback_schedule["work_key"] == "routing:rollback-drill:11"
     handled, provider_dns = executor.dispatch_job({
         "kind": "provider.dns", "work_key": "dns-provider:o3",
         "claimed_generation": 1,

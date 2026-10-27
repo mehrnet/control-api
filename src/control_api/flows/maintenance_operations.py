@@ -50,7 +50,6 @@ class MaintenanceFlowServices:
     monitor_recovery_drills: Callable[[], dict[str, Any]]
     process_probe_availability: Callable[[], dict[str, Any]]
     import_radar_monitoring: Callable[[], dict[str, Any]]
-    schedule_route_rollback_drill: Callable[[], dict[str, Any]]
 
 
 def register_maintenance_operations(
@@ -253,7 +252,42 @@ def register_maintenance_operations(
     def schedule_route_rollback_drill(context: OperationContext,
                                       payload: dict[str, Any]) -> dict[str, Any]:
         context.mark("route-rollback-drill", {"status": "evaluating"})
-        return services.schedule_route_rollback_drill()
+        now_ms = int(time.time() * 1000)
+        last_drill_ms = int(services.store.controller_setting(
+            "last_route_rollback_drill_ms", 0,
+        ) or 0)
+        if not bool(payload.get("force")) and (
+            now_ms - last_drill_ms < 7 * 24 * 60 * 60 * 1000
+        ):
+            return {"status": "deferred", "reason": "weekly cadence not due"}
+        active_plan_id = services.store.active_route_plan_id()
+        source_plan = next((
+            row for row in services.store.route_plan_history(limit=20)["plans"]
+            if int(row["id"]) != int(active_plan_id or 0)
+            and bool(row.get("healthy"))
+        ), None)
+        if source_plan is None:
+            return {
+                "status": "deferred",
+                "reason": "no healthy retained non-active plan",
+            }
+        drill_job = services.store.enqueue_reconciliation(
+            f"routing:rollback-drill:{source_plan['id']}",
+            "routing.rollback-drill", scope_type="routing",
+            scope_id=str(source_plan["id"]),
+            trigger="scheduled.rollback-drill", priority=5,
+            payload={"source_plan_id": int(source_plan["id"])},
+            reason="weekly retained route rollback readiness drill",
+        )
+        services.store.save_controller_setting(
+            "last_route_rollback_drill_ms", now_ms,
+        )
+        result = {
+            "status": "queued", "work_key": str(drill_job["work_key"]),
+            "source_plan_id": int(source_plan["id"]),
+        }
+        context.mark("route-rollback-drill", result)
+        return result
 
     registry.register("certificates", "issue", issue_certificate)
     registry.register("maintenance", "cleanup-orphans", cleanup_orphans)
