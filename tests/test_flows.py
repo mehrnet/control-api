@@ -1,4 +1,5 @@
 import sqlite3
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -267,8 +268,16 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     store.controller_setting.return_value = "old"
     store.reconciliation_job.return_value = {"checkpoint": {"scan_id": 17}}
     store.schedule_version_bump.return_value = True
-    store.enqueue_reconciliation.return_value = {
-        "work_key": "routing:plan", "generation": 4,
+    store.enqueue_reconciliation.side_effect = (
+        lambda work_key, kind, **kwargs: {
+            "work_key": work_key, "generation": 4,
+        }
+    )
+    store.panel_node_registration_health.return_value = {
+        "a": {"evidence": [{
+            "zone_id": "server-a", "container_name": "panel-a",
+            "diagnosis": "panel_node_disconnected", "agent_state": "online",
+        }]},
     }
     enqueue_scan = Mock(return_value={"work_key": "panel:a", "generation": 2})
     scan_inventory = Mock(return_value=17)
@@ -286,6 +295,18 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     versioning.process_due.return_value = {
         "results": [{"panel_id": "a", "status": "updated"}],
     }
+    ensure_manifest = Mock()
+    refresh_registrations = Mock(return_value={
+        "registrations": 1,
+        "verification": {
+            "expected_generation": 7,
+            "expected_plan_id": 11,
+            "items": [{"container_name": "panel-a", "core": 1}],
+        },
+    })
+    verify_registrations = Mock(return_value={
+        "panel_id": "a", "zone_id": "server-a", "status": "healthy",
+    })
     operations = OperationRegistry()
     register_controller_operations(
         operations,
@@ -302,6 +323,11 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             host_workflow=host_workflow,
             operation_event=Mock(),
             versioning=versioning,
+            settings=SimpleNamespace(),
+            fleet_manifest_lock=threading.Lock(),
+            ensure_fleet_manifest_current=ensure_manifest,
+            refresh_node_registrations=refresh_registrations,
+            verify_node_registrations=verify_registrations,
         ),
     )
     repository = FlowRepository(Store(tmp_path / "panel-jobs.sqlite3").connect)
@@ -336,6 +362,43 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     }, "operation", lambda phase, details: None)
     assert handled and version["status"] == "updated"
     assert version["scan_id"] == 17
+    handled, repair = executor.dispatch_job({
+        "kind": "panel.node-repair", "work_key": "panel.node-repair:a",
+        "claimed_generation": 1, "scope_id": "a",
+        "payload": {
+            "panel_id": "a", "zone_id": "server-a",
+            "container_name": "panel-a",
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and repair["status"] == "staged"
+    assert repair["verification_work_key"] == (
+        "panel-node-verify:a:server-a:panel-a"
+    )
+    handled, verification = executor.dispatch_job({
+        "kind": "panel.node-verify", "work_key": "panel.node-verify:a",
+        "claimed_generation": 1, "scope_id": "a",
+        "payload": {
+            "panel_id": "a", "zone_id": "server-a",
+            "expected_generation": 7, "expected_plan_id": 11,
+            "items": [{"container_name": "panel-a", "core": 1}],
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and verification["status"] == "healthy"
+    store.panel_node_registration_health.return_value = {
+        "a": {"evidence": [{
+            "zone_id": "server-a", "container_name": "panel-a",
+            "diagnosis": "healthy", "agent_state": "online",
+        }]},
+    }
+    handled, superseded = executor.dispatch_job({
+        "kind": "panel.node-repair", "work_key": "panel.node-repair:a",
+        "claimed_generation": 2, "scope_id": "a",
+        "payload": {
+            "panel_id": "a", "zone_id": "server-a",
+            "container_name": "panel-a",
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and superseded["status"] == "superseded"
     scan_inventory.assert_called_once_with(
         wait_seconds=120, panel_id="a", operation_id="operation",
     )
@@ -344,3 +407,18 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     host_workflow.run.assert_called_once_with("a", "operation")
     assert execute_action.call_args.kwargs["payload"] == {"panel_id": "a"}
     versioning.process_due.assert_called_once()
+    ensure_manifest.assert_called_once()
+    assert refresh_registrations.call_args.kwargs == {
+        "force_existing": True,
+        "panel_id": "a",
+        "container_name": "panel-a",
+        "operation_id": "operation",
+        "defer_verification": True,
+    }
+    refresh_registrations.assert_called_once()
+    assert verify_registrations.call_args.kwargs == {
+        "expected_generation": 7,
+        "expected_plan_id": 11,
+        "items": [{"container_name": "panel-a", "core": 1}],
+        "operation_id": "operation",
+    }

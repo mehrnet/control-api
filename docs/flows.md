@@ -8,8 +8,8 @@ Flows store versioned definitions, validate module and connection references,
 publish reviewed definitions, and record deterministic dry-run plans. Published
 flows may also be submitted to the controller's durable leased queue.
 
-Execution is deliberately incremental. Runtime bindings currently cover
-retained panel inventory/resource reads and coalesced panel scan requests.
+Execution is deliberately incremental. Runtime bindings cover retained panel
+reads, coalesced scans, panel mutations, and evidence-gated node recovery.
 Operations without a trusted runtime binding fail closed. Every run is pinned
 to its submitted flow version, revalidates current account permissions before
 execution, and persists individual step state so a leased retry can resume
@@ -26,6 +26,8 @@ application composition root:
 - `panel.xui-client-audit`
 - `panel.action`
 - `panel.version-bump`
+- `panel.node-repair`
+- `panel.node-verify`
 - `host.manage`
 
 Retained jobs created by an older release remain compatible: the executor maps

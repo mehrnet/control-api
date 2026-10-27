@@ -1214,92 +1214,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             except Exception as exc:
                 store.set_agent_rollout(release, zone_id, "failed", error=str(exc))
                 raise
-        if kind == "panel.node-repair":
-            panel_id = str(payload.get("panel_id") or "")
-            zone_id = str(payload.get("zone_id") or "")
-            container_name = str(payload.get("container_name") or "")
-            if not panel_id or not zone_id:
-                raise ValueError("targeted panel node repair is incomplete")
-            deadline_at_ms = int(payload.get("deadline_at_ms") or 0)
-            if deadline_at_ms and int(time.time() * 1000) > deadline_at_ms:
-                raise RuntimeError(
-                    "targeted panel node repair deadline expired; fresh evidence required"
-                )
-            fresh_health = store.panel_node_registration_health(panel_id).get(panel_id, {})
-            target = next((
-                item for item in fresh_health.get("evidence") or []
-                if str(item.get("zone_id") or "") == zone_id
-                and (not container_name or str(item.get("container_name") or "") == container_name)
-            ), {})
-            if target.get("diagnosis") not in {
-                "panel_registration_missing", "panel_node_disconnected",
-                "local_data_plane_unhealthy",
-            } or target.get("agent_state") != "online":
-                return {
-                    "panel_id": panel_id, "zone_id": zone_id,
-                    "container_name": container_name, "status": "superseded",
-                    "reason": "fresh evidence no longer authorizes registration mutation",
-                    "evidence": target,
-                }
-            # Rendering is local and cheap, but the shared manifest can roll
-            # forward when a panel scan commits. Refresh it once under a small
-            # process lock; remote panel mutations remain fully parallel.
-            with fleet_manifest_lock:
-                ensure_fleet_manifest_current(settings, store)
-            checkpoint("targeted-registration", {
-                "panel_id": panel_id, "zone_id": zone_id,
-                "container_name": container_name,
-            })
-            result = refresh_node_registrations(
-                settings, store, zone_id, force_existing=True,
-                panel_id=panel_id, container_name=container_name or None,
-                operation_id=operation_id,
-                defer_verification=True,
-            )
-            verification = result.get("verification") or {}
-            verification_job = store.enqueue_reconciliation(
-                f"panel-node-verify:{panel_id}:{zone_id}:{container_name or 'default'}",
-                "panel.node-verify", scope_type="panel-node-verification",
-                scope_id=f"{panel_id}:{zone_id}:{container_name}",
-                trigger="panel.node-repair", priority=70, max_attempts=8,
-                lane="recovery",
-                exclusion_key=f"panel-node-verify:{panel_id}:{zone_id}:{container_name}",
-                payload={
-                    "panel_id": panel_id, "zone_id": zone_id,
-                    "container_name": container_name,
-                    "deadline_at_ms": deadline_at_ms,
-                    **verification,
-                },
-                reason="verify staged panel node registration without blocking mutation workers",
-            )
-            checkpoint("verification-queued", {
-                "panel_id": panel_id, "zone_id": zone_id,
-                "registrations": result.get("registrations", 0),
-                "verification_work_key": verification_job["work_key"],
-            })
-            return {
-                **result, "status": "staged",
-                "verification_work_key": verification_job["work_key"],
-            }
-        if kind == "panel.node-verify":
-            panel_id = str(payload.get("panel_id") or "")
-            zone_id = str(payload.get("zone_id") or "")
-            deadline_at_ms = int(payload.get("deadline_at_ms") or 0)
-            if not panel_id or not zone_id:
-                raise ValueError("panel node verification is incomplete")
-            if deadline_at_ms and int(time.time() * 1000) > deadline_at_ms:
-                raise RuntimeError("panel node verification deadline expired")
-            checkpoint("listener-verification", {
-                "panel_id": panel_id, "zone_id": zone_id,
-                "registrations": len(payload.get("items") or []),
-            })
-            return verify_node_registrations(
-                settings, store, zone_id,
-                expected_generation=int(payload.get("expected_generation") or 0),
-                expected_plan_id=int(payload.get("expected_plan_id") or 0),
-                items=list(payload.get("items") or []),
-                operation_id=operation_id,
-            )
         if kind == "routing.plan":
             trigger_panels = sorted({
                 str(value) for value in payload.get("panel_ids") or [] if str(value)
@@ -6041,6 +5955,11 @@ exec sudo "$tmp"
             host_workflow=host_workflow,
             operation_event=operation_event,
             versioning=versioning,
+            settings=settings,
+            fleet_manifest_lock=fleet_manifest_lock,
+            ensure_fleet_manifest_current=ensure_fleet_manifest_current,
+            refresh_node_registrations=refresh_node_registrations,
+            verify_node_registrations=verify_node_registrations,
         ),
     )
 
