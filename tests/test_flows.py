@@ -1036,6 +1036,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     store.route_bindings.return_value = []
     empty_dependencies = {
         "assignments": [], "route_bindings": [], "registrations": [],
+        "safe_to_delete": True,
     }
     store.active_zone_dependencies.return_value = empty_dependencies
     store.set_zone_lifecycle.side_effect = (
@@ -1056,6 +1057,16 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "claimed_generation": 1, "scope_id": "server-a", "payload": {},
     }, "operation", lambda phase, details: None)
     assert handled and retired["zone"]["lifecycle_state"] == "retired"
+    store.zone_record.return_value = {
+        **server_record, "lifecycle_state": "retired",
+    }
+    zone_dns.delete.return_value = 2
+    handled, deleted = executor.dispatch_job({
+        "kind": "zone.delete", "work_key": "zone-delete:server-a",
+        "claimed_generation": 1, "scope_id": "server-a", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and deleted["deleted"] is True
+    assert deleted["dns_records_deleted"] == 2
     store.current_zones.return_value = [
         {"zone_id": "server-a", "status": "connected"},
         {"zone_id": "server-b", "status": "connected"},

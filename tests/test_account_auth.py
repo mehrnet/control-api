@@ -999,6 +999,21 @@ def test_zone_lifecycle_actions_are_guarded_and_durable(tmp_path: Path) -> None:
     assert status == 409  # route9 remains until the drain worker moves it
     assert "active route dependencies" in json.loads(body)["detail"]
 
+    store.set_zone_lifecycle("sv2", "draining")
+    store.set_zone_lifecycle("sv2", "drained")
+    store.set_zone_lifecycle("sv2", "retiring")
+    store.set_zone_lifecycle("sv2", "retired")
+    status, _, body = request(
+        app, "DELETE", "/app/api/v1/servers/sv2?confirm=sv2", headers=headers,
+    )
+    assert status == 202
+    deletion = json.loads(body)
+    assert deletion["status"] == "accepted"
+    assert deletion["job"]["kind"] == "zone.delete"
+    assert deletion["job"]["exclusion_key"] == "server:sv2"
+    # API acceptance cannot erase state before the leased worker runs.
+    assert store.zone_record("sv2") is not None
+
 
 def test_provider_credentials_require_session_and_explicit_reveal(tmp_path):
     app = create_app(settings(tmp_path))

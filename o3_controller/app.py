@@ -108,6 +108,7 @@ from control_api.flows import (
     enqueue_housekeeping_graph,
     enqueue_panel_reality_operation,
     enqueue_routing_operation,
+    enqueue_server_delete,
     register_controller_operations,
 )
 
@@ -5132,13 +5133,10 @@ exec sudo "$tmp"
                 status_code=409,
                 detail="zone still has active assignments, route bindings, or panel registrations",
             )
-        try:
-            deleted_records = zone_dns.delete(zone_id)
-            store.delete_zone_operational_state(zone_id)
-        except ZoneDNSError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        return {"deleted": True, "dns_records_deleted": deleted_records,
-                "historical_plans_preserved": True, "remote_state_preserved": True}
+        job = enqueue_server_delete(store, zone_id)
+        return JSONResponse({
+            "status": "accepted", "server_id": zone_id, "job": job,
+        }, status_code=202)
 
     @app.get(prefix + "/api/v1/zones/{zone_id}/bootstrap", deprecated=True)
     @app.get(prefix + "/api/v1/servers/{zone_id}/bootstrap")

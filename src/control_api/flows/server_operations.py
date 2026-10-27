@@ -8,6 +8,22 @@ import urllib.error
 from .executor import OperationContext, OperationRegistry
 
 
+def enqueue_server_delete(store: Any, server_id: str) -> dict[str, Any]:
+    """Queue final server deletion behind its lifecycle mutation lease."""
+
+    selected = str(server_id or "").strip()
+    if not selected:
+        raise ValueError("server id is required")
+    return store.enqueue_reconciliation(
+        f"zone-delete:{selected}", "zone.delete",
+        scope_type="zone", scope_id=selected,
+        trigger="operator.zone.delete", priority=125,
+        payload={"zone_id": selected},
+        reason=f"delete retired server {selected} and its managed DNS records",
+        max_attempts=3, lane="node", exclusion_key=f"server:{selected}",
+    )
+
+
 @dataclass(frozen=True)
 class ServerFlowServices:
     store: Any
@@ -443,6 +459,45 @@ def register_server_operations(
             )
             raise
 
+    def delete_server(context: OperationContext,
+                      payload: dict[str, Any]) -> dict[str, Any]:
+        job = context.job or {}
+        server_id = str(payload.get("zone_id") or job.get("scope_id") or "")
+        if not server_id:
+            raise ValueError("server deletion job has no server id")
+        server = services.store.zone_record(server_id)
+        if server is None:
+            return {
+                "deleted": True, "server_id": server_id,
+                "status": "already-absent", "dns_records_deleted": 0,
+                "historical_plans_preserved": True,
+                "remote_state_preserved": True,
+            }
+        state = str(server.get("lifecycle_state") or "active")
+        if state != "retired":
+            raise RuntimeError(
+                f"server is {state}; drain and retire it before deletion"
+            )
+        dependencies = services.store.active_zone_dependencies(server_id)
+        if not dependencies["safe_to_delete"]:
+            raise RuntimeError(
+                "server still has active assignments, route bindings, "
+                "or panel registrations"
+            )
+        context.mark("dns-cleanup", {"server_id": server_id})
+        deleted_records = services.zone_dns.delete(server_id)
+        context.mark("registry-cleanup", {
+            "server_id": server_id,
+            "dns_records_deleted": deleted_records,
+        })
+        services.store.delete_zone_operational_state(server_id)
+        return {
+            "deleted": True, "server_id": server_id,
+            "dns_records_deleted": deleted_records,
+            "historical_plans_preserved": True,
+            "remote_state_preserved": True,
+        }
+
     registry.register("servers", "endpoint.apply", apply_endpoint)
     registry.register("servers", "classify", classify_server)
     registry.register("servers", "agent.release", release_agent)
@@ -451,6 +506,7 @@ def register_server_operations(
     registry.register("servers", "role.transition", transition_role)
     registry.register("servers", "drain", drain_server)
     registry.register("servers", "retire", retire_server)
+    registry.register("servers", "delete", delete_server)
     registry.bind_job_kind("zone.ip-change", "servers", "endpoint.apply")
     registry.bind_job_kind("zone.classify", "servers", "classify")
     registry.bind_job_kind("agent.release", "servers", "agent.release")
@@ -461,6 +517,9 @@ def register_server_operations(
     )
     registry.bind_job_kind("zone.drain", "servers", "drain")
     registry.bind_job_kind("zone.retire", "servers", "retire")
+    registry.bind_job_kind("zone.delete", "servers", "delete")
 
 
-__all__ = ["ServerFlowServices", "register_server_operations"]
+__all__ = [
+    "ServerFlowServices", "enqueue_server_delete", "register_server_operations",
+]

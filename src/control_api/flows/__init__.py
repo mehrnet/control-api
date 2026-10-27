@@ -34,6 +34,7 @@ from .panel_operations import enqueue_panel_reality_operation
 from .panel_schedules import PanelScheduleRunner, PanelScheduleServices
 from .panel_budget import PanelAPIBudget
 from .routing_operations import enqueue_routing_operation
+from .server_operations import enqueue_server_delete
 from .radar_import import RadarImportServices, RadarMonitoringImporter
 from .repository import FlowRepository
 from .service import FlowService
@@ -60,6 +61,7 @@ __all__ = [
     "enqueue_domain_provider_operation",
     "enqueue_domain_provider_discovery",
     "enqueue_routing_operation",
+    "enqueue_server_delete",
     "PanelFlowServices",
     "PanelAPIBudget",
     "PanelScheduleRunner",
