@@ -2,7 +2,7 @@
 
 from .api import create_flow_router
 from .catalog import build_module_catalog
-from .controller_bindings import register_controller_operations
+from .controller_bindings import PanelFlowServices, register_controller_operations
 from .executor import FlowExecutor, OperationContext, OperationRegistry
 from .repository import FlowRepository
 from .service import FlowService
@@ -13,6 +13,7 @@ __all__ = [
     "FlowExecutor",
     "OperationContext",
     "OperationRegistry",
+    "PanelFlowServices",
     "register_controller_operations",
     "build_module_catalog",
     "create_flow_router",

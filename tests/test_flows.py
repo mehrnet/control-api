@@ -1,9 +1,11 @@
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from control_api.flows import (
-    FlowExecutor, FlowRepository, FlowService, OperationRegistry,
-    build_module_catalog,
+    FlowExecutor, FlowRepository, FlowService, OperationRegistry, PanelFlowServices,
+    build_module_catalog, register_controller_operations,
 )
 from o3_controller.store import Store
 
@@ -255,3 +257,90 @@ def test_flow_repository_adds_execution_result_to_existing_run_table(tmp_path: P
     with store.connect() as db:
         columns = {row[1] for row in db.execute("PRAGMA table_info(control_flow_runs)")}
     assert "result_json" in columns
+
+
+def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -> None:
+    store = Mock()
+    store.panel_config.return_value = SimpleNamespace(
+        id="a", panel_type="xui", version_host_id="revision-host",
+    )
+    store.controller_setting.return_value = "old"
+    store.reconciliation_job.return_value = {"checkpoint": {"scan_id": 17}}
+    store.schedule_version_bump.return_value = True
+    store.enqueue_reconciliation.return_value = {
+        "work_key": "routing:plan", "generation": 4,
+    }
+    enqueue_scan = Mock(return_value={"work_key": "panel:a", "generation": 2})
+    scan_inventory = Mock(return_value=17)
+    record_budget = Mock()
+    node_audit = Mock(return_value={"panel_id": "a", "status": "healthy"})
+    client = Mock()
+    client.return_value.fingerprint.return_value = "new"
+    client.return_value.audit_native_inbound_clients.return_value = {
+        "changed": 2, "errors": [],
+    }
+    execute_action = Mock(return_value={"status": "accepted"})
+    host_workflow = Mock()
+    host_workflow.run.return_value = {"status": "converged", "results": [{}]}
+    versioning = Mock()
+    versioning.process_due.return_value = {
+        "results": [{"panel_id": "a", "status": "updated"}],
+    }
+    operations = OperationRegistry()
+    register_controller_operations(
+        operations,
+        panels=PanelFlowServices(
+            store=store,
+            retained_inventory=Mock(),
+            enqueue_panel_scan=enqueue_scan,
+            scan_panel_inventory=scan_inventory,
+            panel_nonessential_deferred=lambda panel_id: 0,
+            record_panel_budget=record_budget,
+            panel_client=client,
+            run_panel_node_audit=node_audit,
+            execute_panel_action=execute_action,
+            host_workflow=host_workflow,
+            operation_event=Mock(),
+            versioning=versioning,
+        ),
+    )
+    repository = FlowRepository(Store(tmp_path / "panel-jobs.sqlite3").connect)
+    executor = FlowExecutor(
+        repository, operations, catalog_for,
+        lambda account_id: principal(account_id),
+    )
+
+    def dispatch(kind: str):
+        return executor.dispatch_job({
+            "kind": kind, "work_key": f"{kind}:a", "claimed_generation": 1,
+            "scope_id": "a", "payload": {"panel_id": "a"},
+        }, "operation", lambda phase, details: None)
+
+    handled, scan = dispatch("panel.scan")
+    assert handled and scan == {"panel_id": "a", "scan_id": 17}
+    handled, fingerprint = dispatch("panel.fingerprint")
+    assert handled and fingerprint["changed"] is True
+    assert fingerprint["scan_job"] == "panel:a"
+    handled, audit = dispatch("panel.node-audit")
+    assert handled and audit["status"] == "healthy"
+    handled, xui = dispatch("panel.xui-client-audit")
+    assert handled and xui["changed"] == 2
+    handled, hosts = dispatch("host.manage")
+    assert handled and hosts["status"] == "converged"
+    handled, action = dispatch("panel.action")
+    assert handled and action["status"] == "accepted"
+    handled, version = executor.dispatch_job({
+        "kind": "panel.version-bump", "work_key": "panel.version-bump:a",
+        "claimed_generation": 1, "scope_id": "a",
+        "payload": {"panel_id": "a", "scan_work_key": "panel:a"},
+    }, "operation", lambda phase, details: None)
+    assert handled and version["status"] == "updated"
+    assert version["scan_id"] == 17
+    scan_inventory.assert_called_once_with(
+        wait_seconds=120, panel_id="a", operation_id="operation",
+    )
+    store.save_controller_setting.assert_called_once_with("panel_fingerprint:a", "new")
+    node_audit.assert_called_once_with("a", operation_id="operation")
+    host_workflow.run.assert_called_once_with("a", "operation")
+    assert execute_action.call_args.kwargs["payload"] == {"panel_id": "a"}
+    versioning.process_due.assert_called_once()

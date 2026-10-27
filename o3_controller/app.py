@@ -94,7 +94,7 @@ from .radar import (
     subscription_config_metadata,
 )
 from control_api.flows import (
-    FlowExecutor, FlowRepository, FlowService, OperationRegistry,
+    FlowExecutor, FlowRepository, FlowService, OperationRegistry, PanelFlowServices,
     build_module_catalog, create_flow_router, register_controller_operations,
 )
 
@@ -1214,29 +1214,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             except Exception as exc:
                 store.set_agent_rollout(release, zone_id, "failed", error=str(exc))
                 raise
-        if kind == "panel.scan":
-            panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
-            if not panel_id:
-                raise ValueError("panel scan job has no panel id")
-            nonessential = str(job.get("trigger") or "") in {
-                "scheduled.deep-audit", "panel.freshness.due",
-            }
-            cooldown_ms = panel_nonessential_deferred(panel_id) if nonessential else 0
-            if cooldown_ms:
-                record_panel_budget(panel_id, "scan", 0, success=True, deferred=True)
-                return {"panel_id": panel_id, "status": "deferred",
-                        "reason": "panel-api-cooldown", "retry_after_ms": cooldown_ms}
-            checkpoint("inventory-read", {"panel_id": panel_id})
-            scan_id = scan_panel_inventory(
-                wait_seconds=120, panel_id=panel_id, operation_id=operation_id
-            )
-            checkpoint("inventory-complete", {"panel_id": panel_id, "scan_id": scan_id})
-            return {"panel_id": panel_id, "scan_id": scan_id}
-        if kind == "panel.node-audit":
-            panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
-            if not panel_id:
-                raise ValueError("panel node audit job has no panel id")
-            return run_panel_node_audit(panel_id, operation_id=operation_id)
         if kind == "panel.node-repair":
             panel_id = str(payload.get("panel_id") or "")
             zone_id = str(payload.get("zone_id") or "")
@@ -1322,121 +1299,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 expected_plan_id=int(payload.get("expected_plan_id") or 0),
                 items=list(payload.get("items") or []),
                 operation_id=operation_id,
-            )
-        if kind == "panel.version-bump":
-            panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
-            panel = store.panel_config(panel_id)
-            if panel is None:
-                raise RuntimeError(f"panel {panel_id} no longer exists")
-            if not panel.version_host_id:
-                raise RuntimeError("configure a subscription revision host first")
-            # The dependent inventory job has completed before this claim.  A
-            # short artificial due time keeps the ordinary debounce worker
-            # from racing this explicit operator request; this job owns the
-            # immediate claim by advancing the logical clock locally.
-            scan_job_key = str(payload.get("scan_work_key") or "")
-            scan_job = store.reconciliation_job(scan_job_key) if scan_job_key else None
-            scan_id = (scan_job or {}).get("checkpoint", {}).get("scan_id")
-            if scan_id is None:
-                raise RuntimeError("manual revision requires its completed inventory scan")
-            scan_id = int(scan_id)
-            checkpoint("version-schedule", {"panel_id": panel_id, "scan_id": scan_id})
-            if not store.schedule_version_bump(
-                panel_id,
-                "manual revision update after fresh inventory scan",
-                scan_id=scan_id,
-                debounce_seconds=60,
-            ):
-                raise RuntimeError("subscription revision is disabled")
-            checkpoint("version-apply", {"panel_id": panel_id, "scan_id": scan_id})
-            processed = versioning.process_due(
-                now_ms=int(time.time() * 1000) + 61_000,
-                panel_id=panel_id,
-                operation_id=operation_id,
-            )
-            result = next(
-                (row for row in processed["results"] if row["panel_id"] == panel_id),
-                None,
-            )
-            if not result:
-                raise RuntimeError("manual revision claim was superseded")
-            if result.get("status") in {"error", "blocked"}:
-                raise RuntimeError(str(result.get("error") or result.get("reason")
-                                       or "version update failed"))
-            return {"panel_id": panel_id, "scan_id": scan_id, **result}
-        if kind == "panel.fingerprint":
-            panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
-            panel = store.panel_config(panel_id)
-            if panel is None:
-                raise RuntimeError(f"panel {panel_id} no longer exists")
-            cooldown_ms = panel_nonessential_deferred(panel_id)
-            if cooldown_ms:
-                record_panel_budget(panel_id, "fingerprint", 0, success=True, deferred=True)
-                return {"panel_id": panel_id, "changed": False, "status": "deferred",
-                        "reason": "panel-api-cooldown", "retry_after_ms": cooldown_ms}
-            checkpoint("fingerprint-read", {"panel_id": panel_id})
-            started = time.monotonic()
-            try:
-                fingerprint = panel_client(panel).fingerprint()
-            except Exception:
-                record_panel_budget(
-                    panel_id, "fingerprint", round((time.monotonic() - started) * 1000),
-                    success=False,
-                )
-                raise
-            record_panel_budget(
-                panel_id, "fingerprint", round((time.monotonic() - started) * 1000),
-                success=True,
-            )
-            setting_key = f"panel_fingerprint:{panel_id}"
-            previous = str(store.controller_setting(setting_key, "") or "")
-            store.save_controller_setting(setting_key, fingerprint)
-            changed = not previous or previous != fingerprint
-            scan_job = None
-            if changed:
-                scan_job = enqueue_panel_scan(
-                    panel_id, trigger="panel.fingerprint.changed",
-                    reason=("initial external-change baseline" if not previous
-                            else "external panel inventory changed"),
-                    priority=55,
-                )
-            return {
-                "panel_id": panel_id, "changed": changed,
-                "scan_job": scan_job["work_key"] if scan_job else None,
-            }
-        if kind == "panel.xui-client-audit":
-            panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
-            panel = store.panel_config(panel_id)
-            if panel is None:
-                raise RuntimeError(f"panel {panel_id} no longer exists")
-            if panel.panel_type != "xui":
-                return {"panel_id": panel_id, "status": "not-applicable"}
-            client = panel_client(panel)
-            checkpoint("native-client-drift", {"panel_id": panel_id})
-            result = client.audit_native_inbound_clients()
-            if result.get("errors"):
-                raise RuntimeError("; ".join(map(str, result["errors"])))
-            return {"panel_id": panel_id, **result}
-        if kind == "host.manage":
-            panel_id = str(payload.get("panel_id") or job.get("scope_id") or "")
-            if not panel_id:
-                raise ValueError("host management job has no panel id")
-            checkpoint("host-intent", {"panel_id": panel_id})
-            operation_event(
-                operation_id, "host.intent.apply",
-                "Applying retained O3 host intent",
-                details={"panel_id": panel_id},
-            )
-            result = host_workflow.run(panel_id, operation_id)
-            checkpoint("host-verify", {
-                "panel_id": panel_id,
-                "hosts": len(result.get("results") or []),
-            })
-            return result
-        if kind == "panel.action":
-            return execute_panel_action(
-                store=store, job=job, payload=payload, checkpoint=checkpoint,
-                enqueue_panel_scan=enqueue_panel_scan,
             )
         if kind == "routing.plan":
             trigger_panels = sorted({
@@ -6165,8 +6027,21 @@ exec sudo "$tmp"
     flow_repository = FlowRepository(store.connect)
     flow_operations = OperationRegistry()
     register_controller_operations(
-        flow_operations, store=store, retained_inventory=retained_inventory,
-        enqueue_panel_scan=enqueue_panel_scan,
+        flow_operations,
+        panels=PanelFlowServices(
+            store=store,
+            retained_inventory=retained_inventory,
+            enqueue_panel_scan=enqueue_panel_scan,
+            scan_panel_inventory=scan_panel_inventory,
+            panel_nonessential_deferred=panel_nonessential_deferred,
+            record_panel_budget=record_panel_budget,
+            panel_client=panel_client,
+            run_panel_node_audit=run_panel_node_audit,
+            execute_panel_action=execute_panel_action,
+            host_workflow=host_workflow,
+            operation_event=operation_event,
+            versioning=versioning,
+        ),
     )
 
     def flow_principal(account_id: str) -> dict[str, Any] | None:

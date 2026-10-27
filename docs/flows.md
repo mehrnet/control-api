@@ -15,6 +15,22 @@ to its submitted flow version, revalidates current account permissions before
 execution, and persists individual step state so a leased retry can resume
 after completed steps.
 
+The same registry is also the migration boundary for controller-owned work.
+The following legacy queue kinds no longer have individual branches in the
+application composition root:
+
+- `panel.scan`
+- `panel.fingerprint`
+- `panel.inventory`
+- `panel.node-audit`
+- `panel.xui-client-audit`
+- `panel.action`
+- `panel.version-bump`
+- `host.manage`
+
+Retained jobs created by an older release remain compatible: the executor maps
+their stable job kind to the corresponding typed operation before execution.
+
 ## Definition v1
 
 ```json
