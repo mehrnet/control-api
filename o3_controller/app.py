@@ -96,12 +96,14 @@ from control_api.flows import (
     ComputeFlowServices, DNSFlowServices, DomainProviderResourceNotFound,
     FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, MaintenanceScheduleRunner,
-    MaintenanceScheduleServices, OperationRegistry, PanelAPIBudget,
+    MaintenanceScheduleServices, NotificationFlowServices,
+    NotificationResourceNotFound, OperationRegistry, PanelAPIBudget,
     PanelFlowServices,
     PanelScheduleRunner, PanelScheduleServices, RoutingFlowServices,
     RadarImportServices, RadarMonitoringImporter,
     ScopeFlowServices, ServerFlowServices, build_module_catalog,
-    accept_domain_record_operation, create_flow_router,
+    accept_domain_record_operation, accept_notification_operation,
+    create_flow_router,
     enqueue_compute_operation, enqueue_domain_provider_discovery,
     enqueue_housekeeping_graph,
     enqueue_routing_operation,
@@ -3945,6 +3947,9 @@ exec sudo "$tmp"
             server_providers=server_providers,
             execute_agent_command=bedrock.execute,
         ),
+        notifications=NotificationFlowServices(
+            store=store, notification_service=notification_service,
+        ),
     )
 
     def flow_principal(account_id: str) -> dict[str, Any] | None:
@@ -4159,13 +4164,19 @@ exec sudo "$tmp"
 
     @app.post(prefix + "/api/v1/system/notifications/{destination_id}/test")
     def test_system_notification(destination_id: int, request: Request) -> dict[str, Any]:
-        require_account_session(request)
+        principal = require_account_session(request)
         try:
-            return {"delivery": notification_service.test(SYSTEM_PANEL_ID, destination_id)}
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="notification destination not found") from exc
-        except NotificationError as exc:
-            raise HTTPException(status_code=502, detail=f"Telegram test failed: {exc}") from exc
+            accepted = accept_notification_operation(
+                store, SYSTEM_PANEL_ID, "test", principal=principal,
+                destination_id=destination_id,
+                idempotency_key=request.headers.get("idempotency-key")
+                or request.headers.get("x-request-id"),
+            )
+            return JSONResponse(accepted, status_code=202)
+        except NotificationResourceNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get(prefix + "/api/v1/domain-providers")
     def list_domain_providers(request: Request) -> dict[str, Any]:
@@ -6537,28 +6548,38 @@ exec sudo "$tmp"
         return {"deleted": True}
 
     @app.post(prefix + "/api/v1/panels/{panel_id}/notifications/{destination_id}/test")
-    def test_panel_notification(panel_id: str, destination_id: int) -> dict[str, Any]:
+    def test_panel_notification(panel_id: str, destination_id: int,
+                                request: Request) -> dict[str, Any]:
+        principal = require_account_session(request)
         try:
-            return {"delivery": notification_service.test(panel_id, destination_id)}
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="notification destination not found") from exc
-        except NotificationError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=(
-                    "Telegram test failed. Confirm the bot can access the recipient and is not "
-                    f"blocked: {exc}"
-                ),
-            ) from exc
+            accepted = accept_notification_operation(
+                store, panel_id, "test", principal=principal,
+                destination_id=destination_id,
+                idempotency_key=request.headers.get("idempotency-key")
+                or request.headers.get("x-request-id"),
+            )
+            return JSONResponse(accepted, status_code=202)
+        except NotificationResourceNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post(prefix + "/api/v1/panels/{panel_id}/notifications/deliveries/{delivery_id}/replay")
-    def replay_panel_notification(panel_id: str, delivery_id: int) -> dict[str, Any]:
+    def replay_panel_notification(panel_id: str, delivery_id: int,
+                                  request: Request) -> dict[str, Any]:
+        principal = require_account_session(request)
         try:
-            return {"delivery": notification_service.replay(panel_id, delivery_id)}
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="announcement delivery not found") from exc
-        except (NotificationError, ValueError) as exc:
-            raise HTTPException(status_code=502, detail=f"Telegram resend failed: {exc}") from exc
+            accepted = accept_notification_operation(
+                store, panel_id, "replay", principal=principal,
+                delivery_id=delivery_id,
+                idempotency_key=request.headers.get("idempotency-key")
+                or request.headers.get("x-request-id"),
+            )
+            return JSONResponse(accepted, status_code=202)
+        except NotificationResourceNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     def require_certificate_session(request: Request) -> None:
         # Certificate material is more sensitive than the legacy UUID-scoped

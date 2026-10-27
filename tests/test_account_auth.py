@@ -1292,6 +1292,68 @@ def test_compute_provider_control_routes_require_account_session(tmp_path):
         assert request(app, method, path, body={} if method == "POST" else None)[0] == 401
 
 
+def test_notification_tests_and_replays_are_queued(tmp_path):
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    store.upsert_panel({
+        "id": "notify-panel", "name": "Notify panel",
+        "base_url": "https://panel.example.test", "username": "operator",
+        "password": "secret",
+    })
+    destination = store.save_notification_destination("notify-panel", {
+        "provider": "telegram", "event_type": "subscription.version.updated",
+        "label": "Operators", "recipient": "-1001234567890",
+        "secret": "123456789:abcdefghijklmnopqrstuvwxyz_ABCDE",
+        "template": "{new_version}", "enabled": True, "config": {},
+    })
+    private_destination = store.notification_destination(
+        "notify-panel", destination["id"], include_secret=True,
+    )
+    delivery = store.record_notification_delivery(
+        private_destination, "subscription.version.updated", "success",
+        {"new_version": "1.2.3"}, provider_message_id=10,
+    )
+    session = sign_in(app)
+    headers = {
+        "cookie": f"o3_session={session}",
+        "idempotency-key": "notification-test-1",
+    }
+    test_path = (
+        "/app/api/v1/panels/notify-panel/notifications/"
+        f"{destination['id']}/test"
+    )
+    status, _, body = request(app, "POST", test_path, headers=headers)
+    assert status == 202
+    accepted = json.loads(body)
+    assert accepted["job"]["kind"] == "notification.test"
+    assert accepted["job"]["lane"] == "maintenance"
+    assert accepted["job"]["max_attempts"] == 1
+
+    duplicate_status, _, duplicate_body = request(
+        app, "POST", test_path, headers=headers,
+    )
+    assert duplicate_status == 202
+    duplicate = json.loads(duplicate_body)
+    assert duplicate["duplicate"] is True
+    assert duplicate["operation_id"] == accepted["operation_id"]
+
+    replay_path = (
+        "/app/api/v1/panels/notify-panel/notifications/deliveries/"
+        f"{delivery['id']}/replay"
+    )
+    status, _, body = request(
+        app, "POST", replay_path,
+        headers={
+            "cookie": f"o3_session={session}",
+            "idempotency-key": "notification-replay-1",
+        },
+    )
+    assert status == 202
+    replay = json.loads(body)
+    assert replay["job"]["kind"] == "notification.replay"
+    assert replay["job"]["max_attempts"] == 1
+
+
 def test_compute_provider_sync_and_actions_are_queued(tmp_path):
     app = create_app(settings(tmp_path))
     session = sign_in(app)

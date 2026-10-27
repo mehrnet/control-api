@@ -6,7 +6,8 @@ from unittest.mock import Mock
 
 from control_api.flows import (
     ComputeFlowServices, DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
-    MaintenanceFlowServices, OperationRegistry, PanelFlowServices,
+    MaintenanceFlowServices, NotificationFlowServices, OperationRegistry,
+    PanelFlowServices,
     RoutingFlowServices, ScopeFlowServices, ServerFlowServices, build_module_catalog,
     enqueue_routing_operation, register_controller_operations,
 )
@@ -593,6 +594,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             server_providers=server_providers,
             execute_agent_command=Mock(),
         ),
+        notifications=NotificationFlowServices(
+            store=store, notification_service=notification_service,
+        ),
     )
     repository = FlowRepository(Store(tmp_path / "panel-jobs.sqlite3").connect)
     executor = FlowExecutor(
@@ -697,6 +701,24 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     domain_providers.delete_record.assert_called_once_with(
         "provider-a", "zone-a", "record-a",
     )
+    notification_service.test.return_value = {"id": 44, "status": "success"}
+    handled, tested_notification = executor.dispatch_job({
+        "kind": "notification.test",
+        "work_key": "notification:test:a:7:key",
+        "claimed_generation": 1, "scope_id": "a:7",
+        "payload": {"panel_id": "a", "destination_id": 7},
+    }, "operation", lambda phase, details: None)
+    assert handled and tested_notification["status"] == "delivered"
+    notification_service.test.assert_called_once_with("a", 7)
+    notification_service.replay.return_value = {"id": 45, "status": "success"}
+    handled, replayed_notification = executor.dispatch_job({
+        "kind": "notification.replay",
+        "work_key": "notification:replay:a:44:key",
+        "claimed_generation": 1, "scope_id": "a:44",
+        "payload": {"panel_id": "a", "delivery_id": 44},
+    }, "operation", lambda phase, details: None)
+    assert handled and replayed_notification["status"] == "delivered"
+    notification_service.replay.assert_called_once_with("a", 44)
     handled, health = executor.dispatch_job({
         "kind": "routing.health", "work_key": "routing.health:a",
         "claimed_generation": 1, "scope_id": "a",

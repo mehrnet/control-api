@@ -1,0 +1,158 @@
+from __future__ import annotations
+
+import secrets
+from dataclasses import dataclass
+from typing import Any
+
+from .executor import OperationContext, OperationRegistry
+
+
+class NotificationResourceNotFound(LookupError):
+    """Raised when a retained notification resource no longer exists."""
+
+
+@dataclass(frozen=True)
+class NotificationFlowServices:
+    store: Any
+    notification_service: Any
+
+
+def accept_notification_operation(
+    store: Any,
+    panel_id: str,
+    operation: str,
+    *,
+    principal: dict[str, Any],
+    destination_id: int | None = None,
+    delivery_id: int | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Validate and durably queue one outbound Telegram operation."""
+
+    panel = str(panel_id or "").strip()
+    selected = str(operation or "").strip()
+    if not panel or selected not in {"test", "replay"}:
+        raise ValueError("unsupported notification operation")
+    resource_id: int
+    payload: dict[str, Any] = {"panel_id": panel}
+    if selected == "test":
+        if destination_id is None or store.notification_destination(
+            panel, int(destination_id),
+        ) is None:
+            raise NotificationResourceNotFound(
+                "notification destination not found"
+            )
+        resource_id = int(destination_id)
+        payload["destination_id"] = resource_id
+    else:
+        if delivery_id is None:
+            raise NotificationResourceNotFound(
+                "announcement delivery not found"
+            )
+        source = store.notification_delivery(
+            panel, int(delivery_id), include_payload=False,
+        )
+        if source is None:
+            raise NotificationResourceNotFound(
+                "announcement delivery not found"
+            )
+        if str(source.get("event_type") or "").endswith(".test"):
+            raise ValueError("temporary test messages cannot be replayed")
+        resource_id = int(delivery_id)
+        payload["delivery_id"] = resource_id
+    request_key = str(idempotency_key or secrets.token_hex(16)).strip()
+    if not request_key or len(request_key) > 200:
+        raise ValueError(
+            "notification idempotency key must contain 1 to 200 characters"
+        )
+    correlation_id = (
+        f"notification:{selected}:{panel}:{resource_id}:{request_key}"
+    )
+    existing = store.operation_by_correlation(correlation_id)
+    if existing is not None:
+        return {
+            "status": "accepted", "duplicate": True,
+            "operation_id": existing["id"],
+            "work_key": existing.get("resource_id"),
+        }
+    work_key = f"notification:{selected}:{panel}:{resource_id}:{request_key}"
+    operation_id = store.start_operation(
+        f"notification.{selected}", trigger="api", panel_id=panel,
+        resource_id=work_key, correlation_id=correlation_id,
+        actor_id=str(principal.get("account_id") or "account"),
+        actor_role=str(principal.get("role") or "user"),
+    )
+    try:
+        job = store.enqueue_reconciliation(
+            work_key, f"notification.{selected}",
+            scope_type="notification", scope_id=f"{panel}:{resource_id}",
+            trigger=f"operator.notification-{selected}",
+            payload={**payload, "accepted_operation_id": operation_id},
+            reason=f"operator requested notification {selected}",
+            priority=80, max_attempts=1, lane="maintenance",
+            exclusion_key=(
+                f"notification-destination:{panel}:{resource_id}"
+                if selected == "test"
+                else f"notification-delivery:{panel}:{resource_id}"
+            ),
+        )
+    except Exception as exc:
+        store.finish_operation(operation_id, "failed", error=str(exc))
+        raise
+    store.record_operation_event(
+        operation_id, "notification-queued",
+        f"Queued notification {selected}",
+        details={"panel_id": panel, **payload, "work_key": work_key},
+    )
+    return {
+        "status": "accepted", "operation_id": operation_id, "job": job,
+    }
+
+
+def register_notification_operations(
+    registry: OperationRegistry,
+    *,
+    services: NotificationFlowServices,
+) -> None:
+    """Bind outbound notification I/O to the leased Flow executor."""
+
+    def test_destination(
+        context: OperationContext, payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        panel_id = str(payload.get("panel_id") or "")
+        destination_id = int(payload["destination_id"])
+        context.mark("notification-test", {
+            "panel_id": panel_id, "destination_id": destination_id,
+        })
+        delivery = services.notification_service.test(
+            panel_id, destination_id,
+        )
+        return {"status": "delivered", "delivery": delivery}
+
+    def replay_delivery(
+        context: OperationContext, payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        panel_id = str(payload.get("panel_id") or "")
+        delivery_id = int(payload["delivery_id"])
+        context.mark("notification-replay", {
+            "panel_id": panel_id, "delivery_id": delivery_id,
+        })
+        delivery = services.notification_service.replay(
+            panel_id, delivery_id,
+        )
+        return {"status": "delivered", "delivery": delivery}
+
+    registry.register("notifications", "destination.test", test_destination)
+    registry.register("notifications", "delivery.replay", replay_delivery)
+    registry.bind_job_kind(
+        "notification.test", "notifications", "destination.test",
+    )
+    registry.bind_job_kind(
+        "notification.replay", "notifications", "delivery.replay",
+    )
+
+
+__all__ = [
+    "NotificationFlowServices", "NotificationResourceNotFound",
+    "accept_notification_operation", "register_notification_operations",
+]
