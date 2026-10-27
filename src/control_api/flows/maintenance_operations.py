@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -44,10 +45,12 @@ class MaintenanceFlowServices:
     store: Any
     settings: Any
     certificates: Any
+    server_providers: Any
+    notification_service: Any
+    drill_histories: dict[str, Any]
+    monitor_recovery_drills_impl: Callable[..., dict[str, Any]]
     cleanup_orphan_panel_nodes: Callable[..., dict[str, Any]]
     enqueue_infrastructure_dns: Callable[..., dict[str, Any]]
-    refresh_provider_cache: Callable[[], dict[str, Any]]
-    monitor_recovery_drills: Callable[[], dict[str, Any]]
     process_probe_availability: Callable[[], dict[str, Any]]
     import_radar_monitoring: Callable[[], dict[str, Any]]
 
@@ -231,13 +234,83 @@ def register_maintenance_operations(
 
     def refresh_provider_cache(context: OperationContext,
                                payload: dict[str, Any]) -> dict[str, Any]:
-        context.mark("provider-cache-refresh", {})
-        return services.refresh_provider_cache()
+        started = time.monotonic()
+        context.mark("provider-cache-refresh", {"status": "refreshing"})
+        try:
+            flavors = services.server_providers.refresh_due_openstack_flavors()
+            metrics = services.server_providers.refresh_due_metrics()
+            failures = [
+                *(
+                    {"kind": "openstack-flavors", **item}
+                    for item in flavors.get("failures") or []
+                ),
+                *(
+                    {"kind": "provider-metrics", **item}
+                    for item in metrics.get("failures") or []
+                ),
+            ]
+            result = {
+                "flavors": flavors, "metrics": metrics, "failures": failures,
+            }
+            services.store.record_worker_health(
+                "server-provider-cache", success=not failures,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                details={"flavors": flavors, "metrics": metrics},
+                error=(
+                    json.dumps(failures, separators=(",", ":"))[:2000]
+                    if failures else None
+                ),
+            )
+            context.mark("provider-cache-refresh", {
+                "status": "degraded" if failures else "ok",
+                "failure_count": len(failures),
+            })
+            return result
+        except Exception as exc:
+            services.store.record_worker_health(
+                "server-provider-cache", success=False,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error=str(exc),
+            )
+            raise
 
     def monitor_recovery_drills(context: OperationContext,
                                 payload: dict[str, Any]) -> dict[str, Any]:
-        context.mark("recovery-drill-monitor", {})
-        return services.monitor_recovery_drills()
+        started = time.monotonic()
+        context.mark("recovery-drill-monitor", {"status": "checking"})
+        try:
+            result = services.monitor_recovery_drills_impl(
+                services.store,
+                services.notification_service,
+                services.drill_histories,
+                now=time.time(),
+            )
+            details = {
+                "healthy": result["healthy"],
+                "notifications_sent": result["notifications_sent"],
+                "checks": {
+                    key: {
+                        "healthy": value["healthy"],
+                        "reason": value["reason"],
+                        "age_seconds": value["age_seconds"],
+                    }
+                    for key, value in result["checks"].items()
+                },
+            }
+            services.store.record_worker_health(
+                "recovery-drill-monitor", success=True,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                details=details,
+            )
+            context.mark("recovery-drill-monitor", details)
+            return result
+        except Exception as exc:
+            services.store.record_worker_health(
+                "recovery-drill-monitor", success=False,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error=str(exc),
+            )
+            raise
 
     def process_probe_availability(context: OperationContext,
                                    payload: dict[str, Any]) -> dict[str, Any]:

@@ -1935,71 +1935,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         )
     )
 
-    def monitor_recovery_drills_once() -> dict[str, Any]:
-        histories = {
-            "api_failover": drill_data_root / "failure-drills.jsonl",
-            "control_plane": drill_data_root / "control-plane-drills.jsonl",
-        }
-        started = time.monotonic()
-        try:
-            report = monitor_recovery_drills(
-                store, notification_service, histories, now=time.time()
-            )
-            store.record_worker_health(
-                "recovery-drill-monitor", success=True,
-                duration_ms=round((time.monotonic() - started) * 1000),
-                details={
-                    "healthy": report["healthy"],
-                    "notifications_sent": report["notifications_sent"],
-                    "checks": {
-                        key: {
-                            "healthy": value["healthy"],
-                            "reason": value["reason"],
-                            "age_seconds": value["age_seconds"],
-                        }
-                        for key, value in report["checks"].items()
-                    },
-                },
-            )
-            return report
-        except Exception as exc:
-            store.record_worker_health(
-                "recovery-drill-monitor", success=False,
-                duration_ms=round((time.monotonic() - started) * 1000),
-                error=str(exc),
-            )
-            raise
-
-    def refresh_server_provider_cache_once() -> dict[str, Any]:
-        # Provider catalogs and metrics are never fetched by user-facing
-        # requests. Poll due persistent entries; failed refreshes retain the
-        # last good payload and each refresh path owns its own lease/TTL.
-        started = time.monotonic()
-        store.record_worker_health(
-            "server-provider-cache", started_at=datetime.now(timezone.utc).isoformat()
-        )
-        try:
-            flavors = server_providers.refresh_due_openstack_flavors()
-            metrics = server_providers.refresh_due_metrics()
-            failures = [
-                *({"kind": "openstack-flavors", **item} for item in flavors.get("failures") or []),
-                *({"kind": "provider-metrics", **item} for item in metrics.get("failures") or []),
-            ]
-            report = {"flavors": flavors, "metrics": metrics, "failures": failures}
-            store.record_worker_health(
-                "server-provider-cache", success=not failures,
-                duration_ms=round((time.monotonic() - started) * 1000),
-                details={"flavors": flavors, "metrics": metrics},
-                error=json.dumps(failures, separators=(",", ":"))[:2000] if failures else None,
-            )
-            return report
-        except Exception as exc:
-            store.record_worker_health(
-                "server-provider-cache", success=False,
-                duration_ms=round((time.monotonic() - started) * 1000), error=str(exc),
-            )
-            raise
-
     def _human_elapsed(milliseconds: int) -> str:
         seconds = max(0, int(milliseconds) // 1000)
         if seconds < 60:
@@ -4789,10 +4724,15 @@ exec sudo "$tmp"
             store=store,
             settings=settings,
             certificates=certificates,
+            server_providers=server_providers,
+            notification_service=notification_service,
+            drill_histories={
+                "api_failover": drill_data_root / "failure-drills.jsonl",
+                "control_plane": drill_data_root / "control-plane-drills.jsonl",
+            },
+            monitor_recovery_drills_impl=monitor_recovery_drills,
             cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
             enqueue_infrastructure_dns=enqueue_infrastructure_dns,
-            refresh_provider_cache=refresh_server_provider_cache_once,
-            monitor_recovery_drills=monitor_recovery_drills_once,
             process_probe_availability=process_probe_availability_once,
             import_radar_monitoring=import_radar_monitoring_once,
         ),

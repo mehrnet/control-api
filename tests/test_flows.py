@@ -338,8 +338,22 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     enqueue_infrastructure_dns = Mock(return_value={
         "work_key": "dns:infrastructure",
     })
-    refresh_provider_cache = Mock(return_value={"failures": []})
-    monitor_recovery_drills = Mock(return_value={"healthy": True})
+    server_providers = Mock()
+    server_providers.refresh_due_openstack_flavors.return_value = {
+        "refreshed": 1, "failures": [],
+    }
+    server_providers.refresh_due_metrics.return_value = {
+        "refreshed": 2, "failures": [],
+    }
+    notification_service = Mock()
+    monitor_recovery_drills = Mock(return_value={
+        "healthy": True, "notifications_sent": 0,
+        "checks": {
+            "api_failover": {
+                "healthy": True, "reason": "fresh", "age_seconds": 60,
+            },
+        },
+    })
     process_probe_availability = Mock(return_value={"actions": 1, "failures": []})
     import_radar_monitoring = Mock(return_value={"enabled": True, "imported": 4})
     server_record = {
@@ -444,10 +458,12 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
                 inventory_detailed_hours=72, inventory_archive_days=30,
             ),
             certificates=certificates,
+            server_providers=server_providers,
+            notification_service=notification_service,
+            drill_histories={"api_failover": Path("failure-drills.jsonl")},
+            monitor_recovery_drills_impl=monitor_recovery_drills,
             cleanup_orphan_panel_nodes=cleanup_orphans,
             enqueue_infrastructure_dns=enqueue_infrastructure_dns,
-            refresh_provider_cache=refresh_provider_cache,
-            monitor_recovery_drills=monitor_recovery_drills,
             process_probe_availability=process_probe_availability,
             import_radar_monitoring=import_radar_monitoring,
         ),
@@ -664,13 +680,20 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "claimed_generation": 1, "scope_id": "providers", "payload": {},
     }, "operation", lambda phase, details: None)
     assert handled and refreshed["failures"] == []
-    refresh_provider_cache.assert_called_once_with()
+    server_providers.refresh_due_openstack_flavors.assert_called_once_with()
+    server_providers.refresh_due_metrics.assert_called_once_with()
     handled, monitored = executor.dispatch_job({
         "kind": "recovery-drills.monitor", "work_key": "recovery-drills:monitor",
         "claimed_generation": 1, "scope_id": "recovery-drills", "payload": {},
     }, "operation", lambda phase, details: None)
     assert handled and monitored["healthy"] is True
-    monitor_recovery_drills.assert_called_once_with()
+    monitor_recovery_drills.assert_called_once()
+    drill_call = monitor_recovery_drills.call_args
+    assert drill_call.args == (
+        store, notification_service,
+        {"api_failover": Path("failure-drills.jsonl")},
+    )
+    assert isinstance(drill_call.kwargs["now"], float)
     handled, probe_notifications = executor.dispatch_job({
         "kind": "probe-availability.process",
         "work_key": "probe-availability:process",
