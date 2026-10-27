@@ -343,6 +343,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     server_routing_digit = Mock(return_value=None)
     routing = Mock()
     routing.build_plan.return_value = {"plan": {"id": 12}}
+    routing.build_replacement_plan.return_value = {"plan": {"id": 14}}
     managed_hosts = Mock()
     managed_hosts.reconcile_diversity.return_value = {"status": "converged"}
     job_context = SimpleNamespace(work_key=None, phase=None)
@@ -361,6 +362,19 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     store.route_plan_archive.return_value = {
         "healthy": True, "snapshot_sha256": "abc123",
     }
+    store.edge_promotion_decision.return_value = {
+        "id": "decision-a", "status": "ready", "candidate_plan_id": 13,
+        "source_plan_id": 12, "plan": {"target_zones": ["server-a"]},
+        "gates": [],
+    }
+    store.update_edge_promotion_decision.side_effect = (
+        lambda decision_id, status, **kwargs: {
+            "id": decision_id, "status": status,
+        }
+    )
+    store.clone_route_plan_for_rollback.return_value = 13
+    store.active_route_plan_id.return_value = 13
+    store.active_operator_route_override.return_value = None
     store.routing_overview.side_effect = lambda plan_id=None: {
         "plan": {"id": plan_id or 12}, "assignments": [],
     }
@@ -421,9 +435,16 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         ),
         routing=RoutingFlowServices(
             store=store,
+            routing=routing,
             edge_lifecycle=edge_lifecycle,
+            managed_hosts=managed_hosts,
+            routing_lock=threading.Lock(),
+            host_management_lock=threading.Lock(),
+            job_context=job_context,
             remediate_reachability=remediate_reachability,
             operation_event=Mock(),
+            publish_promotion_decision=Mock(return_value={"status": "sent"}),
+            apply_promotion_decision=Mock(return_value={"status": "converged"}),
         ),
     )
     repository = FlowRepository(Store(tmp_path / "panel-jobs.sqlite3").connect)
@@ -458,6 +479,27 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     assert handled and drill["status"] == "ready"
     assert drill["dry_run"] is True
     assert drill["would_mutate"] == []
+    for kind, payload, expected_plan in (
+        ("routing.plan", {"panel_ids": ["a"]}, 12),
+        ("routing.replan", {"rebalance": True}, 12),
+        ("routing.replace", {"replacements": {"old": "new"}}, 14),
+    ):
+        handled, result = executor.dispatch_job({
+            "kind": kind, "work_key": f"{kind}:a",
+            "claimed_generation": 1, "scope_id": "a", "payload": payload,
+        }, "operation", lambda phase, details: None)
+        assert handled and result["plan"]["plan"]["id"] == expected_plan
+    handled, rollback = executor.dispatch_job({
+        "kind": "routing.rollback", "work_key": "routing.rollback:11",
+        "claimed_generation": 1, "scope_id": "11",
+        "payload": {"source_plan_id": 11},
+    }, "operation", lambda phase, details: None)
+    assert handled and rollback["candidate_plan_id"] == 13
+    handled, promotion = executor.dispatch_job({
+        "kind": "routing.promote", "work_key": "routing.promote:decision-a",
+        "claimed_generation": 1, "scope_id": "decision-a", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and promotion["status"] == "promoted"
     handled, fingerprint = dispatch("panel.fingerprint")
     assert handled and fingerprint["changed"] is True
     assert fingerprint["scan_job"] == "panel:a"
@@ -673,8 +715,8 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     server_routing_digit.assert_called_once_with(
         {"zone_id": "server-a", "role": "relay"}, "relay", 1,
     )
-    assert routing.build_plan.call_count == 2
-    assert managed_hosts.reconcile_diversity.call_count == 2
+    assert routing.build_plan.call_count == 4
+    assert managed_hosts.reconcile_diversity.call_count == 6
     suspend_server_runtime.assert_called_once()
     retire_registrations.assert_called_once()
     cleanup_server_orphans.assert_called_once_with(store, set())

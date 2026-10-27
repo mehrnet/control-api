@@ -9,9 +9,16 @@ from .executor import OperationContext, OperationRegistry
 @dataclass(frozen=True)
 class RoutingFlowServices:
     store: Any
+    routing: Any
     edge_lifecycle: Any
+    managed_hosts: Any
+    routing_lock: Any
+    host_management_lock: Any
+    job_context: Any
     remediate_reachability: Callable[..., dict[str, Any]]
     operation_event: Callable[..., Any]
+    publish_promotion_decision: Callable[..., dict[str, Any]]
+    apply_promotion_decision: Callable[..., dict[str, Any]]
 
 
 def register_routing_operations(
@@ -41,6 +48,348 @@ def register_routing_operations(
             vantage_id,
             operation_id=context.operation_id,
         )
+
+    def reconcile_hosts(context: OperationContext, **kwargs: Any) -> dict[str, Any]:
+        job = context.job or {}
+        services.job_context.work_key = str(job.get("work_key") or "") or None
+        try:
+            with services.host_management_lock:
+                return services.managed_hosts.reconcile_diversity(**kwargs)
+        finally:
+            services.job_context.work_key = None
+            services.job_context.phase = None
+
+    def build_plan(context: OperationContext,
+                   payload: dict[str, Any]) -> dict[str, Any]:
+        trigger_panels = sorted({
+            str(value) for value in payload.get("panel_ids") or [] if str(value)
+        })
+        panel_id = trigger_panels[0] if trigger_panels else "inventory"
+        services.operation_event(
+            context.operation_id, "routing.plan", "Rebuilding the route plan",
+            details={
+                "panel_ids": trigger_panels,
+                "scan_ids": payload.get("scan_ids") or [],
+            },
+        )
+        active_before = services.store.routing_overview()
+        before_rows = active_before.get("assignments") or []
+        context.mark("route-plan", {"panel_id": panel_id})
+        with services.routing_lock:
+            plan = services.routing.build_plan()
+        after_rows = plan.get("assignments") or []
+
+        def assignment_state(rows: list[dict[str, Any]]) -> dict[tuple[str, str], tuple[Any, ...]]:
+            return {
+                (str(row.get("panel_id")), str(row.get("host_id"))): (
+                    row.get("route_host"), row.get("relay_zone"),
+                    row.get("physical_zone"), row.get("public_port"),
+                    row.get("path_mode"),
+                )
+                for row in rows
+            }
+
+        before = assignment_state(before_rows)
+        after = assignment_state(after_rows)
+        changed = {
+            key for key in set(before) | set(after)
+            if before.get(key) != after.get(key)
+        }
+        affected_panels = {key[0] for key in changed}
+        affected_panels.update(trigger_panels)
+        if changed:
+            candidate_plan = plan.get("plan") or {}
+            retained_decision = (
+                services.store.edge_promotion_decision_for_candidate(
+                    int(candidate_plan["id"]),
+                )
+                if candidate_plan.get("status") == "observed" else None
+            )
+            if retained_decision:
+                return {
+                    "plan": plan,
+                    "decision": retained_decision,
+                    "hosts": {
+                        "status": "deferred",
+                        "reason": "candidate remains retained for observation",
+                    },
+                    "affected_panel_ids": sorted(affected_panels),
+                }
+            decision = services.edge_lifecycle.evaluate_candidate(
+                active_before,
+                plan,
+                trigger=f"panel-inventory:{panel_id}",
+                operation_id=context.operation_id,
+            )
+            allowed, disposition, override = (
+                services.edge_lifecycle.automation_disposition([])
+            )
+            mode = str(decision.get("mode") or "dry-run")
+            failed_gates = services.edge_lifecycle.failed_required_gates(decision)
+            if mode != "guarded" or not allowed or failed_gates:
+                candidate_plan_id = int(decision.get("candidate_plan_id") or 0)
+                active_plan_id = int(decision.get("source_plan_id") or 0)
+                if candidate_plan_id and candidate_plan_id != active_plan_id:
+                    services.store.hold_route_plan(
+                        candidate_plan_id,
+                        reason=services.edge_lifecycle.retention_reason(
+                            mode=mode,
+                            automation_allowed=allowed,
+                            disposition=disposition,
+                            failed_gates=failed_gates,
+                        ),
+                    )
+                status = (
+                    "suppressed-by-override" if not allowed else
+                    "blocked" if failed_gates else str(decision.get("status"))
+                )
+                if status != decision.get("status"):
+                    decision = services.store.update_edge_promotion_decision(
+                        str(decision["id"]),
+                        status,
+                        rationale=(
+                            disposition if not allowed else
+                            f"{len(failed_gates)} readiness gate(s) failed"
+                        ),
+                        operation_id=context.operation_id,
+                        completed=not allowed or bool(failed_gates),
+                    )
+                services.publish_promotion_decision(
+                    decision,
+                    title="Panel-driven route promotion dry-run",
+                    step="inventory plan",
+                    status=status,
+                    disposition=disposition if override else None,
+                )
+                return {
+                    "plan": plan,
+                    "decision": decision,
+                    "hosts": {"status": "deferred", "reason": status},
+                    "affected_panel_ids": sorted(affected_panels),
+                }
+        context.mark("panel-write", {
+            "panel_id": panel_id,
+            "affected_panel_ids": sorted(affected_panels),
+            "plan_id": (plan.get("plan") or {}).get("id"),
+        })
+        services.operation_event(
+            context.operation_id,
+            "panel.reconcile",
+            "Applying changed routes to affected panels",
+            details={
+                "trigger_panel_id": panel_id,
+                "affected_panel_ids": sorted(affected_panels),
+            },
+        )
+        hosts = reconcile_hosts(
+            context,
+            panel_ids=affected_panels,
+            plan_id=int((plan.get("plan") or {})["id"]),
+        )
+        context.mark("verification", {
+            "affected_panel_ids": sorted(affected_panels),
+            "plan_id": (plan.get("plan") or {}).get("id"),
+        })
+        return {
+            "plan": plan,
+            "hosts": hosts,
+            "affected_panel_ids": sorted(affected_panels),
+        }
+
+    def promote(context: OperationContext,
+                payload: dict[str, Any]) -> dict[str, Any]:
+        job = context.job or {}
+        decision_id = str(
+            payload.get("decision_id") or job.get("scope_id") or ""
+        )
+        decision = services.store.edge_promotion_decision(decision_id)
+        if decision is None:
+            raise RuntimeError(
+                f"promotion decision {decision_id} no longer exists"
+            )
+        if str(decision.get("status")) in {"promoted", "forced"}:
+            return {"status": "unchanged", "decision": decision}
+        skip_gates = bool(payload.get("skip_gates"))
+        locked = bool(payload.get("locked"))
+        reason = str(payload.get("reason") or "").strip()
+        if skip_gates and not reason:
+            raise ValueError(
+                "a reason is required when readiness gates are skipped"
+            )
+        context.mark("operator-promotion", {
+            "decision_id": decision_id,
+            "skip_gates": skip_gates,
+            "locked": locked,
+        })
+        active_override = services.store.active_operator_route_override()
+        try:
+            hosts = services.apply_promotion_decision(
+                decision,
+                skip_gates=skip_gates,
+                operator_override_id=(
+                    str(active_override["id"]) if active_override else None
+                ),
+            )
+        except Exception as exc:
+            services.store.update_edge_promotion_decision(
+                decision_id,
+                "failed",
+                rationale=(
+                    "Operator promotion failed: "
+                    f"{type(exc).__name__}: {str(exc)[:1000]}"
+                ),
+                operation_id=context.operation_id,
+                completed=True,
+            )
+            raise
+        override = None
+        status = "forced" if skip_gates else "promoted"
+        if skip_gates:
+            plan = decision.get("plan") or {}
+            protected = sorted(set(map(str, plan.get("target_zones") or [])))
+            override = services.store.create_operator_route_override(
+                decision_id=decision_id,
+                plan_id=int(decision["candidate_plan_id"]),
+                locked=locked,
+                reason=reason,
+                actor="root",
+                protected_zones=protected,
+                baseline={
+                    "decision_status": decision.get("status"),
+                    "failed_gates": [
+                        gate for gate in decision.get("gates") or []
+                        if gate.get("status") == "failed"
+                    ],
+                    "created_from_plan": decision.get("source_plan_id"),
+                },
+            )
+        decision = services.store.update_edge_promotion_decision(
+            decision_id,
+            status,
+            rationale=(
+                f"Root operator skipped readiness gates: {reason}"
+                if skip_gates
+                else "Root operator approved the validated candidate."
+            ),
+            operation_id=context.operation_id,
+            override_id=str(override["id"]) if override else None,
+            completed=True,
+        )
+        services.publish_promotion_decision(
+            decision,
+            title="Operator route promotion completed",
+            step="human override" if skip_gates else "human approval",
+            status=status,
+            icon="⚡",
+            disposition=(
+                f"override {override['id']} · "
+                f"{'locked' if override['locked'] else 'unlocked'}"
+                if override else None
+            ),
+        )
+        return {
+            "status": status,
+            "decision": decision,
+            "override": override,
+            "hosts": hosts,
+        }
+
+    def rollback(context: OperationContext,
+                 payload: dict[str, Any]) -> dict[str, Any]:
+        source_plan_id = int(payload.get("source_plan_id") or 0)
+        if source_plan_id <= 0:
+            raise ValueError("rollback job has no source plan")
+        preview = services.store.rollback_plan_preview(source_plan_id)
+        if not preview["healthy"]:
+            raise RuntimeError(
+                f"route plan {source_plan_id} depends on unavailable zones"
+            )
+        context.mark("rollback-candidate", {
+            "source_plan_id": source_plan_id,
+            "preview": preview,
+        })
+        services.operation_event(
+            context.operation_id,
+            "routing.rollback.candidate",
+            f"Cloning retained plan #{source_plan_id}",
+            details=preview,
+        )
+        with services.routing_lock:
+            candidate_id = services.store.clone_route_plan_for_rollback(
+                source_plan_id,
+            )
+        context.mark("route-staging", {
+            "source_plan_id": source_plan_id,
+            "candidate_plan_id": candidate_id,
+        })
+        hosts = reconcile_hosts(context, plan_id=candidate_id)
+        context.mark("verification", {
+            "source_plan_id": source_plan_id,
+            "candidate_plan_id": candidate_id,
+        })
+        return {
+            "source_plan_id": source_plan_id,
+            "candidate_plan_id": candidate_id,
+            "active_plan_id": services.store.active_route_plan_id(),
+            "preview": preview,
+            "hosts": hosts,
+        }
+
+    def replan(context: OperationContext,
+               payload: dict[str, Any]) -> dict[str, Any]:
+        context.mark("route-plan", {"reason": payload.get("reason")})
+        with services.routing_lock:
+            plan = services.routing.build_plan(
+                rebalance=bool(payload.get("rebalance", False)),
+            )
+        hosts = reconcile_hosts(
+            context,
+            plan_id=int((plan.get("plan") or {})["id"]),
+        )
+        context.mark("verification", {
+            "plan_id": (plan.get("plan") or {}).get("id"),
+        })
+        return {"plan": plan, "hosts": hosts}
+
+    def replace(context: OperationContext,
+                payload: dict[str, Any]) -> dict[str, Any]:
+        replacements = payload.get("replacements") or {}
+        if not isinstance(replacements, dict):
+            raise ValueError("strict routing replacements must be an object")
+        source_plan_id = payload.get("source_plan_id")
+        context.mark("replacement-plan", {
+            "replacements": replacements,
+            "source_plan_id": source_plan_id,
+        })
+        services.operation_event(
+            context.operation_id,
+            "routing.replace.plan",
+            "Building strict edge replacement plan",
+            details={
+                "replacements": replacements,
+                "source_plan_id": source_plan_id,
+            },
+        )
+        with services.routing_lock:
+            plan = services.routing.build_replacement_plan(
+                replacements,
+                source_plan_id=(
+                    int(source_plan_id) if source_plan_id else None
+                ),
+            )
+        hosts = reconcile_hosts(
+            context,
+            plan_id=int((plan.get("plan") or {})["id"]),
+        )
+        context.mark("verification", {
+            "plan_id": (plan.get("plan") or {}).get("id"),
+            "replacements": replacements,
+        })
+        return {
+            "plan": plan,
+            "hosts": hosts,
+            "replacements": replacements,
+        }
 
     def drill_rollback(context: OperationContext,
                        payload: dict[str, Any]) -> dict[str, Any]:
@@ -98,8 +447,18 @@ def register_routing_operations(
         }
 
     registry.register("routing", "health.evaluate", evaluate_health)
+    registry.register("routing", "plan.build", build_plan)
+    registry.register("routing", "promotion.apply", promote)
+    registry.register("routing", "rollback.apply", rollback)
+    registry.register("routing", "replan.apply", replan)
+    registry.register("routing", "replacement.apply", replace)
     registry.register("routing", "rollback.drill", drill_rollback)
     registry.bind_job_kind("routing.health", "routing", "health.evaluate")
+    registry.bind_job_kind("routing.plan", "routing", "plan.build")
+    registry.bind_job_kind("routing.promote", "routing", "promotion.apply")
+    registry.bind_job_kind("routing.rollback", "routing", "rollback.apply")
+    registry.bind_job_kind("routing.replan", "routing", "replan.apply")
+    registry.bind_job_kind("routing.replace", "routing", "replacement.apply")
     registry.bind_job_kind(
         "routing.rollback-drill", "routing", "rollback.drill",
     )
