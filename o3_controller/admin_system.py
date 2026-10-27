@@ -12,8 +12,7 @@ def build_admin_system(
     *, store: Any, settings: Any, controller_host: Any,
     current_agent_release: Callable[[], dict[str, Any]],
     probe_dist_root: Path,
-    panel_budget_state: Callable[[str], dict[str, Any]],
-    panel_nonessential_deferred: Callable[[str], int],
+    panel_api_budget: Any,
     edge_lifecycle: Any, drill_data_root: Path,
 ) -> dict[str, Any]:
     storage = store.database_storage()
@@ -79,8 +78,10 @@ def build_admin_system(
             "slow_threshold_ms": settings.panel_slow_threshold_ms,
             "cooldown_seconds": settings.panel_slow_cooldown_seconds,
             "panels": [
-                {"panel_id": panel.id, **panel_budget_state(panel.id),
-                 "cooldown_remaining_ms": panel_nonessential_deferred(panel.id)}
+                {"panel_id": panel.id, **panel_api_budget.state(panel.id),
+                 "cooldown_remaining_ms": (
+                     panel_api_budget.nonessential_deferred(panel.id)
+                 )}
                 for panel in store.panel_configs()
             ],
         },

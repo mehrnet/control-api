@@ -96,7 +96,8 @@ from .radar import (
 from control_api.flows import (
     DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, MaintenanceScheduleRunner,
-    MaintenanceScheduleServices, OperationRegistry, PanelFlowServices,
+    MaintenanceScheduleServices, OperationRegistry, PanelAPIBudget,
+    PanelFlowServices,
     PanelScheduleRunner, PanelScheduleServices, RoutingFlowServices,
     RadarImportServices, RadarMonitoringImporter,
     ScopeFlowServices, ServerFlowServices, build_module_catalog,
@@ -231,66 +232,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     dns_preview = DNSPreviewService(store)
     job_context = threading.local()
-    panel_budget_lock = threading.Lock()
     fleet_manifest_lock = threading.Lock()
-    panel_budget: dict[str, dict[str, Any]] = {}
-
-    def panel_budget_state(panel_id: str) -> dict[str, Any]:
-        with panel_budget_lock:
-            cached = panel_budget.get(panel_id)
-        if cached is not None:
-            return dict(cached)
-        # A worker takeover starts with no process memory.  Persisted circuit
-        # state prevents it from immediately resuming background reads against
-        # a panel that the former leader had already identified as slow.
-        saved = store.controller_setting(f"panel_api_budget:{panel_id}", {})
-        value = dict(saved) if isinstance(saved, dict) else {}
-        with panel_budget_lock:
-            panel_budget[panel_id] = value
-        return value
-
-    def record_panel_budget(panel_id: str, operation: str, duration_ms: int,
-                            *, success: bool, deferred: bool = False) -> dict[str, Any]:
-        """Track upstream cost separately from panel inventory freshness.
-
-        The latest state is stored in the shared controller database.  Local
-        memory is only a short-lived cache, so a newly elected worker observes
-        an existing cooldown before it schedules optional panel reads.
-        """
-        now_ms = int(time.time() * 1000)
-        with panel_budget_lock:
-            row = panel_budget.setdefault(panel_id, {
-                "scan_count": 0, "fingerprint_count": 0, "deferred_count": 0,
-                "last_duration_ms": 0, "last_operation": None,
-                "last_success": None, "cooldown_until_ms": 0,
-            })
-            row[f"{operation}_count"] = int(row.get(f"{operation}_count") or 0) + 1
-            row["last_duration_ms"] = int(duration_ms)
-            row["last_operation"] = operation
-            row["last_success"] = bool(success)
-            if deferred:
-                row["deferred_count"] = int(row.get("deferred_count") or 0) + 1
-            if success and duration_ms >= settings.panel_slow_threshold_ms:
-                row["cooldown_until_ms"] = max(
-                    int(row.get("cooldown_until_ms") or 0),
-                    now_ms + settings.panel_slow_cooldown_seconds * 1000,
-                )
-            row["cooldown_remaining_ms"] = max(
-                0, int(row.get("cooldown_until_ms") or 0) - now_ms,
-            )
-            row["updated_at_ms"] = now_ms
-            value = dict(row)
-        try:
-            store.save_controller_setting(f"panel_api_budget:{panel_id}", value)
-        except Exception:
-            # Budget persistence improves takeover behavior, but a transient
-            # database error must never make the upstream operation fail.
-            pass
-        return value
-
-    def panel_nonessential_deferred(panel_id: str) -> int:
-        state = panel_budget_state(panel_id)
-        return max(0, int(state.get("cooldown_until_ms") or 0) - int(time.time() * 1000))
+    panel_api_budget = PanelAPIBudget(store, settings)
     telemetry = TelemetryCollector(
         store,
         interval_seconds=settings.telemetry_interval_seconds,
@@ -2062,8 +2005,7 @@ exec sudo "$tmp"
             store=store, settings=settings, controller_host=controller_host,
             current_agent_release=current_agent_release,
             probe_dist_root=probe_dist_root,
-            panel_budget_state=panel_budget_state,
-            panel_nonessential_deferred=panel_nonessential_deferred,
+            panel_api_budget=panel_api_budget,
             edge_lifecycle=edge_lifecycle, drill_data_root=drill_data_root,
         )
         provider_policies = []
@@ -3913,8 +3855,7 @@ exec sudo "$tmp"
             store=store,
             retained_inventory=retained_inventory,
             enqueue_panel_scan=enqueue_panel_scan,
-            panel_nonessential_deferred=panel_nonessential_deferred,
-            record_panel_budget=record_panel_budget,
+            api_budget=panel_api_budget,
             panel_client=panel_client,
             execute_panel_action=execute_panel_action,
             host_workflow=host_workflow,

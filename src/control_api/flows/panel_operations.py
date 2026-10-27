@@ -14,8 +14,7 @@ class PanelFlowServices:
     store: Any
     retained_inventory: Any
     enqueue_panel_scan: Callable[..., dict[str, Any]]
-    panel_nonessential_deferred: Callable[[str], int]
-    record_panel_budget: Callable[..., None]
+    api_budget: Any
     panel_client: Callable[[Any], Any]
     execute_panel_action: Callable[..., dict[str, Any]]
     host_workflow: Any
@@ -226,7 +225,7 @@ def register_panel_operations(
             result = panels.panel_client(panel).scan()
         except Exception as exc:
             failure_duration_ms = round((time.monotonic() - started) * 1000)
-            panels.record_panel_budget(
+            panels.api_budget.record(
                 selected, "scan", failure_duration_ms, success=False,
             )
             panels.store.fail_panel_inventory(selected, str(exc))
@@ -258,7 +257,7 @@ def register_panel_operations(
 
         fetch_duration_ms = round((time.monotonic() - started) * 1000)
         failures = [str(value) for value in result.get("errors") or []]
-        panels.record_panel_budget(
+        panels.api_budget.record(
             selected, "scan", fetch_duration_ms,
             success=not bool(failures),
         )
@@ -425,10 +424,11 @@ def register_panel_operations(
             "scheduled.deep-audit", "panel.freshness.due",
         }
         cooldown_ms = (
-            panels.panel_nonessential_deferred(selected) if nonessential else 0
+            panels.api_budget.nonessential_deferred(selected)
+            if nonessential else 0
         )
         if cooldown_ms:
-            panels.record_panel_budget(
+            panels.api_budget.record(
                 selected, "scan", 0, success=True, deferred=True,
             )
             return {
@@ -449,9 +449,9 @@ def register_panel_operations(
         panel = panels.store.panel_config(selected)
         if panel is None:
             raise RuntimeError(f"panel {selected} no longer exists")
-        cooldown_ms = panels.panel_nonessential_deferred(selected)
+        cooldown_ms = panels.api_budget.nonessential_deferred(selected)
         if cooldown_ms:
-            panels.record_panel_budget(
+            panels.api_budget.record(
                 selected, "fingerprint", 0, success=True, deferred=True,
             )
             return {
@@ -463,12 +463,12 @@ def register_panel_operations(
         try:
             fingerprint = panels.panel_client(panel).fingerprint()
         except Exception:
-            panels.record_panel_budget(
+            panels.api_budget.record(
                 selected, "fingerprint",
                 round((time.monotonic() - started) * 1000), success=False,
             )
             raise
-        panels.record_panel_budget(
+        panels.api_budget.record(
             selected, "fingerprint",
             round((time.monotonic() - started) * 1000), success=True,
         )

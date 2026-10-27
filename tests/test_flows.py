@@ -452,8 +452,10 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             store=store,
             retained_inventory=Mock(),
             enqueue_panel_scan=enqueue_scan,
-            panel_nonessential_deferred=lambda panel_id: 0,
-            record_panel_budget=record_budget,
+            api_budget=SimpleNamespace(
+                nonessential_deferred=lambda panel_id: 0,
+                record=record_budget,
+            ),
             panel_client=client,
             execute_panel_action=execute_action,
             host_workflow=host_workflow,
