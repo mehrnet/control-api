@@ -96,7 +96,7 @@ from .radar import (
 from control_api.flows import (
     DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, OperationRegistry, PanelFlowServices,
-    ServerFlowServices, build_module_catalog,
+    ScopeFlowServices, ServerFlowServices, build_module_catalog,
     create_flow_router, register_controller_operations,
 )
 
@@ -1504,68 +1504,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 "replacements": replacements,
             })
             return {"plan": plan, "hosts": hosts, "replacements": replacements}
-        if kind == "scope.change":
-            enabled = bool(payload.get("enabled"))
-            panel_id = str(payload["panel_id"])
-            active = {str(row.get("zone_id") or row.get("id")) for row in store.current_zones()
-                      if str(row.get("status") or "").lower() == "connected"}
-            zones = [row for row in store.zone_connections()
-                     if str(row["zone_id"]) in active]
-            physical_keys = []
-            all_keys = []
-            for zone in sorted(zones, key=lambda row: row["role"] != "physical"):
-                zone_id = str(zone["zone_id"])
-                dependencies = physical_keys if zone["role"] == "relay" else []
-                child = store.enqueue_reconciliation(
-                    f"zone-reconcile:{zone_id}", "zone.reconcile",
-                    scope_type="zone", scope_id=zone_id,
-                    trigger="o3.scope.changed", priority=100,
-                    payload={"zone_id": zone_id},
-                    reason=f"apply {payload.get('scope_name')} desired state",
-                    depends_on=dependencies,
-                )
-                all_keys.append(child["work_key"])
-                if zone["role"] == "physical":
-                    physical_keys.append(child["work_key"])
-            finalizer = store.enqueue_reconciliation(
-                f"scope-finalize:{payload.get('scope_name')}", "scope.finalize",
-                scope_type="panel", scope_id=panel_id,
-                trigger="o3.scope.changed", priority=90, payload=payload,
-                reason=f"verify {payload.get('scope_name')} convergence",
-                depends_on=all_keys,
-            )
-            checkpoint("fleet-queued", {"zones": all_keys, "finalizer": finalizer["work_key"]})
-            return {"status": "queued", "zones": all_keys,
-                    "finalizer": finalizer["work_key"], "enabled": enabled}
-        if kind == "scope.finalize":
-            enabled = bool(payload.get("enabled"))
-            panel_id = str(payload["panel_id"])
-            core_id, tag = payload.get("core_id"), payload.get("tag")
-            try:
-                plan = routing.build_plan()
-                hosts = managed_hosts.reconcile_diversity(
-                    plan_id=int((plan.get("plan") or {})["id"])
-                )
-                cleanup = cleanup_orphan_panel_nodes(store, {panel_id}) if not enabled else None
-                if core_id is None:
-                    store.finish_panel_o3_change(panel_id, enabled, error=False)
-                elif tag is None:
-                    store.finish_core_o3_change(panel_id, str(core_id), enabled, error=False)
-                else:
-                    store.finish_inbound_o3_change(panel_id, str(core_id), str(tag), enabled, error=False)
-                scan = enqueue_panel_scan(panel_id, trigger="o3.scope.changed",
-                                          reason=f"{payload.get('scope_name')} converged",
-                                          priority=65)
-                return {"status": "converged", "hosts": hosts, "cleanup": cleanup,
-                        "scan_work_key": scan["work_key"]}
-            except Exception:
-                if core_id is None:
-                    store.finish_panel_o3_change(panel_id, enabled, error=True)
-                elif tag is None:
-                    store.finish_core_o3_change(panel_id, str(core_id), enabled, error=True)
-                else:
-                    store.finish_inbound_o3_change(panel_id, str(core_id), str(tag), enabled, error=True)
-                raise
         raise RuntimeError(f"unsupported reconciliation job kind: {kind}")
 
     def reconciliation_loop(lane: str) -> None:
@@ -5686,6 +5624,13 @@ exec sudo "$tmp"
             suspend_server_runtime=suspend_zone_runtime,
             retire_node_registrations=retire_node_registrations,
             cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
+        ),
+        scopes=ScopeFlowServices(
+            store=store,
+            routing=routing,
+            managed_hosts=managed_hosts,
+            cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
+            enqueue_panel_scan=enqueue_panel_scan,
         ),
     )
 

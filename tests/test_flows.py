@@ -7,7 +7,7 @@ from unittest.mock import Mock
 from control_api.flows import (
     DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, OperationRegistry, PanelFlowServices,
-    ServerFlowServices, build_module_catalog,
+    ScopeFlowServices, ServerFlowServices, build_module_catalog,
     register_controller_operations,
 )
 from o3_controller.store import Store
@@ -349,6 +349,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     suspend_server_runtime = Mock(return_value={"status": "stopped"})
     retire_registrations = Mock(return_value={"removed": 1})
     cleanup_server_orphans = Mock(return_value={"removed": 1, "failures": []})
+    cleanup_scope_orphans = Mock(return_value={"removed": 1, "failures": []})
     operations = OperationRegistry()
     register_controller_operations(
         operations,
@@ -396,6 +397,13 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             suspend_server_runtime=suspend_server_runtime,
             retire_node_registrations=retire_registrations,
             cleanup_orphan_panel_nodes=cleanup_server_orphans,
+        ),
+        scopes=ScopeFlowServices(
+            store=store,
+            routing=routing,
+            managed_hosts=managed_hosts,
+            cleanup_orphan_panel_nodes=cleanup_scope_orphans,
+            enqueue_panel_scan=enqueue_scan,
         ),
     )
     repository = FlowRepository(Store(tmp_path / "panel-jobs.sqlite3").connect)
@@ -559,6 +567,29 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "claimed_generation": 1, "scope_id": "server-a", "payload": {},
     }, "operation", lambda phase, details: None)
     assert handled and retired["zone"]["lifecycle_state"] == "retired"
+    store.current_zones.return_value = [
+        {"zone_id": "server-a", "status": "connected"},
+        {"zone_id": "server-b", "status": "connected"},
+    ]
+    handled, scope = executor.dispatch_job({
+        "kind": "scope.change", "work_key": "scope:panel:a",
+        "claimed_generation": 1,
+        "payload": {
+            "panel_id": "a", "scope_name": "panel:a", "enabled": False,
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and scope["status"] == "queued"
+    assert scope["servers"] == [
+        "zone-reconcile:server-a", "zone-reconcile:server-b",
+    ]
+    handled, finalized = executor.dispatch_job({
+        "kind": "scope.finalize", "work_key": "scope-finalize:panel:a",
+        "claimed_generation": 1,
+        "payload": {
+            "panel_id": "a", "scope_name": "panel:a", "enabled": False,
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and finalized["status"] == "converged"
     scan_inventory.assert_called_once_with(
         wait_seconds=120, panel_id="a", operation_id="operation",
     )
@@ -604,8 +635,12 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     server_routing_digit.assert_called_once_with(
         {"zone_id": "server-a", "role": "relay"}, "relay", 1,
     )
-    assert routing.build_plan.call_count == 1
-    managed_hosts.reconcile_diversity.assert_called_once_with(plan_id=12)
+    assert routing.build_plan.call_count == 2
+    assert managed_hosts.reconcile_diversity.call_count == 2
     suspend_server_runtime.assert_called_once()
     retire_registrations.assert_called_once()
     cleanup_server_orphans.assert_called_once_with(store, set())
+    cleanup_scope_orphans.assert_called_once_with(store, {"a"})
+    store.finish_panel_o3_change.assert_called_once_with(
+        "a", False, error=False,
+    )

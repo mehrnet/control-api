@@ -41,6 +41,8 @@ application composition root:
 - `zone.role-transition`
 - `zone.drain`
 - `zone.retire`
+- `scope.change`
+- `scope.finalize`
 
 Retained jobs created by an older release remain compatible: the executor maps
 their stable job kind to the corresponding typed operation before execution.
