@@ -42,6 +42,11 @@ def catalog_for(value):
         connections.append({
             "id": "compute:root", "module": "compute",
             "name": "Root cloud", "kind": "hetzner",
+            "metadata": {
+                "actions": [
+                    "server.poweron", "server.poweroff", "server.reboot",
+                ],
+            },
         })
     return build_module_catalog(principal=value, connections=connections)
 

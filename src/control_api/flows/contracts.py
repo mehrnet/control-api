@@ -201,6 +201,46 @@ def validate_definition(
                     "path": f"{path}.config.server_id",
                     "message": "A compute server ID is required.",
                 })
+            if operation_id in {"ipv4.rotate", "floating-ip.allocate"}:
+                if str(connection.get("kind") or "") != "hetzner":
+                    errors.append({
+                        "path": f"{path}.operation",
+                        "message": "This IP operation currently requires a Hetzner connection.",
+                    })
+                preferred = config.get("preferred_locations") or []
+                if not isinstance(preferred, list) or not any(
+                    str(value).strip() for value in preferred
+                ):
+                    if not str(config.get("home_location") or "").strip():
+                        errors.append({
+                            "path": f"{path}.config.preferred_locations",
+                            "message": "At least one preferred location is required.",
+                        })
+            if operation_id == "ipv4.rotate":
+                if str(config.get("release_mode") or "hold") not in {"hold", "delete"}:
+                    errors.append({
+                        "path": f"{path}.config.release_mode",
+                        "message": "Release mode must be hold or delete.",
+                    })
+                if bool(config.get("confirm")) and bool(config.get("dry_run", True)):
+                    warnings.append({
+                        "path": f"{path}.config.dry_run",
+                        "message": "Confirmation is set, but dry-run still prevents address rotation.",
+                    })
+            if operation_id == "floating-ip.allocate" and bool(config.get("apply_netplan")):
+                if not str(config.get("zone_id") or "").strip():
+                    errors.append({
+                        "path": f"{path}.config.zone_id",
+                        "message": "A MehrControl server ID is required to apply netplan.",
+                    })
+                addresses = config.get("netplan_addresses")
+                if not isinstance(addresses, list) or not any(
+                    str(value).strip() for value in (addresses or [])
+                ):
+                    errors.append({
+                        "path": f"{path}.config.netplan_addresses",
+                        "message": "Existing persistent addresses are required to apply netplan safely.",
+                    })
         if connection and module_id == "notifications" and operation_id == "message.send":
             config = raw.get("config") or {}
             text = str(config.get("text") or "")

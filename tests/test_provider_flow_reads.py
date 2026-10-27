@@ -179,3 +179,35 @@ def test_compute_mutations_only_accept_leased_child_jobs(
     providers.action.assert_not_called()
     providers.rotate_native_ip.assert_not_called()
     providers.find_and_assign_floating_ip.assert_not_called()
+
+
+def test_compute_ip_flow_validation_requires_hetzner_location_and_safe_netplan() -> None:
+    from control_api.flows.contracts import validate_definition
+
+    principal = {"account_id": "root", "role": "root", "capabilities": ["admin"]}
+    catalog = build_module_catalog(principal=principal, connections=[{
+        "id": "compute:provider-a", "module": "compute", "kind": "hetzner",
+        "metadata": {"actions": ["server.reboot"]},
+    }])
+    definition = {
+        "name": "Allocate address",
+        "trigger": {"module": "core", "operation": "manual", "config": {}},
+        "steps": [{
+            "id": "allocate", "module": "compute",
+            "operation": "floating-ip.allocate",
+            "connection_id": "compute:provider-a", "depends_on": [],
+            "config": {"server_id": "server-a", "apply_netplan": True},
+        }],
+    }
+
+    invalid = validate_definition(definition, catalog)
+    assert {issue["path"] for issue in invalid["errors"]} >= {
+        "steps[0].config.preferred_locations",
+        "steps[0].config.zone_id",
+        "steps[0].config.netplan_addresses",
+    }
+    definition["steps"][0]["config"].update({
+        "preferred_locations": ["hel1"], "zone_id": "server-a",
+        "netplan_addresses": ["192.0.2.10"],
+    })
+    assert validate_definition(definition, catalog)["valid"] is True
