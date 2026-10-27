@@ -93,7 +93,8 @@ from .radar import (
     subscription_config_metadata,
 )
 from control_api.flows import (
-    ComputeFlowServices, DNSFlowServices, DomainProviderResourceNotFound,
+    BlobSpoolError, ComputeFlowServices, DNSFlowServices,
+    DomainProviderResourceNotFound, FileBlobSpool,
     FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, MaintenanceScheduleRunner,
     MaintenanceScheduleServices, NotificationFlowServices,
@@ -110,6 +111,7 @@ from control_api.flows import (
     enqueue_routing_operation,
     enqueue_server_command,
     enqueue_server_delete,
+    enqueue_server_file_write,
     register_controller_operations,
 )
 
@@ -226,6 +228,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         traffic_max_bytes_per_second=settings.traffic_max_bytes_per_second,
         traffic_max_packets_per_second=settings.traffic_max_packets_per_second,
         database_url=settings.database_url,
+    )
+    flow_blob_spool = FileBlobSpool(
+        Path(os.getenv(
+            "O3_FLOW_BLOB_SPOOL",
+            str(settings.database_path.parent / "flow-blobs"),
+        )),
     )
     incarnations = IncarnationService(store)
     controller_host = ControllerHostSampler(settings.database_path.parent)
@@ -3902,6 +3910,7 @@ exec sudo "$tmp"
                 config_metadata=subscription_config_metadata,
                 resolve_endpoint=resolve_probe_endpoint,
             )),
+            blob_spool=flow_blob_spool,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns, providers=providers),
         servers=ServerFlowServices(
@@ -3925,6 +3934,8 @@ exec sudo "$tmp"
             retire_node_registrations=retire_node_registrations,
             cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
             execute_agent_command=bedrock.execute,
+            write_agent_file=bedrock.write_file,
+            blob_spool=flow_blob_spool,
         ),
         scopes=ScopeFlowServices(
             store=store,
@@ -5219,12 +5230,19 @@ exec sudo "$tmp"
         if len(body) > 16 << 20:
             raise HTTPException(status_code=413, detail="file exceeds 16 MiB")
         try:
-            return await run_in_threadpool(
-                bedrock.write_file, zone, path, body,
-                sha256=hashlib.sha256(body).hexdigest(), mode=mode,
+            job = enqueue_server_file_write(
+                store, flow_blob_spool, zone_id,
+                path=path, mode=mode, body=body,
+                idempotency_key=request.headers.get("idempotency-key")
+                or request.headers.get("x-request-id"),
             )
-        except bedrock.BedrockError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            return JSONResponse({
+                "status": "accepted", "server_id": zone_id, "job": job,
+            }, status_code=202)
+        except BlobSpoolError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get(prefix + "/agent/assets/{asset}")
     def agent_asset(asset: str):

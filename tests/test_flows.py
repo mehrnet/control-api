@@ -476,6 +476,8 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     cleanup_server_orphans = Mock(return_value={"removed": 1, "failures": []})
     cleanup_scope_orphans = Mock(return_value={"removed": 1, "failures": []})
     execute_agent_command = Mock()
+    write_agent_file = Mock()
+    blob_spool = Mock()
     edge_lifecycle = Mock()
     edge_lifecycle.evaluate_candidate.return_value = {
         "id": "decision-a", "gates": [],
@@ -549,6 +551,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             cleanup_orphan_panel_nodes=cleanup_orphans,
             enqueue_infrastructure_dns=enqueue_infrastructure_dns,
             radar_importer=radar_importer,
+            blob_spool=blob_spool,
         ),
         dns=DNSFlowServices(
             store=store, zone_dns=zone_dns, providers=domain_providers,
@@ -574,6 +577,8 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             retire_node_registrations=retire_registrations,
             cleanup_orphan_panel_nodes=cleanup_server_orphans,
             execute_agent_command=execute_agent_command,
+            write_agent_file=write_agent_file,
+            blob_spool=blob_spool,
         ),
         scopes=ScopeFlowServices(
             store=store,
@@ -1081,6 +1086,20 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         },
     }, "operation", lambda phase, details: None)
     assert handled and command["status"] == "completed"
+    blob_spool.read.return_value = b"payload"
+    write_agent_file.return_value = {"status": "written"}
+    handled, file_write = executor.dispatch_job({
+        "kind": "server.file-write",
+        "work_key": "server-file-write:server-a:key",
+        "claimed_generation": 1, "scope_id": "server-a",
+        "payload": {
+            "zone_id": "server-a", "blob_id": "a" * 48,
+            "path": "/etc/example.conf", "mode": "0600",
+            "sha256": "b" * 64, "size": 7,
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and file_write["status"] == "written"
+    blob_spool.delete.assert_called_once_with("a" * 48)
     store.current_zones.return_value = [
         {"zone_id": "server-a", "status": "connected"},
         {"zone_id": "server-b", "status": "connected"},

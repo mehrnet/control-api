@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import secrets
+import re
 from typing import Any, Callable
 import urllib.error
 
@@ -58,6 +60,66 @@ def enqueue_server_command(
     )
 
 
+def enqueue_server_file_write(
+    store: Any,
+    blob_spool: Any,
+    server_id: str,
+    *,
+    path: str,
+    mode: str,
+    body: bytes,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Stage a binary upload and queue only its verified reference."""
+
+    selected = str(server_id or "").strip()
+    if not selected or store.zone_connection(selected) is None:
+        raise KeyError(selected)
+    destination = str(path or "").strip()
+    selected_mode = str(mode or "0600").strip()
+    if not destination.startswith("/"):
+        raise ValueError("file path must be absolute")
+    if re.fullmatch(r"0?[0-7]{3}", selected_mode) is None:
+        raise ValueError("file mode must be a three or four digit octal value")
+    request_key = str(idempotency_key or secrets.token_hex(16)).strip()
+    if not request_key or len(request_key) > 200:
+        raise ValueError(
+            "file-write idempotency key must contain 1 to 200 characters"
+        )
+    work_key = f"server-file-write:{selected}:{request_key}"
+    existing = store.reconciliation_job(work_key)
+    if existing is not None:
+        payload = existing.get("payload") or {}
+        if (
+            str(payload.get("path") or "") != destination
+            or str(payload.get("mode") or "") != selected_mode
+            or str(payload.get("sha256") or "")
+            != hashlib.sha256(body).hexdigest()
+        ):
+            raise ValueError("idempotency key is already used for another file payload")
+        return existing
+    staged = blob_spool.stage(body)
+    try:
+        job = store.enqueue_reconciliation(
+            work_key, "server.file-write",
+            scope_type="zone", scope_id=selected,
+            trigger="operator.server-file-write", priority=110,
+            payload={
+                "zone_id": selected, "path": destination, "mode": selected_mode,
+                **staged, "idempotency_key": request_key,
+            },
+            reason=f"write a staged operator file on server {selected}",
+            max_attempts=3, lane="node", exclusion_key=f"server:{selected}",
+        )
+    except Exception:
+        blob_spool.delete(staged["blob_id"])
+        raise
+    retained = job.get("payload") or {}
+    if retained and retained.get("blob_id") != staged["blob_id"]:
+        blob_spool.delete(staged["blob_id"])
+    return job
+
+
 @dataclass(frozen=True)
 class ServerFlowServices:
     store: Any
@@ -80,6 +142,8 @@ class ServerFlowServices:
     retire_node_registrations: Callable[..., dict[str, Any]]
     cleanup_orphan_panel_nodes: Callable[..., dict[str, Any]]
     execute_agent_command: Callable[..., dict[str, Any]]
+    write_agent_file: Callable[..., dict[str, Any]]
+    blob_spool: Any
 
 
 def register_server_operations(
@@ -556,6 +620,34 @@ def register_server_operations(
             )
             raise
 
+    def write_server_file(context: OperationContext,
+                          payload: dict[str, Any]) -> dict[str, Any]:
+        server_id = str(payload.get("zone_id") or "").strip()
+        blob_id = str(payload.get("blob_id") or "")
+        destination = str(payload.get("path") or "")
+        digest = str(payload.get("sha256") or "")
+        size = int(payload.get("size") or 0)
+        mode = str(payload.get("mode") or "0600")
+        if not server_id or not blob_id or not destination or not digest:
+            raise ValueError("server file-write job is incomplete")
+        server = services.store.zone_connection(server_id)
+        if server is None:
+            raise RuntimeError(f"server {server_id} no longer exists")
+        context.mark("blob-verify", {
+            "server_id": server_id, "blob_id": blob_id,
+            "path": destination, "size": size,
+        })
+        body = services.blob_spool.read(blob_id, sha256=digest, size=size)
+        result = services.write_agent_file(
+            server, destination, body, sha256=digest, mode=mode,
+        )
+        services.blob_spool.delete(blob_id)
+        context.mark("file-written", {
+            "server_id": server_id, "path": destination,
+            "sha256": digest, "size": size,
+        })
+        return result
+
     registry.register("servers", "endpoint.apply", apply_endpoint)
     registry.register("servers", "classify", classify_server)
     registry.register("servers", "agent.release", release_agent)
@@ -566,6 +658,7 @@ def register_server_operations(
     registry.register("servers", "retire", retire_server)
     registry.register("servers", "delete", delete_server)
     registry.register("servers", "command.execute", execute_server_command)
+    registry.register("servers", "file.write", write_server_file)
     registry.bind_job_kind("zone.ip-change", "servers", "endpoint.apply")
     registry.bind_job_kind("zone.classify", "servers", "classify")
     registry.bind_job_kind("agent.release", "servers", "agent.release")
@@ -578,9 +671,10 @@ def register_server_operations(
     registry.bind_job_kind("zone.retire", "servers", "retire")
     registry.bind_job_kind("zone.delete", "servers", "delete")
     registry.bind_job_kind("server.command", "servers", "command.execute")
+    registry.bind_job_kind("server.file-write", "servers", "file.write")
 
 
 __all__ = [
     "ServerFlowServices", "enqueue_server_command", "enqueue_server_delete",
-    "register_server_operations",
+    "enqueue_server_file_write", "register_server_operations",
 ]

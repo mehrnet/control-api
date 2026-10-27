@@ -67,6 +67,7 @@ class MaintenanceFlowServices:
     cleanup_orphan_panel_nodes: Callable[..., dict[str, Any]]
     enqueue_infrastructure_dns: Callable[..., dict[str, Any]]
     radar_importer: Any
+    blob_spool: Any
 
 
 def register_maintenance_operations(
@@ -133,6 +134,9 @@ def register_maintenance_operations(
                 "event_journals": services.store.prune_event_journals(),
                 "probe_observability": services.store.prune_probe_observability(
                     retention_hours=24,
+                ),
+                "flow_blobs": services.blob_spool.prune(
+                    older_than_seconds=24 * 60 * 60,
                 ),
             }
             services.store.record_storage_retention({

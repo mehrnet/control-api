@@ -37,13 +37,18 @@ def observation_settings(tmp_path: Path) -> Settings:
     })
 
 
-async def asgi_request(app, method: str, path: str, *, body: dict | None = None,
+async def asgi_request(app, method: str, path: str, *, body: dict | bytes | None = None,
                        headers: dict[str, str] | None = None,
                        client: tuple[str, int] = ("198.51.100.20", 4242)):
     path, _, query = path.partition("?")
-    encoded = json.dumps(body).encode() if body is not None else b""
+    encoded = (
+        bytes(body) if isinstance(body, bytes)
+        else json.dumps(body).encode() if body is not None else b""
+    )
     raw_headers = [(key.lower().encode(), value.encode()) for key, value in (headers or {}).items()]
-    if body is not None:
+    if body is not None and not any(
+        key.lower() == "content-type" for key in (headers or {})
+    ):
         raw_headers.append((b"content-type", b"application/json"))
     scope = {
         "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
@@ -986,6 +991,20 @@ def test_zone_lifecycle_actions_are_guarded_and_durable(tmp_path: Path) -> None:
     assert command["kind"] == "server.command"
     assert command["max_attempts"] == 1
     assert command["exclusion_key"] == "server:sv1"
+    status, _, body = request(
+        app, "PUT",
+        "/app/api/v1/servers/sv1/bedrock/file?path=/etc/example.conf&mode=0600",
+        headers={
+            **headers, "idempotency-key": "server-file-1",
+            "content-type": "application/octet-stream",
+        },
+        body=b"private configuration",
+    )
+    assert status == 202
+    file_job = json.loads(body)["job"]
+    assert file_job["kind"] == "server.file-write"
+    assert file_job["payload"]["size"] == len(b"private configuration")
+    assert "private configuration" not in json.dumps(file_job)
     status, _, body = request(
         app, "POST", "/app/api/v1/zones/sv1/drain", headers=headers,
     )

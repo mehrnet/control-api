@@ -82,6 +82,7 @@ def reconciliation_lane(kind: str) -> str:
         "zone.ip-change", "agent.release", "zone.reconcile", "zone.audit", "zone.drain",
         "zone.retire", "zone.delete", "zone.classify", "zone.role-transition",
         "server.command",
+        "server.file-write",
     }:
         return "node"
     if value in {"panel.node-repair", "panel.node-verify"}:
