@@ -391,7 +391,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     auto_classifications: set[str] = set()
     auto_classification_guard = threading.Lock()
     scope_lock = threading.Lock()
-    maintenance_lock = threading.Lock()
     system_remediation_lock = threading.Lock()
     # SQLite has one durable writer and therefore retains a fleet-wide gate.
     # PostgreSQL can safely ingest different nodes concurrently; use a small
@@ -1707,76 +1706,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             )
             raise
 
-    def maintenance_audit_once() -> dict[str, Any]:
-        if not maintenance_lock.acquire(blocking=False):
-            return {"status": "busy"}
-        maintenance_started = time.monotonic()
-        deep_audit = True
-        store.record_worker_health(
-            "maintenance", started_at=datetime.now(timezone.utc).isoformat(),
-            details={"deep_audit": deep_audit},
-        )
-        report: dict[str, Any] = {
-            "status": "ok", "zones": [], "dns": [], "failures": [],
-            "warnings": [], "timings_ms": {},
-        }
-        try:
-            # Routing owns plan construction, candidate evaluation, panel
-            # writes and verification. DNS follows that retained generation.
-            stage_started = time.monotonic()
-            route_job = store.enqueue_reconciliation(
-                "routing:plan", "routing.plan", scope_type="routing",
-                scope_id="global", trigger="maintenance.audit", priority=35,
-                payload={"panel_ids": [], "scan_ids": []},
-                reason="scheduled route-plan consistency audit",
-                lane="edge", exclusion_key="routing:global",
-            )
-            dns_job = enqueue_infrastructure_dns(
-                zone_ids=[str(zone["zone_id"]) for zone in store.zone_connections()],
-                route_numbers=[
-                    int(route["route_number"]) for route in store.route_bindings()
-                ],
-                trigger="maintenance.audit",
-                reason="scheduled infrastructure DNS drift audit",
-                depends_on=[str(route_job["work_key"])],
-            )
-            report["routing_job"] = route_job["work_key"]
-            report["dns_job"] = dns_job["work_key"]
-            report["timings_ms"]["infrastructure_dns"] = round(
-                (time.monotonic() - stage_started) * 1000
-            )
-            # Native 3x-ui installations own client synchronization. Orphan
-            # cleanup and rollback drills are independent leased Flow jobs.
-            report["xui_client_audits"] = {
-                "status": "delegated",
-                "owner": "panel-local-o3-xui-client-sync",
-            }
-            store.save_controller_setting(
-                "last_deep_audit_ms", int(time.time() * 1000)
-            )
-            report["status"] = "partial" if report["failures"] else "ok"
-            report["finished_at"] = datetime.now(timezone.utc).isoformat()
-            report["timings_ms"]["total"] = round(
-                (time.monotonic() - maintenance_started) * 1000
-            )
-            app.state.o3_last_maintenance = report
-            store.record_worker_health(
-                "maintenance", success=not report["failures"],
-                duration_ms=report["timings_ms"]["total"],
-                error=(report["failures"][0]["error"] if report["failures"] else None),
-                details={"deep_audit": deep_audit, "timings_ms": report["timings_ms"]},
-            )
-            return report
-        except Exception as exc:
-            store.record_worker_health(
-                "maintenance", success=False,
-                duration_ms=round((time.monotonic() - maintenance_started) * 1000),
-                error=str(exc), details={"deep_audit": deep_audit},
-            )
-            raise
-        finally:
-            maintenance_lock.release()
-
     def schedule_route_rollback_drill_once() -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
         last_drill_ms = int(store.controller_setting(
@@ -2680,7 +2609,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 "workers_fresh": worker_fresh,
                 "missing_workers": missing_workers,
                 "storage": storage,
-                "last_maintenance": getattr(app.state, "o3_last_maintenance", None),
+                "last_maintenance": store.controller_setting(
+                    "last_deep_audit_result", None,
+                ),
             })
         if error:
             value["error"] = error
@@ -4955,7 +4886,7 @@ exec sudo "$tmp"
             certificates=certificates,
             cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
             run_housekeeping=maintenance_housekeeping_once,
-            run_audit=maintenance_audit_once,
+            enqueue_infrastructure_dns=enqueue_infrastructure_dns,
             refresh_provider_cache=refresh_server_provider_cache_once,
             monitor_recovery_drills=monitor_recovery_drills_once,
             process_probe_availability=process_probe_availability_once,

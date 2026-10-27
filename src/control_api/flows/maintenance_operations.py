@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .executor import OperationContext, OperationRegistry
@@ -12,7 +14,7 @@ class MaintenanceFlowServices:
     certificates: Any
     cleanup_orphan_panel_nodes: Callable[..., dict[str, Any]]
     run_housekeeping: Callable[[], dict[str, Any]]
-    run_audit: Callable[[], dict[str, Any]]
+    enqueue_infrastructure_dns: Callable[..., dict[str, Any]]
     refresh_provider_cache: Callable[[], dict[str, Any]]
     monitor_recovery_drills: Callable[[], dict[str, Any]]
     process_probe_availability: Callable[[], dict[str, Any]]
@@ -56,8 +58,56 @@ def register_maintenance_operations(
 
     def run_audit(context: OperationContext,
                   payload: dict[str, Any]) -> dict[str, Any]:
-        context.mark("maintenance-audit", {})
-        return services.run_audit()
+        """Build a dependency-aware route and DNS consistency job graph."""
+        started = time.monotonic()
+        context.mark("maintenance-audit", {"status": "planning"})
+        try:
+            route_job = services.store.enqueue_reconciliation(
+                "routing:plan", "routing.plan", scope_type="routing",
+                scope_id="global", trigger="maintenance.audit", priority=35,
+                payload={"panel_ids": [], "scan_ids": []},
+                reason="scheduled route-plan consistency audit",
+                lane="edge", exclusion_key="routing:global",
+            )
+            dns_job = services.enqueue_infrastructure_dns(
+                zone_ids=[
+                    str(server["zone_id"])
+                    for server in services.store.zone_connections()
+                ],
+                route_numbers=[
+                    int(route["route_number"])
+                    for route in services.store.route_bindings()
+                ],
+                trigger="maintenance.audit",
+                reason="scheduled infrastructure DNS drift audit",
+                depends_on=[str(route_job["work_key"])],
+            )
+            result = {
+                "status": "queued",
+                "routing_job": str(route_job["work_key"]),
+                "dns_job": str(dns_job["work_key"]),
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            }
+            services.store.save_controller_setting(
+                "last_deep_audit_ms", int(time.time() * 1000),
+            )
+            services.store.save_controller_setting(
+                "last_deep_audit_result", result,
+            )
+            services.store.record_worker_health(
+                "maintenance", success=True,
+                duration_ms=result["duration_ms"], details=result,
+            )
+            context.mark("maintenance-audit", result)
+            return result
+        except Exception as exc:
+            services.store.record_worker_health(
+                "maintenance", success=False,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error=str(exc),
+            )
+            raise
 
     def refresh_provider_cache(context: OperationContext,
                                payload: dict[str, Any]) -> dict[str, Any]:

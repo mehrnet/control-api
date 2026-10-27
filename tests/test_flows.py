@@ -320,7 +320,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     certificates.issue.return_value = {"status": "issued"}
     cleanup_orphans = Mock(return_value={"removed": 2, "failures": []})
     run_housekeeping = Mock(return_value={"status": "ok", "kind": "housekeeping"})
-    run_audit = Mock(return_value={"status": "ok", "kind": "audit"})
+    enqueue_infrastructure_dns = Mock(return_value={
+        "work_key": "dns:infrastructure",
+    })
     refresh_provider_cache = Mock(return_value={"failures": []})
     monitor_recovery_drills = Mock(return_value={"healthy": True})
     process_probe_availability = Mock(return_value={"actions": 1, "failures": []})
@@ -337,6 +339,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         server_record,
         {"zone_id": "server-b", "role": "physical"},
     ]
+    store.route_bindings.return_value = [{"route_number": 7}]
     store.zone_connection.side_effect = lambda zone_id: (
         server_record if zone_id == "server-a" else None
     )
@@ -425,7 +428,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             certificates=certificates,
             cleanup_orphan_panel_nodes=cleanup_orphans,
             run_housekeeping=run_housekeeping,
-            run_audit=run_audit,
+            enqueue_infrastructure_dns=enqueue_infrastructure_dns,
             refresh_provider_cache=refresh_provider_cache,
             monitor_recovery_drills=monitor_recovery_drills,
             process_probe_availability=process_probe_availability,
@@ -623,8 +626,10 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "claimed_generation": 1, "scope_id": "maintenance-audit",
         "payload": {},
     }, "operation", lambda phase, details: None)
-    assert handled and audit_result["kind"] == "audit"
-    run_audit.assert_called_once_with()
+    assert handled and audit_result["status"] == "queued"
+    assert audit_result["routing_job"] == "routing:plan"
+    assert audit_result["dns_job"] == "dns:infrastructure"
+    enqueue_infrastructure_dns.assert_called_once()
     handled, refreshed = executor.dispatch_job({
         "kind": "provider-cache.refresh", "work_key": "provider-cache:refresh",
         "claimed_generation": 1, "scope_id": "providers", "payload": {},
@@ -777,7 +782,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     scan_inventory.assert_called_once_with(
         wait_seconds=120, panel_id="a", operation_id="operation",
     )
-    store.save_controller_setting.assert_called_once_with("panel_fingerprint:a", "new")
+    store.save_controller_setting.assert_any_call("panel_fingerprint:a", "new")
     node_audit.assert_called_once_with("a", operation_id="operation")
     host_workflow.run.assert_called_once_with("a", "operation")
     assert execute_action.call_args.kwargs["payload"] == {"panel_id": "a"}
