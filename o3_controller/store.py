@@ -88,7 +88,8 @@ def reconciliation_lane(kind: str) -> str:
     if value in {
         "panel.scan", "panel.fingerprint", "panel.inventory", "panel.action",
         "panel.version-bump", "host.manage", "scope.change", "scope.finalize",
-        "panel.node-audit",
+        "panel.node-audit", "versions.process-due", "backend-versions.observe",
+        "backend-versions.process-due",
     }:
         return "panel"
     return "maintenance"

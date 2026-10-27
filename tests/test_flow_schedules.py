@@ -131,3 +131,30 @@ def test_platform_schedulers_only_enqueue_typed_jobs() -> None:
         ))
         getattr(value, method)()
         assert store.enqueue_reconciliation.call_args.args[:2] == (work_key, kind)
+
+
+def test_versioning_scheduler_enqueues_observation_and_due_jobs() -> None:
+    store = Mock()
+    store.enqueue_reconciliation.side_effect = lambda key, kind, **kwargs: {
+        "work_key": key,
+    }
+    value = PanelScheduleRunner(PanelScheduleServices(
+        store=store,
+        settings=SimpleNamespace(
+            deep_audit_interval_seconds=300,
+            scan_interval_seconds=300,
+        ),
+        stop_event=OneCycleStop(),
+        enqueue_panel_scan=Mock(),
+    ))
+    value.versioning()
+    assert [call.args[:2] for call in store.enqueue_reconciliation.call_args_list] == [
+        ("versions:subscriptions:due", "versions.process-due"),
+        ("versions:backend:observe", "backend-versions.observe"),
+        ("versions:backend:due", "backend-versions.process-due"),
+    ]
+    backend_observe = store.enqueue_reconciliation.call_args_list[1]
+    backend_process = store.enqueue_reconciliation.call_args_list[2]
+    assert backend_observe.kwargs["exclusion_key"] == "versions:backend"
+    assert backend_process.kwargs["exclusion_key"] == "versions:backend"
+    assert backend_process.kwargs["depends_on"] == ["versions:backend:observe"]

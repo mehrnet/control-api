@@ -26,6 +26,9 @@ def test_reconciliation_kinds_have_isolated_lanes():
     assert reconciliation_lane("maintenance.run") == "maintenance"
     assert reconciliation_lane("provider-cache.refresh") == "maintenance"
     assert reconciliation_lane("recovery-drills.monitor") == "maintenance"
+    assert reconciliation_lane("versions.process-due") == "panel"
+    assert reconciliation_lane("backend-versions.observe") == "panel"
+    assert reconciliation_lane("backend-versions.process-due") == "panel"
 
 
 def test_deferred_panel_mutation_commits_by_exact_generation(tmp_path):

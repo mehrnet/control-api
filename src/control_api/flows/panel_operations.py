@@ -21,6 +21,7 @@ class PanelFlowServices:
     host_workflow: Any
     operation_event: Callable[..., Any]
     versioning: Any
+    backend_versioning: Any
     settings: Any
     fleet_manifest_lock: Any
     ensure_fleet_manifest_current: Callable[..., Any]
@@ -274,6 +275,21 @@ def register_panel_operations(
             ))
         return {"panel_id": selected, "scan_id": scan_id, **result}
 
+    def process_due_versions(context: OperationContext,
+                             payload: dict[str, Any]) -> dict[str, Any]:
+        context.mark("subscription-versions", {"status": "processing"})
+        return panels.versioning.process_due()
+
+    def observe_backend_versions(context: OperationContext,
+                                 payload: dict[str, Any]) -> dict[str, Any]:
+        context.mark("backend-versions", {"status": "observing"})
+        return panels.backend_versioning.observe_all()
+
+    def process_backend_versions(context: OperationContext,
+                                 payload: dict[str, Any]) -> dict[str, Any]:
+        context.mark("backend-versions", {"status": "processing"})
+        return panels.backend_versioning.process_due()
+
     def repair_panel_node(context: OperationContext,
                           payload: dict[str, Any]) -> dict[str, Any]:
         panel_id = str(payload.get("panel_id") or "")
@@ -404,6 +420,9 @@ def register_panel_operations(
     registry.register("panels", "hosts.manage", manage_panel_hosts)
     registry.register("panels", "action.execute", mutate_panel_resource)
     registry.register("panels", "version.bump", bump_panel_version)
+    registry.register("panels", "versions.process-due", process_due_versions)
+    registry.register("panels", "backend-versions.observe", observe_backend_versions)
+    registry.register("panels", "backend-versions.process-due", process_backend_versions)
     registry.register("panels", "node.repair", repair_panel_node)
     registry.register("panels", "node.verify", verify_panel_node)
     registry.bind_job_kind("panel.inventory", "panels", "inventory.published")
@@ -414,5 +433,14 @@ def register_panel_operations(
     registry.bind_job_kind("host.manage", "panels", "hosts.manage")
     registry.bind_job_kind("panel.action", "panels", "action.execute")
     registry.bind_job_kind("panel.version-bump", "panels", "version.bump")
+    registry.bind_job_kind(
+        "versions.process-due", "panels", "versions.process-due",
+    )
+    registry.bind_job_kind(
+        "backend-versions.observe", "panels", "backend-versions.observe",
+    )
+    registry.bind_job_kind(
+        "backend-versions.process-due", "panels", "backend-versions.process-due",
+    )
     registry.bind_job_kind("panel.node-repair", "panels", "node.repair")
     registry.bind_job_kind("panel.node-verify", "panels", "node.verify")

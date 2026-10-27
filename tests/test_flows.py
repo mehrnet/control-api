@@ -297,6 +297,13 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     versioning.process_due.return_value = {
         "results": [{"panel_id": "a", "status": "updated"}],
     }
+    backend_versioning = Mock()
+    backend_versioning.observe_all.return_value = {
+        "observed": 1, "results": [{"panel_id": "a", "status": "idle"}],
+    }
+    backend_versioning.process_due.return_value = {
+        "processed": 0, "results": [],
+    }
     ensure_manifest = Mock()
     refresh_registrations = Mock(return_value={
         "registrations": 1,
@@ -397,6 +404,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             host_workflow=host_workflow,
             operation_event=Mock(),
             versioning=versioning,
+            backend_versioning=backend_versioning,
             settings=SimpleNamespace(),
             fleet_manifest_lock=threading.Lock(),
             ensure_fleet_manifest_current=ensure_manifest,
@@ -524,6 +532,21 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     }, "operation", lambda phase, details: None)
     assert handled and version["status"] == "updated"
     assert version["scan_id"] == 17
+    handled, due_versions = executor.dispatch_job({
+        "kind": "versions.process-due", "work_key": "versions:subscriptions:due",
+        "claimed_generation": 1, "scope_id": "subscription-versions", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and due_versions["results"][0]["status"] == "updated"
+    handled, observed_versions = executor.dispatch_job({
+        "kind": "backend-versions.observe", "work_key": "versions:backend:observe",
+        "claimed_generation": 1, "scope_id": "backend-versions", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and observed_versions["observed"] == 1
+    handled, due_backend_versions = executor.dispatch_job({
+        "kind": "backend-versions.process-due", "work_key": "versions:backend:due",
+        "claimed_generation": 1, "scope_id": "backend-versions", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and due_backend_versions["processed"] == 0
     handled, repair = executor.dispatch_job({
         "kind": "panel.node-repair", "work_key": "panel.node-repair:a",
         "claimed_generation": 1, "scope_id": "a",
@@ -702,7 +725,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     node_audit.assert_called_once_with("a", operation_id="operation")
     host_workflow.run.assert_called_once_with("a", "operation")
     assert execute_action.call_args.kwargs["payload"] == {"panel_id": "a"}
-    versioning.process_due.assert_called_once()
+    assert versioning.process_due.call_count == 2
+    backend_versioning.observe_all.assert_called_once_with()
+    backend_versioning.process_due.assert_called_once_with()
     ensure_manifest.assert_called_once()
     assert refresh_registrations.call_args.kwargs == {
         "force_existing": True,

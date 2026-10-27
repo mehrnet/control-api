@@ -219,5 +219,59 @@ class PanelScheduleRunner:
             if service.stop_event.wait(60):
                 return
 
+    def versioning(self) -> None:
+        """Schedule revision observation and application as leased Flow jobs."""
+        service = self.services
+        next_backend_observation = 0.0
+        while not service.stop_event.wait(5):
+            started = time.monotonic()
+            scheduled: list[str] = []
+            failures: list[dict[str, str]] = []
+            jobs = [
+                (
+                    "versions:subscriptions:due", "versions.process-due",
+                    "subscription-versions", "scheduled.versioning",
+                    "process due subscription revision changes",
+                ),
+                (
+                    "versions:backend:due", "backend-versions.process-due",
+                    "backend-versions", "scheduled.backend-versioning",
+                    "process due backend provision revisions",
+                ),
+            ]
+            if time.monotonic() >= next_backend_observation:
+                jobs.insert(1, (
+                    "versions:backend:observe", "backend-versions.observe",
+                    "backend-versions", "scheduled.backend-observation",
+                    "observe effective backend provision state",
+                ))
+                next_backend_observation = time.monotonic() + 15
+            for work_key, kind, scope_id, trigger, reason in jobs:
+                try:
+                    job = service.store.enqueue_reconciliation(
+                        work_key, kind, scope_type="controller",
+                        scope_id=scope_id, trigger=trigger,
+                        priority=(30 if kind == "backend-versions.observe" else 25),
+                        payload={}, reason=reason, max_attempts=3,
+                        depends_on=(
+                            ["versions:backend:observe"]
+                            if kind == "backend-versions.process-due" else None
+                        ),
+                        exclusion_key=(
+                            "versions:backend"
+                            if kind.startswith("backend-versions.")
+                            else "versions:subscriptions"
+                        ),
+                    )
+                    scheduled.append(str(job["work_key"]))
+                except Exception as exc:
+                    failures.append({"kind": kind, "error": str(exc)})
+            service.store.record_worker_health(
+                "versioning-scheduler", success=not failures,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error=failures[0]["error"] if failures else None,
+                details={"scheduled": scheduled, "failures": failures},
+            )
+
 
 __all__ = ["PanelScheduleRunner", "PanelScheduleServices"]

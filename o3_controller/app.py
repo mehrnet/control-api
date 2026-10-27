@@ -386,7 +386,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     lock = threading.Lock()
     routing_lock = threading.Lock()
     host_management_lock = threading.Lock()
-    version_lock = threading.Lock()
     reconcile_locks: dict[str, threading.Lock] = {}
     reconcile_locks_guard = threading.Lock()
     auto_classifications: set[str] = set()
@@ -2517,36 +2516,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             if stop_event.wait(30):
                 return
 
-    def version_loop() -> None:
-        # Durable claims in SQLite make this safe across controller restarts.
-        next_backend_observation = 0.0
-        while not stop_event.wait(5):
-            started = time.monotonic()
-            store.record_worker_health(
-                "versioning", started_at=datetime.now(timezone.utc).isoformat()
-            )
-            try:
-                if version_lock.acquire(blocking=False):
-                    try:
-                        versioning.process_due()
-                        if time.monotonic() >= next_backend_observation:
-                            backend_versioning.observe_all()
-                            next_backend_observation = time.monotonic() + 15
-                        backend_versioning.process_due()
-                    finally:
-                        version_lock.release()
-                store.record_worker_health(
-                    "versioning", success=True,
-                    duration_ms=round((time.monotonic() - started) * 1000),
-                )
-            except Exception as exc:
-                store.record_worker_health(
-                    "versioning", success=False,
-                    duration_ms=round((time.monotonic() - started) * 1000),
-                    error=str(exc),
-                )
-                continue
-
     def process_certificates(limit: int = 10) -> None:
         if not certificate_worker_lock.acquire(blocking=False):
             return
@@ -2666,7 +2635,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 },
             )
             return
-        worker = start_worker("versioning", version_loop)
+        worker = start_worker("versioning-scheduler", panel_schedules.versioning)
         app.state.o3_versioning = worker
         worker = start_worker(
             "certificates", maintenance_schedules.certificates,
@@ -2860,7 +2829,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         worker_rows = store.worker_health() if database_ok else []
         cadence = {
             "telemetry": max(90, settings.telemetry_interval_seconds * 3),
-            "versioning": 30,
+            "versioning-scheduler": 30,
             "certificates": 180,
             "access-log-compiler": 60,
             "server-provider-cache": 120,
@@ -2882,7 +2851,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             }
         else:
             required_workers = {
-                "telemetry", "versioning", "certificates",
+                "telemetry", "versioning-scheduler", "certificates",
                 "access-log-compiler",
                 "server-provider-cache",
                 "server-provider-cache-scheduler",
@@ -5176,6 +5145,7 @@ exec sudo "$tmp"
             host_workflow=host_workflow,
             operation_event=operation_event,
             versioning=versioning,
+            backend_versioning=backend_versioning,
             settings=settings,
             fleet_manifest_lock=fleet_manifest_lock,
             ensure_fleet_manifest_current=ensure_fleet_manifest_current,
@@ -7594,10 +7564,19 @@ exec sudo "$tmp"
         })
         return value
 
-    @app.post(prefix + "/api/v1/versions/process")
+    @app.post(prefix + "/api/v1/versions/process", status_code=202)
     def process_versions() -> dict[str, Any]:
-        with version_lock:
-            return versioning.process_due()
+        job = store.enqueue_reconciliation(
+            "versions:subscriptions:due", "versions.process-due",
+            scope_type="controller", scope_id="subscription-versions",
+            trigger="operator.versioning", priority=90, payload={},
+            reason="operator requested due subscription revision processing",
+            max_attempts=3, exclusion_key="versions:subscriptions",
+        )
+        return {
+            "status": "queued", "work_key": job["work_key"],
+            "generation": job["generation"],
+        }
 
     @app.post(prefix + "/api/v1/panels")
     async def add_panel(request: Request) -> dict[str, Any]:
