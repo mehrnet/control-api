@@ -7,7 +7,7 @@ from unittest.mock import Mock
 from control_api.flows import (
     DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, OperationRegistry, PanelFlowServices,
-    build_module_catalog,
+    ServerFlowServices, build_module_catalog,
     register_controller_operations,
 )
 from o3_controller.store import Store
@@ -324,6 +324,13 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     }
     zone_dns.sync.return_value = [{"name": "server.example"}]
     zone_dns.sync_route.return_value = [{"name": "route.example"}]
+    apply_endpoint = Mock()
+    classify_server = Mock(return_value={
+        "zone_id": "server-a", "status": "ready", "role": "physical",
+    })
+    dispatch_agent_update = Mock(return_value={
+        "status": "current", "transport": "agent-webhook",
+    })
     operations = OperationRegistry()
     register_controller_operations(
         operations,
@@ -352,6 +359,13 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             cleanup_orphan_panel_nodes=cleanup_orphans,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns),
+        servers=ServerFlowServices(
+            store=store,
+            default_management_port=63001,
+            apply_reported_endpoint=apply_endpoint,
+            classify_auto_server=classify_server,
+            dispatch_agent_update=dispatch_agent_update,
+        ),
     )
     repository = FlowRepository(Store(tmp_path / "panel-jobs.sqlite3").connect)
     executor = FlowExecutor(
@@ -453,6 +467,26 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "claimed_generation": 1, "payload": {"route_number": 7},
     }, "operation", lambda phase, details: None)
     assert handled and route_result["route_number"] == 7
+    handled, endpoint = executor.dispatch_job({
+        "kind": "zone.ip-change", "work_key": "zone-ip:server-a",
+        "claimed_generation": 1,
+        "payload": {
+            "zone_id": "server-a", "address": "192.0.2.10",
+            "management_port": 63002, "boot_id": "boot-a",
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and endpoint["server_id"] == "server-a"
+    handled, classified = executor.dispatch_job({
+        "kind": "zone.classify", "work_key": "zone-classify:server-a",
+        "claimed_generation": 1, "scope_id": "server-a", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and classified["status"] == "ready"
+    handled, release = executor.dispatch_job({
+        "kind": "agent.release", "work_key": "agent-release:server-a",
+        "claimed_generation": 1, "scope_id": "server-a",
+        "payload": {"release": "release-a"},
+    }, "operation", lambda phase, details: None)
+    assert handled and release["status"] == "current"
     scan_inventory.assert_called_once_with(
         wait_seconds=120, panel_id="a", operation_id="operation",
     )
@@ -483,3 +517,13 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     )
     zone_dns.sync.assert_called_once_with({"zone_id": "server-a"})
     zone_dns.sync_route.assert_called_once_with(7)
+    apply_endpoint.assert_called_once_with(
+        "server-a", "192.0.2.10", 63002,
+        {"machine_id_hash": "", "instance_id": "", "boot_id": "boot-a"},
+    )
+    classify_server.assert_called_once_with("server-a")
+    dispatch_agent_update.assert_called_once_with("server-a", "release-a")
+    store.set_agent_rollout.assert_called_with(
+        "release-a", "server-a", "confirmed",
+        transport="agent-webhook", observed_version="release-a",
+    )

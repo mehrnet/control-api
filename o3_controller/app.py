@@ -96,7 +96,7 @@ from .radar import (
 from control_api.flows import (
     DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, OperationRegistry, PanelFlowServices,
-    build_module_catalog,
+    ServerFlowServices, build_module_catalog,
     create_flow_router, register_controller_operations,
 )
 
@@ -1165,57 +1165,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         )
         if flow_handled:
             return flow_result or {}
-        if kind == "zone.ip-change":
-            zone_id = str(payload["zone_id"])
-            identity = {
-                key: str(payload.get(key) or "")
-                for key in ("machine_id_hash", "instance_id", "boot_id")
-            }
-            checkpoint("zone-apply", {"zone_id": zone_id})
-            management_port = int(payload.get("management_port") or AGENT_API_PORT)
-            apply_reported_endpoint(
-                zone_id, str(payload["address"]), management_port, identity
-            )
-            return {
-                "zone_id": zone_id, "address": payload["address"],
-                "management_port": management_port,
-            }
-        if kind == "zone.classify":
-            zone_id = str(payload.get("zone_id") or job.get("scope_id") or "")
-            if not zone_id:
-                raise ValueError("auto classification job has no zone id")
-            checkpoint("agent-readiness", {"zone_id": zone_id})
-            result = classify_auto_zone(zone_id)
-            checkpoint("classification-complete", {
-                "zone_id": zone_id, "status": result.get("status"),
-            })
-            return result
-        if kind == "agent.release":
-            zone_id = str(payload.get("zone_id") or job.get("scope_id") or "")
-            release = str(payload.get("release") or "")
-            if not zone_id or not release:
-                raise ValueError("agent release job is incomplete")
-            checkpoint("agent-webhook", {"zone_id": zone_id, "release": release})
-            try:
-                result = dispatch_agent_update(zone_id, release)
-                result_state = str(result.get("status") or "accepted")
-                if result_state == "current":
-                    store.set_agent_rollout(
-                        release, zone_id, "confirmed",
-                        transport=str(result.get("transport") or "agent-webhook"),
-                        observed_version=release,
-                    )
-                elif result_state == "superseded":
-                    store.set_agent_rollout(release, zone_id, "superseded")
-                else:
-                    store.set_agent_rollout(
-                        release, zone_id, "accepted",
-                        transport=str(result.get("transport") or "agent-webhook"),
-                    )
-                return result
-            except Exception as exc:
-                store.set_agent_rollout(release, zone_id, "failed", error=str(exc))
-                raise
         if kind == "routing.plan":
             trigger_panels = sorted({
                 str(value) for value in payload.get("panel_ids") or [] if str(value)
@@ -5915,6 +5864,13 @@ exec sudo "$tmp"
             cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns),
+        servers=ServerFlowServices(
+            store=store,
+            default_management_port=AGENT_API_PORT,
+            apply_reported_endpoint=apply_reported_endpoint,
+            classify_auto_server=classify_auto_zone,
+            dispatch_agent_update=dispatch_agent_update,
+        ),
     )
 
     def flow_principal(account_id: str) -> dict[str, Any] | None:

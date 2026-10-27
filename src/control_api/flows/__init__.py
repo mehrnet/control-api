@@ -6,6 +6,7 @@ from .controller_bindings import (
     DNSFlowServices,
     MaintenanceFlowServices,
     PanelFlowServices,
+    ServerFlowServices,
     register_controller_operations,
 )
 from .executor import FlowExecutor, OperationContext, OperationRegistry
@@ -21,6 +22,7 @@ __all__ = [
     "OperationRegistry",
     "MaintenanceFlowServices",
     "PanelFlowServices",
+    "ServerFlowServices",
     "register_controller_operations",
     "build_module_catalog",
     "create_flow_router",
