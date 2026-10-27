@@ -31,6 +31,9 @@ application composition root:
 - `host.manage`
 - `certificate.issue`
 - `cleanup.orphans`
+- `provider.dns`
+- `zone.dns`
+- `route.dns`
 
 Retained jobs created by an older release remain compatible: the executor maps
 their stable job kind to the corresponding typed operation before execution.

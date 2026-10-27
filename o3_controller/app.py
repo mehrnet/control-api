@@ -94,8 +94,9 @@ from .radar import (
     subscription_config_metadata,
 )
 from control_api.flows import (
-    FlowExecutor, FlowRepository, FlowService, MaintenanceFlowServices,
-    OperationRegistry, PanelFlowServices, build_module_catalog,
+    DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
+    MaintenanceFlowServices, OperationRegistry, PanelFlowServices,
+    build_module_catalog,
     create_flow_router, register_controller_operations,
 )
 
@@ -1697,36 +1698,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     "lifecycle_state") or "") == "retiring" else "drained"
                 store.set_zone_lifecycle(zone_id, failure_state, str(exc))
                 raise
-        if kind == "provider.dns":
-            zone_ids = {
-                str(value) for value in payload.get("zone_ids") or [] if str(value)
-            }
-            route_numbers = {
-                int(value) for value in payload.get("route_numbers") or []
-            }
-            zones = [
-                zone for zone in store.zone_connections()
-                if str(zone["zone_id"]) in zone_ids
-            ]
-            checkpoint("dns-batch", {
-                "zone_ids": sorted(zone_ids),
-                "route_numbers": sorted(route_numbers),
-            })
-            result = zone_dns.sync_many(
-                zones, sorted(route_numbers), workers=4
-            )
-            if result.get("failures"):
-                raise RuntimeError(
-                    "; ".join(
-                        f"{row.get('scope')}: {row.get('error')}"
-                        for row in result["failures"]
-                    )
-                )
-            return {
-                "provider": "o3", "zone_ids": sorted(zone_ids),
-                "route_numbers": sorted(route_numbers),
-                "records": result.get("records") or [],
-            }
         if kind == "scope.change":
             enabled = bool(payload.get("enabled"))
             panel_id = str(payload["panel_id"])
@@ -1843,15 +1814,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 except Exception:
                     pass
                 raise
-        if kind == "zone.dns":
-            zone_id = str(payload["zone_id"])
-            zone = store.zone_connection(zone_id)
-            if zone is None:
-                raise RuntimeError(f"zone {zone_id} no longer exists")
-            return {"zone_id": zone_id, "records": zone_dns.sync(zone)}
-        if kind == "route.dns":
-            number = int(payload["route_number"])
-            return {"route_number": number, "records": zone_dns.sync_route(number)}
         raise RuntimeError(f"unsupported reconciliation job kind: {kind}")
 
     def reconciliation_loop(lane: str) -> None:
@@ -5952,6 +5914,7 @@ exec sudo "$tmp"
             certificates=certificates,
             cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
         ),
+        dns=DNSFlowServices(store=store, zone_dns=zone_dns),
     )
 
     def flow_principal(account_id: str) -> dict[str, Any] | None:

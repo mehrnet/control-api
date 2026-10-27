@@ -5,8 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from control_api.flows import (
-    FlowExecutor, FlowRepository, FlowService, MaintenanceFlowServices,
-    OperationRegistry, PanelFlowServices, build_module_catalog,
+    DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
+    MaintenanceFlowServices, OperationRegistry, PanelFlowServices,
+    build_module_catalog,
     register_controller_operations,
 )
 from o3_controller.store import Store
@@ -311,6 +312,18 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     certificates = Mock()
     certificates.issue.return_value = {"status": "issued"}
     cleanup_orphans = Mock(return_value={"removed": 2, "failures": []})
+    store.zone_connections.return_value = [
+        {"zone_id": "server-a"}, {"zone_id": "server-b"},
+    ]
+    store.zone_connection.side_effect = lambda zone_id: (
+        {"zone_id": zone_id} if zone_id == "server-a" else None
+    )
+    zone_dns = Mock()
+    zone_dns.sync_many.return_value = {
+        "records": [{"name": "edge.example"}], "failures": [],
+    }
+    zone_dns.sync.return_value = [{"name": "server.example"}]
+    zone_dns.sync_route.return_value = [{"name": "route.example"}]
     operations = OperationRegistry()
     register_controller_operations(
         operations,
@@ -338,6 +351,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             certificates=certificates,
             cleanup_orphan_panel_nodes=cleanup_orphans,
         ),
+        dns=DNSFlowServices(store=store, zone_dns=zone_dns),
     )
     repository = FlowRepository(Store(tmp_path / "panel-jobs.sqlite3").connect)
     executor = FlowExecutor(
@@ -421,6 +435,24 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "claimed_generation": 1, "payload": {},
     }, "operation", lambda phase, details: None)
     assert handled and cleanup["removed"] == 2
+    handled, provider_dns = executor.dispatch_job({
+        "kind": "provider.dns", "work_key": "dns-provider:o3",
+        "claimed_generation": 1,
+        "payload": {
+            "zone_ids": ["server-a"], "route_numbers": [7],
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and provider_dns["zone_ids"] == ["server-a"]
+    handled, zone_result = executor.dispatch_job({
+        "kind": "zone.dns", "work_key": "zone-dns:server-a",
+        "claimed_generation": 1, "payload": {"zone_id": "server-a"},
+    }, "operation", lambda phase, details: None)
+    assert handled and zone_result["records"] == [{"name": "server.example"}]
+    handled, route_result = executor.dispatch_job({
+        "kind": "route.dns", "work_key": "route-dns:7",
+        "claimed_generation": 1, "payload": {"route_number": 7},
+    }, "operation", lambda phase, details: None)
+    assert handled and route_result["route_number"] == 7
     scan_inventory.assert_called_once_with(
         wait_seconds=120, panel_id="a", operation_id="operation",
     )
@@ -446,3 +478,8 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     }
     certificates.issue.assert_called_once_with("a", "test.example", force=True)
     cleanup_orphans.assert_called_once_with(store)
+    zone_dns.sync_many.assert_called_once_with(
+        [{"zone_id": "server-a"}], [7], workers=4,
+    )
+    zone_dns.sync.assert_called_once_with({"zone_id": "server-a"})
+    zone_dns.sync_route.assert_called_once_with(7)

@@ -3,6 +3,7 @@
 from .api import create_flow_router
 from .catalog import build_module_catalog
 from .controller_bindings import (
+    DNSFlowServices,
     MaintenanceFlowServices,
     PanelFlowServices,
     register_controller_operations,
@@ -12,6 +13,7 @@ from .repository import FlowRepository
 from .service import FlowService
 
 __all__ = [
+    "DNSFlowServices",
     "FlowRepository",
     "FlowService",
     "FlowExecutor",
