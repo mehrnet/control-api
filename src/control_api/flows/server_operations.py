@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Callable
+import urllib.error
 
 from .executor import OperationContext, OperationRegistry
 
@@ -13,6 +14,19 @@ class ServerFlowServices:
     apply_reported_endpoint: Callable[..., Any]
     classify_auto_server: Callable[[str], dict[str, Any]]
     dispatch_agent_update: Callable[[str, str], dict[str, Any]]
+    settings: Any
+    ensure_fleet_manifest_current: Callable[..., Any]
+    reconcile_server: Callable[..., dict[str, Any]]
+    zone_dns: Any
+    routing_digit: Callable[[dict[str, Any], str, Any], int | None]
+    routing_lock: Any
+    routing: Any
+    job_context: Any
+    host_management_lock: Any
+    managed_hosts: Any
+    suspend_server_runtime: Callable[..., dict[str, Any]]
+    retire_node_registrations: Callable[..., dict[str, Any]]
+    cleanup_orphan_panel_nodes: Callable[..., dict[str, Any]]
 
 
 def register_server_operations(
@@ -102,12 +116,280 @@ def register_server_operations(
             )
             raise
 
+    def reconcile_server(context: OperationContext,
+                         payload: dict[str, Any]) -> dict[str, Any]:
+        server_id = str(payload["zone_id"])
+        server = services.store.zone_connection(server_id)
+        if server is None:
+            raise RuntimeError(f"server {server_id} no longer exists")
+        if server.get("role") == "physical":
+            services.ensure_fleet_manifest_current(
+                services.settings, services.store,
+            )
+        return services.reconcile_server(
+            services.settings,
+            services.store,
+            server_id,
+            force_node_refresh=bool(payload.get("force_node_refresh")),
+            operation_id=context.operation_id,
+        )
+
+    def transition_role(context: OperationContext,
+                        payload: dict[str, Any]) -> dict[str, Any]:
+        job = context.job or {}
+        server_id = str(payload["zone_id"])
+        role = str(payload["role"])
+        old = services.store.zone_connection(server_id)
+        if old is None:
+            raise RuntimeError(f"server {server_id} no longer exists")
+        if role == "relay" and not any(
+            server["role"] == "physical" and server["zone_id"] != server_id
+            for server in services.store.zone_connections()
+        ):
+            raise RuntimeError("at least one physical backend must remain")
+        number = services.routing_digit(
+            payload, role, old.get("node_number"),
+        )
+        context.mark("role-registry", {
+            "server_id": server_id,
+            "role": role,
+        })
+        try:
+            updated = services.store.upsert_zone({
+                **old,
+                **payload,
+                "id": server_id,
+                "role": role,
+                "node_number": number,
+                "api_token": old["api_token"],
+                "api_url": payload.get("api_url") or old["api_url"],
+            }, server_id)
+            services.zone_dns.sync(updated)
+            runtime = services.reconcile_server(
+                services.settings,
+                services.store,
+                server_id,
+                force_node_refresh=role == "physical",
+                operation_id=context.operation_id,
+            )
+            route_job = services.store.enqueue_reconciliation(
+                "routing:plan",
+                "routing.plan",
+                scope_type="routing",
+                scope_id="global",
+                trigger="zone.role-transition",
+                priority=100,
+                payload={"zone_ids": [server_id]},
+                reason=f"server {server_id} changed role to {role}",
+                depends_on=[str(job["work_key"])],
+                lane="edge",
+                exclusion_key="routing:global",
+            )
+            return {
+                "status": "staged",
+                "zone": updated,
+                "runtime": runtime,
+                "routing_work_key": route_job["work_key"],
+            }
+        except Exception:
+            services.store.upsert_zone({**old, "id": server_id}, server_id)
+            try:
+                services.zone_dns.sync(old)
+            except Exception:
+                pass
+            raise
+
+    def drain_server(context: OperationContext,
+                     payload: dict[str, Any]) -> dict[str, Any]:
+        job = context.job or {}
+        server_id = str(payload.get("zone_id") or job.get("scope_id") or "")
+        server = services.store.zone_record(server_id)
+        if server is None:
+            raise RuntimeError(f"server {server_id} no longer exists")
+        try:
+            services.store.set_zone_lifecycle(
+                server_id, "draining", "Moving active routes to healthy servers",
+            )
+            candidates = [
+                item for item in services.store.routable_zone_connections()
+                if str(item["zone_id"]) != server_id
+                and item["role"] == server["role"]
+            ]
+            reachability = services.store.reachability()
+            candidates = [
+                item for item in candidates
+                if int((reachability.get(str(item["zone_id"])) or {}).get(
+                    "consecutive_failures",
+                ) or 0) < 3
+            ]
+            bindings = services.store.routes_targeting_zone(server_id)
+            if bindings and not candidates:
+                raise RuntimeError(
+                    f"no healthy {server['role']} server can receive route bindings"
+                )
+            load = {str(item["zone_id"]): 0 for item in candidates}
+            for binding in services.store.route_bindings():
+                target = str(binding.get("target_zone") or "")
+                if target in load:
+                    load[target] += 1
+            moved_routes: list[dict[str, Any]] = list(
+                (job.get("checkpoint") or {}).get("moved_routes") or []
+            )
+            for binding in bindings:
+                replacement = min(
+                    candidates,
+                    key=lambda item: (
+                        load[str(item["zone_id"])],
+                        item.get("node_number") is None,
+                        int(item.get("node_number") or 99),
+                        str(item["zone_id"]),
+                    ),
+                )
+                target = str(replacement["zone_id"])
+                moved_routes.append(services.store.set_route_binding(
+                    int(binding["route_number"]), target,
+                ))
+                load[target] += 1
+            context.mark("route-plan", {
+                "server_id": server_id,
+                "moved_routes": moved_routes,
+            })
+            with services.routing_lock:
+                plan = services.routing.build_plan()
+            services.job_context.work_key = str(job["work_key"])
+            try:
+                with services.host_management_lock:
+                    hosts = services.managed_hosts.reconcile_diversity(
+                        plan_id=int((plan.get("plan") or {})["id"]),
+                    )
+            finally:
+                services.job_context.work_key = None
+                services.job_context.phase = None
+            route_numbers = [
+                int(row["route_number"]) for row in moved_routes
+            ]
+            if route_numbers:
+                replacement_ids = sorted({
+                    str(row["target_zone"]) for row in moved_routes
+                })
+                replacement_servers = [
+                    item for item in services.store.zone_connections()
+                    if str(item["zone_id"]) in replacement_ids
+                ]
+                dns = services.zone_dns.sync_many(
+                    replacement_servers, route_numbers, workers=4,
+                )
+                if dns.get("failures"):
+                    raise RuntimeError(f"route DNS update failed: {dns['failures']}")
+            dependencies = services.store.active_zone_dependencies(server_id)
+            if dependencies["assignments"] or dependencies["route_bindings"]:
+                raise RuntimeError(
+                    "server still has active route dependencies after drain"
+                )
+            drained = services.store.set_zone_lifecycle(
+                server_id, "drained", "No active customer routes remain",
+            )
+            return {
+                "zone": drained,
+                "plan_id": (plan.get("plan") or {}).get("id"),
+                "moved_routes": moved_routes,
+                "hosts": hosts,
+                "dependencies": dependencies,
+            }
+        except Exception as exc:
+            services.store.set_zone_lifecycle(
+                server_id, "draining", str(exc),
+            )
+            raise
+
+    def retire_server(context: OperationContext,
+                      payload: dict[str, Any]) -> dict[str, Any]:
+        job = context.job or {}
+        server_id = str(payload.get("zone_id") or job.get("scope_id") or "")
+        server = services.store.zone_record(server_id)
+        if server is None:
+            raise RuntimeError(f"server {server_id} no longer exists")
+        state = str(server.get("lifecycle_state") or "active")
+        try:
+            dependencies = services.store.active_zone_dependencies(server_id)
+            if dependencies["assignments"] or dependencies["route_bindings"]:
+                raise RuntimeError("server must be fully drained before retirement")
+            runtime = None
+            if state != "retiring":
+                if state != "drained":
+                    raise RuntimeError("only a drained server can be retired")
+                try:
+                    runtime = services.suspend_server_runtime(
+                        services.settings, services.store, server_id,
+                    )
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    runtime = {
+                        "server_id": server_id,
+                        "zone_id": server_id,
+                        "status": "unreachable",
+                        "skipped": True,
+                        "detail": str(exc)[:500],
+                    }
+                services.store.set_zone_lifecycle(
+                    server_id,
+                    "retiring",
+                    "Removing managed panel registrations",
+                )
+            panel_ids = {
+                str(row["panel_id"]) for row in dependencies["registrations"]
+            }
+            registration_cleanup = services.retire_node_registrations(
+                services.settings, services.store, server_id,
+            )
+            cleanup = services.cleanup_orphan_panel_nodes(
+                services.store, panel_ids,
+            )
+            remaining = services.store.active_zone_dependencies(server_id)
+            if cleanup.get("failures") or remaining["registrations"]:
+                raise RuntimeError(
+                    "panel-node cleanup incomplete; retry retirement after "
+                    "panel access recovers"
+                )
+            retired = services.store.set_zone_lifecycle(
+                server_id,
+                "retired",
+                "Runtime stopped and panel registrations removed",
+            )
+            return {
+                "zone": retired,
+                "runtime": runtime,
+                "registration_cleanup": registration_cleanup,
+                "cleanup": cleanup,
+                "dependencies": remaining,
+            }
+        except Exception as exc:
+            current = services.store.zone_record(server_id)
+            failure_state = (
+                "retiring"
+                if str((current or {}).get("lifecycle_state") or "") == "retiring"
+                else "drained"
+            )
+            services.store.set_zone_lifecycle(
+                server_id, failure_state, str(exc),
+            )
+            raise
+
     registry.register("servers", "endpoint.apply", apply_endpoint)
     registry.register("servers", "classify", classify_server)
     registry.register("servers", "agent.release", release_agent)
+    registry.register("servers", "reconcile", reconcile_server)
+    registry.register("servers", "role.transition", transition_role)
+    registry.register("servers", "drain", drain_server)
+    registry.register("servers", "retire", retire_server)
     registry.bind_job_kind("zone.ip-change", "servers", "endpoint.apply")
     registry.bind_job_kind("zone.classify", "servers", "classify")
     registry.bind_job_kind("agent.release", "servers", "agent.release")
+    registry.bind_job_kind("zone.reconcile", "servers", "reconcile")
+    registry.bind_job_kind(
+        "zone.role-transition", "servers", "role.transition",
+    )
+    registry.bind_job_kind("zone.drain", "servers", "drain")
+    registry.bind_job_kind("zone.retire", "servers", "retire")
 
 
 __all__ = ["ServerFlowServices", "register_server_operations"]

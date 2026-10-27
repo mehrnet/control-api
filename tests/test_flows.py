@@ -312,12 +312,19 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     certificates = Mock()
     certificates.issue.return_value = {"status": "issued"}
     cleanup_orphans = Mock(return_value={"removed": 2, "failures": []})
+    server_record = {
+        "zone_id": "server-a", "role": "physical", "node_number": 1,
+        "api_token": "agent-token", "api_url": "https://server-a.test",
+        "lifecycle_state": "active",
+    }
     store.zone_connections.return_value = [
-        {"zone_id": "server-a"}, {"zone_id": "server-b"},
+        server_record,
+        {"zone_id": "server-b", "role": "physical"},
     ]
     store.zone_connection.side_effect = lambda zone_id: (
-        {"zone_id": zone_id} if zone_id == "server-a" else None
+        server_record if zone_id == "server-a" else None
     )
+    store.upsert_zone.side_effect = lambda data, zone_id: data
     zone_dns = Mock()
     zone_dns.sync_many.return_value = {
         "records": [{"name": "edge.example"}], "failures": [],
@@ -331,6 +338,17 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     dispatch_agent_update = Mock(return_value={
         "status": "current", "transport": "agent-webhook",
     })
+    ensure_server_manifest = Mock()
+    reconcile_server = Mock(return_value={"status": "converged"})
+    server_routing_digit = Mock(return_value=None)
+    routing = Mock()
+    routing.build_plan.return_value = {"plan": {"id": 12}}
+    managed_hosts = Mock()
+    managed_hosts.reconcile_diversity.return_value = {"status": "converged"}
+    job_context = SimpleNamespace(work_key=None, phase=None)
+    suspend_server_runtime = Mock(return_value={"status": "stopped"})
+    retire_registrations = Mock(return_value={"removed": 1})
+    cleanup_server_orphans = Mock(return_value={"removed": 1, "failures": []})
     operations = OperationRegistry()
     register_controller_operations(
         operations,
@@ -365,6 +383,19 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             apply_reported_endpoint=apply_endpoint,
             classify_auto_server=classify_server,
             dispatch_agent_update=dispatch_agent_update,
+            settings=SimpleNamespace(),
+            ensure_fleet_manifest_current=ensure_server_manifest,
+            reconcile_server=reconcile_server,
+            zone_dns=zone_dns,
+            routing_digit=server_routing_digit,
+            routing_lock=threading.Lock(),
+            routing=routing,
+            job_context=job_context,
+            host_management_lock=threading.Lock(),
+            managed_hosts=managed_hosts,
+            suspend_server_runtime=suspend_server_runtime,
+            retire_node_registrations=retire_registrations,
+            cleanup_orphan_panel_nodes=cleanup_server_orphans,
         ),
     )
     repository = FlowRepository(Store(tmp_path / "panel-jobs.sqlite3").connect)
@@ -487,6 +518,47 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "payload": {"release": "release-a"},
     }, "operation", lambda phase, details: None)
     assert handled and release["status"] == "current"
+    handled, reconciled = executor.dispatch_job({
+        "kind": "zone.reconcile", "work_key": "zone:server-a",
+        "claimed_generation": 1,
+        "payload": {"zone_id": "server-a", "force_node_refresh": True},
+    }, "operation", lambda phase, details: None)
+    assert handled and reconciled["status"] == "converged"
+    handled, transitioned = executor.dispatch_job({
+        "kind": "zone.role-transition", "work_key": "zone-role:server-a",
+        "claimed_generation": 1,
+        "payload": {"zone_id": "server-a", "role": "relay"},
+    }, "operation", lambda phase, details: None)
+    assert handled and transitioned["status"] == "staged"
+    store.zone_record.return_value = server_record
+    store.routable_zone_connections.return_value = [
+        {"zone_id": "server-b", "role": "physical", "node_number": 2},
+    ]
+    store.reachability.return_value = {}
+    store.routes_targeting_zone.return_value = []
+    store.route_bindings.return_value = []
+    empty_dependencies = {
+        "assignments": [], "route_bindings": [], "registrations": [],
+    }
+    store.active_zone_dependencies.return_value = empty_dependencies
+    store.set_zone_lifecycle.side_effect = (
+        lambda zone_id, state, reason: {
+            "zone_id": zone_id, "lifecycle_state": state, "reason": reason,
+        }
+    )
+    handled, drained = executor.dispatch_job({
+        "kind": "zone.drain", "work_key": "zone-drain:server-a",
+        "claimed_generation": 1, "scope_id": "server-a", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and drained["zone"]["lifecycle_state"] == "drained"
+    store.zone_record.return_value = {
+        **server_record, "lifecycle_state": "drained",
+    }
+    handled, retired = executor.dispatch_job({
+        "kind": "zone.retire", "work_key": "zone-retire:server-a",
+        "claimed_generation": 1, "scope_id": "server-a", "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and retired["zone"]["lifecycle_state"] == "retired"
     scan_inventory.assert_called_once_with(
         wait_seconds=120, panel_id="a", operation_id="operation",
     )
@@ -513,9 +585,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     certificates.issue.assert_called_once_with("a", "test.example", force=True)
     cleanup_orphans.assert_called_once_with(store)
     zone_dns.sync_many.assert_called_once_with(
-        [{"zone_id": "server-a"}], [7], workers=4,
+        [server_record], [7], workers=4,
     )
-    zone_dns.sync.assert_called_once_with({"zone_id": "server-a"})
+    assert zone_dns.sync.call_count == 2
     zone_dns.sync_route.assert_called_once_with(7)
     apply_endpoint.assert_called_once_with(
         "server-a", "192.0.2.10", 63002,
@@ -527,3 +599,13 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "release-a", "server-a", "confirmed",
         transport="agent-webhook", observed_version="release-a",
     )
+    ensure_server_manifest.assert_called_once()
+    assert reconcile_server.call_count == 2
+    server_routing_digit.assert_called_once_with(
+        {"zone_id": "server-a", "role": "relay"}, "relay", 1,
+    )
+    assert routing.build_plan.call_count == 1
+    managed_hosts.reconcile_diversity.assert_called_once_with(plan_id=12)
+    suspend_server_runtime.assert_called_once()
+    retire_registrations.assert_called_once()
+    cleanup_server_orphans.assert_called_once_with(store, set())

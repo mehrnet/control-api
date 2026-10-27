@@ -37,6 +37,10 @@ application composition root:
 - `zone.ip-change`
 - `zone.classify`
 - `agent.release`
+- `zone.reconcile`
+- `zone.role-transition`
+- `zone.drain`
+- `zone.retire`
 
 Retained jobs created by an older release remain compatible: the executor maps
 their stable job kind to the corresponding typed operation before execution.

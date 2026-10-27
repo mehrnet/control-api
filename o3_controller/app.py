@@ -1504,149 +1504,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 "replacements": replacements,
             })
             return {"plan": plan, "hosts": hosts, "replacements": replacements}
-        if kind == "zone.drain":
-            zone_id = str(payload.get("zone_id") or job.get("scope_id") or "")
-            zone = store.zone_record(zone_id)
-            if zone is None:
-                raise RuntimeError(f"zone {zone_id} no longer exists")
-            try:
-                store.set_zone_lifecycle(zone_id, "draining", "Moving active routes to healthy zones")
-                candidates = [
-                    item for item in store.routable_zone_connections()
-                    if str(item["zone_id"]) != zone_id and item["role"] == zone["role"]
-                ]
-                reachability = store.reachability()
-                candidates = [
-                    item for item in candidates
-                    if int((reachability.get(str(item["zone_id"])) or {}).get(
-                        "consecutive_failures"
-                    ) or 0) < 3
-                ]
-                bindings = store.routes_targeting_zone(zone_id)
-                if bindings and not candidates:
-                    raise RuntimeError(
-                        f"no healthy {zone['role']} zone can receive route bindings"
-                    )
-                load = {str(item["zone_id"]): 0 for item in candidates}
-                for binding in store.route_bindings():
-                    target = str(binding.get("target_zone") or "")
-                    if target in load:
-                        load[target] += 1
-                moved_routes: list[dict[str, Any]] = list(
-                    (job.get("checkpoint") or {}).get("moved_routes") or []
-                )
-                for binding in bindings:
-                    replacement = min(
-                        candidates,
-                        key=lambda item: (
-                            load[str(item["zone_id"])],
-                            item.get("node_number") is None,
-                            int(item.get("node_number") or 99),
-                            str(item["zone_id"]),
-                        ),
-                    )
-                    target = str(replacement["zone_id"])
-                    moved_routes.append(store.set_route_binding(
-                        int(binding["route_number"]), target,
-                    ))
-                    load[target] += 1
-                checkpoint("route-plan", {
-                    "zone_id": zone_id, "moved_routes": moved_routes,
-                })
-                with routing_lock:
-                    plan = routing.build_plan()
-                job_context.work_key = str(job["work_key"])
-                try:
-                    with host_management_lock:
-                        hosts = managed_hosts.reconcile_diversity(
-                            plan_id=int((plan.get("plan") or {})["id"])
-                        )
-                finally:
-                    job_context.work_key = None
-                    job_context.phase = None
-                route_numbers = [int(row["route_number"]) for row in moved_routes]
-                if route_numbers:
-                    replacement_ids = sorted({str(row["target_zone"]) for row in moved_routes})
-                    replacement_zones = [
-                        item for item in store.zone_connections()
-                        if str(item["zone_id"]) in replacement_ids
-                    ]
-                    dns = zone_dns.sync_many(replacement_zones, route_numbers, workers=4)
-                    if dns.get("failures"):
-                        raise RuntimeError(f"route DNS update failed: {dns['failures']}")
-                dependencies = store.active_zone_dependencies(zone_id)
-                if dependencies["assignments"] or dependencies["route_bindings"]:
-                    raise RuntimeError("zone still has active route dependencies after drain")
-                drained = store.set_zone_lifecycle(
-                    zone_id, "drained", "No active customer routes remain",
-                )
-                return {
-                    "zone": drained, "plan_id": (plan.get("plan") or {}).get("id"),
-                    "moved_routes": moved_routes, "hosts": hosts,
-                    "dependencies": dependencies,
-                }
-            except Exception as exc:
-                store.set_zone_lifecycle(zone_id, "draining", str(exc))
-                raise
-        if kind == "zone.retire":
-            zone_id = str(payload.get("zone_id") or job.get("scope_id") or "")
-            zone = store.zone_record(zone_id)
-            if zone is None:
-                raise RuntimeError(f"zone {zone_id} no longer exists")
-            state = str(zone.get("lifecycle_state") or "active")
-            try:
-                dependencies = store.active_zone_dependencies(zone_id)
-                if dependencies["assignments"] or dependencies["route_bindings"]:
-                    raise RuntimeError("zone must be fully drained before retirement")
-                runtime = None
-                if state != "retiring":
-                    if state != "drained":
-                        raise RuntimeError("only a drained zone can be retired")
-                    # A provider deletion can make an already-drained edge
-                    # unreachable before the operator retires it.  There is no
-                    # runtime left to stop in that case; continue with the
-                    # controller-side panel registration cleanup.  Do not hide
-                    # an authenticated agent/API error, since that could leave
-                    # a live runtime serving stale traffic.
-                    try:
-                        runtime = suspend_zone_runtime(settings, store, zone_id)
-                    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                        runtime = {
-                            "zone_id": zone_id,
-                            "status": "unreachable",
-                            "skipped": True,
-                            "detail": str(exc)[:500],
-                        }
-                    store.set_zone_lifecycle(
-                        zone_id, "retiring", "Removing managed panel registrations",
-                    )
-                panel_ids = {
-                    str(row["panel_id"]) for row in dependencies["registrations"]
-                }
-                registration_cleanup = retire_node_registrations(
-                    settings, store, zone_id,
-                )
-                cleanup = cleanup_orphan_panel_nodes(store, panel_ids)
-                remaining = store.active_zone_dependencies(zone_id)
-                if cleanup.get("failures") or remaining["registrations"]:
-                    raise RuntimeError(
-                        "panel-node cleanup incomplete; retry retirement after panel access recovers"
-                    )
-                retired = store.set_zone_lifecycle(
-                    zone_id, "retired", "Runtime stopped and panel registrations removed",
-                )
-                return {
-                    "zone": retired, "runtime": runtime,
-                    "registration_cleanup": registration_cleanup,
-                    "cleanup": cleanup,
-                    "dependencies": remaining,
-                }
-            except Exception as exc:
-                current = store.zone_record(zone_id)
-                failure_state = "retiring" if str((current or {}).get(
-                    "lifecycle_state") or "") == "retiring" else "drained"
-                store.set_zone_lifecycle(zone_id, failure_state, str(exc))
-                raise
         if kind == "scope.change":
             enabled = bool(payload.get("enabled"))
             panel_id = str(payload["panel_id"])
@@ -1708,60 +1565,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                     store.finish_core_o3_change(panel_id, str(core_id), enabled, error=True)
                 else:
                     store.finish_inbound_o3_change(panel_id, str(core_id), str(tag), enabled, error=True)
-                raise
-        if kind == "zone.reconcile":
-            zone_id = str(payload["zone_id"])
-            zone = store.zone_connection(zone_id)
-            if zone is None:
-                raise RuntimeError(f"zone {zone_id} no longer exists")
-            if zone.get("role") == "physical":
-                ensure_fleet_manifest_current(settings, store)
-            return reconcile_zone(
-                settings, store, zone_id,
-                force_node_refresh=bool(payload.get("force_node_refresh")),
-                operation_id=operation_id,
-            )
-        if kind == "zone.role-transition":
-            zone_id = str(payload["zone_id"])
-            role = str(payload["role"])
-            old = store.zone_connection(zone_id)
-            if old is None:
-                raise RuntimeError(f"zone {zone_id} no longer exists")
-            if role == "relay" and not any(
-                zone["role"] == "physical" and zone["zone_id"] != zone_id
-                for zone in store.zone_connections()
-            ):
-                raise RuntimeError("at least one physical backend must remain")
-            number = routing_digit(payload, role, old.get("node_number"))
-            checkpoint("role-registry", {"zone_id": zone_id, "role": role})
-            try:
-                updated = store.upsert_zone({
-                    **old, **payload, "id": zone_id, "role": role,
-                    "node_number": number, "api_token": old["api_token"],
-                    "api_url": payload.get("api_url") or old["api_url"],
-                }, zone_id)
-                zone_dns.sync(updated)
-                runtime = reconcile_zone(
-                    settings, store, zone_id,
-                    force_node_refresh=role == "physical",
-                    operation_id=operation_id,
-                )
-                route_job = store.enqueue_reconciliation(
-                    "routing:plan", "routing.plan", scope_type="routing",
-                    scope_id="global", trigger="zone.role-transition",
-                    priority=100, payload={"zone_ids": [zone_id]},
-                    reason=f"zone {zone_id} changed role to {role}",
-                    depends_on=[str(job["work_key"])], lane="edge",
-                    exclusion_key="routing:global",
-                )
-                return {"status": "staged", "zone": updated, "runtime": runtime,
-                        "routing_work_key": route_job["work_key"]}
-            except Exception:
-                store.upsert_zone({**old, "id": zone_id}, zone_id)
-                try:
-                    zone_dns.sync(old)
-                except Exception:
-                    pass
                 raise
         raise RuntimeError(f"unsupported reconciliation job kind: {kind}")
 
@@ -5870,6 +5673,19 @@ exec sudo "$tmp"
             apply_reported_endpoint=apply_reported_endpoint,
             classify_auto_server=classify_auto_zone,
             dispatch_agent_update=dispatch_agent_update,
+            settings=settings,
+            ensure_fleet_manifest_current=ensure_fleet_manifest_current,
+            reconcile_server=reconcile_zone,
+            zone_dns=zone_dns,
+            routing_digit=routing_digit,
+            routing_lock=routing_lock,
+            routing=routing,
+            job_context=job_context,
+            host_management_lock=host_management_lock,
+            managed_hosts=managed_hosts,
+            suspend_server_runtime=suspend_zone_runtime,
+            retire_node_registrations=retire_node_registrations,
+            cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
         ),
     )
 
