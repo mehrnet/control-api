@@ -111,6 +111,13 @@ PANEL_REGISTRY_MIGRATIONS = {
     "proxy_url": "TEXT",
     "monitored_subscription_url": "TEXT",
 }
+
+DEFAULT_CONTROL_ACCOUNT_CAPABILITIES = (
+    "panels", "operations", "flows", "flows:admin",
+)
+CONTROL_ACCOUNT_MIGRATIONS = {
+    "capabilities_json": "TEXT NOT NULL DEFAULT '[\"panels\",\"operations\",\"flows\",\"flows:admin\"]'",
+}
 from .proxy import proxy_hint, proxy_value
 from .public_ids import allocate_public_id, ensure_public_ids
 
@@ -733,6 +740,7 @@ class Store:
                            name TEXT NOT NULL,
                            role TEXT NOT NULL DEFAULT 'operator',
                            secret_hash TEXT NOT NULL,
+                           capabilities_json TEXT NOT NULL DEFAULT '["panels","operations","flows","flows:admin"]',
                            enabled INTEGER NOT NULL DEFAULT 1,
                            created_at TEXT NOT NULL,
                            updated_at TEXT NOT NULL,
@@ -752,6 +760,11 @@ class Store:
                     """CREATE INDEX IF NOT EXISTS control_account_panels_by_panel
                        ON control_account_panels(panel_id,account_id)"""
                 )
+                for column, declaration in CONTROL_ACCOUNT_MIGRATIONS.items():
+                    if not self._postgres_column_exists(db, "control_accounts", column):
+                        db.execute(
+                            f"ALTER TABLE control_accounts ADD COLUMN {column} {declaration}"
+                        )
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS operational_counters (
                            counter_key TEXT PRIMARY KEY,
@@ -1566,6 +1579,7 @@ class Store:
                     name TEXT NOT NULL,
                     role TEXT NOT NULL DEFAULT 'operator',
                     secret_hash TEXT NOT NULL,
+                    capabilities_json TEXT NOT NULL DEFAULT '["panels","operations","flows","flows:admin"]',
                     enabled INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -3159,6 +3173,14 @@ class Store:
             for column, declaration in PANEL_REGISTRY_MIGRATIONS.items():
                 if column not in panel_columns:
                     db.execute(f"ALTER TABLE panel_registry ADD COLUMN {column} {declaration}")
+            control_account_columns = {
+                row[1] for row in db.execute("PRAGMA table_info(control_accounts)")
+            }
+            for column, declaration in CONTROL_ACCOUNT_MIGRATIONS.items():
+                if column not in control_account_columns:
+                    db.execute(
+                        f"ALTER TABLE control_accounts ADD COLUMN {column} {declaration}"
+                    )
             ensure_public_ids(db, "panel_registry", "panel_id")
             version_columns = {row[1] for row in db.execute(
                 "PRAGMA table_info(panel_version_state)"
@@ -10444,14 +10466,31 @@ class Store:
         return self.topology_cells()
 
     def create_control_account(self, *, account_id: str, name: str, role: str,
-                               secret_hash: str,
-                               panel_ids: list[str]) -> dict[str, Any]:
+                               secret_hash: str, panel_ids: list[str],
+                               capabilities: list[str] | None = None) -> dict[str, Any]:
         """Create a scoped control-plane principal without retaining its secret."""
         normalized_panels = sorted({str(value).strip() for value in panel_ids if str(value).strip()})
         if role != "operator":
             raise ValueError("non-root control accounts must use the operator role")
         if not normalized_panels:
             raise ValueError("at least one panel assignment is required")
+        normalized_capabilities = sorted({
+            str(value).strip().lower() for value in (
+                capabilities if capabilities is not None
+                else DEFAULT_CONTROL_ACCOUNT_CAPABILITIES
+            ) if str(value).strip()
+        })
+        allowed_capabilities = {
+            "panels", "panels:admin", "domains", "domains:admin", "operations",
+            "notifications", "notifications:admin", "flows", "flows:admin",
+            "monitoring", "radar",
+        }
+        unknown = sorted(set(normalized_capabilities) - allowed_capabilities)
+        if unknown:
+            raise ValueError("unsupported capability grant(s): " + ", ".join(unknown))
+        if "flows" not in normalized_capabilities:
+            normalized_capabilities.append("flows")
+            normalized_capabilities.sort()
         now = utc_now()
         with self.connect() as db:
             existing = {
@@ -10467,9 +10506,10 @@ class Store:
                 raise ValueError("unknown panel assignment(s): " + ", ".join(missing))
             db.execute(
                 """INSERT INTO control_accounts
-                   (account_id,name,role,secret_hash,enabled,created_at,updated_at)
-                   VALUES (?,?,?,?,1,?,?)""",
-                (account_id, name, role, secret_hash, now, now),
+                   (account_id,name,role,secret_hash,capabilities_json,enabled,created_at,updated_at)
+                   VALUES (?,?,?,?,?,1,?,?)""",
+                (account_id, name, role, secret_hash,
+                 json.dumps(normalized_capabilities, separators=(",", ":")), now, now),
             )
             db.executemany(
                 """INSERT INTO control_account_panels
@@ -10504,6 +10544,12 @@ class Store:
         result = dict(row)
         result["enabled"] = bool(result["enabled"])
         result["panel_ids"] = panels
+        try:
+            result["capabilities"] = list(json.loads(
+                result.pop("capabilities_json", "[]") or "[]"
+            ))
+        except (TypeError, ValueError):
+            result["capabilities"] = list(DEFAULT_CONTROL_ACCOUNT_CAPABILITIES)
         if not include_secret_hash:
             result.pop("secret_hash", None)
         return result

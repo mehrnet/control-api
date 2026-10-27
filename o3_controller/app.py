@@ -93,6 +93,9 @@ from .radar import (
     current_subscription_config_probes,
     subscription_config_metadata,
 )
+from control_api.flows import (
+    FlowRepository, FlowService, build_module_catalog, create_flow_router,
+)
 
 
 logger = logging.getLogger("o3.controller")
@@ -501,7 +504,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "authenticated": True, "account_id": account_id,
             "account_name": account.get("name"), "role": account.get("role"),
-            "capabilities": ["panels"],
+            "capabilities": list(account.get("capabilities") or ["panels", "flows"]),
             "panel_ids": list(account.get("panel_ids") or []),
         }
 
@@ -540,7 +543,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "authenticated": True, "account_id": account_id,
             "account_name": account.get("name"), "role": account.get("role"),
-            "capabilities": ["panels"],
+            "capabilities": list(account.get("capabilities") or ["panels", "flows"]),
             "panel_ids": list(account.get("panel_ids") or []),
         }
 
@@ -574,6 +577,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "/app/api/v1/account", "/app/api/v1/overview", "/app/api/v1/panels",
             "/app/api/v1/routing", "/app/api/v1/traffic/live",
         }:
+            return
+        if path == "/app/api/v1/flow-modules" or path.startswith("/app/api/v1/flows"):
             return
         marker = "/app/api/v1/panels/"
         if path.startswith(marker):
@@ -4724,10 +4729,13 @@ exec sudo "$tmp"
             raise HTTPException(status_code=400, detail="invalid account request") from exc
         name = str(data.get("name") or "").strip()
         panel_ids = data.get("panel_ids")
+        capabilities = data.get("capabilities")
         if not name:
             raise HTTPException(status_code=400, detail="name is required")
         if not isinstance(panel_ids, list):
             raise HTTPException(status_code=400, detail="panel_ids must be a list")
+        if capabilities is not None and not isinstance(capabilities, list):
+            raise HTTPException(status_code=400, detail="capabilities must be a list")
         alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
         for _ in range(10):
             account_id = "".join(secrets.choice(alphabet) for _ in range(8))
@@ -4744,6 +4752,10 @@ exec sudo "$tmp"
                 account_id=account_id, name=name, role="operator",
                 secret_hash=scoped_secret_hash(account_id, account_secret),
                 panel_ids=[str(value) for value in panel_ids],
+                capabilities=(
+                    [str(value) for value in capabilities]
+                    if capabilities is not None else None
+                ),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -6001,6 +6013,181 @@ exec sudo "$tmp"
         if principal.get("role") != "root":
             raise HTTPException(status_code=403, detail="root account required")
         return principal
+
+    def flow_connections(principal: dict[str, Any]) -> list[dict[str, Any]]:
+        """Project only resources the principal can bind into a flow.
+
+        Credentials and connection internals never cross this boundary.  A
+        scoped account receives only assigned panels and DNS/notification
+        connections linked to those panels. Compute and fleet connections are
+        root-owned until explicit ownership exists for those resources.
+        """
+        is_root = principal.get("role") == "root"
+        connections: list[dict[str, Any]] = []
+        with store.connect() as db:
+            if is_root:
+                panel_rows = db.execute(
+                    """SELECT panel_id,name,panel_type,enabled,
+                              monitored_subscription_url
+                       FROM panel_registry WHERE enabled=1 AND deleted=0
+                       ORDER BY panel_number"""
+                ).fetchall()
+            else:
+                panel_rows = db.execute(
+                    """SELECT p.panel_id,p.name,p.panel_type,p.enabled,
+                              p.monitored_subscription_url
+                       FROM control_account_panels a
+                       JOIN panel_registry p ON p.panel_id=a.panel_id
+                       WHERE a.account_id=? AND p.enabled=1 AND p.deleted=0
+                       ORDER BY p.panel_number""",
+                    (str(principal.get("account_id") or ""),),
+                ).fetchall()
+        for panel_row in panel_rows:
+            panel = dict(panel_row)
+            panel_id = str(panel.get("panel_id") or "")
+            if not panel_id:
+                continue
+            config = store.panel_config(panel_id)
+            if config is None:
+                continue
+            contract = build_panel_contract(
+                config, store.latest_panel_snapshot(panel_id),
+            )
+            enabled_actions = [
+                str(action.get("id")) for action in contract.get("actions") or []
+                if action.get("enabled") and action.get("id")
+            ]
+            resources = [
+                {
+                    "id": str(resource.get("id") or ""),
+                    "access": str(resource.get("access") or "unavailable"),
+                    "operations": list(resource.get("operations") or []),
+                }
+                for resource in contract.get("resources") or []
+                if resource.get("access") != "unavailable"
+            ]
+            shared = {
+                "panel_id": panel_id,
+                "panel_type": str(panel.get("panel_type") or "managed"),
+                "adapter": str(contract.get("adapter") or "unknown"),
+            }
+            connections.append({
+                "id": f"panel:{panel_id}", "module": "panels",
+                "name": str(panel.get("name") or panel_id),
+                "kind": "panel", "enabled": bool(panel.get("enabled")),
+                "metadata": {**shared, "resources": resources,
+                             "actions": enabled_actions},
+            })
+            if panel.get("monitored_subscription_url"):
+                connections.append({
+                    "id": f"radar:{panel_id}", "module": "radar",
+                    "name": str(panel.get("name") or panel_id),
+                    "kind": "subscription-monitor", "enabled": True,
+                    "metadata": shared,
+                })
+        if not is_root:
+            allowed_panel_ids = {
+                str(value) for value in principal.get("panel_ids") or []
+            }
+            for provider in providers.list():
+                linked = allowed_panel_ids.intersection({
+                    str(value) for value in provider.get("panel_ids") or []
+                })
+                if linked:
+                    connections.append({
+                        "id": f"domain:{provider['id']}", "module": "domains",
+                        "name": str(provider.get("name") or provider["id"]),
+                        "kind": str(provider.get("type") or "dns"), "enabled": True,
+                        "metadata": {
+                            "provider_id": str(provider["id"]),
+                            "panel_ids": sorted(linked),
+                        },
+                    })
+            for panel_id in sorted(allowed_panel_ids):
+                for destination in store.notification_destinations(panel_id):
+                    destination_id = str(destination.get("id") or "")
+                    if destination_id:
+                        connections.append({
+                            "id": f"notification:{panel_id}:{destination_id}",
+                            "module": "notifications",
+                            "name": str(destination.get("name") or destination_id),
+                            "kind": str(destination.get("type") or "telegram"),
+                            "enabled": bool(destination.get("enabled")),
+                            "metadata": {
+                                "panel_id": panel_id,
+                                "destination_id": destination_id,
+                            },
+                        })
+            return connections
+        for provider in providers.list():
+            connections.append({
+                "id": f"domain:{provider['id']}", "module": "domains",
+                "name": str(provider.get("name") or provider["id"]),
+                "kind": str(provider.get("type") or "dns"), "enabled": True,
+                "metadata": {
+                    "provider_id": str(provider["id"]),
+                    "panel_ids": list(provider.get("panel_ids") or []),
+                },
+            })
+        for provider in server_providers.list():
+            provider_type = str(provider.get("type") or "compute")
+            try:
+                provider_contract = server_providers.contracts.get(provider_type)
+            except Exception:
+                provider_contract = {}
+            connections.append({
+                "id": f"compute:{provider['id']}", "module": "compute",
+                "name": str(provider.get("name") or provider["id"]),
+                "kind": provider_type,
+                "enabled": bool(provider.get("enabled", True)),
+                "metadata": {
+                    "provider_id": str(provider["id"]),
+                    "contract_version": provider_contract.get("version"),
+                    "actions": [
+                        str(action.get("id"))
+                        for action in provider_contract.get("actions") or []
+                        if action.get("id") and action.get("enabled", True)
+                    ],
+                },
+            })
+        for panel_row in panel_rows:
+            panel_id = str(panel_row["panel_id"])
+            for destination in store.notification_destinations(panel_id):
+                destination_id = str(destination.get("id") or "")
+                if destination_id:
+                    connections.append({
+                        "id": f"notification:{panel_id}:{destination_id}",
+                        "module": "notifications",
+                        "name": str(destination.get("name") or destination_id),
+                        "kind": str(destination.get("type") or "telegram"),
+                        "enabled": bool(destination.get("enabled")),
+                        "metadata": {"panel_id": panel_id,
+                                     "destination_id": destination_id},
+                    })
+        for server in telemetry.public_zones(detail=False):
+            server_id = str(server.get("zone_id") or server.get("id") or "")
+            if server_id:
+                connections.append({
+                    "id": f"server:{server_id}", "module": "servers",
+                    "name": str(server.get("name") or server_id),
+                    "kind": str(server.get("role") or "server"),
+                    "enabled": bool(server.get("enabled", True)),
+                    "metadata": {"server_id": server_id},
+                })
+        return connections
+
+    flow_repository = FlowRepository(store.connect)
+    flow_service = FlowService(
+        flow_repository,
+        lambda principal: build_module_catalog(
+            principal=principal,
+            connections=flow_connections(principal),
+        ),
+    )
+    app.include_router(create_flow_router(
+        prefix=prefix, service=flow_service,
+        principal_for=require_account_session,
+    ))
 
     @app.get(prefix + "/api/v1/settings/access-logs")
     def access_log_settings(request: Request) -> dict[str, Any]:

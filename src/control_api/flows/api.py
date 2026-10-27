@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from fastapi import APIRouter, HTTPException, Request
+
+from .service import FlowService
+
+
+def create_flow_router(
+    *,
+    prefix: str,
+    service: FlowService,
+    principal_for: Callable[[Request], dict[str, Any]],
+) -> APIRouter:
+    router = APIRouter(prefix=prefix + "/api/v1", tags=["flows"])
+
+    def principal(request: Request, *, write: bool = False) -> dict[str, Any]:
+        value = principal_for(request)
+        grants = {str(item).lower() for item in value.get("capabilities") or []}
+        required = {"admin", "flows:admin"} if write else {"admin", "flows", "flows:admin"}
+        if value.get("role") != "root" and not grants.intersection(required):
+            raise HTTPException(
+                status_code=403,
+                detail="flows:admin capability required" if write else "flows capability required",
+            )
+        return value
+
+    async def document(request: Request) -> dict[str, Any]:
+        try:
+            value = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="invalid JSON document") from exc
+        if not isinstance(value, dict):
+            raise HTTPException(status_code=400, detail="request body must be an object")
+        return value
+
+    def missing(value: Any) -> Any:
+        if value is None:
+            raise HTTPException(status_code=404, detail="flow not found")
+        return value
+
+    def invalid(exc: ValueError) -> HTTPException:
+        detail = exc.args[0] if exc.args else "invalid flow"
+        return HTTPException(status_code=400, detail=detail)
+
+    @router.get("/flow-modules")
+    def module_catalog(request: Request) -> dict[str, Any]:
+        return service.catalog(principal(request))
+
+    @router.get("/flows")
+    def list_flows(request: Request) -> dict[str, Any]:
+        return {"flows": service.list(principal(request)), "mode": "dry-run"}
+
+    @router.post("/flows", status_code=201)
+    async def create_flow(request: Request) -> dict[str, Any]:
+        account = principal(request, write=True)
+        body = await document(request)
+        definition = body.get("definition", body)
+        try:
+            return service.create(account, definition)
+        except ValueError as exc:
+            raise invalid(exc) from exc
+
+    @router.get("/flows/{flow_id}")
+    def get_flow(flow_id: str, request: Request) -> dict[str, Any]:
+        return missing(service.get(principal(request), flow_id))
+
+    @router.put("/flows/{flow_id}")
+    async def update_flow(flow_id: str, request: Request) -> dict[str, Any]:
+        account = principal(request, write=True)
+        body = await document(request)
+        definition = body.get("definition", body)
+        try:
+            return missing(service.update(account, flow_id, definition))
+        except ValueError as exc:
+            raise invalid(exc) from exc
+
+    @router.post("/flows/validate")
+    async def validate_flow(request: Request) -> dict[str, Any]:
+        account = principal(request, write=True)
+        body = await document(request)
+        return service.validate(account, body.get("definition", body))
+
+    @router.post("/flows/{flow_id}/status")
+    async def change_status(flow_id: str, request: Request) -> dict[str, Any]:
+        account = principal(request, write=True)
+        body = await document(request)
+        try:
+            return missing(service.set_status(account, flow_id, str(body.get("status") or "")))
+        except ValueError as exc:
+            raise invalid(exc) from exc
+
+    @router.post("/flows/{flow_id}/dry-run")
+    async def dry_run(flow_id: str, request: Request) -> dict[str, Any]:
+        account = principal(request, write=True)
+        body = await document(request)
+        inputs = body.get("inputs") or {}
+        if not isinstance(inputs, dict):
+            raise HTTPException(status_code=400, detail="inputs must be an object")
+        try:
+            return missing(service.dry_run(account, flow_id, inputs))
+        except ValueError as exc:
+            raise invalid(exc) from exc
+
+    @router.get("/flows/{flow_id}/runs")
+    def flow_runs(flow_id: str, request: Request, limit: int = 25) -> dict[str, Any]:
+        account = principal(request)
+        missing(service.get(account, flow_id))
+        return {"runs": service.repository.runs(service.account_id(account), flow_id, limit)}
+
+    return router

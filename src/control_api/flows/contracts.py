@@ -1,0 +1,230 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import Any
+
+
+FLOW_NAME_LIMIT = 120
+STEP_ID = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+FLOW_STATUSES = {"draft", "published", "disabled"}
+COMPARATORS = {"eq", "ne", "gt", "gte", "lt", "lte", "contains", "in", "exists"}
+
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def definition_checksum(definition: dict[str, Any]) -> str:
+    return hashlib.sha256(canonical_json(definition).encode()).hexdigest()
+
+
+def operation_index(catalog: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
+    result: dict[tuple[str, str], dict[str, Any]] = {}
+    for module in catalog.get("modules") or []:
+        module_id = str(module.get("id") or "")
+        for operation in module.get("operations") or []:
+            operation_id = str(operation.get("id") or "")
+            if module_id and operation_id:
+                result[(module_id, operation_id)] = dict(operation)
+    return result
+
+
+def validate_definition(
+    definition: Any,
+    catalog: dict[str, Any],
+) -> dict[str, Any]:
+    errors: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+    if not isinstance(definition, dict):
+        return {"valid": False, "errors": [{"path": "$", "message": "Definition must be an object."}], "warnings": []}
+
+    name = str(definition.get("name") or "").strip()
+    if not name:
+        errors.append({"path": "name", "message": "A flow name is required."})
+    elif len(name) > FLOW_NAME_LIMIT:
+        errors.append({"path": "name", "message": f"Flow names are limited to {FLOW_NAME_LIMIT} characters."})
+
+    operations = operation_index(catalog)
+    connection_index = {
+        str(connection.get("id") or ""): dict(connection)
+        for connection in catalog.get("connections") or []
+        if connection.get("id")
+    }
+    trigger = definition.get("trigger")
+    if not isinstance(trigger, dict):
+        errors.append({"path": "trigger", "message": "A trigger is required."})
+    else:
+        key = (str(trigger.get("module") or ""), str(trigger.get("operation") or ""))
+        operation = operations.get(key)
+        if operation is None or operation.get("kind") != "trigger":
+            errors.append({"path": "trigger.operation", "message": "The trigger is not available to this account."})
+
+    steps = definition.get("steps")
+    if not isinstance(steps, list):
+        errors.append({"path": "steps", "message": "Steps must be an array."})
+        steps = []
+    if len(steps) > 100:
+        errors.append({"path": "steps", "message": "A flow may contain at most 100 steps."})
+
+    seen: set[str] = set()
+    condition_steps: set[str] = set()
+    mutating = 0
+    for index, raw in enumerate(steps):
+        path = f"steps[{index}]"
+        if not isinstance(raw, dict):
+            errors.append({"path": path, "message": "A step must be an object."})
+            continue
+        step_id = str(raw.get("id") or "")
+        if not STEP_ID.fullmatch(step_id):
+            errors.append({"path": f"{path}.id", "message": "Use a unique lowercase step ID."})
+        elif step_id in seen:
+            errors.append({"path": f"{path}.id", "message": "Step IDs must be unique."})
+        module_id = str(raw.get("module") or "")
+        operation_id = str(raw.get("operation") or "")
+        operation = operations.get((module_id, operation_id))
+        if operation is None or operation.get("kind") == "trigger":
+            errors.append({"path": f"{path}.operation", "message": "The operation is not available to this account."})
+        elif operation.get("mutating"):
+            mutating += 1
+        connection_id = str(raw.get("connection_id") or "")
+        connection = connection_index.get(connection_id)
+        if connection_id and str((connection or {}).get("module") or "") != module_id:
+            errors.append({
+                "path": f"{path}.connection_id",
+                "message": "The connection is unavailable or belongs to another module.",
+            })
+        elif not connection_id and operation and operation.get("mutating"):
+            errors.append({
+                "path": f"{path}.connection_id",
+                "message": "Mutating operations must target one authorized connection.",
+            })
+        elif not connection_id and module_id not in {"core"}:
+            warnings.append({
+                "path": f"{path}.connection_id",
+                "message": "No connection is selected; the operation will use account-wide scope.",
+            })
+        if connection and module_id == "panels":
+            metadata = connection.get("metadata") or {}
+            config = raw.get("config") or {}
+            if operation_id == "resource.read" and config.get("resource"):
+                readable = {
+                    str(resource.get("id") or "")
+                    for resource in metadata.get("resources") or []
+                }
+                if str(config["resource"]) not in readable:
+                    errors.append({
+                        "path": f"{path}.config.resource",
+                        "message": "The selected panel adapter does not expose this resource.",
+                    })
+            if operation_id == "resource.mutate":
+                action_id = str(config.get("action_id") or "")
+                if not action_id:
+                    errors.append({
+                        "path": f"{path}.config.action_id",
+                        "message": "A panel adapter action is required.",
+                    })
+                elif action_id not in {
+                    str(value) for value in metadata.get("actions") or []
+                }:
+                    errors.append({
+                        "path": f"{path}.config.action_id",
+                        "message": "The selected panel adapter does not permit this action.",
+                    })
+            if operation_id == "scan.request" and "panel.scan" not in {
+                str(value) for value in metadata.get("actions") or []
+            }:
+                errors.append({
+                    "path": f"{path}.operation",
+                    "message": "The selected panel connection cannot request scans.",
+                })
+        dependencies = raw.get("depends_on") or []
+        if not isinstance(dependencies, list) or any(not isinstance(item, str) for item in dependencies):
+            errors.append({"path": f"{path}.depends_on", "message": "Dependencies must be an array of step IDs."})
+        else:
+            for dependency in dependencies:
+                if dependency not in seen:
+                    errors.append({"path": f"{path}.depends_on", "message": f"Dependency {dependency!r} must refer to an earlier step."})
+        if step_id:
+            seen.add(step_id)
+        config = raw.get("config") or {}
+        if module_id == "core" and operation_id == "compare":
+            if not isinstance(config, dict):
+                errors.append({"path": f"{path}.config", "message": "Condition config must be an object."})
+            else:
+                comparator = str(config.get("operator") or "")
+                left = config.get("left")
+                if comparator not in COMPARATORS:
+                    errors.append({
+                        "path": f"{path}.config.operator",
+                        "message": "Select a supported comparison operator.",
+                    })
+                if not isinstance(left, dict) or not str(left.get("ref") or "").strip():
+                    errors.append({
+                        "path": f"{path}.config.left",
+                        "message": "The left side must reference an earlier step output.",
+                    })
+                elif str(left["ref"]).split(".", 1)[0] not in (seen - {step_id}):
+                    errors.append({
+                        "path": f"{path}.config.left.ref",
+                        "message": "The condition reference must start with an earlier step ID.",
+                    })
+        when = raw.get("when")
+        if when is not None:
+            if not isinstance(when, dict):
+                errors.append({"path": f"{path}.when", "message": "Step condition must be an object."})
+            elif str(when.get("step") or "") not in condition_steps:
+                errors.append({
+                    "path": f"{path}.when.step",
+                    "message": "Step condition must reference an earlier comparison step.",
+                })
+        if module_id == "core" and operation_id == "compare" and step_id:
+            condition_steps.add(step_id)
+
+    if not steps:
+        warnings.append({"path": "steps", "message": "This flow has no steps yet."})
+    if mutating:
+        warnings.append({
+            "path": "steps",
+            "message": f"{mutating} mutating step(s) will be planned but not executed while the engine is in dry-run mode.",
+        })
+    return {"valid": not errors, "errors": errors, "warnings": warnings}
+
+
+def build_dry_run_plan(
+    definition: dict[str, Any],
+    catalog: dict[str, Any],
+    inputs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    validation = validate_definition(definition, catalog)
+    if not validation["valid"]:
+        raise ValueError("flow definition is invalid")
+    operations = operation_index(catalog)
+    planned = []
+    for index, step in enumerate(definition.get("steps") or []):
+        operation = operations[(str(step["module"]), str(step["operation"]))]
+        planned.append({
+            "index": index,
+            "step_id": str(step["id"]),
+            "module": str(step["module"]),
+            "operation": str(step["operation"]),
+            "kind": operation["kind"],
+            "connection_id": step.get("connection_id"),
+            "depends_on": list(step.get("depends_on") or []),
+            "when": dict(step.get("when") or {}) or None,
+            "status": "would_execute" if operation.get("mutating") else "deferred_read",
+            "mutating": bool(operation.get("mutating")),
+        })
+    return {
+        "mode": "dry-run",
+        "trigger": dict(definition["trigger"]),
+        "inputs": dict(inputs or {}),
+        "steps": planned,
+        "summary": {
+            "steps": len(planned),
+            "reads": sum(not row["mutating"] for row in planned),
+            "mutations": sum(row["mutating"] for row in planned),
+        },
+        "validation": validation,
+    }

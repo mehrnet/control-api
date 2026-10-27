@@ -1,0 +1,188 @@
+from __future__ import annotations
+
+from typing import Any, Iterable
+
+
+def _operation(
+    operation_id: str,
+    title: str,
+    kind: str,
+    *,
+    mutating: bool = False,
+    description: str = "",
+) -> dict[str, Any]:
+    return {
+        "id": operation_id,
+        "title": title,
+        "kind": kind,
+        "mutating": mutating,
+        "dry_run": True,
+        "description": description,
+    }
+
+
+CORE_MODULES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "core",
+        "title": "Flow control",
+        "icon": "flow",
+        "required_scopes": ("flows", "flows:admin"),
+        "operations": (
+            _operation("manual", "Manual start", "trigger"),
+            _operation("schedule", "Schedule", "trigger"),
+            _operation("event", "Event", "trigger"),
+            _operation("compare", "Compare values", "condition"),
+            _operation("delay", "Wait", "control"),
+        ),
+    },
+    {
+        "id": "panels",
+        "title": "Panels",
+        "icon": "groups",
+        "required_scopes": ("panels", "panels:admin"),
+        "mutation_scopes": ("panels:admin",),
+        "operations": (
+            _operation("inventory.read", "Read retained inventory", "query"),
+            _operation("resource.read", "Read panel resource", "query"),
+            _operation("scan.request", "Request inventory scan", "action", mutating=True),
+            _operation("resource.mutate", "Mutate panel resource", "action", mutating=True),
+        ),
+    },
+    {
+        "id": "radar",
+        "title": "Mehr Radar",
+        "icon": "activity",
+        "required_scopes": ("monitoring", "radar"),
+        "operations": (
+            _operation("checks.latest", "Read latest checks", "query"),
+            _operation("checks.window", "Read a check window", "query"),
+            _operation("probe.status", "Read probe status", "query"),
+        ),
+    },
+    {
+        "id": "operations",
+        "title": "Operations",
+        "icon": "activity",
+        "required_scopes": ("operations", "fleet:admin", "o3:admin"),
+        "operations": (
+            _operation("runs.list", "Read operation runs", "query"),
+            _operation("runs.get", "Read operation details", "query"),
+        ),
+    },
+    {
+        "id": "domains",
+        "title": "Domains",
+        "icon": "globe",
+        "required_scopes": ("domains", "domains:admin", "providers:admin"),
+        "mutation_scopes": ("domains:admin", "providers:admin"),
+        "operations": (
+            _operation("records.list", "List DNS records", "query"),
+            _operation("records.upsert", "Create or update record", "action", mutating=True),
+            _operation("records.delete", "Delete record", "action", mutating=True),
+        ),
+    },
+    {
+        "id": "compute",
+        "title": "Compute",
+        "icon": "server",
+        "required_scopes": (
+            "compute", "compute:admin", "servers", "servers:admin", "providers:admin",
+        ),
+        "mutation_scopes": ("compute:admin", "servers:admin", "providers:admin"),
+        "operations": (
+            _operation("instances.list", "List instances", "query"),
+            _operation("instances.power", "Change power state", "action", mutating=True),
+            _operation("ipv4.rotate", "Rotate primary IPv4", "action", mutating=True),
+            _operation("floating-ip.allocate", "Allocate floating IPv4", "action", mutating=True),
+        ),
+    },
+    {
+        "id": "servers",
+        "title": "MehrControl servers",
+        "icon": "server",
+        "required_scopes": ("fleet:admin", "o3:admin", "servers:admin"),
+        "mutation_scopes": ("fleet:admin", "o3:admin", "servers:admin"),
+        "operations": (
+            _operation("status.read", "Read agent status", "query"),
+            _operation("reconcile.request", "Request reconciliation", "action", mutating=True),
+        ),
+    },
+    {
+        "id": "notifications",
+        "title": "Notifications",
+        "icon": "bell",
+        "required_scopes": ("notifications", "notifications:admin", "admin"),
+        "mutation_scopes": ("notifications:admin", "admin"),
+        "operations": (
+            _operation("destinations.list", "List destinations", "query"),
+            _operation("message.send", "Send message", "action", mutating=True),
+        ),
+    },
+)
+
+
+def _allowed(module: dict[str, Any], role: str, scopes: set[str]) -> bool:
+    return role == "root" or "admin" in scopes or bool(
+        scopes.intersection(module["required_scopes"])
+    )
+
+
+def _operation_allowed(
+    module: dict[str, Any], operation: dict[str, Any], role: str, scopes: set[str],
+) -> bool:
+    if not operation.get("mutating"):
+        return True
+    return role == "root" or "admin" in scopes or bool(
+        scopes.intersection(module.get("mutation_scopes") or ())
+    )
+
+
+def build_module_catalog(
+    *,
+    principal: dict[str, Any],
+    connections: Iterable[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build a secret-free catalog from already-authorized connections.
+
+    The caller owns resource authorization.  This function only applies the
+    principal's coarse module grants and never broadens a supplied connection.
+    """
+    role = str(principal.get("role") or "")
+    scopes = {
+        str(value).strip().lower()
+        for value in principal.get("capabilities") or []
+        if str(value).strip()
+    }
+    # Every authenticated account may use the flow-control primitives.  Flow
+    # storage authorization remains independently enforced by the API.
+    scopes.add("flows")
+    supplied_connections = [dict(connection) for connection in connections]
+    modules = []
+    allowed_ids: set[str] = set()
+    for descriptor in CORE_MODULES:
+        if descriptor["id"] != "core" and not _allowed(descriptor, role, scopes):
+            continue
+        operations = [
+            dict(operation) for operation in descriptor["operations"]
+            if _operation_allowed(descriptor, operation, role, scopes)
+        ]
+        if not operations:
+            continue
+        allowed_ids.add(str(descriptor["id"]))
+        modules.append({
+            **descriptor,
+            "required_scopes": list(descriptor["required_scopes"]),
+            "mutation_scopes": list(descriptor.get("mutation_scopes") or ()),
+            "operations": operations,
+        })
+    visible_connections = [
+        connection
+        for connection in supplied_connections
+        if str(connection.get("module") or "") in allowed_ids
+    ]
+    return {
+        "schema_version": 1,
+        "account_id": str(principal.get("account_id") or ""),
+        "modules": modules,
+        "connections": visible_connections,
+    }

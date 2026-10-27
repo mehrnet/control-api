@@ -703,7 +703,7 @@ def test_current_scoped_account_preserves_access_and_unavailable_assignments(
     assert payload["account"]["name"] == "Fardad Premium"
     assert payload["account"]["role"] == "operator"
     assert payload["account"]["enabled"] is True
-    assert payload["capabilities"] == ["panels"]
+    assert payload["capabilities"] == ["flows", "flows:admin", "operations", "panels"]
     assert [(row["panel_id"], row["access_level"], row["enabled"])
             for row in payload["panel_assignments"]] == [
         ("fardad", "write", True), ("premium", "read", False),
@@ -785,7 +785,8 @@ def test_non_root_account_is_limited_to_assigned_panels(tmp_path: Path) -> None:
     assert json.loads(body) == {
         "authenticated": True, "account_id": account_id,
         "account_name": "Fardad Premium", "role": "operator",
-        "capabilities": ["panels"], "panel_ids": ["fardad", "premium"],
+        "capabilities": ["flows", "flows:admin", "operations", "panels"],
+        "panel_ids": ["fardad", "premium"],
     }
     status, _, body = request(app, "GET", "/app/api/v1/panels", headers=scoped)
     assert status == 200
@@ -1193,3 +1194,59 @@ def test_panel_actions_are_accepted_as_idempotent_durable_jobs(tmp_path):
         if row["work_key"] == accepted["work_key"]
     ]
     assert len(matching) == 1
+
+
+def test_flows_catalog_and_storage_are_account_scoped(tmp_path: Path) -> None:
+    app = create_app(settings(tmp_path))
+    store = app.state.o3_store
+    for panel_id in ("panel-a", "panel-b"):
+        store.upsert_panel({
+            "id": panel_id, "name": panel_id.title(),
+            "base_url": f"https://{panel_id}.example.test",
+            "username": "admin", "password": "secret",
+        })
+    tokens = []
+    for panel_id in ("panel-a", "panel-b"):
+        status, _, body = request(
+            app, "POST", "/app/api/v1/admin/accounts",
+            headers=root_authorization(),
+            body={"name": panel_id.title(), "panel_ids": [panel_id]},
+        )
+        assert status == 200
+        tokens.append(json.loads(body)["token"])
+
+    account_a = {"authorization": f"Bearer {tokens[0]}"}
+    status, _, body = request(
+        app, "GET", "/app/api/v1/flow-modules", headers=account_a,
+    )
+    assert status == 200
+    catalog = json.loads(body)
+    assert {row["id"] for row in catalog["modules"]} == {
+        "core", "operations", "panels",
+    }
+    assert [row["id"] for row in catalog["connections"]] == ["panel:panel-a"]
+
+    definition = {
+        "name": "Read panel inventory",
+        "trigger": {"module": "core", "operation": "manual", "config": {}},
+        "steps": [{
+            "id": "inventory", "module": "panels",
+            "operation": "inventory.read", "connection_id": "panel:panel-a",
+            "depends_on": [], "config": {},
+        }],
+    }
+    status, _, body = request(
+        app, "POST", "/app/api/v1/flows", headers=account_a,
+        body={"definition": definition},
+    )
+    assert status == 201
+    created = json.loads(body)
+    assert created["account_id"] == tokens[0].split(":", 1)[0]
+
+    account_b = {"authorization": f"Bearer {tokens[1]}"}
+    status, _, body = request(
+        app, "GET", f"/app/api/v1/flows/{created['flow_id']}",
+        headers=account_b,
+    )
+    assert status == 404
+    assert json.loads(body)["detail"] == "flow not found"

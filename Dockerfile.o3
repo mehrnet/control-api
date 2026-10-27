@@ -29,7 +29,8 @@ ENV O3_AGENT_DIST=/app/source/o3-agent/dist \
     O3_AGENT_TOOLS=/app/source/o3-agent/tools \
     O3_BEDROCK_ROOT=/app/source/o3-bedrock \
     O3_CONFIG=/app/config/o3.yaml \
-    O3_ADHOC_BACKUP_ROOT=/app/backups/ad-hoc
+    O3_ADHOC_BACKUP_ROOT=/app/backups/ad-hoc \
+    PYTHONPATH=/app/source/src:/app/source
 
 FROM source AS test
 RUN pip install --no-cache-dir pytest && pytest -q
