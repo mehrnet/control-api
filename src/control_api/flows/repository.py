@@ -85,6 +85,14 @@ class FlowRepository:
                 db.execute(
                     "ALTER TABLE control_flow_runs ADD COLUMN result_json TEXT NOT NULL DEFAULT '{}'"
                 )
+            if "trigger_key" not in columns:
+                db.execute(
+                    "ALTER TABLE control_flow_runs ADD COLUMN trigger_key TEXT"
+                )
+            db.execute(
+                """CREATE UNIQUE INDEX IF NOT EXISTS control_flow_runs_trigger_key
+                   ON control_flow_runs(flow_id,trigger_key)"""
+            )
 
     @staticmethod
     def _flow(row: Any, definition_row: Any | None = None) -> dict[str, Any]:
@@ -199,19 +207,73 @@ class FlowRepository:
         }
 
     def create_execution_run(self, account_id: str, flow: dict[str, Any], actor: str,
-                             inputs: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
+                             inputs: dict[str, Any], plan: dict[str, Any], *,
+                             trigger_key: str | None = None) -> dict[str, Any]:
         run_id = "run_" + secrets.token_hex(10)
         now = utc_now()
         with self.connect() as db:
             db.execute(
                 """INSERT INTO control_flow_runs
                    (run_id,flow_id,flow_version,account_id,mode,status,input_json,
-                    plan_json,error,created_by,created_at,finished_at)
-                   VALUES (?,?,?,?, 'execute','queued',?,?,NULL,?,?,NULL)""",
+                    plan_json,error,created_by,created_at,finished_at,trigger_key)
+                   VALUES (?,?,?,?, 'execute','queued',?,?,NULL,?,?,NULL,?)""",
                 (run_id, flow["flow_id"], int(flow["current_version"]), account_id,
-                 canonical_json(inputs), canonical_json(plan), actor, now),
+                 canonical_json(inputs), canonical_json(plan), actor, now,
+                 str(trigger_key) if trigger_key else None),
             )
         return self.run(run_id) or {}
+
+    def create_triggered_execution_run(
+        self, account_id: str, flow: dict[str, Any], actor: str,
+        inputs: dict[str, Any], plan: dict[str, Any], trigger_key: str,
+    ) -> tuple[dict[str, Any], bool]:
+        key = str(trigger_key or "").strip()
+        if not key or len(key) > 240:
+            raise ValueError("flow trigger key must contain 1 to 240 characters")
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT run_id FROM control_flow_runs WHERE flow_id=? AND trigger_key=?",
+                (str(flow["flow_id"]), key),
+            ).fetchone()
+        if row is not None:
+            return self.run(str(row["run_id"])) or {}, False
+        try:
+            return self.create_execution_run(
+                account_id, flow, actor, inputs, plan, trigger_key=key,
+            ), True
+        except Exception:
+            # A second controller may have won the unique fire-key race.
+            with self.connect() as db:
+                row = db.execute(
+                    "SELECT run_id FROM control_flow_runs WHERE flow_id=? AND trigger_key=?",
+                    (str(flow["flow_id"]), key),
+                ).fetchone()
+            if row is None:
+                raise
+            return self.run(str(row["run_id"])) or {}, False
+
+    def published_for_trigger(self, operation: str) -> list[dict[str, Any]]:
+        selected = str(operation)
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT f.*,v.definition_json,v.checksum
+                   FROM control_flows f
+                   JOIN control_flow_versions v ON v.flow_id=f.flow_id
+                    AND v.version=f.current_version
+                   WHERE f.status='published'
+                   ORDER BY f.account_id,f.flow_id"""
+            ).fetchall()
+        result = []
+        for row in rows:
+            value = dict(row)
+            definition = json.loads(value.pop("definition_json") or "{}")
+            trigger = definition.get("trigger") or {}
+            if str(trigger.get("module") or "") != "core" \
+                    or str(trigger.get("operation") or "") != selected:
+                continue
+            value["definition"] = definition
+            result.append(value)
+        return result
 
     @staticmethod
     def _run(row: Any) -> dict[str, Any]:
@@ -246,6 +308,16 @@ class FlowRepository:
                    WHERE run_id=? AND status IN ('queued','running','waiting','failed')""",
                 (str(run_id),),
             )
+
+    def requeue_run(self, run_id: str) -> None:
+        with self.connect() as db:
+            cursor = db.execute(
+                """UPDATE control_flow_runs SET status='queued',error=NULL,finished_at=NULL
+                   WHERE run_id=? AND status='enqueue_failed'""",
+                (str(run_id),),
+            )
+            if not cursor.rowcount:
+                raise RuntimeError("only enqueue-failed flow runs may be requeued")
 
     def wait_run(self, run_id: str) -> None:
         with self.connect() as db:

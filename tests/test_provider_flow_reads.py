@@ -138,4 +138,44 @@ def test_provider_read_operations_are_executable_in_authorized_catalog() -> None
     assert operations["domains"]["records.upsert"]["executable"] is True
     assert operations["domains"]["records.delete"]["executable"] is True
     assert operations["servers"]["reconcile.request"]["executable"] is True
-    assert operations["compute"]["instances.power"]["executable"] is False
+    assert operations["compute"]["instances.power"]["executable"] is True
+    assert operations["compute"]["ipv4.rotate"]["executable"] is True
+    assert operations["compute"]["floating-ip.allocate"]["executable"] is True
+
+
+@pytest.mark.parametrize(
+    ("operation", "config", "job_kind"),
+    [
+        ("instances.power", {"action": "server.reboot", "server_id": "server-a"},
+         "compute.provider-action"),
+        ("ipv4.rotate", {"server_id": "server-a", "confirm": True},
+         "compute.native-ip-recovery"),
+        ("floating-ip.allocate", {"server_id": "server-a"},
+         "compute.floating-ip-recovery"),
+    ],
+)
+def test_compute_mutations_only_accept_leased_child_jobs(
+    operation, config, job_kind,
+) -> None:
+    providers = Mock()
+    providers.list.return_value = [{"id": "provider-a"}]
+    store = Mock()
+    store.enqueue_reconciliation.return_value = {
+        "work_key": f"compute:{operation}:provider-a:run-a:step-a",
+        "generation": 2,
+    }
+    registry = OperationRegistry()
+    register_compute_operations(registry, services=ComputeFlowServices(
+        store=store, server_providers=providers, execute_agent_command=Mock(),
+    ))
+
+    result = registry.execute(
+        "compute", operation, context("compute:provider-a"), config,
+    )
+
+    assert isinstance(result, AwaitChild)
+    assert result.accepted["generation"] == 2
+    assert store.enqueue_reconciliation.call_args.args[1] == job_kind
+    providers.action.assert_not_called()
+    providers.rotate_native_ip.assert_not_called()
+    providers.find_and_assign_floating_ip.assert_not_called()

@@ -4,7 +4,7 @@ import secrets
 from dataclasses import dataclass
 from typing import Any
 
-from .executor import OperationContext, OperationRegistry
+from .executor import AwaitChild, OperationContext, OperationRegistry
 
 
 class NotificationResourceNotFound(LookupError):
@@ -15,6 +15,37 @@ class NotificationResourceNotFound(LookupError):
 class NotificationFlowServices:
     store: Any
     notification_service: Any
+
+
+def enqueue_notification_message(
+    store: Any,
+    panel_id: str,
+    destination_id: int,
+    *,
+    text: str,
+    parse_mode: str = "HTML",
+    disable_notification: bool = False,
+    idempotency_key: str,
+) -> dict[str, Any]:
+    panel = str(panel_id or "").strip()
+    request_key = str(idempotency_key or "").strip()
+    if not panel or not request_key:
+        raise ValueError("notification message requires panel and idempotency key")
+    work_key = f"notification:message:{panel}:{int(destination_id)}:{request_key}"
+    return store.enqueue_reconciliation(
+        work_key, "notification.message",
+        scope_type="notification", scope_id=f"{panel}:{int(destination_id)}",
+        trigger="flow.notification-message",
+        payload={
+            "panel_id": panel, "destination_id": int(destination_id),
+            "text": str(text), "parse_mode": str(parse_mode),
+            "disable_notification": bool(disable_notification),
+            "idempotency_key": request_key,
+        },
+        reason="flow requested notification delivery",
+        priority=80, max_attempts=3, lane="maintenance",
+        exclusion_key=f"notification-destination:{panel}:{int(destination_id)}",
+    )
 
 
 def accept_notification_operation(
@@ -158,6 +189,48 @@ def register_notification_operations(
         )
         return {"status": "delivered", "delivery": delivery}
 
+    def send_message(
+        context: OperationContext, payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        panel_id = str(payload.get("panel_id") or "")
+        destination_id = int(payload["destination_id"])
+        context.mark("notification-send", {
+            "panel_id": panel_id, "destination_id": destination_id,
+            "disable_notification": bool(payload.get("disable_notification")),
+        })
+        delivery = services.notification_service.send_message(
+            panel_id, destination_id, str(payload.get("text") or ""),
+            parse_mode=str(payload.get("parse_mode") or "HTML"),
+            disable_notification=bool(payload.get("disable_notification")),
+        )
+        return {"status": "delivered", "delivery": delivery}
+
+    def request_message(
+        context: OperationContext, config: dict[str, Any],
+    ) -> AwaitChild:
+        connection = str(context.connection_id or "")
+        parts = connection.split(":")
+        if len(parts) != 3 or parts[0] != "notification":
+            raise ValueError("message sending requires a notification connection")
+        panel_id, destination_id = parts[1], int(parts[2])
+        if services.store.notification_destination(panel_id, destination_id) is None:
+            raise NotificationResourceNotFound("notification destination not found")
+        job = enqueue_notification_message(
+            services.store, panel_id, destination_id,
+            text=str(config.get("text") or ""),
+            parse_mode=str(config.get("parse_mode") or "HTML"),
+            disable_notification=bool(config.get("disable_notification")),
+            idempotency_key=context.idempotency_key,
+        )
+        work_key = str(job.get("work_key") or "")
+        if not work_key:
+            raise RuntimeError("notification queue did not retain a work key")
+        return AwaitChild(
+            work_key=work_key, poll_after_ms=1_000,
+            accepted={"status": "accepted", "work_key": work_key,
+                      "generation": job.get("generation")},
+        )
+
     def replay_delivery(
         context: OperationContext, payload: dict[str, Any],
     ) -> dict[str, Any]:
@@ -172,6 +245,8 @@ def register_notification_operations(
         return {"status": "delivered", "delivery": delivery}
 
     registry.register("notifications", "destinations.list", list_destinations)
+    registry.register("notifications", "message.send", request_message)
+    registry.register("notifications", "message.deliver", send_message)
     registry.register("notifications", "destination.test", test_destination)
     registry.register("notifications", "delivery.replay", replay_delivery)
     registry.bind_job_kind(
@@ -180,9 +255,13 @@ def register_notification_operations(
     registry.bind_job_kind(
         "notification.replay", "notifications", "delivery.replay",
     )
+    registry.bind_job_kind(
+        "notification.message", "notifications", "message.deliver",
+    )
 
 
 __all__ = [
     "NotificationFlowServices", "NotificationResourceNotFound",
-    "accept_notification_operation", "register_notification_operations",
+    "accept_notification_operation", "enqueue_notification_message",
+    "register_notification_operations",
 ]

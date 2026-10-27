@@ -60,6 +60,36 @@ def validate_definition(
         operation = operations.get(key)
         if operation is None or operation.get("kind") != "trigger":
             errors.append({"path": "trigger.operation", "message": "The trigger is not available to this account."})
+        config = trigger.get("config") or {}
+        if not isinstance(config, dict):
+            errors.append({"path": "trigger.config", "message": "Trigger config must be an object."})
+            config = {}
+        if key == ("core", "schedule"):
+            try:
+                every_seconds = int(config.get("every_seconds"))
+            except (TypeError, ValueError):
+                every_seconds = 0
+            if every_seconds < 30 or every_seconds > 30 * 24 * 60 * 60:
+                errors.append({
+                    "path": "trigger.config.every_seconds",
+                    "message": "Schedule interval must be between 30 seconds and 30 days.",
+                })
+            try:
+                offset_seconds = int(config.get("offset_seconds") or 0)
+            except (TypeError, ValueError):
+                offset_seconds = -1
+            if offset_seconds < 0 or (every_seconds > 0 and offset_seconds >= every_seconds):
+                errors.append({
+                    "path": "trigger.config.offset_seconds",
+                    "message": "Schedule offset must be non-negative and smaller than the interval.",
+                })
+        if key == ("core", "event"):
+            event = str(config.get("event") or "").strip()
+            if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,119}", event):
+                errors.append({
+                    "path": "trigger.config.event",
+                    "message": "Event names must be lowercase identifiers such as server.unhealthy.",
+                })
 
     steps = definition.get("steps")
     if not isinstance(steps, list):
@@ -138,6 +168,51 @@ def validate_definition(
                 errors.append({
                     "path": f"{path}.operation",
                     "message": "The selected panel connection cannot request scans.",
+                })
+        if connection and module_id == "compute":
+            metadata = connection.get("metadata") or {}
+            config = raw.get("config") or {}
+            actions = {str(value) for value in metadata.get("actions") or []}
+            if operation_id == "instances.power":
+                action_id = str(config.get("action") or "")
+                allowed = {
+                    "server.poweron", "server.poweroff", "server.start",
+                    "server.stop", "server.reboot",
+                }
+                if action_id not in allowed:
+                    errors.append({
+                        "path": f"{path}.config.action",
+                        "message": "Select a supported power action.",
+                    })
+                elif action_id not in actions:
+                    errors.append({
+                        "path": f"{path}.config.action",
+                        "message": "The selected compute provider does not expose this power action.",
+                    })
+                if not str(config.get("server_id") or config.get("resource_id") or "").strip():
+                    errors.append({
+                        "path": f"{path}.config.server_id",
+                        "message": "A compute server ID is required.",
+                    })
+            if operation_id in {"ipv4.rotate", "floating-ip.allocate"} and not str(
+                config.get("server_id") or config.get("resource_id") or ""
+            ).strip():
+                errors.append({
+                    "path": f"{path}.config.server_id",
+                    "message": "A compute server ID is required.",
+                })
+        if connection and module_id == "notifications" and operation_id == "message.send":
+            config = raw.get("config") or {}
+            text = str(config.get("text") or "")
+            if not text.strip() or len(text) > 4096:
+                errors.append({
+                    "path": f"{path}.config.text",
+                    "message": "Notification text must contain 1 to 4096 characters.",
+                })
+            if str(config.get("parse_mode") or "HTML") not in {"HTML", "plain"}:
+                errors.append({
+                    "path": f"{path}.config.parse_mode",
+                    "message": "Notification parse mode must be HTML or plain.",
                 })
         dependencies = raw.get("depends_on") or []
         if not isinstance(dependencies, list) or any(not isinstance(item, str) for item in dependencies):

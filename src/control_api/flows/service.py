@@ -11,10 +11,12 @@ from .repository import FlowRepository
 class FlowService:
     def __init__(self, repository: FlowRepository,
                  catalog: Callable[[dict[str, Any]], dict[str, Any]],
-                 enqueue: Callable[[dict[str, Any]], dict[str, Any]] | None = None):
+                 enqueue: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+                 principal_for_account: Callable[[str], dict[str, Any] | None] | None = None):
         self.repository = repository
         self.catalog_for = catalog
         self.enqueue = enqueue
+        self.principal_for_account = principal_for_account
 
     @staticmethod
     def account_id(principal: dict[str, Any]) -> str:
@@ -81,11 +83,16 @@ class FlowService:
         flow = self.get(principal, flow_id)
         if flow is None:
             return None
+        return self._execute(principal, flow, dict(inputs or {}))
+
+    def _execute(
+        self, principal: dict[str, Any], flow: dict[str, Any], values: dict[str, Any],
+        *, trigger_key: str | None = None, actor: str | None = None,
+    ) -> dict[str, Any]:
         if flow["status"] != "published":
             raise ValueError("only published flows may execute")
         if self.enqueue is None:
             raise RuntimeError("flow execution is unavailable")
-        values = dict(inputs or {})
         catalog = self.catalog(principal)
         plan = build_dry_run_plan(flow["definition"], catalog, values)
         operations = operation_index(catalog)
@@ -103,12 +110,64 @@ class FlowService:
                 + ", ".join(unavailable)
             )
         plan["mode"] = "execute"
-        run = self.repository.create_execution_run(
-            self.account_id(principal), flow, self.actor(principal), values, plan,
-        )
+        created = True
+        if trigger_key:
+            run, created = self.repository.create_triggered_execution_run(
+                self.account_id(principal), flow, actor or self.actor(principal),
+                values, plan, trigger_key,
+            )
+        else:
+            run = self.repository.create_execution_run(
+                self.account_id(principal), flow, actor or self.actor(principal),
+                values, plan,
+            )
+        if not created:
+            if str(run.get("status") or "") != "enqueue_failed":
+                return {**run, "duplicate": True}
+            self.repository.requeue_run(str(run["run_id"]))
+            run = self.repository.run(str(run["run_id"])) or run
         try:
             job = self.enqueue(run)
         except Exception as exc:
-            self.repository.finish_run(run["run_id"], "failed", error=str(exc))
+            self.repository.finish_run(
+                run["run_id"], "enqueue_failed", error=str(exc),
+            )
             raise
         return {**run, "job": job}
+
+    def run_triggered(
+        self, flow: dict[str, Any], *, inputs: dict[str, Any],
+        trigger_key: str, actor: str,
+    ) -> dict[str, Any]:
+        if self.principal_for_account is None:
+            raise RuntimeError("triggered flow execution is unavailable")
+        principal = self.principal_for_account(str(flow.get("account_id") or ""))
+        if principal is None:
+            raise RuntimeError("flow owner is disabled or no longer exists")
+        return self._execute(
+            principal, flow, dict(inputs), trigger_key=trigger_key, actor=actor,
+        )
+
+    def emit_event(
+        self, principal: dict[str, Any], event: str, payload: dict[str, Any],
+        *, event_id: str,
+    ) -> list[dict[str, Any]]:
+        account_id = self.account_id(principal)
+        selected = str(event or "").strip()
+        identity = str(event_id or "").strip()
+        if not identity or len(identity) > 100:
+            raise ValueError("event id must contain 1 to 100 characters")
+        runs = []
+        for flow in self.repository.published_for_trigger("event"):
+            if str(flow.get("account_id") or "") != account_id:
+                continue
+            trigger = flow["definition"].get("trigger") or {}
+            config = trigger.get("config") or {}
+            if str(config.get("event") or "") != selected:
+                continue
+            runs.append(self._execute(
+                principal, flow,
+                {"event": {"id": identity, "name": selected, "payload": dict(payload)}},
+                trigger_key=f"event:{selected}:{identity}", actor=self.actor(principal),
+            ))
+        return runs

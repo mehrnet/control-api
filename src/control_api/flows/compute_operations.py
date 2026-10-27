@@ -4,7 +4,7 @@ import secrets
 from dataclasses import dataclass
 from typing import Any
 
-from .executor import OperationContext, OperationRegistry
+from .executor import AwaitChild, OperationContext, OperationRegistry
 
 
 COMPUTE_JOB_SPECS: dict[str, dict[str, Any]] = {
@@ -121,6 +121,61 @@ def register_compute_operations(
             **dict(result),
             "instances": list(result.get("resources") or []),
         }
+
+    def await_job(job: dict[str, Any]) -> AwaitChild:
+        work_key = str(job.get("work_key") or "")
+        if not work_key:
+            raise RuntimeError("compute queue did not retain a work key")
+        return AwaitChild(
+            work_key=work_key, poll_after_ms=1_000,
+            accepted={
+                "status": "accepted", "work_key": work_key,
+                "generation": job.get("generation"),
+            },
+        )
+
+    def change_power(
+        context: OperationContext, config: dict[str, Any],
+    ) -> AwaitChild:
+        provider_id = connection_provider(context)
+        action = str(config.get("action") or "").strip()
+        if action not in {
+            "server.poweron", "server.poweroff", "server.start",
+            "server.stop", "server.reboot",
+        }:
+            raise ValueError("unsupported compute power action")
+        data = {
+            key: value for key, value in config.items()
+            if key not in {"action"}
+        }
+        job = enqueue_compute_operation(
+            services.store, "action", provider_id,
+            idempotency_key=context.idempotency_key,
+            payload={"action": action, "data": data},
+        )
+        return await_job(job)
+
+    def rotate_ipv4(
+        context: OperationContext, config: dict[str, Any],
+    ) -> AwaitChild:
+        provider_id = connection_provider(context)
+        job = enqueue_compute_operation(
+            services.store, "native-ip", provider_id,
+            idempotency_key=context.idempotency_key,
+            payload={"data": dict(config)},
+        )
+        return await_job(job)
+
+    def allocate_floating_ip(
+        context: OperationContext, config: dict[str, Any],
+    ) -> AwaitChild:
+        provider_id = connection_provider(context)
+        job = enqueue_compute_operation(
+            services.store, "floating-ip", provider_id,
+            idempotency_key=context.idempotency_key,
+            payload={"data": dict(config)},
+        )
+        return await_job(job)
 
     def sync_provider(
         context: OperationContext, payload: dict[str, Any],
@@ -273,6 +328,9 @@ def register_compute_operations(
         return result
 
     registry.register("compute", "instances.list", list_instances)
+    registry.register("compute", "instances.power", change_power)
+    registry.register("compute", "ipv4.rotate", rotate_ipv4)
+    registry.register("compute", "floating-ip.allocate", allocate_floating_ip)
     registry.register("compute", "provider.sync", sync_provider)
     registry.register("compute", "provider.action", execute_action)
     registry.register("compute", "floating-ip.recover", recover_floating_ip)

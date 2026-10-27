@@ -121,6 +121,28 @@ def test_test_message_is_sent_deleted_and_logged(tmp_path):
     assert logs[0]["event_type"] == "notification.test"
 
 
+def test_direct_message_is_validated_sent_silently_and_logged(tmp_path):
+    store = Store(tmp_path / "o3.sqlite3")
+    seed_panel(store)
+    destination = store.save_notification_destination("p", destination_data())
+    calls = []
+
+    def factory(token):
+        def transport(method, payload):
+            calls.append((method, payload))
+            return {"message_id": 71, "chat": {"id": -1001234567890}}
+        return TelegramClient(token, transport=transport)
+
+    result = NotificationService(store, telegram_factory=factory).send_message(
+        "p", destination["id"], "<b>Healthy</b>", disable_notification=True,
+    )
+
+    assert result["status"] == "success"
+    assert calls[0][1]["disable_notification"] is True
+    assert calls[0][1]["parse_mode"] == "HTML"
+    assert store.notification_delivery_logs("p")[0]["event_type"] == "notification.message"
+
+
 def test_topic_destination_is_persisted_and_used_for_tests_and_announcements(tmp_path):
     store = Store(tmp_path / "o3.sqlite3")
     seed_panel(store)

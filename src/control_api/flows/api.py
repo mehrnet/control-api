@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Callable
+import re
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -130,5 +131,28 @@ def create_flow_router(
                 or run["flow_id"] != flow_id:
             raise HTTPException(status_code=404, detail="flow run not found")
         return {**run, "steps": service.repository.step_runs(run_id)}
+
+    @router.post("/flow-events/{event_name}", status_code=202)
+    async def emit_flow_event(event_name: str, request: Request) -> dict[str, Any]:
+        account = principal(request, write=True)
+        if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,119}", event_name):
+            raise HTTPException(status_code=400, detail="invalid flow event name")
+        body = await document(request)
+        payload = body.get("payload") or {}
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="event payload must be an object")
+        event_id = str(
+            request.headers.get("idempotency-key") or body.get("event_id") or ""
+        ).strip()
+        try:
+            runs = service.emit_event(
+                account, event_name, payload, event_id=event_id,
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise invalid(exc) from exc
+        return {
+            "status": "accepted", "event": event_name,
+            "event_id": event_id, "matched_flows": len(runs), "runs": runs,
+        }
 
     return router

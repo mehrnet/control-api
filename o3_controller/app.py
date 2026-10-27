@@ -95,7 +95,7 @@ from .radar import (
 from control_api.flows import (
     BlobSpoolError, ComputeFlowServices, DNSFlowServices,
     DomainProviderResourceNotFound, FileBlobSpool,
-    FlowExecutor, FlowRepository, FlowService,
+    FlowExecutor, FlowRepository, FlowService, FlowTriggerRunner,
     MaintenanceFlowServices, MaintenanceScheduleRunner,
     MaintenanceScheduleServices, NotificationFlowServices, OperationFlowServices,
     NotificationResourceNotFound, OperationRegistry, PanelAPIBudget,
@@ -1548,6 +1548,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 "route-rollback-drill-scheduler", maintenance_schedules.rollback_drill,
             )
             app.state.o3_route_rollback_drill = worker
+        worker = start_worker("flow-trigger-scheduler", flow_trigger_runner.run)
+        app.state.o3_flow_trigger_scheduler = worker
 
     def stop_scanner() -> bool:
         app.state.o3_draining = True
@@ -3843,6 +3845,14 @@ exec sudo "$tmp"
             connections=flow_connections(principal),
         ),
         enqueue_flow_run,
+        principal_for_account=flow_principal,
+    )
+    flow_trigger_runner = FlowTriggerRunner(
+        flow_service, stop_event,
+        observe=lambda report: store.record_worker_health(
+            "flow-trigger-scheduler", success=not bool(report.get("failed")),
+            details=report,
+        ),
     )
     app.include_router(create_flow_router(
         prefix=prefix, service=flow_service,

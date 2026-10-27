@@ -37,8 +37,10 @@ CORE_MODULES: tuple[dict[str, Any], ...] = (
         "required_scopes": ("flows", "flows:admin"),
         "operations": (
             _operation("manual", "Manual start", "trigger"),
-            _operation("schedule", "Schedule", "trigger"),
-            _operation("event", "Event", "trigger"),
+            _operation("schedule", "Schedule", "trigger", executable=True,
+                       idempotency="flow-version-interval-slot"),
+            _operation("event", "Event", "trigger", executable=True,
+                       idempotency="account-event-id"),
             _operation("compare", "Compare values", "condition", executable=True),
             _operation("delay", "Wait", "control", executable=True),
         ),
@@ -111,9 +113,18 @@ CORE_MODULES: tuple[dict[str, Any], ...] = (
         "mutation_scopes": ("compute:admin", "servers:admin", "providers:admin"),
         "operations": (
             _operation("instances.list", "List instances", "query", executable=True),
-            _operation("instances.power", "Change power state", "action", mutating=True),
-            _operation("ipv4.rotate", "Rotate primary IPv4", "action", mutating=True),
-            _operation("floating-ip.allocate", "Allocate floating IPv4", "action", mutating=True),
+            _operation(
+                "instances.power", "Change power state", "action", mutating=True,
+                executable=True, idempotency="flow-step-provider-mutation",
+            ),
+            _operation(
+                "ipv4.rotate", "Rotate primary IPv4", "action", mutating=True,
+                executable=True, idempotency="flow-step-native-ip-rotation",
+            ),
+            _operation(
+                "floating-ip.allocate", "Allocate floating IPv4", "action", mutating=True,
+                executable=True, idempotency="flow-step-floating-ip-allocation",
+            ),
         ),
     },
     {
@@ -138,7 +149,10 @@ CORE_MODULES: tuple[dict[str, Any], ...] = (
         "mutation_scopes": ("notifications:admin", "admin"),
         "operations": (
             _operation("destinations.list", "List destinations", "query", executable=True),
-            _operation("message.send", "Send message", "action", mutating=True),
+            _operation(
+                "message.send", "Send message", "action", mutating=True,
+                executable=True, idempotency="flow-step-notification-delivery",
+            ),
         ),
     },
 )

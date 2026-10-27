@@ -370,11 +370,13 @@ class TelegramClient:
              entities: list[dict[str, Any]] | None = None, *,
              parse_mode: str | None = None,
              message_thread_id: int | None = None,
+             disable_notification: bool = False,
              expected_custom_emoji_ids: tuple[str, ...] = ()) -> tuple[str, str]:
         payload: dict[str, Any] = {
             "chat_id": recipient,
             "text": text,
             "disable_web_page_preview": True,
+            "disable_notification": bool(disable_notification),
         }
         if entities:
             payload["entities"] = entities
@@ -575,6 +577,46 @@ class NotificationService:
                 error=str(exc), provider_message_id=message_id,
                 message_deleted=False if message_id is not None else None,
                 is_test=True,
+            )
+            raise NotificationError(str(exc)) from exc
+
+    def send_message(
+        self, panel_id: str, destination_id: int, text: str, *,
+        parse_mode: str = "HTML", disable_notification: bool = False,
+    ) -> dict[str, Any]:
+        destination = self.store.notification_destination(
+            panel_id, destination_id, include_secret=True,
+        )
+        if not destination:
+            raise KeyError(destination_id)
+        message = str(text or "")
+        if not message.strip() or len(message) > 4096:
+            raise NotificationError("message must contain 1 to 4096 characters")
+        selected_mode = str(parse_mode or "HTML")
+        if selected_mode not in {"HTML", "plain"}:
+            raise NotificationError("message parse mode must be HTML or plain")
+        if selected_mode == "HTML":
+            validate_telegram_html(message)
+        payload = {
+            "panel_id": panel_id, "destination_id": int(destination_id),
+            "message": message, "parse_mode": selected_mode,
+            "disable_notification": bool(disable_notification),
+        }
+        try:
+            _, message_id = self.telegram_factory(destination["secret"]).send(
+                destination["recipient"], message,
+                parse_mode="HTML" if selected_mode == "HTML" else None,
+                message_thread_id=destination.get("config", {}).get("message_thread_id"),
+                disable_notification=bool(disable_notification),
+            )
+            return self.store.record_notification_delivery(
+                destination, "notification.message", "success", payload,
+                provider_message_id=message_id,
+            )
+        except Exception as exc:
+            self.store.record_notification_delivery(
+                destination, "notification.message", "failed", payload,
+                error=str(exc),
             )
             raise NotificationError(str(exc)) from exc
 

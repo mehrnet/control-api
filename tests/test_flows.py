@@ -8,7 +8,7 @@ import pytest
 
 from control_api.flows import (
     AwaitChild, ComputeFlowServices, DNSFlowServices, FlowExecutor, FlowRepository,
-    FlowRunDeferred, FlowService,
+    FlowRunDeferred, FlowService, FlowTriggerRunner,
     MaintenanceFlowServices, NotificationFlowServices, OperationContext,
     OperationRegistry,
     PanelFlowServices, RadarFlowServices,
@@ -142,6 +142,113 @@ def test_flow_versions_are_account_scoped_and_dry_runs_never_execute(tmp_path: P
     assert run["mode"] == "dry-run"
     assert run["plan"]["summary"] == {"steps": 1, "reads": 1, "mutations": 0}
     assert flows.repository.runs("account-a", created["flow_id"])[0]["run_id"] == run["run_id"]
+
+
+def test_schedule_trigger_uses_one_durable_run_per_interval_slot(tmp_path: Path) -> None:
+    store = Store(tmp_path / "schedule.sqlite3")
+    repository = FlowRepository(store.connect)
+    enqueued = []
+    account = principal()
+    flows = FlowService(
+        repository, catalog_for,
+        enqueue=lambda run: enqueued.append(run["run_id"]) or {
+            "work_key": f"flow-run:{run['run_id']}"
+        },
+        principal_for_account=lambda account_id: (
+            account if account_id == account["account_id"] else None
+        ),
+    )
+    value = definition("Every minute")
+    value["trigger"] = {
+        "module": "core", "operation": "schedule",
+        "config": {"every_seconds": 60, "offset_seconds": 5},
+    }
+    created = flows.create(account, value)
+    flows.set_status(account, created["flow_id"], "published")
+    runner = FlowTriggerRunner(flows, threading.Event())
+
+    first = runner.tick(125_000)
+    duplicate = runner.tick(129_000)
+    second = runner.tick(185_000)
+
+    assert first["dispatched"] == 1
+    assert duplicate["duplicates"] == 1
+    assert second["dispatched"] == 1
+    assert len(enqueued) == 2
+    runs = repository.runs(account["account_id"], created["flow_id"])
+    assert {run["trigger_key"] for run in runs} == {
+        "schedule:v1:125", "schedule:v1:185",
+    }
+
+
+def test_event_trigger_is_account_scoped_and_idempotent(tmp_path: Path) -> None:
+    store = Store(tmp_path / "events.sqlite3")
+    repository = FlowRepository(store.connect)
+    enqueued = []
+    account = principal()
+    flows = FlowService(
+        repository, catalog_for,
+        enqueue=lambda run: enqueued.append(run["run_id"]) or {
+            "work_key": f"flow-run:{run['run_id']}"
+        },
+        principal_for_account=lambda account_id: account,
+    )
+    value = definition("React to server health")
+    value["trigger"] = {
+        "module": "core", "operation": "event",
+        "config": {"event": "server.unhealthy"},
+    }
+    created = flows.create(account, value)
+    flows.set_status(account, created["flow_id"], "published")
+
+    first = flows.emit_event(
+        account, "server.unhealthy", {"server_id": "server-a"}, event_id="evt-1",
+    )
+    duplicate = flows.emit_event(
+        account, "server.unhealthy", {"server_id": "server-a"}, event_id="evt-1",
+    )
+
+    assert len(first) == 1 and first[0].get("duplicate") is not True
+    assert len(duplicate) == 1 and duplicate[0]["duplicate"] is True
+    assert len(enqueued) == 1
+
+
+def test_trigger_retries_queue_insertion_without_creating_a_second_run(tmp_path: Path) -> None:
+    store = Store(tmp_path / "event-retry.sqlite3")
+    repository = FlowRepository(store.connect)
+    account = principal()
+    attempts = 0
+
+    def enqueue(run):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("queue unavailable")
+        return {"work_key": f"flow-run:{run['run_id']}"}
+
+    flows = FlowService(
+        repository, catalog_for, enqueue=enqueue,
+        principal_for_account=lambda account_id: account,
+    )
+    value = definition("Retry event")
+    value["trigger"] = {
+        "module": "core", "operation": "event",
+        "config": {"event": "server.unhealthy"},
+    }
+    created = flows.create(account, value)
+    flows.set_status(account, created["flow_id"], "published")
+
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        flows.emit_event(
+            account, "server.unhealthy", {}, event_id="evt-retry",
+        )
+    result = flows.emit_event(
+        account, "server.unhealthy", {}, event_id="evt-retry",
+    )
+
+    assert len(result) == 1 and result[0]["status"] == "queued"
+    assert attempts == 2
+    assert len(repository.runs(account["account_id"], created["flow_id"])) == 1
 
 
 def test_flow_validation_rejects_unavailable_module_and_connection(tmp_path: Path) -> None:

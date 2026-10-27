@@ -30,9 +30,19 @@ Account-visible runtime bindings currently include:
 - direct Radar latest/window/probe-status reads;
 - account-scoped operation list/detail reads;
 - DNS record list/upsert/delete through provider and zone leases;
-- compute inventory and managed-server status reads;
+- compute inventory plus leased power, native-IPv4 rotation, and floating-IPv4
+  allocation mutations;
 - managed-server reconciliation requests;
-- secret-free notification destination reads.
+- secret-free notification destination reads and queued Telegram messages.
+
+Published definitions may use `core.schedule` with `every_seconds` (30 seconds
+through 30 days) and an optional `offset_seconds`. The scheduler derives a
+stable key from the pinned flow version and UTC interval slot, so duplicate
+ticks or leadership transfers cannot create two runs. `core.event` selects a
+lowercase event name. Producers submit an account-scoped event with an
+`Idempotency-Key`; repeated delivery returns the original run instead of
+executing it again. Runs whose first queue insertion failed retain the same ID
+and may safely retry only that insertion.
 
 The same registry is also the migration boundary for controller-owned work.
 The following legacy queue kinds no longer have individual branches in the
@@ -108,6 +118,8 @@ User-authored Python or JavaScript is never evaluated by the controller.
 - `POST /app/api/v1/flows/{flow_id}/run` queues a published flow.
 - `GET /app/api/v1/flows/{flow_id}/runs` returns recent plans and executions.
 - `GET /app/api/v1/flows/{flow_id}/runs/{run_id}` returns persisted step state.
+- `POST /app/api/v1/flow-events/{event_name}` emits an account-scoped event;
+  callers must provide an `Idempotency-Key` header.
 
 Read endpoints require `flows`; authoring and dry runs require `flows:admin`.
 Root accounts implicitly have every module. Scoped accounts see only assigned
