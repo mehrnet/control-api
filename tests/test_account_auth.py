@@ -1211,6 +1211,85 @@ def test_compute_provider_control_routes_require_account_session(tmp_path):
         assert request(app, method, path, body={} if method == "POST" else None)[0] == 401
 
 
+def test_compute_provider_sync_and_actions_are_queued(tmp_path):
+    app = create_app(settings(tmp_path))
+    session = sign_in(app)
+    headers = {'cookie': f'o3_session={session}'}
+    status, _, body = request(
+        app, 'POST', '/app/api/v1/compute-providers', headers=headers,
+        body={
+            'name': 'Queued Hetzner', 'type': 'hetzner',
+            'api_token': 'queued-provider-secret',
+        },
+    )
+    assert status == 200
+    provider_id = json.loads(body)['id']
+
+    status, _, body = request(
+        app, 'POST', f'/app/api/v1/compute-providers/{provider_id}/sync',
+        headers={**headers, 'idempotency-key': 'sync-1'}, body={},
+    )
+    assert status == 202
+    sync_job = json.loads(body)['job']
+    assert sync_job['kind'] == 'compute.provider-sync'
+    assert sync_job['lane'] == 'maintenance'
+    assert sync_job['exclusion_key'] == f'compute-provider:{provider_id}'
+
+    status, _, body = request(
+        app, 'POST',
+        f'/app/api/v1/compute-providers/{provider_id}/actions/server.reboot',
+        headers={**headers, 'idempotency-key': 'reboot-1'},
+        body={'server_id': 'server-a', 'reason': 'operator test'},
+    )
+    assert status == 202
+    accepted = json.loads(body)
+    assert accepted['status'] == 'accepted'
+    assert accepted['job']['kind'] == 'compute.provider-action'
+    assert accepted['job']['lane'] == 'recovery'
+    assert accepted['job']['payload']['action'] == 'server.reboot'
+    assert accepted['job']['payload']['data']['server_id'] == 'server-a'
+
+    duplicate_status, _, duplicate_body = request(
+        app, 'POST',
+        f'/app/api/v1/compute-providers/{provider_id}/actions/server.reboot',
+        headers={**headers, 'idempotency-key': 'reboot-1'},
+        body={'server_id': 'server-a', 'reason': 'operator test'},
+    )
+    assert duplicate_status == 202
+    duplicate = json.loads(duplicate_body)
+    assert duplicate['duplicate'] is True
+    assert duplicate['operation_id'] == accepted['operation_id']
+
+    status, _, body = request(
+        app, 'POST',
+        f'/app/api/v1/compute-providers/{provider_id}/ip-recovery/floating',
+        headers={**headers, 'idempotency-key': 'floating-1'},
+        body={
+            'server_id': 'server-a', 'preferred_locations': ['hel1'],
+            'apply_netplan': False,
+        },
+    )
+    assert status == 202
+    floating = json.loads(body)
+    assert floating['pending'] is True
+    assert floating['job']['kind'] == 'compute.floating-ip-recovery'
+    assert floating['job']['exclusion_key'] == f'compute-provider:{provider_id}'
+    assert floating['job']['max_attempts'] == 1
+
+    status, _, body = request(
+        app, 'POST',
+        f'/app/api/v1/compute-providers/{provider_id}/ip-recovery/native',
+        headers={**headers, 'idempotency-key': 'native-1'},
+        body={'server_id': 'server-a', 'dry_run': True},
+    )
+    assert status == 202
+    native = json.loads(body)
+    assert native['pending'] is True
+    assert native['job']['kind'] == 'compute.native-ip-recovery'
+    assert native['job']['exclusion_key'] == f'compute-provider:{provider_id}'
+    assert native['job']['max_attempts'] == 1
+
+
 def test_panel_actions_are_accepted_as_idempotent_durable_jobs(tmp_path):
     app = create_app(settings(tmp_path))
     app.state.o3_store.upsert_panel({

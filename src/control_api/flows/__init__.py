@@ -3,6 +3,7 @@
 from .api import create_flow_router
 from .catalog import build_module_catalog
 from .controller_bindings import (
+    ComputeFlowServices,
     DNSFlowServices,
     MaintenanceFlowServices,
     PanelFlowServices,
@@ -11,6 +12,7 @@ from .controller_bindings import (
     ScopeFlowServices,
     register_controller_operations,
 )
+from .compute_operations import enqueue_compute_operation
 from .executor import FlowExecutor, OperationContext, OperationRegistry
 from .maintenance_schedules import (
     MaintenanceScheduleRunner,
@@ -25,6 +27,7 @@ from .repository import FlowRepository
 from .service import FlowService
 
 __all__ = [
+    "ComputeFlowServices",
     "DNSFlowServices",
     "FlowRepository",
     "FlowService",
@@ -35,6 +38,7 @@ __all__ = [
     "MaintenanceScheduleRunner",
     "MaintenanceScheduleServices",
     "enqueue_housekeeping_graph",
+    "enqueue_compute_operation",
     "enqueue_routing_operation",
     "PanelFlowServices",
     "PanelAPIBudget",

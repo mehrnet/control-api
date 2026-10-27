@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from control_api.flows import (
-    DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
+    ComputeFlowServices, DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, OperationRegistry, PanelFlowServices,
     RoutingFlowServices, ScopeFlowServices, ServerFlowServices, build_module_catalog,
     enqueue_routing_operation, register_controller_operations,
@@ -380,6 +380,20 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     server_providers.refresh_due_metrics.return_value = {
         "refreshed": 2, "failures": [],
     }
+    server_providers.sync.return_value = {
+        "id": "provider-a", "last_synced_at": "2026-10-27T00:00:00+00:00",
+    }
+    server_providers.action.return_value = {
+        "status": "accepted", "action": "server.reboot",
+    }
+    server_providers.find_and_assign_floating_ip.return_value = {
+        "status": "assigned", "address": "203.0.113.20",
+        "floating_ip_id": "floating-a", "created": False,
+    }
+    server_providers.rotate_native_ip.return_value = {
+        "status": "dry-run", "old_address": "203.0.113.10",
+        "execution_log": [],
+    }
     notification_service = Mock()
     monitor_recovery_drills = Mock(return_value={
         "healthy": True, "notifications_sent": 0,
@@ -565,6 +579,11 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             publish_promotion_decision=Mock(return_value={"status": "sent"}),
             apply_promotion_decision=Mock(return_value={"status": "converged"}),
         ),
+        compute=ComputeFlowServices(
+            store=store,
+            server_providers=server_providers,
+            execute_agent_command=Mock(),
+        ),
     )
     repository = FlowRepository(Store(tmp_path / "panel-jobs.sqlite3").connect)
     executor = FlowExecutor(
@@ -580,6 +599,55 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
 
     handled, scan = dispatch("panel.scan")
     assert handled and scan == {"panel_id": "a", "scan_id": 17}
+    handled, provider_sync = executor.dispatch_job({
+        "kind": "compute.provider-sync", "work_key": "compute:sync:provider-a:key",
+        "claimed_generation": 1, "scope_id": "provider-a",
+        "payload": {"provider_id": "provider-a", "idempotency_key": "key"},
+    }, "operation", lambda phase, details: None)
+    assert handled and provider_sync["status"] == "synchronized"
+    server_providers.sync.assert_called_once_with("provider-a")
+    handled, provider_action = executor.dispatch_job({
+        "kind": "compute.provider-action",
+        "work_key": "compute:action:provider-a:reboot-key",
+        "claimed_generation": 1, "scope_id": "provider-a",
+        "payload": {
+            "provider_id": "provider-a", "action": "server.reboot",
+            "data": {"server_id": "server-a"},
+            "idempotency_key": "reboot-key",
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and provider_action["status"] == "accepted"
+    server_providers.action.assert_called_once_with(
+        "provider-a", "server.reboot", {"server_id": "server-a"},
+        idempotency_key="reboot-key",
+    )
+    handled, floating = executor.dispatch_job({
+        "kind": "compute.floating-ip-recovery",
+        "work_key": "compute:floating-ip:provider-a:floating-key",
+        "claimed_generation": 1, "scope_id": "provider-a",
+        "payload": {
+            "provider_id": "provider-a", "idempotency_key": "floating-key",
+            "data": {"server_id": "server-a", "apply_netplan": False},
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and floating["address"] == "203.0.113.20"
+    server_providers.find_and_assign_floating_ip.assert_called_once_with(
+        "provider-a", {"server_id": "server-a", "apply_netplan": False},
+    )
+    handled, native = executor.dispatch_job({
+        "kind": "compute.native-ip-recovery",
+        "work_key": "compute:native-ip:provider-a:native-key",
+        "claimed_generation": 1, "scope_id": "provider-a",
+        "payload": {
+            "provider_id": "provider-a", "idempotency_key": "native-key",
+            "data": {"server_id": "server-a", "dry_run": True},
+        },
+    }, "operation-native", lambda phase, details: None)
+    assert handled and native["status"] == "dry-run"
+    server_providers.rotate_native_ip.assert_called_once_with(
+        "provider-a", {"server_id": "server-a", "dry_run": True},
+        operation_id="operation-native",
+    )
     handled, health = executor.dispatch_job({
         "kind": "routing.health", "work_key": "routing.health:a",
         "claimed_generation": 1, "scope_id": "a",

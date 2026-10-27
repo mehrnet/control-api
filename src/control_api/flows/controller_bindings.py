@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .compute_operations import ComputeFlowServices, register_compute_operations
 from .dns_operations import DNSFlowServices, register_dns_operations
 from .executor import OperationRegistry
 from .maintenance_operations import (
@@ -21,6 +22,7 @@ def register_controller_operations(
     servers: ServerFlowServices,
     scopes: ScopeFlowServices,
     routing: RoutingFlowServices,
+    compute: ComputeFlowServices,
 ) -> None:
     """Compose controller-backed operations into the generic Flow engine.
 
@@ -35,9 +37,11 @@ def register_controller_operations(
     register_server_operations(registry, services=servers)
     register_scope_operations(registry, services=scopes)
     register_routing_operations(registry, services=routing)
+    register_compute_operations(registry, services=compute)
 
 
 __all__ = [
+    "ComputeFlowServices",
     "DNSFlowServices",
     "MaintenanceFlowServices",
     "PanelFlowServices",

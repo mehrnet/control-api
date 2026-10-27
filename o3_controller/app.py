@@ -57,8 +57,7 @@ from .certificates import CertificateError, CertificateService
 from .zone_dns import ZoneDNSError, ZoneDNSManager
 from .providers import ProviderRegistry
 from .server_providers import (
-    ServerProviderConflictError, ServerProviderError, ServerProviderRegistry,
-    ServerProviderValidationError,
+    ServerProviderError, ServerProviderRegistry,
 )
 from .reality import RealityMutationError, RealityMutationService
 from .runtime import CrossProcessLock, WorkerLeadership
@@ -94,14 +93,15 @@ from .radar import (
     subscription_config_metadata,
 )
 from control_api.flows import (
-    DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
+    ComputeFlowServices, DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, MaintenanceScheduleRunner,
     MaintenanceScheduleServices, OperationRegistry, PanelAPIBudget,
     PanelFlowServices,
     PanelScheduleRunner, PanelScheduleServices, RoutingFlowServices,
     RadarImportServices, RadarMonitoringImporter,
     ScopeFlowServices, ServerFlowServices, build_module_catalog,
-    create_flow_router, enqueue_housekeeping_graph, enqueue_routing_operation,
+    create_flow_router, enqueue_compute_operation, enqueue_housekeeping_graph,
+    enqueue_routing_operation,
     register_controller_operations,
 )
 
@@ -3937,6 +3937,11 @@ exec sudo "$tmp"
             publish_promotion_decision=_publish_promotion_decision,
             apply_promotion_decision=_apply_promotion_decision,
         ),
+        compute=ComputeFlowServices(
+            store=store,
+            server_providers=server_providers,
+            execute_agent_command=bedrock.execute,
+        ),
     )
 
     def flow_principal(account_id: str) -> dict[str, Any] | None:
@@ -4363,11 +4368,22 @@ exec sudo "$tmp"
     def sync_compute_provider(provider_id: str, request: Request) -> dict[str, Any]:
         require_account_session(request)
         try:
-            return {"provider": server_providers.sync(provider_id)}
+            # Resolve existence before accepting work so a typo does not sit in
+            # the durable queue until a worker reports it later.
+            if not any(str(item.get("id") or "") == provider_id
+                       for item in server_providers.list()):
+                raise ValueError("Compute account not found")
+            request_key = str(
+                request.headers.get("idempotency-key")
+                or request.headers.get("x-request-id")
+                or secrets.token_hex(16)
+            ).strip()
+            job = enqueue_compute_operation(
+                store, "sync", provider_id, idempotency_key=request_key,
+            )
+            return JSONResponse({"status": "accepted", "job": job}, status_code=202)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ServerProviderError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.get(prefix + "/api/v1/compute-providers/{provider_id}/catalog")
     @app.get(prefix + "/api/v1/server-providers/{provider_id}/catalog", deprecated=True)
@@ -4407,52 +4423,55 @@ exec sudo "$tmp"
     def run_compute_provider_action(provider_id: str, action: str, data: dict[str, Any],
                                    request: Request) -> dict[str, Any]:
         principal = require_account_session(request)
-        idempotency_key = str(request.headers.get("idempotency-key") or "").strip()
-        if action in server_providers.IDEMPOTENT_ACTIONS and not idempotency_key:
+        supplied_idempotency_key = str(
+            request.headers.get("idempotency-key") or ""
+        ).strip()
+        if action in server_providers.IDEMPOTENT_ACTIONS and not supplied_idempotency_key:
             raise HTTPException(
                 status_code=400,
                 detail="Idempotency-Key is required for this provider mutation",
             )
+        idempotency_key = str(
+            supplied_idempotency_key
+            or request.headers.get("x-request-id")
+            or secrets.token_hex(16)
+        ).strip()
         if len(idempotency_key) > 200:
             raise HTTPException(status_code=400, detail="Idempotency-Key is too long")
+        correlation_id = f"compute-provider:{provider_id}:{action}:{idempotency_key}"
+        existing = store.operation_by_correlation(correlation_id)
+        if existing is not None:
+            return JSONResponse({
+                "status": "accepted", "duplicate": True,
+                "operation_id": existing["id"],
+                "work_key": existing.get("resource_id"),
+            }, status_code=202)
         operation_id = store.start_operation(
             "compute-provider-action", trigger="api", resource_id=provider_id,
-            correlation_id=idempotency_key or None,
+            correlation_id=correlation_id,
             actor_id=str(principal.get("account_id") or "account"),
             actor_role=str(principal.get("role") or "user"),
             reason=str(data.get("reason") or "").strip() or None,
         )
-        store.record_operation_event(operation_id, "provider-request", f"Running {action}",
+        store.record_operation_event(operation_id, "provider-request", f"Queued {action}",
                                      details={"provider_id": provider_id, "action": action,
                                               "resource_id": data.get("resource_id")})
         try:
-            result = server_providers.action(
-                provider_id, action, data, idempotency_key=idempotency_key or None,
+            job = enqueue_compute_operation(
+                store, "action", provider_id,
+                idempotency_key=idempotency_key,
+                payload={
+                    "action": action,
+                    "data": data,
+                    "accepted_operation_id": operation_id,
+                },
             )
-            result["operation_id"] = operation_id
-            try:
-                store.finish_operation(operation_id, "succeeded", result={
-                    "provider_id": provider_id, "action": action,
-                    "resource_id": data.get("resource_id"),
-                })
-            except Exception as exc:
-                result["refresh_warning"] = " ".join(filter(None, [
-                    result.get("refresh_warning"),
-                    f"Operation audit finalization is pending: {str(exc)[:500]}",
-                ]))
-            return result
+            return JSONResponse({
+                "status": "accepted", "operation_id": operation_id, "job": job,
+            }, status_code=202)
         except ValueError as exc:
             store.finish_operation(operation_id, "failed", error=str(exc))
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ServerProviderConflictError as exc:
-            store.finish_operation(operation_id, "failed", error=str(exc))
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except ServerProviderError as exc:
-            store.finish_operation(operation_id, "failed", error=str(exc))
-            detail: Any = str(exc)
-            if isinstance(exc, ServerProviderValidationError):
-                detail = {"message": str(exc), "field_errors": exc.field_errors}
-            raise HTTPException(status_code=400, detail=detail) from exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             store.finish_operation(operation_id, "failed", error=str(exc))
             raise
@@ -4529,7 +4548,6 @@ exec sudo "$tmp"
         )
         store.record_operation_event(operation_id, "selection", "Selecting a unique floating IPv4",
                                      details={"provider_id": provider_id, "strategy": data.get("strategy") or "preferred_location_then_allocate"})
-        result: dict[str, Any] = {}
         try:
             if bool(data.get("apply_netplan")):
                 if not data.get("zone_id"):
@@ -4538,49 +4556,16 @@ exec sudo "$tmp"
                     raise ServerProviderError(
                         "netplan_addresses must include the existing persistent addresses when apply_netplan is enabled"
                     )
-            result = await run_in_threadpool(server_providers.find_and_assign_floating_ip,
-                                             provider_id, data)
-            result["operation_id"] = operation_id
-            result["dry_run"] = not bool(data.get("apply_netplan"))
-            if bool(data.get("apply_netplan")):
-                existing_addresses = data.get("netplan_addresses")
-                netplan_addresses = [str(value).strip() for value in existing_addresses if str(value).strip()]
-                if result.get("address") not in netplan_addresses:
-                    netplan_addresses.append(str(result["address"]))
-                result["netplan"] = server_providers.netplan_instruction(
-                    netplan_addresses, interface=str(data.get("interface") or "eth0")
-                )
-                zone = store.zone_connection(str(data["zone_id"]))
-                if not zone:
-                    raise ServerProviderError("The requested edge zone was not found")
-                command = (result.get("netplan") or {}).get("command")
-                store.record_operation_event(operation_id, "netplan", "Applying the persistent floating-IP address",
-                                             details={"zone_id": data["zone_id"], "address": result.get("address")})
-                applied = await run_in_threadpool(bedrock.execute, zone, {
-                    "argv": ["/bin/sh", "-c", command], "cwd": "/", "timeout_seconds": 45,
-                })
-                if applied.get("status") != "completed" or int(applied.get("exit_code") or 0) != 0:
-                    raise ServerProviderError("Netplan apply failed; the newly assigned floating IP was rolled back")
-                result["netplan_apply"] = applied
-            store.finish_operation(operation_id, "succeeded", result={
-                "address": result.get("address"), "strategy": result.get("strategy"),
-                "netplan_applied": bool(data.get("apply_netplan")),
-            })
-            return result
+            job = enqueue_compute_operation(
+                store, "floating-ip", provider_id,
+                idempotency_key=idempotency_key,
+                payload={"data": data, "accepted_operation_id": operation_id},
+            )
+            return JSONResponse({
+                "status": "accepted", "pending": True,
+                "operation_id": operation_id, "job": job,
+            }, status_code=202)
         except (ValueError, ServerProviderError) as exc:
-            if result.get("floating_ip_id") and result.get("status") == "assigned":
-                try:
-                    server_providers.action(provider_id, "floating_ip.unassign", {
-                        "server_id": data.get("server_id") or data.get("resource_id"),
-                        "floating_ip_id": result["floating_ip_id"],
-                    })
-                    if result.get("created"):
-                        server_providers.action(provider_id, "floating_ip.delete", {
-                            "server_id": data.get("server_id") or data.get("resource_id"),
-                            "floating_ip_id": result["floating_ip_id"],
-                        })
-                except Exception:
-                    pass
             store.finish_operation(operation_id, "failed", error=str(exc))
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
@@ -4617,20 +4602,15 @@ exec sudo "$tmp"
                                      details={"provider_id": provider_id, "server_id": data.get("server_id"),
                                               "confirm": bool(data.get("confirm")), "dry_run": bool(data.get("dry_run", True))})
         try:
-            result = await run_in_threadpool(server_providers.rotate_native_ip,
-                                             provider_id, data, operation_id=operation_id)
-            result["operation_id"] = operation_id
-            for event in result.get("execution_log") or []:
-                store.record_operation_event(
-                    operation_id, str(event.get("step") or "ip-change"),
-                    f"{event.get('step') or 'IP change'}: {event.get('state') or 'observed'}",
-                    details=event,
-                )
-            store.finish_operation(operation_id, "succeeded", result={
-                "status": result.get("status"), "old_address": result.get("old_address"),
-                "new_address": result.get("new_address"),
-            })
-            return result
+            job = enqueue_compute_operation(
+                store, "native-ip", provider_id,
+                idempotency_key=idempotency_key,
+                payload={"data": data, "accepted_operation_id": operation_id},
+            )
+            return JSONResponse({
+                "status": "accepted", "pending": True,
+                "operation_id": operation_id, "job": job,
+            }, status_code=202)
         except (ValueError, ServerProviderError) as exc:
             store.finish_operation(operation_id, "failed", error=str(exc))
             raise HTTPException(status_code=400, detail=str(exc)) from exc
