@@ -2428,93 +2428,93 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         days = hours // 24
         return f"{days} day{'s' if days != 1 else ''}"
 
-    def probe_availability_loop() -> None:
+    def process_probe_availability_once() -> dict[str, Any]:
         """Publish durable, rate-shaped probe outage and recovery notices."""
-        while not stop_event.is_set():
-            started = time.monotonic()
-            failures: list[dict[str, str]] = []
-            actions = []
-            try:
-                actions = store.claim_probe_vantage_notifications()
-                for action in actions:
-                    now_ms = int(time.time() * 1000)
-                    elapsed = _human_elapsed(
-                        now_ms - int(action["outage_started_at_ms"])
+        started = time.monotonic()
+        failures: list[dict[str, str]] = []
+        actions = []
+        try:
+            actions = store.claim_probe_vantage_notifications()
+            for action in actions:
+                now_ms = int(time.time() * 1000)
+                elapsed = _human_elapsed(
+                    now_ms - int(action["outage_started_at_ms"])
+                )
+                name = str(action["vantage_name"])
+                recovered = action["action"] == "recovered"
+                if recovered:
+                    title = "Probe reporting restored"
+                    status = "healthy"
+                    icon = "🟢"
+                    details = (
+                        f"{name} is reporting again after {elapsed}.\n"
+                        "Its new evidence will be evaluated normally; no route change "
+                        "is implied by recovery alone."
                     )
-                    name = str(action["vantage_name"])
-                    recovered = action["action"] == "recovered"
-                    if recovered:
-                        title = "Probe reporting restored"
-                        status = "healthy"
-                        icon = "🟢"
-                        details = (
-                            f"{name} is reporting again after {elapsed}.\n"
-                            "Its new evidence will be evaluated normally; no route change "
-                            "is implied by recovery alone."
-                        )
-                        event_type = "system.probe.reporting.recovered"
-                    elif action["action"] == "offline":
-                        title = "Probe stopped reporting"
-                        status = "offline"
-                        icon = "🔴"
-                        details = (
-                            f"No report has arrived from {name} for {elapsed}.\n"
-                            "Evidence from this vantage is unavailable. Active routes remain "
-                            "unchanged and this probe cannot authorize remediation while offline."
-                        )
-                        event_type = "system.probe.reporting.missing"
-                    else:
-                        title = "Probe is still offline"
-                        status = "offline"
-                        icon = "🟠"
-                        details = (
-                            f"{name} has shown no signs of life for {elapsed}.\n"
-                            "Evidence remains suppressed; active routes remain unchanged."
-                        )
-                        event_type = "system.probe.reporting.reminder"
-                    try:
-                        report = publish_system_step(
-                            event_type, title=title, step="probe availability",
-                            status=status, details=details, icon=icon,
-                        )
-                        deliveries = report.get("deliveries") or []
-                        delivered = any(row.get("status") == "success" for row in deliveries)
-                        error = None if delivered else (
-                            str((deliveries[0] if deliveries else {}).get("error")
-                                or "no enabled system notification destination")
-                        )
-                        store.acknowledge_probe_vantage_notification(
-                            str(action["incident_id"]), str(action["action"]),
-                            delivered=delivered, error=error,
-                        )
-                        if not delivered:
-                            failures.append({
-                                "vantage_id": str(action["vantage_id"]),
-                                "error": error,
-                            })
-                    except Exception as exc:
-                        store.acknowledge_probe_vantage_notification(
-                            str(action["incident_id"]), str(action["action"]),
-                            delivered=False, error=str(exc),
-                        )
+                    event_type = "system.probe.reporting.recovered"
+                elif action["action"] == "offline":
+                    title = "Probe stopped reporting"
+                    status = "offline"
+                    icon = "🔴"
+                    details = (
+                        f"No report has arrived from {name} for {elapsed}.\n"
+                        "Evidence from this vantage is unavailable. Active routes remain "
+                        "unchanged and this probe cannot authorize remediation while offline."
+                    )
+                    event_type = "system.probe.reporting.missing"
+                else:
+                    title = "Probe is still offline"
+                    status = "offline"
+                    icon = "🟠"
+                    details = (
+                        f"{name} has shown no signs of life for {elapsed}.\n"
+                        "Evidence remains suppressed; active routes remain unchanged."
+                    )
+                    event_type = "system.probe.reporting.reminder"
+                try:
+                    report = publish_system_step(
+                        event_type, title=title, step="probe availability",
+                        status=status, details=details, icon=icon,
+                    )
+                    deliveries = report.get("deliveries") or []
+                    delivered = any(row.get("status") == "success" for row in deliveries)
+                    error = None if delivered else (
+                        str((deliveries[0] if deliveries else {}).get("error")
+                            or "no enabled system notification destination")
+                    )
+                    store.acknowledge_probe_vantage_notification(
+                        str(action["incident_id"]), str(action["action"]),
+                        delivered=delivered, error=error,
+                    )
+                    if not delivered:
                         failures.append({
                             "vantage_id": str(action["vantage_id"]),
-                            "error": str(exc),
+                            "error": error,
                         })
-                store.record_worker_health(
-                    "probe-availability", success=not failures,
-                    duration_ms=round((time.monotonic() - started) * 1000),
-                    error=failures[0]["error"] if failures else None,
-                    details={"actions": len(actions), "failures": failures},
-                )
-            except Exception as exc:
-                store.record_worker_health(
-                    "probe-availability", success=False,
-                    duration_ms=round((time.monotonic() - started) * 1000),
-                    error=str(exc),
-                )
-            if stop_event.wait(30):
-                return
+                except Exception as exc:
+                    store.acknowledge_probe_vantage_notification(
+                        str(action["incident_id"]), str(action["action"]),
+                        delivered=False, error=str(exc),
+                    )
+                    failures.append({
+                        "vantage_id": str(action["vantage_id"]),
+                        "error": str(exc),
+                    })
+            result = {"actions": len(actions), "failures": failures}
+            store.record_worker_health(
+                "probe-availability", success=not failures,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error=failures[0]["error"] if failures else None,
+                details=result,
+            )
+            return result
+        except Exception as exc:
+            store.record_worker_health(
+                "probe-availability", success=False,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error=str(exc),
+            )
+            raise
 
     def process_certificates(limit: int = 10) -> None:
         if not certificate_worker_lock.acquire(blocking=False):
@@ -2645,7 +2645,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "server-provider-cache-scheduler", maintenance_schedules.provider_cache,
         )
         app.state.o3_server_provider_cache = worker
-        worker = start_worker("probe-availability", probe_availability_loop)
+        worker = start_worker(
+            "probe-availability-scheduler", maintenance_schedules.probe_availability,
+        )
         app.state.o3_probe_availability = worker
         worker = start_worker("radar-monitoring-import", radar_monitoring_import_loop)
         app.state.o3_radar_monitoring_import = worker
@@ -2836,6 +2838,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "server-provider-cache-scheduler": 120,
             "recovery-drill-monitor": 30 * 60,
             "recovery-drill-monitor-scheduler": 30 * 60,
+            "probe-availability": 120,
+            "probe-availability-scheduler": 120,
             "inventory": max(900, settings.scan_interval_seconds * 3),
             "panel-fingerprints": max(300, settings.scan_interval_seconds * 3),
             "maintenance": max(300, settings.maintenance_interval_seconds * 3),
@@ -2857,6 +2861,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 "server-provider-cache-scheduler",
                 "recovery-drill-monitor",
                 "recovery-drill-monitor-scheduler",
+                "probe-availability", "probe-availability-scheduler",
                 *(f"reconciliation-{lane}" for lane in RECONCILIATION_LANES),
             }
             if settings.scan_interval_seconds > 0:
@@ -5159,6 +5164,7 @@ exec sudo "$tmp"
             run_maintenance=maintenance_once,
             refresh_provider_cache=refresh_server_provider_cache_once,
             monitor_recovery_drills=monitor_recovery_drills_once,
+            process_probe_availability=process_probe_availability_once,
         ),
         dns=DNSFlowServices(store=store, zone_dns=zone_dns),
         servers=ServerFlowServices(

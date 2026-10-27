@@ -120,6 +120,10 @@ def test_platform_schedulers_only_enqueue_typed_jobs() -> None:
     for method, work_key, kind in (
         ("provider_cache", "provider-cache:refresh", "provider-cache.refresh"),
         ("recovery_drills", "recovery-drills:monitor", "recovery-drills.monitor"),
+        (
+            "probe_availability", "probe-availability:process",
+            "probe-availability.process",
+        ),
     ):
         store = Mock()
         store.enqueue_reconciliation.return_value = {"work_key": work_key}

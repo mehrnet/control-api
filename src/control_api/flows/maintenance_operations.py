@@ -14,6 +14,7 @@ class MaintenanceFlowServices:
     run_maintenance: Callable[..., dict[str, Any]]
     refresh_provider_cache: Callable[[], dict[str, Any]]
     monitor_recovery_drills: Callable[[], dict[str, Any]]
+    process_probe_availability: Callable[[], dict[str, Any]]
 
 
 def register_maintenance_operations(
@@ -61,11 +62,19 @@ def register_maintenance_operations(
         context.mark("recovery-drill-monitor", {})
         return services.monitor_recovery_drills()
 
+    def process_probe_availability(context: OperationContext,
+                                   payload: dict[str, Any]) -> dict[str, Any]:
+        context.mark("probe-availability", {"status": "processing"})
+        return services.process_probe_availability()
+
     registry.register("certificates", "issue", issue_certificate)
     registry.register("maintenance", "cleanup-orphans", cleanup_orphans)
     registry.register("maintenance", "run", run_maintenance)
     registry.register("maintenance", "provider-cache.refresh", refresh_provider_cache)
     registry.register("maintenance", "recovery-drills.monitor", monitor_recovery_drills)
+    registry.register(
+        "maintenance", "probe-availability.process", process_probe_availability,
+    )
     registry.bind_job_kind("certificate.issue", "certificates", "issue")
     registry.bind_job_kind(
         "cleanup.orphans", "maintenance", "cleanup-orphans",
@@ -76,6 +85,9 @@ def register_maintenance_operations(
     )
     registry.bind_job_kind(
         "recovery-drills.monitor", "maintenance", "recovery-drills.monitor",
+    )
+    registry.bind_job_kind(
+        "probe-availability.process", "maintenance", "probe-availability.process",
     )
 
 

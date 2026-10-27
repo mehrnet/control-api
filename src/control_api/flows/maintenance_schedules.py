@@ -138,5 +138,17 @@ class MaintenanceScheduleRunner:
             interval_seconds=15 * 60,
         )
 
+    def probe_availability(self) -> None:
+        self._periodic_job(
+            worker="probe-availability-scheduler",
+            work_key="probe-availability:process",
+            kind="probe-availability.process",
+            scope_id="probe-availability",
+            trigger="scheduled.probe-availability",
+            reason="process due probe outage and recovery notifications",
+            interval_seconds=30,
+            priority=20,
+        )
+
 
 __all__ = ["MaintenanceScheduleRunner", "MaintenanceScheduleServices"]
