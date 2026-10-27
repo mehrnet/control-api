@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -28,6 +29,58 @@ class PanelFlowServices:
     verify_node_registrations: Callable[..., dict[str, Any]]
     snapshot_lock: Any
     inventory_scan_guard: Any
+    reality_service: Any
+
+
+def enqueue_panel_reality_operation(
+    store: Any,
+    panel_id: str,
+    *,
+    destination: str,
+    server_name: str,
+    tags: list[str] | None,
+    dry_run: bool,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Queue one serialized Reality mutation for a panel.
+
+    Applying Reality touches both core configuration and subscription hosts.
+    It therefore gets a panel-wide mutation lease and a single attempt: an
+    ambiguous external timeout must be inspected instead of replayed blindly.
+    """
+
+    selected = str(panel_id or "").strip()
+    if not selected or store.panel_config(selected) is None:
+        raise KeyError(selected)
+    request_key = str(idempotency_key or secrets.token_hex(16)).strip()
+    if not request_key or len(request_key) > 200:
+        raise ValueError(
+            "Reality idempotency key must contain 1 to 200 characters"
+        )
+    return store.enqueue_reconciliation(
+        f"panel-reality:{selected}:{request_key}",
+        "panel.reality",
+        scope_type="panel",
+        scope_id=selected,
+        trigger="operator.panel-reality",
+        priority=90,
+        max_attempts=3 if dry_run else 1,
+        lane="maintenance" if dry_run else "recovery",
+        exclusion_key=f"panel-mutation:{selected}",
+        payload={
+            "panel_id": selected,
+            "destination": destination,
+            "server_name": server_name,
+            "tags": tags,
+            "dry_run": bool(dry_run),
+            "idempotency_key": request_key,
+        },
+        reason=(
+            "operator requested a Reality mutation preview"
+            if dry_run else
+            "operator requested a verified Reality and subscription-host mutation"
+        ),
+    )
 
 
 def register_panel_operations(
@@ -539,6 +592,46 @@ def register_panel_operations(
             enqueue_panel_scan=panels.enqueue_panel_scan,
         )
 
+    def mutate_panel_reality(context: OperationContext,
+                             payload: dict[str, Any]) -> dict[str, Any]:
+        selected = str(payload.get("panel_id") or "").strip()
+        destination = str(payload.get("destination") or "").strip()
+        server_name = str(payload.get("server_name") or "").strip()
+        raw_tags = payload.get("tags")
+        if (
+            not selected or not destination or not server_name
+            or (raw_tags is not None and not isinstance(raw_tags, list))
+        ):
+            raise ValueError("panel Reality mutation payload is incomplete")
+        dry_run = bool(payload.get("dry_run"))
+        context.mark("reality-mutation", {
+            "panel_id": selected,
+            "destination": destination,
+            "server_name": server_name,
+            "dry_run": dry_run,
+        })
+        result = panels.reality_service.apply(
+            selected,
+            destination=destination,
+            server_name=server_name,
+            tags=set(raw_tags) if raw_tags is not None else None,
+            dry_run=dry_run,
+        )
+        if not dry_run:
+            scan = panels.enqueue_panel_scan(
+                selected,
+                trigger="panel.reality.changed",
+                reason="Reality inbound and subscription fields changed",
+                priority=75,
+            )
+            context.mark("inventory-refresh-queued", {
+                "panel_id": selected,
+                "work_key": scan["work_key"],
+                "generation": scan["generation"],
+            })
+            result = {**result, "scan_work_key": scan["work_key"]}
+        return result
+
     def bump_panel_version(context: OperationContext,
                            payload: dict[str, Any]) -> dict[str, Any]:
         job = context.job or {}
@@ -728,6 +821,7 @@ def register_panel_operations(
     registry.register("panels", "xui-client.audit", audit_xui_clients)
     registry.register("panels", "hosts.manage", manage_panel_hosts)
     registry.register("panels", "action.execute", mutate_panel_resource)
+    registry.register("panels", "reality.apply", mutate_panel_reality)
     registry.register("panels", "version.bump", bump_panel_version)
     registry.register("panels", "versions.process-due", process_due_versions)
     registry.register("panels", "backend-versions.observe", observe_backend_versions)
@@ -741,6 +835,7 @@ def register_panel_operations(
     registry.bind_job_kind("panel.xui-client-audit", "panels", "xui-client.audit")
     registry.bind_job_kind("host.manage", "panels", "hosts.manage")
     registry.bind_job_kind("panel.action", "panels", "action.execute")
+    registry.bind_job_kind("panel.reality", "panels", "reality.apply")
     registry.bind_job_kind("panel.version-bump", "panels", "version.bump")
     registry.bind_job_kind(
         "versions.process-due", "panels", "versions.process-due",

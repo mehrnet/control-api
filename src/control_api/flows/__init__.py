@@ -30,6 +30,7 @@ from .notification_operations import (
     NotificationResourceNotFound,
     accept_notification_operation,
 )
+from .panel_operations import enqueue_panel_reality_operation
 from .panel_schedules import PanelScheduleRunner, PanelScheduleServices
 from .panel_budget import PanelAPIBudget
 from .routing_operations import enqueue_routing_operation
@@ -53,6 +54,7 @@ __all__ = [
     "MaintenanceScheduleRunner",
     "MaintenanceScheduleServices",
     "enqueue_housekeeping_graph",
+    "enqueue_panel_reality_operation",
     "accept_notification_operation",
     "enqueue_compute_operation",
     "enqueue_domain_provider_operation",

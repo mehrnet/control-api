@@ -1476,6 +1476,40 @@ def test_panel_actions_are_accepted_as_idempotent_durable_jobs(tmp_path):
     assert len(matching) == 1
 
 
+def test_panel_reality_updates_are_serialized_durable_jobs(tmp_path):
+    app = create_app(settings(tmp_path))
+    app.state.o3_store.upsert_panel({
+        "id": "premium", "name": "Premium", "panel_type": "managed",
+        "base_url": "https://panel.example.test", "username": "admin",
+        "password": "secret",
+    })
+    session = sign_in(app)
+    headers = {
+        "cookie": f"o3_session={session}",
+        "idempotency-key": "reality-change-1",
+    }
+    payload = {
+        "destination": "play.google.com",
+        "server_name": "play.google.com",
+        "tags": ["reality-de"],
+    }
+    path = "/app/api/v1/panels/premium/reality"
+    status, _, body = request(app, "PUT", path, headers=headers, body=payload)
+    assert status == 202
+    accepted = json.loads(body)
+    job = accepted["job"]
+    assert job["kind"] == "panel.reality"
+    assert job["lane"] == "recovery"
+    assert job["max_attempts"] == 1
+    assert job["exclusion_key"] == "panel-mutation:premium"
+
+    status, _, retry_body = request(
+        app, "PUT", path, headers=headers, body=payload,
+    )
+    assert status == 202
+    assert json.loads(retry_body)["job"]["work_key"] == job["work_key"]
+
+
 def test_flows_catalog_and_storage_are_account_scoped(tmp_path: Path) -> None:
     app = create_app(settings(tmp_path))
     store = app.state.o3_store

@@ -331,6 +331,10 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "changed": 2, "errors": [],
     }
     execute_action = Mock(return_value={"status": "accepted"})
+    reality_service = Mock()
+    reality_service.apply.return_value = {
+        "panel_id": "a", "mode": "dry-run", "tags": ["reality"],
+    }
     host_workflow = Mock()
     host_workflow.run.return_value = {"status": "converged", "results": [{}]}
     versioning = Mock()
@@ -528,6 +532,7 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             verify_node_registrations=verify_registrations,
             snapshot_lock=threading.Lock(),
             inventory_scan_guard=threading.Lock(),
+            reality_service=reality_service,
         ),
         maintenance=MaintenanceFlowServices(
             store=store,
@@ -803,6 +808,16 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     assert handled and hosts["status"] == "converged"
     handled, action = dispatch("panel.action")
     assert handled and action["status"] == "accepted"
+    handled, reality = executor.dispatch_job({
+        "kind": "panel.reality", "work_key": "panel-reality:a:key",
+        "claimed_generation": 1, "scope_id": "a",
+        "payload": {
+            "panel_id": "a", "destination": "play.google.com",
+            "server_name": "play.google.com", "tags": ["reality"],
+            "dry_run": True,
+        },
+    }, "operation", lambda phase, details: None)
+    assert handled and reality["mode"] == "dry-run"
     handled, version = executor.dispatch_job({
         "kind": "panel.version-bump", "work_key": "panel.version-bump:a",
         "claimed_generation": 1, "scope_id": "a",
@@ -1070,6 +1085,10 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     assert store.record_panel_node_health_evidence.call_count == 1
     host_workflow.run.assert_called_once_with("a", "operation")
     assert execute_action.call_args.kwargs["payload"] == {"panel_id": "a"}
+    reality_service.apply.assert_called_once_with(
+        "a", destination="play.google.com", server_name="play.google.com",
+        tags={"reality"}, dry_run=True,
+    )
     assert versioning.process_due.call_count == 2
     backend_versioning.observe_all.assert_called_once_with()
     backend_versioning.process_due.assert_called_once_with()

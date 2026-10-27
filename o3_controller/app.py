@@ -59,7 +59,7 @@ from .providers import ProviderRegistry
 from .server_providers import (
     ServerProviderError, ServerProviderRegistry,
 )
-from .reality import RealityMutationError, RealityMutationService
+from .reality import RealityMutationService
 from .runtime import CrossProcessLock, WorkerLeadership
 from .ports import AGENT_API_PORT, LEGACY_AGENT_API_PORT, agent_api_url
 from .probes import (
@@ -106,6 +106,7 @@ from control_api.flows import (
     create_flow_router,
     enqueue_compute_operation, enqueue_domain_provider_discovery,
     enqueue_housekeeping_graph,
+    enqueue_panel_reality_operation,
     enqueue_routing_operation,
     register_controller_operations,
 )
@@ -3874,6 +3875,7 @@ exec sudo "$tmp"
             verify_node_registrations=verify_node_registrations,
             snapshot_lock=lock,
             inventory_scan_guard=inventory_scan_guard,
+            reality_service=reality,
         ),
         maintenance=MaintenanceFlowServices(
             store=store,
@@ -6776,23 +6778,20 @@ exec sudo "$tmp"
             )
         try:
             dry_run = bool(data.get("dry_run", False))
-            result = reality.apply(
-                panel_id, destination=destination, server_name=server_name,
-                tags=set(raw_tags) if raw_tags is not None else None,
+            job = enqueue_panel_reality_operation(
+                store,
+                panel_id,
+                destination=destination,
+                server_name=server_name,
+                tags=list(raw_tags) if raw_tags is not None else None,
                 dry_run=dry_run,
+                idempotency_key=request.headers.get("idempotency-key")
+                or request.headers.get("x-request-id"),
             )
-            if not dry_run:
-                enqueue_panel_scan(
-                    panel_id, trigger="panel.reality.changed",
-                    reason="Reality inbound and subscription fields changed",
-                    priority=75,
-                )
-            return {
-                "result": result
-            }
+            return JSONResponse({"status": "accepted", "job": job}, status_code=202)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="panel not found") from exc
-        except (PanelError, RealityMutationError, ValueError) as exc:
+        except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get(prefix + "/api/v1/panels/{panel_id}/node-profiles")
