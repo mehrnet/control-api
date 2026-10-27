@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import secrets
 from typing import Any
 
-from .executor import OperationContext, OperationRegistry
+from .executor import AwaitChild, OperationContext, OperationRegistry
 
 
 @dataclass(frozen=True)
@@ -154,7 +154,10 @@ def accept_domain_record_operation(
         return {
             "status": "accepted", "duplicate": True,
             "operation_id": existing["id"],
-            "work_key": existing.get("resource_id"),
+            "work_key": (
+                f"domain-provider:record-{selected_mutation}:"
+                f"{provider}:{request_key}"
+            ),
         }
     operation_id = store.start_operation(
         f"domain-provider.record-{selected_mutation}", trigger="api",
@@ -221,6 +224,41 @@ def register_dns_operations(
             "records": records,
             "read_only": True,
         }
+
+    def accept_record_mutation(
+        context: OperationContext, config: dict[str, Any], mutation: str,
+    ) -> AwaitChild:
+        provider_id = connection_provider(context)
+        zone_id = str(config.get("zone_id") or "").strip()
+        if not zone_id:
+            raise ValueError("DNS record mutation requires a zone_id")
+        record_id = str(config.get("record_id") or "").strip() or None
+        data = config.get("record", config.get("data"))
+        selected = mutation
+        if mutation == "upsert":
+            selected = "update" if record_id else "create"
+            if not isinstance(data, dict):
+                raise ValueError("DNS record mutation requires a record object")
+        accepted = accept_domain_record_operation(
+            services.store, services.providers, provider_id, zone_id, selected,
+            principal=context.principal,
+            data=dict(data) if isinstance(data, dict) else None,
+            record_id=record_id,
+            idempotency_key=context.idempotency_key,
+        )
+        job = accepted.get("job") or services.store.reconciliation_job(
+            str(accepted.get("work_key") or "")
+        )
+        work_key = str((job or {}).get("work_key") or accepted.get("work_key") or "")
+        if not work_key:
+            raise RuntimeError("DNS mutation was accepted without durable work")
+        return AwaitChild(work_key=work_key, accepted=accepted)
+
+    def upsert_record(context: OperationContext, config: dict[str, Any]) -> AwaitChild:
+        return accept_record_mutation(context, config, "upsert")
+
+    def delete_record(context: OperationContext, config: dict[str, Any]) -> AwaitChild:
+        return accept_record_mutation(context, config, "delete")
 
     def apply_provider_batch(context: OperationContext,
                              payload: dict[str, Any]) -> dict[str, Any]:
@@ -319,6 +357,8 @@ def register_dns_operations(
         return {"status": "deleted", "deleted": True, "record_id": record_id}
 
     registry.register("domains", "records.list", list_records)
+    registry.register("domains", "records.upsert", upsert_record)
+    registry.register("domains", "records.delete", delete_record)
     registry.register("domains", "provider.apply", apply_provider_batch)
     registry.register("domains", "zone.apply", apply_zone)
     registry.register("domains", "route.apply", apply_route)

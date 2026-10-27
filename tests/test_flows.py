@@ -4,8 +4,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from control_api.flows import (
-    ComputeFlowServices, DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
+    AwaitChild, ComputeFlowServices, DNSFlowServices, FlowExecutor, FlowRepository,
+    FlowRunDeferred, FlowService,
     MaintenanceFlowServices, NotificationFlowServices, OperationContext,
     OperationRegistry,
     PanelFlowServices, RadarFlowServices,
@@ -246,6 +249,75 @@ def test_published_flow_executes_through_durable_queue_and_persists_steps(
     assert persisted["status"] == "complete"
     assert repository.step_runs(run["run_id"])[0]["status"] == "complete"
     assert any(phase == "flow-step" for phase, _ in checkpoints)
+
+
+def test_delay_releases_worker_and_resumes_from_persisted_deadline(
+        tmp_path: Path, monkeypatch) -> None:
+    store = Store(tmp_path / "delay.sqlite3")
+    repository = FlowRepository(store.connect)
+    flows = FlowService(repository, catalog_for, lambda run: {"work_key": run["run_id"]})
+    value = definition("Durable delay")
+    value["steps"] = [{
+        "id": "settle", "module": "core", "operation": "delay",
+        "depends_on": [], "config": {"seconds": 10},
+    }]
+    created = flows.create(principal(), value)
+    flows.set_status(principal(), created["flow_id"], "published")
+    run = flows.run(principal(), created["flow_id"])
+    executor = FlowExecutor(repository, OperationRegistry(), catalog_for, principal)
+    clock = {"now": 1_000.0}
+    monkeypatch.setattr("control_api.flows.executor.time.time", lambda: clock["now"])
+
+    with pytest.raises(FlowRunDeferred) as deferred:
+        executor.execute_run(run["run_id"], "op-delay", lambda *_: None)
+    assert deferred.value.retry_after_ms == 10_000
+    assert repository.run(run["run_id"])["status"] == "waiting"
+    assert repository.step_runs(run["run_id"])[0]["status"] == "waiting"
+
+    clock["now"] = 1_011.0
+    result = executor.execute_run(run["run_id"], "op-delay-2", lambda *_: None)
+    assert result["steps"]["settle"]["output"] == {"waited_seconds": 10.0}
+    assert repository.run(run["run_id"])["status"] == "complete"
+
+
+def test_child_operation_waits_and_propagates_terminal_result(tmp_path: Path) -> None:
+    store = Store(tmp_path / "child.sqlite3")
+    repository = FlowRepository(store.connect)
+    flows = FlowService(repository, catalog_for, lambda run: {"work_key": run["run_id"]})
+    value = definition("Panel mutation")
+    value["steps"] = [{
+        "id": "disable", "module": "panels", "operation": "resource.mutate",
+        "connection_id": "panel:a", "depends_on": [],
+        "config": {"action_id": "users.disable", "ids": ["user-a"]},
+    }]
+    created = flows.create(principal(), value)
+    flows.set_status(principal(), created["flow_id"], "published")
+    run = flows.run(principal(), created["flow_id"])
+    operations = OperationRegistry()
+    operations.register(
+        "panels", "resource.mutate",
+        lambda context, config: AwaitChild(
+            "panel-action:a:test", accepted={"requested": len(config["ids"])},
+        ),
+    )
+    child = {"status": "running", "result": {}}
+    executor = FlowExecutor(
+        repository, operations, catalog_for, principal,
+        child_job=lambda _work_key: dict(child),
+    )
+
+    with pytest.raises(FlowRunDeferred):
+        executor.execute_run(run["run_id"], "op-child", lambda *_: None)
+    assert repository.step_runs(run["run_id"])[0]["status"] == "waiting"
+    with pytest.raises(FlowRunDeferred):
+        executor.execute_run(run["run_id"], "op-child-2", lambda *_: None)
+
+    child.update({"status": "succeeded", "result": {"changed": 1}})
+    result = executor.execute_run(run["run_id"], "op-child-3", lambda *_: None)
+    output = result["steps"]["disable"]["output"]
+    assert output["accepted"] == {"requested": 1}
+    assert output["result"] == {"changed": 1}
+    assert repository.step_runs(run["run_id"])[0]["status"] == "complete"
 
 
 def test_registered_legacy_job_uses_generic_flow_operation_dispatch(tmp_path: Path) -> None:

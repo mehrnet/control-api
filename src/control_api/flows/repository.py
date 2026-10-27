@@ -243,7 +243,15 @@ class FlowRepository:
         with self.connect() as db:
             db.execute(
                 """UPDATE control_flow_runs SET status='running',error=NULL
-                   WHERE run_id=? AND status IN ('queued','running','failed')""",
+                   WHERE run_id=? AND status IN ('queued','running','waiting','failed')""",
+                (str(run_id),),
+            )
+
+    def wait_run(self, run_id: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                """UPDATE control_flow_runs SET status='waiting',error=NULL,finished_at=NULL
+                   WHERE run_id=? AND status IN ('queued','running','waiting')""",
                 (str(run_id),),
             )
 
@@ -291,6 +299,19 @@ class FlowRepository:
                     (run_id, step_id, int(step_index), status,
                      canonical_json(output or {}), str(error)[:2000] if error else None,
                      utc_now(), utc_now()),
+                )
+
+    def wait_step(self, run_id: str, step_id: str, step_index: int, *,
+                  output: dict[str, Any]) -> None:
+        with self.connect() as db:
+            cursor = db.execute(
+                """UPDATE control_flow_step_runs SET status='waiting',output_json=?,
+                   error=NULL,finished_at=NULL WHERE run_id=? AND step_id=?""",
+                (canonical_json(output), str(run_id), str(step_id)),
+            )
+            if not cursor.rowcount:
+                raise RuntimeError(
+                    f"cannot persist waiting state for flow step {step_index}:{step_id}"
                 )
 
     def step_runs(self, run_id: str) -> list[dict[str, Any]]:

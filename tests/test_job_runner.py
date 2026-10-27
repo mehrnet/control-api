@@ -2,6 +2,7 @@ import time
 
 import pytest
 
+from control_api.flows import FlowRunDeferred
 from o3_controller.job_runner import JobLeaseHeartbeat, execute_claimed_job
 from o3_controller.reconcile import AgentRequestError
 from o3_controller.store import LostJobLease, Store
@@ -74,3 +75,21 @@ def test_claimed_job_runner_requeues_transient_agent_busy_without_attempt_cost(t
     assert retained["status"] == "pending"
     assert retained["attempts"] == 0
     assert store.operations()[0]["status"] == "interrupted"
+
+
+def test_claimed_flow_wait_releases_lease_without_attempt_cost(tmp_path):
+    store = Store(tmp_path / "o3.db")
+    store.enqueue_reconciliation(
+        "flow-run:test", "flow.run", scope_type="flow", scope_id="flow-a",
+        trigger="test", reason="durable wait test", lane="maintenance",
+    )
+    job = store.claim_reconciliation_job("maintenance")
+
+    def wait(*_args):
+        raise FlowRunDeferred(750, "waiting for child")
+
+    assert execute_claimed_job(store, job, "maintenance", wait) is True
+    retained = store.reconciliation_job("flow-run:test")
+    assert retained["status"] == "pending"
+    assert retained["attempts"] == 0
+    assert store.operations()[0]["status"] == "waiting"

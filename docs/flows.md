@@ -17,6 +17,23 @@ to its submitted flow version, revalidates current account permissions before
 execution, and persists individual step state so a leased retry can resume
 after completed steps.
 
+Flow waits are durable. `core.delay` persists an absolute wake time and releases
+the worker lease instead of sleeping in a worker. Mutating Flow steps accept a
+resource-scoped child job, persist its stable work key, and resume only after
+that child reaches a terminal queue state. Retrying a parent run therefore does
+not repeat an accepted panel, DNS, or server mutation.
+
+Account-visible runtime bindings currently include:
+
+- retained panel inventory/resource reads, coalesced scans, and adapter-authorized
+  resource mutations;
+- direct Radar latest/window/probe-status reads;
+- account-scoped operation list/detail reads;
+- DNS record list/upsert/delete through provider and zone leases;
+- compute inventory and managed-server status reads;
+- managed-server reconciliation requests;
+- secret-free notification destination reads.
+
 The same registry is also the migration boundary for controller-owned work.
 The following legacy queue kinds no longer have individual branches in the
 application composition root:

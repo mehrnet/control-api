@@ -116,6 +116,35 @@ def register_notification_operations(
 ) -> None:
     """Bind outbound notification I/O to the leased Flow executor."""
 
+    def list_destinations(
+        context: OperationContext, config: dict[str, Any],
+    ) -> dict[str, Any]:
+        connection = str(context.connection_id or "")
+        panel_id = str(config.get("panel_id") or "").strip()
+        destination_id: int | None = None
+        if connection:
+            parts = connection.split(":")
+            if len(parts) != 3 or parts[0] != "notification":
+                raise ValueError(
+                    "notification listing requires a notification connection"
+                )
+            panel_id = parts[1]
+            destination_id = int(parts[2])
+        if not panel_id:
+            raise ValueError("notification destination listing requires a panel_id")
+        principal = context.principal
+        if str(principal.get("role") or "") != "root" and panel_id not in {
+            str(value) for value in principal.get("panel_ids") or []
+        }:
+            raise PermissionError("notification panel is unavailable to this account")
+        destinations = services.store.notification_destinations(panel_id)
+        if destination_id is not None:
+            destinations = [
+                value for value in destinations
+                if int(value.get("id") or 0) == destination_id
+            ]
+        return {"panel_id": panel_id, "destinations": destinations}
+
     def test_destination(
         context: OperationContext, payload: dict[str, Any],
     ) -> dict[str, Any]:
@@ -142,6 +171,7 @@ def register_notification_operations(
         )
         return {"status": "delivered", "delivery": delivery}
 
+    registry.register("notifications", "destinations.list", list_destinations)
     registry.register("notifications", "destination.test", test_destination)
     registry.register("notifications", "delivery.replay", replay_delivery)
     registry.bind_job_kind(

@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .executor import OperationContext, OperationRegistry
+from .executor import AwaitChild, OperationContext, OperationRegistry
 
 
 @dataclass(frozen=True)
@@ -83,6 +83,40 @@ def enqueue_panel_reality_operation(
     )
 
 
+def enqueue_panel_action_operation(
+    store: Any,
+    panel_id: str,
+    *,
+    action_id: str,
+    ids: list[Any],
+    params: dict[str, Any],
+    idempotency_key: str,
+) -> dict[str, Any]:
+    selected = str(panel_id or "").strip()
+    if not selected or store.panel_config(selected) is None:
+        raise KeyError(selected)
+    resource, separator, action = str(action_id or "").strip().partition(".")
+    if not separator or not resource or not action:
+        raise ValueError("panel action_id must use resource.action format")
+    if not isinstance(ids, list) or not isinstance(params, dict):
+        raise ValueError("panel mutation ids and params are invalid")
+    request_key = str(idempotency_key or "").strip()
+    if not request_key or len(request_key) > 200:
+        raise ValueError("panel mutation idempotency key must contain 1 to 200 characters")
+    return store.enqueue_reconciliation(
+        f"panel-action:{selected}:{request_key}", "panel.action",
+        scope_type="panel", scope_id=selected,
+        trigger="flow.panel-resource-mutation", priority=105, max_attempts=3,
+        lane="panel", exclusion_key=f"panel-mutation:{selected}",
+        payload={
+            "panel_id": selected, "resource": resource, "action": action,
+            "ids": list(ids), "params": dict(params),
+            "idempotency_key": request_key,
+        },
+        reason=f"Flow requested {resource}.{action}",
+    )
+
+
 def register_panel_operations(
     registry: OperationRegistry,
     *,
@@ -99,7 +133,32 @@ def register_panel_operations(
         connection_id = str(context.connection_id or "")
         if not connection_id.startswith("panel:"):
             raise ValueError("panel flow operation requires a panel connection")
-        return connection_id.split(":", 1)[1]
+        selected = connection_id.split(":", 1)[1].strip()
+        if not selected or panels.store.panel_config(selected) is None:
+            raise ValueError("panel connection no longer exists")
+        return selected
+
+    def accept_panel_mutation(
+        context: OperationContext, config: dict[str, Any],
+    ) -> AwaitChild:
+        selected = panel_id(context)
+        ids = config.get("ids")
+        params = config.get("params") or {}
+        if not isinstance(ids, list) or not ids:
+            raise ValueError("panel resource mutation requires at least one id")
+        job = enqueue_panel_action_operation(
+            panels.store, selected,
+            action_id=str(config.get("action_id") or ""),
+            ids=ids, params=params,
+            idempotency_key=context.idempotency_key,
+        )
+        return AwaitChild(
+            work_key=str(job["work_key"]),
+            accepted={
+                "panel_id": selected, "generation": job.get("generation"),
+                "requested": len(ids),
+            },
+        )
 
     def panel_inventory(context: OperationContext,
                         config: dict[str, Any]) -> dict[str, Any]:
@@ -814,6 +873,7 @@ def register_panel_operations(
     registry.register("panels", "inventory.read", panel_inventory)
     registry.register("panels", "resource.read", panel_resource)
     registry.register("panels", "scan.request", panel_scan)
+    registry.register("panels", "resource.mutate", accept_panel_mutation)
     registry.register("panels", "inventory.published", published_inventory)
     registry.register("panels", "scan.execute", execute_panel_scan)
     registry.register("panels", "fingerprint.evaluate", evaluate_panel_fingerprint)

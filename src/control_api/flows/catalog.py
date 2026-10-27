@@ -56,7 +56,10 @@ CORE_MODULES: tuple[dict[str, Any], ...] = (
                 "scan.request", "Request inventory scan", "action", mutating=True,
                 executable=True, idempotency="coalesced-panel-generation",
             ),
-            _operation("resource.mutate", "Mutate panel resource", "action", mutating=True),
+            _operation(
+                "resource.mutate", "Mutate panel resource", "action", mutating=True,
+                executable=True, idempotency="flow-step-panel-mutation",
+            ),
         ),
     },
     {
@@ -76,8 +79,8 @@ CORE_MODULES: tuple[dict[str, Any], ...] = (
         "icon": "activity",
         "required_scopes": ("operations", "fleet:admin", "o3:admin"),
         "operations": (
-            _operation("runs.list", "Read operation runs", "query"),
-            _operation("runs.get", "Read operation details", "query"),
+            _operation("runs.list", "Read operation runs", "query", executable=True),
+            _operation("runs.get", "Read operation details", "query", executable=True),
         ),
     },
     {
@@ -88,8 +91,14 @@ CORE_MODULES: tuple[dict[str, Any], ...] = (
         "mutation_scopes": ("domains:admin", "providers:admin"),
         "operations": (
             _operation("records.list", "List DNS records", "query", executable=True),
-            _operation("records.upsert", "Create or update record", "action", mutating=True),
-            _operation("records.delete", "Delete record", "action", mutating=True),
+            _operation(
+                "records.upsert", "Create or update record", "action", mutating=True,
+                executable=True, idempotency="flow-step-dns-mutation",
+            ),
+            _operation(
+                "records.delete", "Delete record", "action", mutating=True,
+                executable=True, idempotency="flow-step-dns-mutation",
+            ),
         ),
     },
     {
@@ -115,7 +124,10 @@ CORE_MODULES: tuple[dict[str, Any], ...] = (
         "mutation_scopes": ("fleet:admin", "o3:admin", "servers:admin"),
         "operations": (
             _operation("status.read", "Read agent status", "query", executable=True),
-            _operation("reconcile.request", "Request reconciliation", "action", mutating=True),
+            _operation(
+                "reconcile.request", "Request reconciliation", "action", mutating=True,
+                executable=True, idempotency="coalesced-server-generation",
+            ),
         ),
     },
     {
@@ -125,7 +137,7 @@ CORE_MODULES: tuple[dict[str, Any], ...] = (
         "required_scopes": ("notifications", "notifications:admin", "admin"),
         "mutation_scopes": ("notifications:admin", "admin"),
         "operations": (
-            _operation("destinations.list", "List destinations", "query"),
+            _operation("destinations.list", "List destinations", "query", executable=True),
             _operation("message.send", "Send message", "action", mutating=True),
         ),
     },

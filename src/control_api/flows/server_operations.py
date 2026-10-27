@@ -8,7 +8,7 @@ import re
 from typing import Any, Callable
 import urllib.error
 
-from .executor import OperationContext, OperationRegistry
+from .executor import AwaitChild, OperationContext, OperationRegistry
 
 
 def enqueue_server_delete(store: Any, server_id: str) -> dict[str, Any]:
@@ -173,6 +173,30 @@ def register_server_operations(
             "server_id": server_id,
             "status": services.read_agent_status(server),
         }
+
+    def request_reconciliation(
+        context: OperationContext, config: dict[str, Any],
+    ) -> AwaitChild:
+        server_id, _server = connection_server(context)
+        job = services.store.enqueue_reconciliation(
+            f"zone:{server_id}", "zone.reconcile",
+            scope_type="zone", scope_id=server_id,
+            trigger="flow.server-reconcile", priority=105, max_attempts=5,
+            lane="node", exclusion_key=f"server:{server_id}",
+            payload={
+                "zone_id": server_id,
+                "force_node_refresh": bool(config.get("force_node_refresh")),
+                "idempotency_key": context.idempotency_key,
+            },
+            reason=f"Flow requested reconciliation for server {server_id}",
+        )
+        return AwaitChild(
+            work_key=str(job["work_key"]),
+            accepted={
+                "server_id": server_id,
+                "generation": job.get("generation"),
+            },
+        )
 
     def apply_endpoint(context: OperationContext,
                        payload: dict[str, Any]) -> dict[str, Any]:
@@ -670,6 +694,7 @@ def register_server_operations(
         return result
 
     registry.register("servers", "status.read", read_server_status)
+    registry.register("servers", "reconcile.request", request_reconciliation)
     registry.register("servers", "endpoint.apply", apply_endpoint)
     registry.register("servers", "classify", classify_server)
     registry.register("servers", "agent.release", release_agent)

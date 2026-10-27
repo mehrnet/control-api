@@ -8,7 +8,25 @@ from .contracts import operation_index, validate_definition
 from .repository import FlowRepository
 
 
-OperationHandler = Callable[["OperationContext", dict[str, Any]], dict[str, Any]]
+@dataclass(frozen=True)
+class AwaitChild:
+    """A durable operation accepted by another resource-scoped queue job."""
+
+    work_key: str
+    poll_after_ms: int = 1_000
+    accepted: dict[str, Any] = field(default_factory=dict)
+
+
+class FlowRunDeferred(RuntimeError):
+    """Release the current queue lease and resume the run after a delay."""
+
+    def __init__(self, retry_after_ms: int, reason: str = "flow is waiting"):
+        super().__init__(reason)
+        self.retry_after_ms = max(250, int(retry_after_ms))
+
+
+OperationResult = dict[str, Any] | AwaitChild
+OperationHandler = Callable[["OperationContext", dict[str, Any]], OperationResult]
 
 
 @dataclass(frozen=True)
@@ -22,6 +40,7 @@ class OperationContext:
     inputs: dict[str, Any] = field(default_factory=dict)
     job: dict[str, Any] | None = None
     checkpoint: Callable[[str, dict[str, Any]], None] | None = None
+    principal: dict[str, Any] = field(default_factory=dict)
 
     def mark(self, phase: str, details: dict[str, Any]) -> None:
         if self.checkpoint is not None:
@@ -65,12 +84,12 @@ class OperationRegistry:
         return self._job_operations.get(str(kind))
 
     def execute(self, module: str, operation: str, context: OperationContext,
-                config: dict[str, Any]) -> dict[str, Any]:
+                config: dict[str, Any]) -> OperationResult:
         handler = self._handlers.get((str(module), str(operation)))
         if handler is None:
             raise RuntimeError(f"flow operation has no runtime binding: {module}.{operation}")
         result = handler(context, dict(config))
-        if not isinstance(result, dict):
+        if not isinstance(result, (dict, AwaitChild)):
             raise TypeError(f"flow operation {module}.{operation} returned a non-object")
         return result
 
@@ -135,11 +154,56 @@ class FlowExecutor:
         registry: OperationRegistry,
         catalog_for: Callable[[dict[str, Any]], dict[str, Any]],
         principal_for_account: Callable[[str], dict[str, Any] | None],
+        child_job: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> None:
         self.repository = repository
         self.registry = registry
         self.catalog_for = catalog_for
         self.principal_for_account = principal_for_account
+        self.child_job = child_job
+
+    def _defer(self, run_id: str, retry_after_ms: int, reason: str) -> None:
+        self.repository.wait_run(run_id)
+        raise FlowRunDeferred(retry_after_ms, reason)
+
+    def _resume_waiting_step(
+        self, run_id: str, step: dict[str, Any], persisted: dict[str, Any],
+    ) -> dict[str, Any]:
+        wait = dict((persisted.get("output") or {}).get("wait") or {})
+        wait_type = str(wait.get("type") or "")
+        if wait_type == "delay":
+            wake_at_ms = int(wait.get("wake_at_ms") or 0)
+            remaining = wake_at_ms - int(time.time() * 1000)
+            if remaining > 0:
+                self._defer(run_id, remaining, "flow delay has not elapsed")
+            return {"waited_seconds": float(wait.get("seconds") or 0)}
+        if wait_type == "child":
+            work_key = str(wait.get("work_key") or "")
+            if not work_key or self.child_job is None:
+                raise RuntimeError("flow child-operation state is unavailable")
+            child = self.child_job(work_key)
+            if child is None:
+                raise RuntimeError(f"flow child operation disappeared: {work_key}")
+            status = str(child.get("status") or "")
+            if status in {"pending", "running"}:
+                self._defer(
+                    run_id, int(wait.get("poll_after_ms") or 500),
+                    f"flow is waiting for child operation {work_key}",
+                )
+            if status != "succeeded":
+                raise RuntimeError(
+                    f"flow child operation {work_key} ended as {status}: "
+                    f"{child.get('error') or 'no error was retained'}"
+                )
+            result = child.get("result")
+            return {
+                "status": "complete", "work_key": work_key,
+                "accepted": dict(wait.get("accepted") or {}),
+                "result": dict(result) if isinstance(result, dict) else {},
+            }
+        raise RuntimeError(
+            f"flow step {step.get('id')} has an unsupported waiting state"
+        )
 
     def dispatch_job(
         self,
@@ -191,9 +255,12 @@ class FlowExecutor:
             raise RuntimeError("flow permissions or connections changed: " + str(validation["errors"]))
 
         self.repository.start_run(run_id)
-        prior_steps = {
+        persisted_steps = {
             str(item["step_id"]): item
             for item in self.repository.step_runs(run_id)
+        }
+        prior_steps = {
+            key: item for key, item in persisted_steps.items()
             if item["status"] in {"complete", "skipped"}
         }
         environment: dict[str, Any] = {"inputs": dict(run.get("input") or {})}
@@ -210,6 +277,22 @@ class FlowExecutor:
                 module = str(step["module"])
                 operation = str(step["operation"])
                 descriptor = operations[(module, operation)]
+                persisted = persisted_steps.get(step_id)
+                if persisted and persisted.get("status") == "waiting":
+                    try:
+                        output = self._resume_waiting_step(run_id, step, persisted)
+                    except FlowRunDeferred:
+                        raise
+                    except Exception as exc:
+                        self.repository.finish_step(
+                            run_id, step_id, index, "failed", error=str(exc),
+                        )
+                        raise
+                    self.repository.finish_step(
+                        run_id, step_id, index, "complete", output=output,
+                    )
+                    environment[step_id] = {"status": "complete", "output": output}
+                    continue
                 self.repository.start_step(
                     run_id, step_id, index, module, operation,
                     str(step.get("connection_id") or "") or None,
@@ -239,9 +322,22 @@ class FlowExecutor:
                             "result": compare_values(left, str(config["operator"]), right),
                         }
                     elif module == "core" and operation == "delay":
-                        seconds = max(0.0, min(300.0, float(config.get("seconds") or 0)))
-                        time.sleep(seconds)
-                        output = {"waited_seconds": seconds}
+                        seconds = max(
+                            0.0, min(30 * 24 * 60 * 60, float(config.get("seconds") or 0)),
+                        )
+                        if seconds > 0:
+                            wake_at_ms = int(time.time() * 1000 + seconds * 1000)
+                            self.repository.wait_step(run_id, step_id, index, output={
+                                "wait": {
+                                    "type": "delay", "seconds": seconds,
+                                    "wake_at_ms": wake_at_ms,
+                                },
+                            })
+                            self._defer(
+                                run_id, max(250, int(seconds * 1000)),
+                                "flow delay scheduled",
+                            )
+                        output = {"waited_seconds": 0.0}
                     else:
                         context = OperationContext(
                             account_id=account_id,
@@ -249,8 +345,27 @@ class FlowExecutor:
                             operation_id=operation_id, run_id=run_id, step_id=step_id,
                             connection_id=str(step.get("connection_id") or "") or None,
                             inputs=dict(run.get("input") or {}), checkpoint=checkpoint,
+                            principal=dict(principal),
                         )
                         output = self.registry.execute(module, operation, context, config)
+                        if isinstance(output, AwaitChild):
+                            self.repository.wait_step(run_id, step_id, index, output={
+                                "wait": {
+                                    "type": "child", "work_key": output.work_key,
+                                    "poll_after_ms": output.poll_after_ms,
+                                    "accepted": dict(output.accepted),
+                                },
+                            })
+                            checkpoint("flow-child-wait", {
+                                "run_id": run_id, "step_id": step_id,
+                                "work_key": output.work_key,
+                            })
+                            self._defer(
+                                run_id, output.poll_after_ms,
+                                f"flow is waiting for child operation {output.work_key}",
+                            )
+                except FlowRunDeferred:
+                    raise
                 except Exception as exc:
                     self.repository.finish_step(
                         run_id, step_id, index, "failed", error=str(exc),
@@ -269,6 +384,8 @@ class FlowExecutor:
             }
             self.repository.finish_run(run_id, "complete", result=result)
             return result
+        except FlowRunDeferred:
+            raise
         except Exception as exc:
             self.repository.finish_run(run_id, "failed", error=str(exc))
             raise

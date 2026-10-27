@@ -97,7 +97,7 @@ from control_api.flows import (
     DomainProviderResourceNotFound, FileBlobSpool,
     FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, MaintenanceScheduleRunner,
-    MaintenanceScheduleServices, NotificationFlowServices,
+    MaintenanceScheduleServices, NotificationFlowServices, OperationFlowServices,
     NotificationResourceNotFound, OperationRegistry, PanelAPIBudget,
     PanelFlowServices,
     PanelScheduleRunner, PanelScheduleServices, RoutingFlowServices,
@@ -3773,6 +3773,7 @@ exec sudo "$tmp"
             client_factory=RadarClient,
             current_config_probes=current_subscription_config_probes,
         ),
+        operations=OperationFlowServices(store=store),
     )
 
     def flow_principal(account_id: str) -> dict[str, Any] | None:
@@ -3790,12 +3791,39 @@ exec sudo "$tmp"
             "panel_ids": list(account.get("panel_ids") or []),
         }
 
+    def flow_child_job(work_key: str) -> dict[str, Any] | None:
+        job = store.reconciliation_job(work_key)
+        if job is None:
+            return None
+        result: dict[str, Any] = {}
+        operation_id = str(job.get("operation_id") or "")
+        if operation_id:
+            operation = store.operation(operation_id)
+            operation_status = str((operation or {}).get("status") or "")
+            if str(job.get("status") or "") == "succeeded" and operation_status not in {
+                "succeeded", "failed", "interrupted",
+            }:
+                return {
+                    "status": "running", "result": {},
+                    "error": None,
+                }
+            retained = (operation or {}).get("result")
+            if isinstance(retained, dict):
+                nested = retained.get("result")
+                result = dict(nested) if isinstance(nested, dict) else dict(retained)
+        return {
+            "status": str(job.get("status") or ""),
+            "result": result,
+            "error": job.get("error"),
+        }
+
     flow_executor = FlowExecutor(
         flow_repository, flow_operations,
         lambda principal: build_module_catalog(
             principal=principal, connections=flow_connections(principal),
         ),
         flow_principal,
+        child_job=flow_child_job,
     )
 
     def enqueue_flow_run(run: dict[str, Any]) -> dict[str, Any]:

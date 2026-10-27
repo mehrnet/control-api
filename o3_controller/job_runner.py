@@ -7,6 +7,7 @@ from typing import Any
 
 from .reconcile import AgentRequestError
 from .store import LostJobLease
+from control_api.flows.executor import FlowRunDeferred
 
 
 class JobLeaseHeartbeat:
@@ -104,6 +105,20 @@ def execute_claimed_job(store: Any, job: dict[str, Any], lane: str, dispatch: An
             details={"work_key": job["work_key"], "queue_status": queue_status, "lane": lane},
         )
         return False
+    except FlowRunDeferred as exc:
+        try:
+            queue_status = store.finish_reconciliation_job(
+                job["work_key"], int(job["claimed_generation"]),
+                claim_token=str(job["claim_token"]), lease_epoch=int(job["lease_epoch"]),
+                error=str(exc), transient_retry_ms=exc.retry_after_ms,
+            )
+        except LostJobLease:
+            queue_status = "lease-lost"
+        store.finish_operation(operation_id, "waiting", result={
+            "queue_status": queue_status, "work_key": job["work_key"],
+            "retry_after_ms": exc.retry_after_ms,
+        })
+        healthy = queue_status == "pending"
     except AgentRequestError as exc:
         retry_ms = max(1_000, int((exc.retry_after or 5.0) * 1000))
         try:

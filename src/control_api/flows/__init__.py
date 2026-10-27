@@ -8,6 +8,7 @@ from .controller_bindings import (
     DNSFlowServices,
     MaintenanceFlowServices,
     NotificationFlowServices,
+    OperationFlowServices,
     PanelFlowServices,
     RadarFlowServices,
     RoutingFlowServices,
@@ -16,7 +17,9 @@ from .controller_bindings import (
     register_controller_operations,
 )
 from .compute_operations import enqueue_compute_operation
-from .executor import FlowExecutor, OperationContext, OperationRegistry
+from .executor import (
+    AwaitChild, FlowExecutor, FlowRunDeferred, OperationContext, OperationRegistry,
+)
 from .maintenance_schedules import (
     MaintenanceScheduleRunner,
     MaintenanceScheduleServices,
@@ -59,10 +62,13 @@ __all__ = [
     "FlowRepository",
     "FlowService",
     "FlowExecutor",
+    "FlowRunDeferred",
+    "AwaitChild",
     "OperationContext",
     "OperationRegistry",
     "MaintenanceFlowServices",
     "NotificationFlowServices",
+    "OperationFlowServices",
     "NotificationResourceNotFound",
     "MaintenanceScheduleRunner",
     "MaintenanceScheduleServices",

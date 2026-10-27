@@ -170,6 +170,16 @@ def validate_definition(
                         "path": f"{path}.config.left.ref",
                         "message": "The condition reference must start with an earlier step ID.",
                     })
+        if module_id == "core" and operation_id == "delay":
+            try:
+                seconds = float(config.get("seconds"))
+            except (TypeError, ValueError):
+                seconds = -1
+            if seconds < 0 or seconds > 30 * 24 * 60 * 60:
+                errors.append({
+                    "path": f"{path}.config.seconds",
+                    "message": "Delay must be between 0 seconds and 30 days.",
+                })
         when = raw.get("when")
         if when is not None:
             if not isinstance(when, dict):

@@ -7,7 +7,7 @@ from control_api.flows.compute_operations import (
     ComputeFlowServices, register_compute_operations,
 )
 from control_api.flows.dns_operations import DNSFlowServices, register_dns_operations
-from control_api.flows.executor import OperationContext, OperationRegistry
+from control_api.flows.executor import AwaitChild, OperationContext, OperationRegistry
 
 
 def context(connection_id: str) -> OperationContext:
@@ -53,6 +53,38 @@ def test_dns_records_read_is_bound_to_selected_provider_and_retained_zone() -> N
             "domains", "records.list", context("compute:provider-a"),
             {"zone_id": "zone-a"},
         )
+
+
+def test_dns_record_flow_mutation_only_accepts_a_leased_child_job() -> None:
+    providers = Mock()
+    providers.list.return_value = [{"id": "provider-a"}]
+    providers.domains.return_value = [{"zone_id": "zone-a", "present": True}]
+    providers.validate_record.return_value = {
+        "type": "A", "name": "edge", "content": "192.0.2.20",
+    }
+    store = Mock()
+    store.operation_by_correlation.return_value = None
+    store.start_operation.return_value = "operation-dns"
+    store.enqueue_reconciliation.return_value = {
+        "work_key": "domain-provider:record-create:provider-a:run-a:step-a",
+        "generation": 1,
+    }
+    registry = OperationRegistry()
+    register_dns_operations(registry, services=DNSFlowServices(
+        store=store, zone_dns=Mock(), providers=providers,
+    ))
+
+    result = registry.execute(
+        "domains", "records.upsert", context("domain:provider-a"),
+        {"zone_id": "zone-a", "record": {
+            "type": "A", "name": "edge", "content": "192.0.2.20",
+        }},
+    )
+
+    assert isinstance(result, AwaitChild)
+    assert result.work_key.startswith("domain-provider:record-create:provider-a:")
+    store.enqueue_reconciliation.assert_called_once()
+    providers.create_record.assert_not_called()
 
 
 def test_compute_instances_read_is_bound_to_selected_provider() -> None:
@@ -103,5 +135,7 @@ def test_provider_read_operations_are_executable_in_authorized_catalog() -> None
     assert operations["domains"]["records.list"]["executable"] is True
     assert operations["compute"]["instances.list"]["executable"] is True
     assert operations["servers"]["status.read"]["executable"] is True
-    assert operations["domains"]["records.upsert"]["executable"] is False
+    assert operations["domains"]["records.upsert"]["executable"] is True
+    assert operations["domains"]["records.delete"]["executable"] is True
+    assert operations["servers"]["reconcile.request"]["executable"] is True
     assert operations["compute"]["instances.power"]["executable"] is False
