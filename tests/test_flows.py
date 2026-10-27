@@ -319,7 +319,8 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     certificates = Mock()
     certificates.issue.return_value = {"status": "issued"}
     cleanup_orphans = Mock(return_value={"removed": 2, "failures": []})
-    run_maintenance = Mock(return_value={"status": "ok"})
+    run_housekeeping = Mock(return_value={"status": "ok", "kind": "housekeeping"})
+    run_audit = Mock(return_value={"status": "ok", "kind": "audit"})
     refresh_provider_cache = Mock(return_value={"failures": []})
     monitor_recovery_drills = Mock(return_value={"healthy": True})
     process_probe_availability = Mock(return_value={"actions": 1, "failures": []})
@@ -417,7 +418,8 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
             store=store,
             certificates=certificates,
             cleanup_orphan_panel_nodes=cleanup_orphans,
-            run_maintenance=run_maintenance,
+            run_housekeeping=run_housekeeping,
+            run_audit=run_audit,
             refresh_provider_cache=refresh_provider_cache,
             monitor_recovery_drills=monitor_recovery_drills,
             process_probe_availability=process_probe_availability,
@@ -601,13 +603,20 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
         "claimed_generation": 1, "payload": {},
     }, "operation", lambda phase, details: None)
     assert handled and cleanup["removed"] == 2
-    handled, maintained = executor.dispatch_job({
-        "kind": "maintenance.run", "work_key": "maintenance:periodic",
+    handled, housekeeping = executor.dispatch_job({
+        "kind": "maintenance.housekeeping", "work_key": "maintenance:housekeeping",
         "claimed_generation": 1, "scope_id": "maintenance",
-        "payload": {"force_deep": False},
+        "payload": {},
     }, "operation", lambda phase, details: None)
-    assert handled and maintained["status"] == "ok"
-    run_maintenance.assert_called_once_with(force_deep=False)
+    assert handled and housekeeping["kind"] == "housekeeping"
+    run_housekeeping.assert_called_once_with()
+    handled, audit_result = executor.dispatch_job({
+        "kind": "maintenance.audit", "work_key": "maintenance:audit",
+        "claimed_generation": 1, "scope_id": "maintenance-audit",
+        "payload": {},
+    }, "operation", lambda phase, details: None)
+    assert handled and audit_result["kind"] == "audit"
+    run_audit.assert_called_once_with()
     handled, refreshed = executor.dispatch_job({
         "kind": "provider-cache.refresh", "work_key": "provider-cache:refresh",
         "claimed_generation": 1, "scope_id": "providers", "payload": {},

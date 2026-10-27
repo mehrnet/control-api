@@ -86,7 +86,7 @@ def test_fingerprint_and_node_health_schedules_only_enqueue_typed_jobs() -> None
 def test_maintenance_scheduler_only_enqueues_typed_job() -> None:
     store = Mock()
     store.enqueue_reconciliation.return_value = {
-        "work_key": "maintenance:periodic",
+        "work_key": "maintenance:housekeeping",
     }
     value = MaintenanceScheduleRunner(MaintenanceScheduleServices(
         store=store,
@@ -96,7 +96,28 @@ def test_maintenance_scheduler_only_enqueues_typed_job() -> None:
     ))
     value.maintenance()
     assert store.enqueue_reconciliation.call_args.args[:2] == (
-        "maintenance:periodic", "maintenance.run",
+        "maintenance:housekeeping", "maintenance.housekeeping",
+    )
+
+
+def test_maintenance_audit_scheduler_uses_persisted_cadence() -> None:
+    store = Mock()
+    store.controller_setting.return_value = 0
+    store.enqueue_reconciliation.return_value = {
+        "work_key": "maintenance:audit",
+    }
+    value = MaintenanceScheduleRunner(MaintenanceScheduleServices(
+        store=store,
+        settings=SimpleNamespace(
+            maintenance_interval_seconds=60,
+            deep_audit_interval_seconds=300,
+        ),
+        stop_event=OneCycleStop(stop_after=0),
+        enqueue_certificate=Mock(),
+    ))
+    value.audit()
+    assert store.enqueue_reconciliation.call_args.args[:2] == (
+        "maintenance:audit", "maintenance.audit",
     )
 
 

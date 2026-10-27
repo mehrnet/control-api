@@ -410,11 +410,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     stop_event = threading.Event()
     background_workers: list[threading.Thread] = []
     worker_supervisor: threading.Thread | None = None
-    persisted_audit_ms = int(store.controller_setting("last_deep_audit_ms", 0) or 0)
-    persisted_audit_age = max(0.0, time.time() - persisted_audit_ms / 1000)
-    last_deep_audit = (
-        time.monotonic() - persisted_audit_age if persisted_audit_ms else 0.0
-    )
     app = FastAPI(title="O3 Controller", version="0.1.0", docs_url=None, redoc_url=None)
     process_started_at = time.time()
     leadership = WorkerLeadership(
@@ -1645,25 +1640,14 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         enqueue_panel_scan=enqueue_panel_scan,
     ))
 
-    def maintenance_once(*, force_deep: bool = False) -> dict[str, Any]:
-        nonlocal last_deep_audit
-        if not maintenance_lock.acquire(blocking=False):
-            return {"status": "busy"}
-        maintenance_started = time.monotonic()
-        deep_audit = (
-            force_deep
-            or last_deep_audit == 0
-            or maintenance_started - last_deep_audit >= settings.deep_audit_interval_seconds
-        )
+    def maintenance_housekeeping_once() -> dict[str, Any]:
+        started = time.monotonic()
         store.record_worker_health(
-            "maintenance", started_at=datetime.now(timezone.utc).isoformat(),
-            details={"deep_audit": deep_audit},
+            "maintenance-housekeeping",
+            started_at=datetime.now(timezone.utc).isoformat(),
         )
-        report: dict[str, Any] = {
-            "status": "ok", "zones": [], "dns": [], "failures": [],
-            "warnings": [], "timings_ms": {},
-        }
         try:
+            report: dict[str, Any] = {}
             report["operations_pruned"] = store.prune_operations(
                 retention_days=30, keep_latest=2000
             )
@@ -1705,23 +1689,36 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 store.save_controller_setting("storage_accounting_last_ms", now_ms)
             else:
                 report["storage_accounting"] = {"status": "cached"}
-            # Event-triggered jobs own normal convergence. Between safety
-            # audits, maintenance performs local housekeeping only; it must
-            # not repeatedly walk every agent, panel and DNS zone while the
-            # desired state is unchanged.
-            if not deep_audit:
-                report["audit"] = "deferred"
-                report["finished_at"] = datetime.now(timezone.utc).isoformat()
-                report["timings_ms"]["total"] = round(
-                    (time.monotonic() - maintenance_started) * 1000
-                )
-                app.state.o3_last_maintenance = report
-                store.record_worker_health(
-                    "maintenance", success=True,
-                    duration_ms=report["timings_ms"]["total"],
-                    details={"deep_audit": False, "timings_ms": report["timings_ms"]},
-                )
-                return report
+            report["status"] = "ok"
+            report["finished_at"] = datetime.now(timezone.utc).isoformat()
+            duration_ms = round((time.monotonic() - started) * 1000)
+            store.record_worker_health(
+                "maintenance-housekeeping", success=True,
+                duration_ms=duration_ms, details=report,
+            )
+            return report
+        except Exception as exc:
+            store.record_worker_health(
+                "maintenance-housekeeping", success=False,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error=str(exc),
+            )
+            raise
+
+    def maintenance_audit_once() -> dict[str, Any]:
+        if not maintenance_lock.acquire(blocking=False):
+            return {"status": "busy"}
+        maintenance_started = time.monotonic()
+        deep_audit = True
+        store.record_worker_health(
+            "maintenance", started_at=datetime.now(timezone.utc).isoformat(),
+            details={"deep_audit": deep_audit},
+        )
+        report: dict[str, Any] = {
+            "status": "ok", "zones": [], "dns": [], "failures": [],
+            "warnings": [], "timings_ms": {},
+        }
+        try:
             # Re-evaluate direct route placement from the latest inventory so
             # newly added/removed servers are reflected without operator work.
             stage_started = time.monotonic()
@@ -2024,7 +2021,6 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                             "status": "deferred",
                             "reason": "no healthy retained non-active plan",
                         }
-                last_deep_audit = time.monotonic()
                 store.save_controller_setting(
                     "last_deep_audit_ms", int(time.time() * 1000)
                 )
@@ -2669,6 +2665,10 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 "maintenance-scheduler", maintenance_schedules.maintenance,
             )
             app.state.o3_maintenance = worker
+            worker = start_worker(
+                "maintenance-audit-scheduler", maintenance_schedules.audit,
+            )
+            app.state.o3_maintenance_audit = worker
 
     def stop_scanner() -> bool:
         app.state.o3_draining = True
@@ -2839,8 +2839,14 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "inventory": max(900, settings.scan_interval_seconds * 3),
             "panel-fingerprints": max(300, settings.scan_interval_seconds * 3),
             "maintenance": max(300, settings.maintenance_interval_seconds * 3),
+            "maintenance-housekeeping": max(
+                300, settings.maintenance_interval_seconds * 3,
+            ),
             "maintenance-scheduler": max(
                 300, settings.maintenance_interval_seconds * 3,
+            ),
+            "maintenance-audit-scheduler": max(
+                900, settings.deep_audit_interval_seconds * 3,
             ),
         }
         cadence.update({f"reconciliation-{lane}": 90 for lane in RECONCILIATION_LANES})
@@ -2865,7 +2871,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 required_workers.add("panel-fingerprints")
             if settings.maintenance_interval_seconds > 0:
                 required_workers.add("maintenance")
+                required_workers.add("maintenance-housekeeping")
                 required_workers.add("maintenance-scheduler")
+                required_workers.add("maintenance-audit-scheduler")
         worker_fresh, missing_workers = evaluate_worker_freshness(
             worker_rows, required_workers=required_workers,
             cadence=cadence, now=now,
@@ -5171,7 +5179,8 @@ exec sudo "$tmp"
             store=store,
             certificates=certificates,
             cleanup_orphan_panel_nodes=cleanup_orphan_panel_nodes,
-            run_maintenance=maintenance_once,
+            run_housekeeping=maintenance_housekeeping_once,
+            run_audit=maintenance_audit_once,
             refresh_provider_cache=refresh_server_provider_cache_once,
             monitor_recovery_drills=monitor_recovery_drills_once,
             process_probe_availability=process_probe_availability_once,
@@ -6999,9 +7008,30 @@ exec sudo "$tmp"
             "generation": job["generation"], "panel_id": panel_id,
         }
 
-    @app.post(prefix + "/api/v1/maintenance")
+    @app.post(prefix + "/api/v1/maintenance", status_code=202)
     def run_maintenance() -> dict[str, Any]:
-        return maintenance_once(force_deep=True)
+        housekeeping = store.enqueue_reconciliation(
+            "maintenance:housekeeping", "maintenance.housekeeping",
+            scope_type="controller", scope_id="maintenance",
+            trigger="operator.maintenance", priority=90, payload={},
+            reason="operator requested controller housekeeping", max_attempts=3,
+        )
+        audit = store.enqueue_reconciliation(
+            "maintenance:audit", "maintenance.audit",
+            scope_type="controller", scope_id="maintenance-audit",
+            trigger="operator.maintenance", priority=90, payload={},
+            reason="operator requested infrastructure consistency audit",
+            max_attempts=3, depends_on=[housekeeping["work_key"]],
+        )
+        return {
+            "status": "queued",
+            "jobs": [
+                {"work_key": housekeeping["work_key"],
+                 "generation": housekeeping["generation"]},
+                {"work_key": audit["work_key"],
+                 "generation": audit["generation"]},
+            ],
+        }
 
     @app.get(prefix + "/api/v1/panels")
     def panels(request: Request) -> dict[str, Any]:

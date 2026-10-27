@@ -29,14 +29,14 @@ class MaintenanceScheduleRunner:
             started = time.monotonic()
             try:
                 job = service.store.enqueue_reconciliation(
-                    "maintenance:periodic",
-                    "maintenance.run",
+                    "maintenance:housekeeping",
+                    "maintenance.housekeeping",
                     scope_type="controller",
                     scope_id="maintenance",
                     trigger="scheduled.maintenance",
                     priority=10,
-                    payload={"force_deep": False},
-                    reason="scheduled controller maintenance",
+                    payload={},
+                    reason="scheduled controller database housekeeping",
                     max_attempts=3,
                 )
                 service.store.record_worker_health(
@@ -56,6 +56,27 @@ class MaintenanceScheduleRunner:
                 service.settings.maintenance_interval_seconds,
             ):
                 return
+
+    def audit(self) -> None:
+        service = self.services
+        interval = max(300, int(service.settings.deep_audit_interval_seconds))
+        last_ms = int(
+            service.store.controller_setting("last_deep_audit_ms", 0) or 0
+        )
+        age_seconds = max(0.0, time.time() - last_ms / 1000) if last_ms else interval
+        delay = max(0.0, interval - age_seconds)
+        if delay and service.stop_event.wait(delay):
+            return
+        self._periodic_job(
+            worker="maintenance-audit-scheduler",
+            work_key="maintenance:audit",
+            kind="maintenance.audit",
+            scope_id="maintenance-audit",
+            trigger="scheduled.maintenance-audit",
+            reason="scheduled infrastructure consistency audit",
+            interval_seconds=interval,
+            priority=15,
+        )
 
     def certificates(self) -> None:
         service = self.services

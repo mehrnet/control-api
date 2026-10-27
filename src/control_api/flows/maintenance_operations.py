@@ -11,7 +11,8 @@ class MaintenanceFlowServices:
     store: Any
     certificates: Any
     cleanup_orphan_panel_nodes: Callable[..., dict[str, Any]]
-    run_maintenance: Callable[..., dict[str, Any]]
+    run_housekeeping: Callable[[], dict[str, Any]]
+    run_audit: Callable[[], dict[str, Any]]
     refresh_provider_cache: Callable[[], dict[str, Any]]
     monitor_recovery_drills: Callable[[], dict[str, Any]]
     process_probe_availability: Callable[[], dict[str, Any]]
@@ -47,11 +48,15 @@ def register_maintenance_operations(
             raise RuntimeError(str(result["failures"][0].get("error")))
         return result
 
-    def run_maintenance(context: OperationContext,
-                        payload: dict[str, Any]) -> dict[str, Any]:
-        force_deep = bool(payload.get("force_deep"))
-        context.mark("maintenance-run", {"force_deep": force_deep})
-        return services.run_maintenance(force_deep=force_deep)
+    def run_housekeeping(context: OperationContext,
+                         payload: dict[str, Any]) -> dict[str, Any]:
+        context.mark("maintenance-housekeeping", {})
+        return services.run_housekeeping()
+
+    def run_audit(context: OperationContext,
+                  payload: dict[str, Any]) -> dict[str, Any]:
+        context.mark("maintenance-audit", {})
+        return services.run_audit()
 
     def refresh_provider_cache(context: OperationContext,
                                payload: dict[str, Any]) -> dict[str, Any]:
@@ -75,7 +80,8 @@ def register_maintenance_operations(
 
     registry.register("certificates", "issue", issue_certificate)
     registry.register("maintenance", "cleanup-orphans", cleanup_orphans)
-    registry.register("maintenance", "run", run_maintenance)
+    registry.register("maintenance", "housekeeping", run_housekeeping)
+    registry.register("maintenance", "audit", run_audit)
     registry.register("maintenance", "provider-cache.refresh", refresh_provider_cache)
     registry.register("maintenance", "recovery-drills.monitor", monitor_recovery_drills)
     registry.register(
@@ -88,7 +94,10 @@ def register_maintenance_operations(
     registry.bind_job_kind(
         "cleanup.orphans", "maintenance", "cleanup-orphans",
     )
-    registry.bind_job_kind("maintenance.run", "maintenance", "run")
+    registry.bind_job_kind(
+        "maintenance.housekeeping", "maintenance", "housekeeping",
+    )
+    registry.bind_job_kind("maintenance.audit", "maintenance", "audit")
     registry.bind_job_kind(
         "provider-cache.refresh", "maintenance", "provider-cache.refresh",
     )
