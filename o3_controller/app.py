@@ -96,7 +96,8 @@ from .radar import (
 from control_api.flows import (
     DNSFlowServices, FlowExecutor, FlowRepository, FlowService,
     MaintenanceFlowServices, OperationRegistry, PanelFlowServices,
-    RoutingFlowServices, ScopeFlowServices, ServerFlowServices, build_module_catalog,
+    PanelScheduleRunner, PanelScheduleServices, RoutingFlowServices,
+    ScopeFlowServices, ServerFlowServices, build_module_catalog,
     create_flow_router, register_controller_operations,
 )
 
@@ -1638,174 +1639,12 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         )
         return scan_id
 
-    def scan_loop() -> None:
-        # Known O3 mutations enqueue panel.scan immediately.  The slower audit
-        # below catches direct edits in Marzban, PasarGuard, and 3x-ui.
-        #
-        # Do not call ``scan_all`` here.  That legacy path performs I/O
-        # outside the panel lane and could therefore overlap an already queued
-        # targeted scan/fingerprint for the same upstream panel.  A busy 3x-ui
-        # master then receives duplicate inventory reads precisely while an
-        # integration is creating clients.  One durable job per panel gives us
-        # the same audit coverage while preserving the per-panel exclusion
-        # lease, coalescing, retries and backoff.
-        audit_interval = max(
-            300, settings.deep_audit_interval_seconds,
-            settings.scan_interval_seconds,
-        )
-        while not stop_event.wait(audit_interval):
-            started = time.monotonic()
-            scheduled: list[str] = []
-            failures: list[dict[str, str]] = []
-            try:
-                for panel in store.panel_configs():
-                    try:
-                        job = enqueue_panel_scan(
-                            panel.id,
-                            trigger="scheduled.deep-audit",
-                            reason="scheduled independent panel inventory audit",
-                            # Leave operator repairs and externally observed
-                            # changes ahead of this safety-net audit.
-                            priority=15,
-                        )
-                        scheduled.append(str(job["work_key"]))
-                    except Exception as exc:
-                        failures.append({"panel_id": panel.id, "error": str(exc)})
-                store.record_worker_health(
-                    "scanner", success=not failures,
-                    duration_ms=round((time.monotonic() - started) * 1000),
-                    error=failures[0]["error"] if failures else None,
-                    details={
-                        "mode": "queued-per-panel",
-                        "scheduled": scheduled,
-                        "failures": failures,
-                    },
-                )
-            except Exception as exc:
-                # A scheduling failure must never stop future audits. Existing
-                # inventory generations and queued panel jobs remain intact.
-                store.record_worker_health(
-                    "scanner", success=False,
-                    duration_ms=round((time.monotonic() - started) * 1000),
-                    error=str(exc), details={"mode": "queued-per-panel"},
-                )
-
-    def fingerprint_loop() -> None:
-        """Stagger cheap external-change probes across the configured interval."""
-        if stop_event.wait(20):
-            return
-        while not stop_event.is_set():
-            started = time.monotonic()
-            panels = list(store.panel_configs())
-            if not panels:
-                if stop_event.wait(max(30, settings.scan_interval_seconds)):
-                    return
-                continue
-            spacing = max(10.0, settings.scan_interval_seconds / len(panels))
-            store.record_worker_health(
-                "panel-fingerprints",
-                started_at=datetime.now(timezone.utc).isoformat(),
-                details={"panels_total": len(panels), "panels_scheduled": 0},
-            )
-            for index, panel in enumerate(panels, 1):
-                try:
-                    store.enqueue_reconciliation(
-                        f"panel-fingerprint:{panel.id}", "panel.fingerprint",
-                        scope_type="panel", scope_id=panel.id,
-                        trigger="external.change.poll", priority=20,
-                        payload={"panel_id": panel.id},
-                        reason="scheduled lightweight external-change probe",
-                        max_attempts=3,
-                    )
-                    store.record_worker_health(
-                        "panel-fingerprints", success=True,
-                        duration_ms=round((time.monotonic() - started) * 1000),
-                        details={"panels_total": len(panels),
-                                 "panels_scheduled": index,
-                                 "last_panel_id": panel.id,
-                                 "spacing_seconds": spacing},
-                    )
-                except sqlite3.Error as exc:
-                    # A busy writer is transient. Record it and continue the
-                    # durable scheduler instead of losing this worker forever.
-                    try:
-                        store.record_worker_health(
-                            "panel-fingerprints", success=False, error=str(exc),
-                            details={"last_panel_id": panel.id},
-                        )
-                    except sqlite3.Error:
-                        pass
-                if stop_event.wait(spacing):
-                    return
-
-    def panel_freshness_loop() -> None:
-        """Turn persisted per-panel deadlines into isolated durable scans."""
-        while not stop_event.is_set():
-            started = time.monotonic()
-            scheduled = []
-            failures = []
-            try:
-                for head in store.due_panel_inventories(limit=100):
-                    panel_id = str(head["panel_id"])
-                    work_key = f"panel-scan:{panel_id}"
-                    if store.reconciliation_job_status(work_key) in {"pending", "running"}:
-                        continue
-                    try:
-                        job = enqueue_panel_scan(
-                            panel_id, trigger="panel.freshness.due",
-                            reason=(
-                                "panel inventory has no published generation"
-                                if head.get("state") == "missing"
-                                else "panel inventory freshness deadline elapsed"
-                            ),
-                            priority=45,
-                        )
-                        scheduled.append(job["work_key"])
-                    except Exception as exc:
-                        failures.append({"panel_id": panel_id, "error": str(exc)})
-                store.record_worker_health(
-                    "panel-freshness", success=not failures,
-                    duration_ms=round((time.monotonic() - started) * 1000),
-                    error=failures[0]["error"] if failures else None,
-                    details={"scheduled": scheduled, "failures": failures},
-                )
-            except Exception as exc:
-                store.record_worker_health(
-                    "panel-freshness", success=False,
-                    duration_ms=round((time.monotonic() - started) * 1000),
-                    error=str(exc),
-                )
-            if stop_event.wait(15):
-                return
-
-    def panel_node_health_loop() -> None:
-        """Schedule control/data-plane audits independently of panel scans."""
-        if stop_event.wait(20):
-            return
-        while not stop_event.is_set():
-            started = time.monotonic()
-            scheduled: list[str] = []
-            failures: list[dict[str, str]] = []
-            for panel in store.panel_configs():
-                try:
-                    job = store.enqueue_reconciliation(
-                        f"panel-node-audit:{panel.id}", "panel.node-audit",
-                        scope_type="panel", scope_id=panel.id,
-                        trigger="scheduled.node-health", priority=75,
-                        payload={"panel_id": panel.id}, max_attempts=3,
-                        reason="scheduled independent master/agent node health audit",
-                    )
-                    scheduled.append(str(job["work_key"]))
-                except Exception as exc:
-                    failures.append({"panel_id": panel.id, "error": str(exc)})
-            store.record_worker_health(
-                "panel-node-health", success=not failures,
-                duration_ms=round((time.monotonic() - started) * 1000),
-                error=failures[0]["error"] if failures else None,
-                details={"scheduled": scheduled, "failures": failures},
-            )
-            if stop_event.wait(60):
-                return
+    panel_schedules = PanelScheduleRunner(PanelScheduleServices(
+        store=store,
+        settings=settings,
+        stop_event=stop_event,
+        enqueue_panel_scan=enqueue_panel_scan,
+    ))
 
     def maintenance_once(*, force_deep: bool = False) -> dict[str, Any]:
         nonlocal last_deep_audit
@@ -2844,9 +2683,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             reconciliation_workers[lane] = tuple(workers)
         app.state.o3_reconciliation = reconciliation_workers
         if settings.observation_only:
-            worker = start_worker("scanner", scan_loop)
+            worker = start_worker("scanner", panel_schedules.inventory_audit)
             app.state.o3_scanner = worker
-            worker = start_worker("panel-freshness", panel_freshness_loop)
+            worker = start_worker(
+                "panel-freshness", panel_schedules.inventory_freshness,
+            )
             app.state.o3_panel_freshness = worker
             store.record_worker_health(
                 "observation-only", success=True,
@@ -2871,13 +2712,19 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         worker = start_worker("recovery-drill-monitor", recovery_drill_monitor_loop)
         app.state.o3_recovery_drill_monitor = worker
         if settings.scan_interval_seconds > 0:
-            worker = start_worker("scanner", scan_loop)
+            worker = start_worker("scanner", panel_schedules.inventory_audit)
             app.state.o3_scanner = worker
-            worker = start_worker("panel-fingerprints", fingerprint_loop)
+            worker = start_worker(
+                "panel-fingerprints", panel_schedules.fingerprints,
+            )
             app.state.o3_panel_fingerprints = worker
-            worker = start_worker("panel-freshness", panel_freshness_loop)
+            worker = start_worker(
+                "panel-freshness", panel_schedules.inventory_freshness,
+            )
             app.state.o3_panel_freshness = worker
-            worker = start_worker("panel-node-health", panel_node_health_loop)
+            worker = start_worker(
+                "panel-node-health", panel_schedules.node_health,
+            )
             app.state.o3_panel_node_health = worker
         if settings.maintenance_interval_seconds > 0:
             worker = start_worker("maintenance", maintenance_loop)

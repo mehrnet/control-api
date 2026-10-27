@@ -12,6 +12,7 @@ from .controller_bindings import (
     register_controller_operations,
 )
 from .executor import FlowExecutor, OperationContext, OperationRegistry
+from .panel_schedules import PanelScheduleRunner, PanelScheduleServices
 from .repository import FlowRepository
 from .service import FlowService
 
@@ -24,6 +25,8 @@ __all__ = [
     "OperationRegistry",
     "MaintenanceFlowServices",
     "PanelFlowServices",
+    "PanelScheduleRunner",
+    "PanelScheduleServices",
     "RoutingFlowServices",
     "ServerFlowServices",
     "ScopeFlowServices",
