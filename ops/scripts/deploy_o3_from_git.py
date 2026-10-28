@@ -698,7 +698,14 @@ def deploy_release(release: Path, revision: str, *, dry_run: bool) -> None:
     if image:
         env["O3_IMAGE"] = image
         env["O3_IMAGE_DIGEST"] = controller_image_digest(image)
-    run(*command, cwd=release, env=env)
+    completed = run(
+        *command, cwd=release, env=env, capture=True, check=False,
+    )
+    if completed.returncode:
+        details = (completed.stderr or completed.stdout or "no command output").strip()
+        # Keep the persisted deployment failure useful without allowing an
+        # unbounded child log to inflate state.json and operator messages.
+        raise RuntimeError(f"blue/green promotion failed: {details[-4000:]}")
 
 
 def point_current(release: Path) -> None:

@@ -588,7 +588,10 @@ def test_deploy_uses_prebuilt_image_without_local_build(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         git_deploy, "run",
-        lambda *args, **kwargs: calls.append((args, kwargs)),
+        lambda *args, **kwargs: (
+            calls.append((args, kwargs))
+            or type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        ),
     )
 
     git_deploy.deploy_release(release, revision, dry_run=False)
@@ -597,6 +600,29 @@ def test_deploy_uses_prebuilt_image_without_local_build(tmp_path, monkeypatch):
     assert "--no-build" in args
     assert options["env"]["O3_IMAGE"] == f"o3-controller:{revision}"
     assert options["env"]["O3_IMAGE_DIGEST"] == "sha256:" + "b" * 64
+
+
+def test_deploy_preserves_blue_green_failure_details(tmp_path, monkeypatch):
+    release = tmp_path / "release"
+    (release / "ops/scripts").mkdir(parents=True)
+    (release / "ops/scripts/deploy_o3_blue_green.py").write_text("# runner\n")
+    revision = "3" * 40
+    monkeypatch.setattr(
+        git_deploy, "prepare_controller_image",
+        lambda _revision, _release=None: f"o3-controller:{revision}",
+    )
+    monkeypatch.setattr(git_deploy, "controller_image_digest", lambda _image: "digest")
+    monkeypatch.setattr(
+        git_deploy, "run",
+        lambda *_args, **_kwargs: type("Result", (), {
+            "returncode": 1,
+            "stdout": "",
+            "stderr": "RuntimeError: missing persistent config",
+        })(),
+    )
+
+    with pytest.raises(RuntimeError, match="missing persistent config"):
+        git_deploy.deploy_release(release, revision, dry_run=False)
 
 
 def test_local_git_inbox_trusts_only_its_exact_path(tmp_path, monkeypatch):
