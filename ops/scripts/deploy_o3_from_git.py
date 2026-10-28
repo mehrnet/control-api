@@ -349,7 +349,7 @@ def prepare_agent_release(release: Path, revision: str) -> dict:
             "docker", "run", "--rm",
             "--user", f"{os.getuid()}:{os.getgid()}",
             "-e", "GOCACHE=/tmp/go-build", "-e", "GOMODCACHE=/tmp/go-mod",
-            "-v", f"{release / 'o3-agent'}:/src", "-w", "/src",
+            "-v", f"{release / 'legacy/o3-agent'}:/src", "-w", "/src",
             "golang:1.24", "make", "build-all", f"VERSION={release_id}",
         )
         binaries = {

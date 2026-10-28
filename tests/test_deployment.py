@@ -727,6 +727,7 @@ def test_corrupt_cached_agent_binary_forces_rebuild(tmp_path, monkeypatch):
     result = git_deploy.prepare_agent_release(release, "a" * 40)
 
     assert builds
+    assert f"{release / 'legacy/o3-agent'}:/src" in builds[0]
     assert result["binaries"]["amd64"] == git_deploy.sha256_file(
         destination / "o3-agent-linux-amd64"
     )
