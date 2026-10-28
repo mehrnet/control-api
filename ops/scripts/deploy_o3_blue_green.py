@@ -43,6 +43,11 @@ PROJECT = os.getenv("O3_COMPOSE_PROJECT", "o3-controller")
 DRILL_HISTORY = ROOT / "data/failure-drills.jsonl"
 
 
+def runtime_config_path() -> Path:
+    """Return the persistent config path, independent of source layout."""
+    return ROOT / "config/o3.yaml"
+
+
 def runtime_environment() -> dict[str, str]:
     """Read the production env file without mutating the deployer's process."""
     environment = ROOT / ".env.o3"
@@ -290,7 +295,7 @@ def compose_env(build_id: str | None = None) -> dict[str, str]:
         env.setdefault("O3_IMAGE", f"o3-controller:{build_id}")
     env.update({
         "O3_ENV_FILE": str(ROOT / ".env.o3"),
-        "O3_CONFIG_FILE": str(ROOT / "ops/config/o3.yaml"),
+        "O3_CONFIG_FILE": str(runtime_config_path()),
         "O3_DATA_DIR": str(ROOT / "data"),
     })
     return env
@@ -328,7 +333,7 @@ def preflight(*, require_runtime: bool = True) -> dict[str, object]:
     synchronize_caddy_site_fragment()
     missing = [str(item) for item in (
         COMPOSE, SOURCE / "Dockerfile.o3", ROOT / ".env.o3",
-        ROOT / "ops/config/o3.yaml", ROOT / "data",
+        runtime_config_path(), ROOT / "data",
     ) if not item.exists()]
     if missing:
         raise RuntimeError("deployment files are missing: " + ", ".join(missing))

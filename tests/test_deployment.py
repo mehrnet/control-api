@@ -21,6 +21,16 @@ def _blue_green_state():
     }
 
 
+def test_runtime_config_path_is_independent_from_source_layout(monkeypatch, tmp_path):
+    runtime = tmp_path / "runtime"
+    monkeypatch.setattr(blue_green, "ROOT", runtime)
+
+    environment = blue_green.compose_env()
+
+    assert environment["O3_CONFIG_FILE"] == str(runtime / "config/o3.yaml")
+    assert "/ops/" not in environment["O3_CONFIG_FILE"]
+
+
 def test_synthetic_control_plane_drill_never_mutates_customer_resources():
     result = control_recovery.drill()
     assert result["status"] == "passed"
@@ -201,8 +211,8 @@ def test_preflight_tolerates_one_worker_cadence(monkeypatch, tmp_path):
     for path in ("Dockerfile.o3", ".env.o3"):
         (tmp_path / path).write_text("")
     (tmp_path / "docker-compose.o3.yml").write_text("services: {}\n")
-    (tmp_path / "ops/config").mkdir(parents=True)
-    (tmp_path / "ops/config/o3.yaml").write_text("")
+    (tmp_path / "config").mkdir(parents=True)
+    (tmp_path / "config/o3.yaml").write_text("")
     (tmp_path / "data").mkdir()
     monkeypatch.setattr(blue_green, "SOURCE", tmp_path)
     monkeypatch.setattr(blue_green, "ROOT", tmp_path)
@@ -239,8 +249,8 @@ def test_preflight_accepts_verified_postgres_backup(monkeypatch, tmp_path):
     for path in ("Dockerfile.o3", ".env.o3"):
         (tmp_path / path).write_text("")
     (tmp_path / "docker-compose.o3.yml").write_text("services: {}\n")
-    (tmp_path / "ops/config").mkdir(parents=True)
-    (tmp_path / "ops/config/o3.yaml").write_text("")
+    (tmp_path / "config").mkdir(parents=True)
+    (tmp_path / "config/o3.yaml").write_text("")
     (tmp_path / "data").mkdir()
     backups = tmp_path / "backups"
     backups.mkdir()
@@ -405,8 +415,8 @@ def test_preflight_accepts_only_live_threaded_leader_during_readiness_migration(
     for path in ("Dockerfile.o3", ".env.o3"):
         (tmp_path / path).write_text("")
     (tmp_path / "docker-compose.o3.yml").write_text("services: {}\n")
-    (tmp_path / "ops/config").mkdir(parents=True)
-    (tmp_path / "ops/config/o3.yaml").write_text("")
+    (tmp_path / "config").mkdir(parents=True)
+    (tmp_path / "config/o3.yaml").write_text("")
     (tmp_path / "data").mkdir()
     monkeypatch.setattr(blue_green, "SOURCE", tmp_path)
     monkeypatch.setattr(blue_green, "ROOT", tmp_path)
