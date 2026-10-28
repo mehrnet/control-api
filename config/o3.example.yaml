@@ -13,8 +13,8 @@ edge_promotion_mode: dry-run
 # Inventory-only panel adapters. Prefer api_token in production.
 # For a local panel, base_url can be https://127.0.0.1:8005 with verify_tls: false.
 panels:
-  - id: sanly
-    name: Sanly
+  - id: example-panel
+    name: Example panel
     base_url: https://127.0.0.1:8005
     username: ""
     password: ""
