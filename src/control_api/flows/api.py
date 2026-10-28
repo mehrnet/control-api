@@ -45,6 +45,18 @@ def create_flow_router(
         detail = exc.args[0] if exc.args else "invalid flow"
         return HTTPException(status_code=400, detail=detail)
 
+    def run_controls(value: dict[str, Any]) -> dict[str, Any]:
+        status = str(value.get("status") or "")
+        return {
+            **value,
+            "retryable": value.get("mode") == "execute" and status in {
+                "failed", "enqueue_failed", "cancelled",
+            },
+            "cancellable": value.get("mode") == "execute" and status in {
+                "queued", "waiting", "enqueue_failed",
+            },
+        }
+
     @router.get("/flow-modules")
     def module_catalog(request: Request) -> dict[str, Any]:
         return service.catalog(principal(request))
@@ -120,7 +132,11 @@ def create_flow_router(
     def flow_runs(flow_id: str, request: Request, limit: int = 25) -> dict[str, Any]:
         account = principal(request)
         missing(service.get(account, flow_id))
-        return {"runs": service.repository.runs(service.account_id(account), flow_id, limit)}
+        return {"runs": [
+            run_controls(run) for run in service.repository.runs(
+                service.account_id(account), flow_id, limit,
+            )
+        ]}
 
     @router.get("/flows/{flow_id}/runs/{run_id}")
     def flow_run(flow_id: str, run_id: str, request: Request) -> dict[str, Any]:
@@ -130,7 +146,23 @@ def create_flow_router(
         if run is None or run["account_id"] != service.account_id(account) \
                 or run["flow_id"] != flow_id:
             raise HTTPException(status_code=404, detail="flow run not found")
-        return {**run, "steps": service.repository.step_runs(run_id)}
+        return run_controls({**run, "steps": service.repository.step_runs(run_id)})
+
+    @router.post("/flows/{flow_id}/runs/{run_id}/retry", status_code=202)
+    def retry_flow_run(flow_id: str, run_id: str, request: Request) -> dict[str, Any]:
+        account = principal(request, write=True)
+        try:
+            return run_controls(missing(service.retry_run(account, flow_id, run_id)))
+        except (RuntimeError, ValueError) as exc:
+            raise invalid(exc) from exc
+
+    @router.post("/flows/{flow_id}/runs/{run_id}/cancel")
+    def cancel_flow_run(flow_id: str, run_id: str, request: Request) -> dict[str, Any]:
+        account = principal(request, write=True)
+        try:
+            return run_controls(missing(service.cancel_run(account, flow_id, run_id)))
+        except (RuntimeError, ValueError) as exc:
+            raise invalid(exc) from exc
 
     @router.post("/flow-events/{event_name}", status_code=202)
     async def emit_flow_event(event_name: str, request: Request) -> dict[str, Any]:

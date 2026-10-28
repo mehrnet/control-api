@@ -229,6 +229,21 @@ def register_compute_operations(
             "server_id": data.get("server_id") or data.get("resource_id"),
             "strategy": data.get("strategy") or "preferred_location_then_allocate",
         })
+        # Flow-created payloads always include both safeguards. Preserve the
+        # established internal recovery-job contract when neither key exists.
+        if data.get("dry_run") is True or (
+            "confirm" in data and not bool(data.get("confirm"))
+        ):
+            return {
+                "status": "dry-run",
+                "provider_id": provider_id,
+                "server_id": data.get("server_id") or data.get("resource_id"),
+                "preferred_locations": list(data.get("preferred_locations") or []),
+                "home_location": data.get("home_location"),
+                "assign": bool(data.get("assign", True)),
+                "apply_netplan": bool(data.get("apply_netplan")),
+                "would_execute": True,
+            }
         result: dict[str, Any] = {}
         try:
             result = services.server_providers.find_and_assign_floating_ip(

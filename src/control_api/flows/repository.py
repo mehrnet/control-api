@@ -319,6 +319,33 @@ class FlowRepository:
             if not cursor.rowcount:
                 raise RuntimeError("only enqueue-failed flow runs may be requeued")
 
+    def retry_run(self, run_id: str) -> dict[str, Any]:
+        """Resume a failed/cancelled run without repeating completed steps."""
+        with self.connect() as db:
+            cursor = db.execute(
+                """UPDATE control_flow_runs SET status='queued',error=NULL,finished_at=NULL
+                   WHERE run_id=? AND mode='execute'
+                     AND status IN ('failed','enqueue_failed','cancelled')""",
+                (str(run_id),),
+            )
+            if not cursor.rowcount:
+                raise RuntimeError("only failed or cancelled execution runs may be retried")
+        return self.run(run_id) or {}
+
+    def cancel_run(self, run_id: str) -> dict[str, Any]:
+        """Cancel queued/waiting work; an already-running lease must finish."""
+        with self.connect() as db:
+            cursor = db.execute(
+                """UPDATE control_flow_runs SET status='cancelled',
+                       error='cancelled by operator',finished_at=?
+                   WHERE run_id=? AND mode='execute'
+                     AND status IN ('queued','waiting','enqueue_failed')""",
+                (utc_now(), str(run_id)),
+            )
+            if not cursor.rowcount:
+                raise RuntimeError("only queued or waiting execution runs may be cancelled")
+        return self.run(run_id) or {}
+
     def wait_run(self, run_id: str) -> None:
         with self.connect() as db:
             db.execute(

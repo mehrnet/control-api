@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import secrets
+import html
+import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -9,6 +12,34 @@ from .executor import AwaitChild, OperationContext, OperationRegistry
 
 class NotificationResourceNotFound(LookupError):
     """Raised when a retained notification resource no longer exists."""
+
+
+TEMPLATE_VARIABLE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]{0,63})\s*\}\}")
+
+
+def render_notification_text(
+    template: str, variables: dict[str, Any] | None, *, parse_mode: str,
+) -> str:
+    """Render a deliberately small, non-executable notification template."""
+    values = variables or {}
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name not in values:
+            raise ValueError(f"notification template value is missing: {name}")
+        value = values[name]
+        if isinstance(value, (dict, list)):
+            rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        elif value is None:
+            rendered = ""
+        else:
+            rendered = str(value)
+        return html.escape(rendered) if parse_mode == "HTML" else rendered
+
+    result = TEMPLATE_VARIABLE.sub(replace, str(template))
+    if not result.strip() or len(result) > 4096:
+        raise ValueError("rendered notification text must contain 1 to 4096 characters")
+    return result
 
 
 @dataclass(frozen=True)
@@ -215,10 +246,16 @@ def register_notification_operations(
         panel_id, destination_id = parts[1], int(parts[2])
         if services.store.notification_destination(panel_id, destination_id) is None:
             raise NotificationResourceNotFound("notification destination not found")
+        parse_mode = str(config.get("parse_mode") or "HTML")
+        text = render_notification_text(
+            str(config.get("text") or ""),
+            config.get("variables") if isinstance(config.get("variables"), dict) else {},
+            parse_mode=parse_mode,
+        )
         job = enqueue_notification_message(
             services.store, panel_id, destination_id,
-            text=str(config.get("text") or ""),
-            parse_mode=str(config.get("parse_mode") or "HTML"),
+            text=text,
+            parse_mode=parse_mode,
             disable_notification=bool(config.get("disable_notification")),
             idempotency_key=context.idempotency_key,
         )

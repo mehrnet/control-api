@@ -10,6 +10,73 @@ FLOW_NAME_LIMIT = 120
 STEP_ID = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 FLOW_STATUSES = {"draft", "published", "disabled"}
 COMPARATORS = {"eq", "ne", "gt", "gte", "lt", "lte", "contains", "in", "exists"}
+REFERENCE = re.compile(r"^(?:inputs|[a-z][a-z0-9_-]{0,63})(?:\.[A-Za-z0-9_-]+)*$")
+TEMPLATE_VARIABLE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]{0,63})\s*\}\}")
+
+
+def _references(value: Any, path: str) -> list[tuple[str, str]]:
+    if isinstance(value, dict):
+        if set(value) == {"ref"}:
+            return [(path + ".ref", str(value.get("ref") or ""))]
+        result: list[tuple[str, str]] = []
+        for key, nested in value.items():
+            result.extend(_references(nested, f"{path}.{key}"))
+        return result
+    if isinstance(value, list):
+        result = []
+        for index, nested in enumerate(value):
+            result.extend(_references(nested, f"{path}[{index}]"))
+        return result
+    return []
+
+
+def _validate_operation_fields(
+    operation: dict[str, Any] | None, config: dict[str, Any], path: str,
+    errors: list[dict[str, str]],
+) -> None:
+    if not operation:
+        return
+    for field in operation.get("fields") or []:
+        key = str(field.get("key") or "")
+        if not key:
+            continue
+        value = config.get(key)
+        if field.get("required") and (
+            value is None or value == "" or value == [] or value == {}
+        ):
+            errors.append({"path": f"{path}.{key}", "message": f"{field.get('label') or key} is required."})
+            continue
+        if value is None or value == "" or isinstance(value, dict) and set(value) == {"ref"}:
+            continue
+        field_type = str(field.get("type") or "text")
+        if field_type in {"number", "duration"}:
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                errors.append({"path": f"{path}.{key}", "message": "Enter a number."})
+                continue
+            if field.get("min") is not None and numeric < float(field["min"]):
+                errors.append({"path": f"{path}.{key}", "message": f"Value must be at least {field['min']}."})
+            if field.get("max") is not None and numeric > float(field["max"]):
+                errors.append({"path": f"{path}.{key}", "message": f"Value must be at most {field['max']}."})
+        elif field_type == "boolean" and not isinstance(value, bool):
+            errors.append({"path": f"{path}.{key}", "message": "Value must be true or false."})
+        elif field_type == "string-list" and (
+            not isinstance(value, list) or any(not isinstance(item, str) for item in value)
+        ):
+            errors.append({"path": f"{path}.{key}", "message": "Value must be a list of text values."})
+        elif field_type in {"json", "reference-map"} and not isinstance(value, (dict, list)):
+            errors.append({"path": f"{path}.{key}", "message": "Value must be structured JSON."})
+        pattern = field.get("pattern")
+        if pattern and not re.fullmatch(str(pattern), str(value)):
+            errors.append({"path": f"{path}.{key}", "message": "Value does not match the required format."})
+        options = field.get("options") or []
+        allowed = {
+            str(option.get("value")) if isinstance(option, dict) else str(option)
+            for option in options
+        }
+        if allowed and str(value) not in allowed:
+            errors.append({"path": f"{path}.{key}", "message": "Select one of the available values."})
 
 
 def canonical_json(value: Any) -> str:
@@ -90,6 +157,7 @@ def validate_definition(
                     "path": "trigger.config.event",
                     "message": "Event names must be lowercase identifiers such as server.unhealthy.",
                 })
+        _validate_operation_fields(operation, config, "trigger.config", errors)
 
     steps = definition.get("steps")
     if not isinstance(steps, list):
@@ -264,6 +332,22 @@ def validate_definition(
         if step_id:
             seen.add(step_id)
         config = raw.get("config") or {}
+        if not isinstance(config, dict):
+            errors.append({"path": f"{path}.config", "message": "Operation config must be an object."})
+            config = {}
+        _validate_operation_fields(operation, config, f"{path}.config", errors)
+        for reference_path, reference in _references(config, f"{path}.config"):
+            root = reference.split(".", 1)[0]
+            if not REFERENCE.fullmatch(reference):
+                errors.append({
+                    "path": reference_path,
+                    "message": "Output references must use inputs.value or earlier_step.output.value.",
+                })
+            elif root != "inputs" and root not in (seen - {step_id}):
+                errors.append({
+                    "path": reference_path,
+                    "message": "Output references must start with inputs or an earlier step ID.",
+                })
         if module_id == "core" and operation_id == "compare":
             if not isinstance(config, dict):
                 errors.append({"path": f"{path}.config", "message": "Condition config must be an object."})
@@ -280,11 +364,8 @@ def validate_definition(
                         "path": f"{path}.config.left",
                         "message": "The left side must reference an earlier step output.",
                     })
-                elif str(left["ref"]).split(".", 1)[0] not in (seen - {step_id}):
-                    errors.append({
-                        "path": f"{path}.config.left.ref",
-                        "message": "The condition reference must start with an earlier step ID.",
-                    })
+                # Generic reference validation above permits inputs and earlier
+                # step outputs and rejects forward/self references.
         if module_id == "core" and operation_id == "delay":
             try:
                 seconds = float(config.get("seconds"))
@@ -294,6 +375,30 @@ def validate_definition(
                 errors.append({
                     "path": f"{path}.config.seconds",
                     "message": "Delay must be between 0 seconds and 30 days.",
+                })
+        if module_id == "notifications" and operation_id == "message.send":
+            variables = config.get("variables") or {}
+            if not isinstance(variables, dict):
+                errors.append({
+                    "path": f"{path}.config.variables",
+                    "message": "Notification template values must be an object.",
+                })
+                variables = {}
+            invalid_names = [
+                str(name) for name in variables
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", str(name))
+            ]
+            if invalid_names:
+                errors.append({
+                    "path": f"{path}.config.variables",
+                    "message": "Template value names must be simple identifiers.",
+                })
+            placeholders = set(TEMPLATE_VARIABLE.findall(str(config.get("text") or "")))
+            missing = sorted(placeholders - {str(name) for name in variables})
+            if missing:
+                errors.append({
+                    "path": f"{path}.config.variables",
+                    "message": "Bind every message placeholder: " + ", ".join(missing),
                 })
         when = raw.get("when")
         if when is not None:

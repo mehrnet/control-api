@@ -96,6 +96,7 @@ from control_api.flows import (
     BlobSpoolError, ComputeFlowServices, DNSFlowServices,
     DomainProviderResourceNotFound, FileBlobSpool,
     FlowExecutor, FlowRepository, FlowService, FlowTriggerRunner,
+    InternalFlowEventBridge,
     MaintenanceFlowServices, MaintenanceScheduleRunner,
     MaintenanceScheduleServices, NotificationFlowServices, OperationFlowServices,
     NotificationResourceNotFound, OperationRegistry, PanelAPIBudget,
@@ -1131,6 +1132,47 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             reason=f"zone {zone_id} endpoint changed",
         )
 
+    internal_flow_event_bridge: InternalFlowEventBridge | None = None
+
+    def emit_internal_job_event(
+        event: str, job: dict[str, Any], *, status: str,
+        error: str | None = None,
+    ) -> None:
+        bridge = internal_flow_event_bridge
+        if bridge is None or str(job.get("kind") or "") == "flow.run":
+            return
+        payload = job.get("payload") or {}
+        panel_id = str(
+            payload.get("panel_id")
+            or (job.get("scope_id") if job.get("scope_type") == "panel" else "")
+            or ""
+        )
+        accounts = [settings.account_id]
+        if panel_id:
+            accounts.extend(
+                str(account.get("account_id") or "")
+                for account in store.control_accounts()
+                if panel_id in {str(value) for value in account.get("panel_ids") or []}
+            )
+        identity = hashlib.sha256(
+            f"{job.get('work_key')}:{job.get('claimed_generation')}:{event}".encode()
+        ).hexdigest()[:32]
+        bridge.emit(
+            event,
+            {
+                "status": status,
+                "kind": str(job.get("kind") or ""),
+                "work_key": str(job.get("work_key") or ""),
+                "generation": int(job.get("claimed_generation") or 0),
+                "scope_type": str(job.get("scope_type") or ""),
+                "scope_id": str(job.get("scope_id") or ""),
+                "panel_id": panel_id or None,
+                "error": str(error)[:1000] if error else None,
+            },
+            event_id=identity,
+            account_ids=accounts,
+        )
+
     def run_reconciliation_job(job: dict[str, Any], operation_id: str) -> dict[str, Any]:
         kind = str(job["kind"])
         payload = job.get("payload") or {}
@@ -1145,34 +1187,44 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             details={"work_key": job["work_key"], "generation": job["claimed_generation"],
                      "scope_type": job["scope_type"], "scope_id": job["scope_id"]},
         )
-        if settings.observation_only and kind != "panel.scan":
-            operation_event(
-                operation_id,
-                "reconcile.suppressed",
-                f"Observation-only mode suppressed {kind}",
-                level="warning",
-                details={
-                    "work_key": job["work_key"],
+        emit_internal_job_event("controller.job.started", job, status="running")
+        try:
+            if settings.observation_only and kind != "panel.scan":
+                operation_event(
+                    operation_id,
+                    "reconcile.suppressed",
+                    f"Observation-only mode suppressed {kind}",
+                    level="warning",
+                    details={
+                        "work_key": job["work_key"],
+                        "kind": kind,
+                        "would_execute": True,
+                    },
+                )
+                checkpoint("observation-only", {
+                    "kind": kind,
+                    "status": "suppressed",
+                })
+                result = {
+                    "status": "dry-run",
+                    "mode": "observation-only",
                     "kind": kind,
                     "would_execute": True,
-                },
+                }
+            else:
+                flow_handled, flow_result = flow_executor.dispatch_job(
+                    job, operation_id, checkpoint,
+                )
+                if not flow_handled:
+                    raise RuntimeError(f"unsupported reconciliation job kind: {kind}")
+                result = flow_result or {}
+            emit_internal_job_event("controller.job.succeeded", job, status="succeeded")
+            return result
+        except Exception as exc:
+            emit_internal_job_event(
+                "controller.job.failed", job, status="failed", error=str(exc),
             )
-            checkpoint("observation-only", {
-                "kind": kind,
-                "status": "suppressed",
-            })
-            return {
-                "status": "dry-run",
-                "mode": "observation-only",
-                "kind": kind,
-                "would_execute": True,
-            }
-        flow_handled, flow_result = flow_executor.dispatch_job(
-            job, operation_id, checkpoint,
-        )
-        if flow_handled:
-            return flow_result or {}
-        raise RuntimeError(f"unsupported reconciliation job kind: {kind}")
+            raise
 
     def reconciliation_loop(lane: str) -> None:
         # Clear stale persisted health after the first successful queue read,
@@ -3846,6 +3898,10 @@ exec sudo "$tmp"
         ),
         enqueue_flow_run,
         principal_for_account=flow_principal,
+        cancel=lambda work_key: store.cancel_reconciliation_job(work_key),
+    )
+    internal_flow_event_bridge = InternalFlowEventBridge(
+        flow_service, flow_principal,
     )
     flow_trigger_runner = FlowTriggerRunner(
         flow_service, stop_event,

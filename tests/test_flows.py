@@ -14,7 +14,9 @@ from control_api.flows import (
     PanelFlowServices, RadarFlowServices,
     RoutingFlowServices, ScopeFlowServices, ServerFlowServices, build_module_catalog,
     enqueue_routing_operation, register_controller_operations,
+    InternalFlowEventBridge,
 )
+from control_api.flows.notification_operations import render_notification_text
 from o3_controller.store import Store
 
 
@@ -82,6 +84,34 @@ def test_catalog_filters_root_connections_from_scoped_account() -> None:
     assert {connection["id"] for connection in root["connections"]} == {
         "panel:a", "compute:root",
     }
+
+
+def test_public_operation_catalog_is_schema_driven() -> None:
+    catalog = catalog_for(principal(root=True))
+    operations = [
+        operation
+        for module in catalog["modules"]
+        for operation in module["operations"]
+    ]
+    assert catalog["schema_version"] == 2
+    assert operations
+    assert all(isinstance(operation.get("fields"), list) for operation in operations)
+    notification = next(
+        operation for module in catalog["modules"] if module["id"] == "notifications"
+        for operation in module["operations"] if operation["id"] == "message.send"
+    )
+    assert {field["key"] for field in notification["fields"]} == {
+        "text", "variables", "parse_mode", "disable_notification",
+    }
+
+
+def test_notification_interpolation_escapes_html_and_rejects_missing_values() -> None:
+    assert render_notification_text(
+        "Server {{server}} is {{status}}", {"server": "<edge>", "status": "healthy"},
+        parse_mode="HTML",
+    ) == "Server &lt;edge&gt; is healthy"
+    with pytest.raises(ValueError, match="missing: status"):
+        render_notification_text("{{status}}", {}, parse_mode="plain")
 
 
 def test_routing_intents_use_coalesced_edge_jobs() -> None:
@@ -254,6 +284,74 @@ def test_trigger_retries_queue_insertion_without_creating_a_second_run(tmp_path:
     assert len(result) == 1 and result[0]["status"] == "queued"
     assert attempts == 2
     assert len(repository.runs(account["account_id"], created["flow_id"])) == 1
+
+
+def test_failed_flow_run_retries_in_place_and_queued_run_can_cancel(tmp_path: Path) -> None:
+    store = Store(tmp_path / "run-controls.sqlite3")
+    repository = FlowRepository(store.connect)
+    queued = []
+    cancelled = []
+    account = principal()
+    flows = FlowService(
+        repository, catalog_for,
+        enqueue=lambda run: queued.append(run["run_id"]) or {
+            "work_key": f"flow-run:{run['run_id']}"
+        },
+        principal_for_account=lambda account_id: account,
+        cancel=lambda work_key: cancelled.append(work_key),
+    )
+    created = flows.create(account, definition("Run controls"))
+    flows.set_status(account, created["flow_id"], "published")
+
+    first = flows.run(account, created["flow_id"])
+    assert first is not None
+    repository.finish_run(first["run_id"], "failed", error="temporary")
+    retried = flows.retry_run(account, created["flow_id"], first["run_id"])
+    assert retried is not None and retried["run_id"] == first["run_id"]
+    assert retried["resumed_steps"] is True
+
+    second = flows.run(account, created["flow_id"])
+    assert second is not None
+    stopped = flows.cancel_run(account, created["flow_id"], second["run_id"])
+    assert stopped is not None and stopped["status"] == "cancelled"
+    assert cancelled == [f"flow-run:{second['run_id']}"]
+
+
+def test_internal_event_bridge_is_account_scoped_and_best_effort(tmp_path: Path) -> None:
+    store = Store(tmp_path / "internal-events.sqlite3")
+    repository = FlowRepository(store.connect)
+    account = principal()
+    queued = []
+    flows = FlowService(
+        repository, catalog_for,
+        enqueue=lambda run: queued.append(run["run_id"]) or {
+            "work_key": f"flow-run:{run['run_id']}"
+        },
+        principal_for_account=lambda account_id: (
+            account if account_id == account["account_id"] else None
+        ),
+    )
+    value = definition("Controller failure")
+    value["trigger"] = {
+        "module": "core", "operation": "event",
+        "config": {"event": "controller.job.failed"},
+    }
+    created = flows.create(account, value)
+    flows.set_status(account, created["flow_id"], "published")
+    bridge = InternalFlowEventBridge(flows, flows.principal_for_account)
+
+    report = bridge.emit(
+        "controller.job.failed", {"kind": "panel.scan"}, event_id="job-1",
+        account_ids=[account["account_id"], "missing"],
+    )
+    duplicate = bridge.emit(
+        "controller.job.failed", {"kind": "panel.scan"}, event_id="job-1",
+        account_ids=[account["account_id"]],
+    )
+
+    assert report["matched_flows"] == 1
+    assert duplicate["matched_flows"] == 1
+    assert len(queued) == 1
 
 
 def test_flow_validation_rejects_unavailable_module_and_connection(tmp_path: Path) -> None:

@@ -20,6 +20,7 @@ from .compute_operations import enqueue_compute_operation
 from .executor import (
     AwaitChild, FlowExecutor, FlowRunDeferred, OperationContext, OperationRegistry,
 )
+from .events import InternalFlowEventBridge
 from .maintenance_schedules import (
     MaintenanceScheduleRunner,
     MaintenanceScheduleServices,
@@ -65,6 +66,7 @@ __all__ = [
     "FlowExecutor",
     "FlowRunDeferred",
     "FlowTriggerRunner",
+    "InternalFlowEventBridge",
     "AwaitChild",
     "OperationContext",
     "OperationRegistry",

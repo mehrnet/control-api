@@ -12,11 +12,13 @@ class FlowService:
     def __init__(self, repository: FlowRepository,
                  catalog: Callable[[dict[str, Any]], dict[str, Any]],
                  enqueue: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
-                 principal_for_account: Callable[[str], dict[str, Any] | None] | None = None):
+                 principal_for_account: Callable[[str], dict[str, Any] | None] | None = None,
+                 cancel: Callable[[str], Any] | None = None):
         self.repository = repository
         self.catalog_for = catalog
         self.enqueue = enqueue
         self.principal_for_account = principal_for_account
+        self.cancel = cancel
 
     @staticmethod
     def account_id(principal: dict[str, Any]) -> str:
@@ -147,6 +149,34 @@ class FlowService:
         return self._execute(
             principal, flow, dict(inputs), trigger_key=trigger_key, actor=actor,
         )
+
+    def retry_run(
+        self, principal: dict[str, Any], flow_id: str, run_id: str,
+    ) -> dict[str, Any] | None:
+        run = self.repository.run(run_id)
+        if run is None or str(run.get("account_id") or "") != self.account_id(principal) \
+                or str(run.get("flow_id") or "") != str(flow_id):
+            return None
+        if self.enqueue is None:
+            raise RuntimeError("flow execution is unavailable")
+        resumed = self.repository.retry_run(run_id)
+        try:
+            job = self.enqueue(resumed)
+        except Exception as exc:
+            self.repository.finish_run(run_id, "enqueue_failed", error=str(exc))
+            raise
+        return {**resumed, "job": job, "resumed_steps": True}
+
+    def cancel_run(
+        self, principal: dict[str, Any], flow_id: str, run_id: str,
+    ) -> dict[str, Any] | None:
+        run = self.repository.run(run_id)
+        if run is None or str(run.get("account_id") or "") != self.account_id(principal) \
+                or str(run.get("flow_id") or "") != str(flow_id):
+            return None
+        if self.cancel is not None and str(run.get("status") or "") in {"queued", "waiting"}:
+            self.cancel(f"flow-run:{run_id}")
+        return self.repository.cancel_run(run_id)
 
     def emit_event(
         self, principal: dict[str, Any], event: str, payload: dict[str, Any],
