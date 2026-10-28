@@ -75,3 +75,28 @@ The `production` branch should disallow force pushes. The server-side test gate
 remains mandatory even when GitHub checks have passed. GitHub Actions can only
 publish a Git revision; it cannot bypass the host's tests, health gates, Caddy
 validation, deployment locks, or automatic rollback.
+
+## Repository-layout migration
+
+Releases before `c2f585a` execute
+`scripts/deploy_o3_from_git.py`. The canonical runner now lives at
+`ops/scripts/deploy_o3_from_git.py`, but an old runner cannot discover that
+path until it has already entered the new release.
+
+The temporary `scripts/deploy_o3_from_git.py` bridge solves that bootstrap
+cycle. An old runner discovers the bridge, preserves the authenticated handoff
+environment and parent PID, and the bridge executes the canonical runner in
+the same process. During promotion, the canonical runner installs the updated
+systemd unit whose `ExecStart` points directly at `ops/scripts/`.
+
+After migration, verify the host before removing the bridge:
+
+```bash
+readlink -f /opt/o3-deploy/current
+systemctl cat o3-git-deploy.service | grep /ops/scripts/deploy_o3_from_git.py
+python3 /opt/o3-deploy/current/ops/scripts/deploy_o3_from_git.py status
+```
+
+Keep the bridge until every deployment host passes those checks. The canonical
+runner deliberately recognizes both layouts so rollback to a pre-migration
+release hands execution back to that release's legacy runner.

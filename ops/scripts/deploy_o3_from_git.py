@@ -42,6 +42,10 @@ PROBE_BUILDS = DEPLOY_HOME / "probe-builds"
 SYSTEMD_DIR = Path(os.getenv("O3_SYSTEMD_DIR", "/etc/systemd/system"))
 HANDOFF_ENV = "O3_GIT_DEPLOY_HANDOFF"
 SHA = re.compile(r"^[0-9a-f]{40}$")
+RUNNER_PATHS = (
+    Path("ops/scripts/deploy_o3_from_git.py"),
+    Path("scripts/deploy_o3_from_git.py"),
+)
 # The cellular probe belongs to an independent Iranian vantage and is
 # intentionally excluded. Controller deployments must never enable a second
 # reporter that impersonates that vantage or depend on its local Go binary.
@@ -419,10 +423,23 @@ def prepare_probe_release(release: Path, revision: str) -> dict:
     return json.loads((destination / "release.json").read_text())
 
 
+def release_runner(release: Path) -> Path | None:
+    """Return the deployer supplied by either repository layout.
+
+    The legacy path remains discoverable so a newly activated deployer can
+    hand control back to a pre-restructure release during rollback.
+    """
+    for relative in RUNNER_PATHS:
+        candidate = release / relative
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def runner_changed(release: Path) -> bool:
-    candidate = release / "ops/scripts/deploy_o3_from_git.py"
+    candidate = release_runner(release)
     current = Path(__file__).resolve()
-    if not candidate.is_file():
+    if candidate is None:
         return False
     return candidate.resolve() != current and sha256_file(candidate) != sha256_file(current)
 
@@ -434,8 +451,12 @@ def handoff_to_release(release: Path, revision: str, *, retry_failed: bool,
     The parent keeps the host lock. The authenticated child receives the exact
     fetched SHA and skips only the second lock acquisition, not validation.
     """
-    command = ["python3", str(release / "ops/scripts/deploy_o3_from_git.py"), "sync",
-               "--revision", revision, "--handoff"]
+    candidate = release_runner(release)
+    if candidate is None:
+        expected = ", ".join(str(path) for path in RUNNER_PATHS)
+        raise RuntimeError(f"candidate release has no deployment runner ({expected})")
+    command = ["python3", str(candidate), "sync", "--revision", revision,
+               "--handoff"]
     if retry_failed:
         command.append("--retry-failed")
     if dry_run:

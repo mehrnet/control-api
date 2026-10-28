@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -624,6 +627,34 @@ def test_changed_runner_hands_off_before_validation(tmp_path, monkeypatch):
     assert result["status"] == "deployed"
     assert result["revision"] == revision
     assert result["options"]["skip_tests"] is True
+
+
+def test_release_runner_supports_new_and_legacy_layouts(tmp_path):
+    modern = tmp_path / "modern"
+    modern_runner = modern / "ops/scripts/deploy_o3_from_git.py"
+    modern_runner.parent.mkdir(parents=True)
+    modern_runner.write_text("# modern\n")
+    assert git_deploy.release_runner(modern) == modern_runner
+
+    legacy = tmp_path / "legacy"
+    legacy_runner = legacy / "scripts/deploy_o3_from_git.py"
+    legacy_runner.parent.mkdir(parents=True)
+    legacy_runner.write_text("# legacy\n")
+    assert git_deploy.release_runner(legacy) == legacy_runner
+
+
+def test_legacy_runner_bridge_executes_canonical_status(tmp_path):
+    root = Path(__file__).parents[1]
+    bridge = root / "scripts/deploy_o3_from_git.py"
+    environment = os.environ.copy()
+    environment["O3_GIT_DEPLOY_HOME"] = str(tmp_path / "deploy")
+
+    completed = subprocess.run(
+        [sys.executable, str(bridge), "status"], cwd=root, env=environment,
+        check=True, capture_output=True, text=True,
+    )
+
+    assert json.loads(completed.stdout) == {}
 
 
 def test_systemd_units_are_reconciled_atomically(tmp_path, monkeypatch):
