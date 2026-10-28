@@ -6,8 +6,8 @@ Wants=docker.service
 [Service]
 Type=oneshot
 EnvironmentFile=-/etc/o3-git-deploy.env
-ExecStart=/usr/bin/python3 /opt/o3-deploy/current/scripts/deploy_o3_blue_green.py drill
-ExecStart=/usr/bin/docker exec o3-web-blue python /app/source/scripts/verify_control_plane_recovery.py --history /app/data/control-plane-drills.jsonl
+ExecStart=/usr/bin/python3 /opt/o3-deploy/current/ops/scripts/deploy_o3_blue_green.py drill
+ExecStart=/usr/bin/docker exec o3-web-blue python /app/source/ops/scripts/verify_control_plane_recovery.py --history /app/data/control-plane-drills.jsonl
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7

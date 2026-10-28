@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 
-PATH = Path(__file__).parents[1] / "o3-bedrock" / "o3_bedrock.py"
+PATH = Path(__file__).parents[1] / "legacy/o3-bedrock" / "o3_bedrock.py"
 SPEC = importlib.util.spec_from_file_location("o3_bedrock", PATH)
 bedrock = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None

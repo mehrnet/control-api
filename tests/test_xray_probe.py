@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ops/scripts"))
 
 import o3_xray_probe  # noqa: E402
 from o3_xray_probe import (  # noqa: E402

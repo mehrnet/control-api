@@ -51,7 +51,7 @@ if [ ! -d "$release" ]; then
   install -d -m 0755 "$deploy_home/releases"
   GIT_SSH_COMMAND="$git_env" git -C "$repo" worktree add --detach "$release" "$revision"
 fi
-runner="$release/scripts/deploy_o3_from_git.py"
+runner="$release/ops/scripts/deploy_o3_from_git.py"
 [ -r "$runner" ] || { echo "release has no deployment runner" >&2; exit 4; }
 python3 -m py_compile "$runner"
 
@@ -74,8 +74,8 @@ o3-storage-maintenance.timer
 "
 unit_paths=""
 for unit in $managed_units; do
-  [ -r "$release/deploy/$unit" ] || { echo "missing deployment unit: $unit" >&2; exit 4; }
-  unit_paths="$unit_paths $release/deploy/$unit"
+  [ -r "$release/ops/deploy/$unit" ] || { echo "missing deployment unit: $unit" >&2; exit 4; }
+  unit_paths="$unit_paths $release/ops/deploy/$unit"
 done
 # shellcheck disable=SC2086
 systemd-analyze verify $unit_paths
@@ -85,10 +85,10 @@ ln -s "$release" "$tmp_link"
 mv -Tf "$tmp_link" "$deploy_home/current"
 
 if [ ! -e "$env_file" ]; then
-  install -m 0600 "$release/deploy/o3-git-deploy.env.example" "$env_file"
+  install -m 0600 "$release/ops/deploy/o3-git-deploy.env.example" "$env_file"
 fi
 for unit in $managed_units; do
-  install -m 0644 "$release/deploy/$unit" "/etc/systemd/system/$unit"
+  install -m 0644 "$release/ops/deploy/$unit" "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
 

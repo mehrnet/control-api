@@ -10,7 +10,7 @@ from pathlib import Path
 
 from o3_controller.client import XUIClient, panel_client, parse_marzban_host_id
 from o3_controller.store import Store
-from scripts.optimize_o3_cores import request_json
+from optimize_o3_cores import request_json
 
 
 def obj(value):

@@ -66,8 +66,8 @@ MANAGED_TIMERS = tuple(name for name in MANAGED_UNITS if name.endswith(".timer")
 # promotion may retry the same immutable worktree, therefore these exact
 # generated directories are intentionally not treated as operator edits.
 GENERATED_RELEASE_DIRECTORIES = (
-    "o3-agent/dist/",
-    "tools/xray-probe-go/dist/",
+    "legacy/o3-agent/dist/",
+    "ops/tools/xray-probe-go/dist/",
 )
 
 
@@ -306,10 +306,10 @@ def checkout_release(revision: str) -> Path:
 def agent_source_release(revision: str) -> str:
     repository = REPOSITORY if (REPOSITORY / ".git").exists() else Path.cwd()
     listing = run(
-        "git", "ls-tree", "-r", "--full-tree", revision, "o3-agent",
+        "git", "ls-tree", "-r", "--full-tree", revision, "legacy/o3-agent",
         cwd=repository, capture=True,
     ).stdout.splitlines()
-    relevant = [line for line in listing if "\to3-agent/dist/" not in line]
+    relevant = [line for line in listing if "\tlegacy/o3-agent/dist/" not in line]
     if not relevant:
         raise RuntimeError("the release has no O3 agent sources")
     return hashlib.sha256("\n".join(relevant).encode()).hexdigest()
@@ -325,7 +325,7 @@ def prepare_agent_release(release: Path, revision: str) -> dict:
     release_id = agent_source_release(revision)
     cache = AGENT_BUILDS / release_id
     names = ("o3-agent-linux-amd64", "o3-agent-linux-arm64", "release.json")
-    destination = release / "o3-agent/dist"
+    destination = release / "legacy/o3-agent/dist"
     destination.mkdir(parents=True, exist_ok=True)
     cached = all((cache / name).is_file() for name in names)
     if cached:
@@ -358,10 +358,10 @@ def prepare_agent_release(release: Path, revision: str) -> dict:
             "schema": 1, "release": release_id, "git_revision": revision,
             "binaries": binaries,
             "upgrade_sha256": hashlib.sha256(
-                (release / "o3-agent/install/upgrade.sh").read_bytes()
+                (release / "legacy/o3-agent/install/upgrade.sh").read_bytes()
             ).hexdigest(),
             "assets": {
-                name: sha256_file(release / "o3-agent/install" / name)
+                name: sha256_file(release / "legacy/o3-agent/install" / name)
                 for name in (
                     "upgrade.sh", "o3-agent.service", "o3-zram",
                     "o3-zram.service", "docker-o3.conf", "99-o3-network.conf",
@@ -379,7 +379,7 @@ def prepare_agent_release(release: Path, revision: str) -> dict:
 
 
 def prepare_probe_release(release: Path, revision: str) -> dict:
-    source = release / "tools/xray-probe-go"
+    source = release / "ops/tools/xray-probe-go"
     if not (source / "go.mod").is_file():
         return {"schema": 1, "release": "unavailable", "binaries": {}}
     release_id = hashlib.sha256(
@@ -420,7 +420,7 @@ def prepare_probe_release(release: Path, revision: str) -> dict:
 
 
 def runner_changed(release: Path) -> bool:
-    candidate = release / "scripts/deploy_o3_from_git.py"
+    candidate = release / "ops/scripts/deploy_o3_from_git.py"
     current = Path(__file__).resolve()
     if not candidate.is_file():
         return False
@@ -434,7 +434,7 @@ def handoff_to_release(release: Path, revision: str, *, retry_failed: bool,
     The parent keeps the host lock. The authenticated child receives the exact
     fetched SHA and skips only the second lock acquisition, not validation.
     """
-    command = ["python3", str(release / "scripts/deploy_o3_from_git.py"), "sync",
+    command = ["python3", str(release / "ops/scripts/deploy_o3_from_git.py"), "sync",
                "--revision", revision, "--handoff"]
     if retry_failed:
         command.append("--retry-failed")
@@ -452,7 +452,7 @@ def handoff_to_release(release: Path, revision: str, *, retry_failed: bool,
 
 
 def validate_systemd_units(release: Path) -> None:
-    units = [release / "deploy" / name for name in MANAGED_UNITS]
+    units = [release / "ops/deploy" / name for name in MANAGED_UNITS]
     missing = [str(path) for path in units if not path.is_file()]
     if missing:
         raise RuntimeError("deployment units are missing: " + ", ".join(missing))
@@ -468,7 +468,7 @@ def reconcile_systemd_units(release: Path) -> dict[str, bytes | None]:
     changed = False
     try:
         for name in MANAGED_UNITS:
-            source = release / "deploy" / name
+            source = release / "ops/deploy" / name
             target = SYSTEMD_DIR / name
             old = target.read_bytes() if target.exists() else None
             previous[name] = old
@@ -507,9 +507,9 @@ def restore_systemd_units(previous: dict[str, bytes | None]) -> None:
 def validate_release(release: Path, revision: str) -> None:
     required = (
         "Dockerfile.o3", "docker-compose.o3.yml", "pyproject.toml",
-        "o3_controller/app.py", "scripts/deploy_o3_blue_green.py",
-        "scripts/deploy_o3_from_git.py", "deploy/o3-git-deploy.service",
-        "deploy/o3-git-deploy.timer",
+        "legacy/o3_controller/app.py", "ops/scripts/deploy_o3_blue_green.py",
+        "ops/scripts/deploy_o3_from_git.py", "ops/deploy/o3-git-deploy.service",
+        "ops/deploy/o3-git-deploy.timer",
     )
     missing = [item for item in required if not (release / item).is_file()]
     if missing:
@@ -665,7 +665,7 @@ def controller_image_digest(image: str) -> str:
 def deploy_release(release: Path, revision: str, *, dry_run: bool) -> None:
     image = prepare_controller_image(revision, release) if not dry_run else None
     command = [
-        "python3", str(release / "scripts/deploy_o3_blue_green.py"),
+        "python3", str(release / "ops/scripts/deploy_o3_blue_green.py"),
         "deploy", "--build-id", revision,
     ]
     if image:

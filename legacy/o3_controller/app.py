@@ -219,9 +219,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or load_settings()
     agent_dist_root = Path(os.getenv("O3_AGENT_DIST", "/app/agent_dist"))
     agent_install_root = Path(os.getenv("O3_AGENT_INSTALL", "/app/agent_install"))
-    bedrock_root = Path(os.getenv("O3_BEDROCK_ROOT", "/app/source/o3-bedrock"))
+    bedrock_root = Path(os.getenv("O3_BEDROCK_ROOT", "/app/source/legacy/o3-bedrock"))
     probe_dist_root = Path(os.getenv(
-        "O3_PROBE_DIST", "/app/source/tools/xray-probe-go/dist",
+        "O3_PROBE_DIST", "/app/source/ops/tools/xray-probe-go/dist",
     ))
     drill_data_root = Path(os.getenv(
         "O3_DRILL_DATA", str(settings.database_path.parent),
@@ -6825,5 +6825,5 @@ def main() -> None:
     )
 
 
-_config_path = Path(os.getenv("O3_CONFIG", "config/o3.yaml"))
+_config_path = Path(os.getenv("O3_CONFIG", "ops/config/o3.yaml"))
 app = create_app() if _config_path.exists() else None

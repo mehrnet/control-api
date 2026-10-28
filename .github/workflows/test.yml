@@ -24,21 +24,19 @@ jobs:
           cache: pip
       - run: pip install -e . pytest
       - run: pytest -q
-      - run: node --check web/assets/app.js
-      - run: node --check web/assets/login.js
 
   agent:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
       run:
-        working-directory: o3-agent
+        working-directory: legacy/o3-agent
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: o3-agent/go.mod
-          cache-dependency-path: o3-agent/go.mod
+          go-version-file: legacy/o3-agent/go.mod
+          cache-dependency-path: legacy/o3-agent/go.mod
       - run: go test ./...
 
   cellular-probe:
@@ -46,13 +44,13 @@ jobs:
     timeout-minutes: 10
     defaults:
       run:
-        working-directory: tools/xray-probe-go
+        working-directory: ops/tools/xray-probe-go
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: tools/xray-probe-go/go.mod
-          cache-dependency-path: tools/xray-probe-go/go.sum
+          go-version-file: ops/tools/xray-probe-go/go.mod
+          cache-dependency-path: ops/tools/xray-probe-go/go.sum
       - run: go test ./...
       - run: go build -trimpath -ldflags='-s -w' -o /tmp/o3-cellular-probe .
 
@@ -61,13 +59,13 @@ jobs:
     timeout-minutes: 10
     defaults:
       run:
-        working-directory: tools/xui-client-sync
+        working-directory: ops/tools/xui-client-sync
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: tools/xui-client-sync/go.mod
-          cache-dependency-path: tools/xui-client-sync/go.sum
+          go-version-file: ops/tools/xui-client-sync/go.mod
+          cache-dependency-path: ops/tools/xui-client-sync/go.sum
       - run: go test ./...
       - run: go build -trimpath -ldflags='-s -w' -o /tmp/o3-xui-client-sync .
 
@@ -83,8 +81,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: o3-agent/go.mod
-          cache-dependency-path: o3-agent/go.mod
+          go-version-file: legacy/o3-agent/go.mod
+          cache-dependency-path: legacy/o3-agent/go.mod
       - name: Build immutable agent artifacts into the release image
         env:
           O3_GIT_DEPLOY_HOME: ${{ runner.temp }}/o3-deploy
@@ -92,7 +90,7 @@ jobs:
           python - <<'PY'
           import os
           from pathlib import Path
-          from scripts.deploy_o3_from_git import prepare_agent_release
+          from ops.scripts.deploy_o3_from_git import prepare_agent_release
           manifest = prepare_agent_release(Path.cwd(), os.environ["GITHUB_SHA"])
           print("agent release", manifest["release"])
           PY

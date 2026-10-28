@@ -21,7 +21,7 @@ from typing import Iterator
 # Runtime state is deliberately separate from source code. Git deployments run
 # this script from an immutable release worktree while every release mounts the
 # same production config and data directories.
-SOURCE = Path(os.getenv("O3_SOURCE_ROOT", Path(__file__).resolve().parents[1]))
+SOURCE = Path(os.getenv("O3_SOURCE_ROOT", Path(__file__).resolve().parents[2]))
 ROOT = Path(os.getenv("O3_DEPLOY_ROOT", "/opt/o3-controller"))
 STATE = ROOT / "data/deployment-state.json"
 LOCK = ROOT / "data/deployment.lock"
@@ -29,7 +29,7 @@ FRAGMENT = Path(os.getenv("O3_CADDY_FRAGMENT", "/etc/caddy/o3-active.caddy"))
 SITE_FRAGMENT = Path(os.getenv(
     "O3_CADDY_SITE_FRAGMENT", "/etc/caddy/o3-api-sites.caddy"
 ))
-SITE_FRAGMENT_SOURCE = SOURCE / "deploy/o3-api-sites.caddy"
+SITE_FRAGMENT_SOURCE = SOURCE / "ops/deploy/o3-api-sites.caddy"
 COMPOSE = SOURCE / "docker-compose.o3.yml"
 DATABASE = Path(os.getenv("O3_DATABASE", ROOT / "data/o3.sqlite3"))
 BACKUP_DIR = Path(os.getenv("O3_BACKUP_DIR", "/var/backups/o3-controller"))
@@ -290,7 +290,7 @@ def compose_env(build_id: str | None = None) -> dict[str, str]:
         env.setdefault("O3_IMAGE", f"o3-controller:{build_id}")
     env.update({
         "O3_ENV_FILE": str(ROOT / ".env.o3"),
-        "O3_CONFIG_FILE": str(ROOT / "config/o3.yaml"),
+        "O3_CONFIG_FILE": str(ROOT / "ops/config/o3.yaml"),
         "O3_DATA_DIR": str(ROOT / "data"),
     })
     return env
@@ -328,7 +328,7 @@ def preflight(*, require_runtime: bool = True) -> dict[str, object]:
     synchronize_caddy_site_fragment()
     missing = [str(item) for item in (
         COMPOSE, SOURCE / "Dockerfile.o3", ROOT / ".env.o3",
-        ROOT / "config/o3.yaml", ROOT / "data",
+        ROOT / "ops/config/o3.yaml", ROOT / "data",
     ) if not item.exists()]
     if missing:
         raise RuntimeError("deployment files are missing: " + ", ".join(missing))

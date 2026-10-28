@@ -2,7 +2,7 @@ import importlib.util
 from pathlib import Path
 
 
-PATH = Path(__file__).resolve().parents[1] / "scripts" / "compare_xray_probers.py"
+PATH = Path(__file__).resolve().parents[1] / "ops/scripts" / "compare_xray_probers.py"
 SPEC = importlib.util.spec_from_file_location("compare_xray_probers", PATH)
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)

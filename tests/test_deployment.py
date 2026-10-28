@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from scripts import deploy_o3_blue_green as blue_green
-from scripts import deploy_o3_from_git as git_deploy
-from scripts import verify_control_plane_recovery as control_recovery
+from ops.scripts import deploy_o3_blue_green as blue_green
+from ops.scripts import deploy_o3_from_git as git_deploy
+from ops.scripts import verify_control_plane_recovery as control_recovery
 
 
 def _blue_green_state():
@@ -28,14 +28,15 @@ def test_synthetic_control_plane_drill_never_mutates_customer_resources():
 
 def test_control_plane_drill_bootstraps_repository_import_path():
     source = Path(control_recovery.__file__).read_text()
-    assert 'Path(__file__).resolve().parents[1]' in source
-    assert source.index('sys.path.insert') < source.index(
+    assert 'Path(__file__).resolve().parents[2]' in source
+    assert 'PROJECT_ROOT / "legacy"' in source
+    assert source.index('sys.path[:0]') < source.index(
         'from o3_controller.store import Store'
     )
 
 
 def test_scheduled_control_plane_drill_runs_in_the_runtime_container():
-    unit = (Path(__file__).parents[1] / "deploy/o3-failure-drill.service").read_text()
+    unit = (Path(__file__).parents[1] / "ops/deploy/o3-failure-drill.service").read_text()
     assert "docker exec o3-web-blue python" in unit
     assert "--history /app/data/control-plane-drills.jsonl" in unit
 
@@ -197,8 +198,8 @@ def test_preflight_tolerates_one_worker_cadence(monkeypatch, tmp_path):
     for path in ("Dockerfile.o3", ".env.o3"):
         (tmp_path / path).write_text("")
     (tmp_path / "docker-compose.o3.yml").write_text("services: {}\n")
-    (tmp_path / "config").mkdir()
-    (tmp_path / "config/o3.yaml").write_text("")
+    (tmp_path / "ops/config").mkdir(parents=True)
+    (tmp_path / "ops/config/o3.yaml").write_text("")
     (tmp_path / "data").mkdir()
     monkeypatch.setattr(blue_green, "SOURCE", tmp_path)
     monkeypatch.setattr(blue_green, "ROOT", tmp_path)
@@ -235,8 +236,8 @@ def test_preflight_accepts_verified_postgres_backup(monkeypatch, tmp_path):
     for path in ("Dockerfile.o3", ".env.o3"):
         (tmp_path / path).write_text("")
     (tmp_path / "docker-compose.o3.yml").write_text("services: {}\n")
-    (tmp_path / "config").mkdir()
-    (tmp_path / "config/o3.yaml").write_text("")
+    (tmp_path / "ops/config").mkdir(parents=True)
+    (tmp_path / "ops/config/o3.yaml").write_text("")
     (tmp_path / "data").mkdir()
     backups = tmp_path / "backups"
     backups.mkdir()
@@ -401,8 +402,8 @@ def test_preflight_accepts_only_live_threaded_leader_during_readiness_migration(
     for path in ("Dockerfile.o3", ".env.o3"):
         (tmp_path / path).write_text("")
     (tmp_path / "docker-compose.o3.yml").write_text("services: {}\n")
-    (tmp_path / "config").mkdir()
-    (tmp_path / "config/o3.yaml").write_text("")
+    (tmp_path / "ops/config").mkdir(parents=True)
+    (tmp_path / "ops/config/o3.yaml").write_text("")
     (tmp_path / "data").mkdir()
     monkeypatch.setattr(blue_green, "SOURCE", tmp_path)
     monkeypatch.setattr(blue_green, "ROOT", tmp_path)
@@ -561,8 +562,8 @@ def test_controller_image_builds_exact_revision_when_artifact_delivery_fails(
 
 def test_deploy_uses_prebuilt_image_without_local_build(tmp_path, monkeypatch):
     release = tmp_path / "release"
-    (release / "scripts").mkdir(parents=True)
-    (release / "scripts/deploy_o3_blue_green.py").write_text("# deployment runner\n")
+    (release / "ops/scripts").mkdir(parents=True)
+    (release / "ops/scripts/deploy_o3_blue_green.py").write_text("# deployment runner\n")
     revision = "2" * 40
     calls = []
     monkeypatch.setattr(
@@ -600,8 +601,8 @@ def test_local_git_inbox_trusts_only_its_exact_path(tmp_path, monkeypatch):
 def test_changed_runner_hands_off_before_validation(tmp_path, monkeypatch):
     revision = "e" * 40
     release = tmp_path / "release"
-    (release / "scripts").mkdir(parents=True)
-    (release / "scripts/deploy_o3_from_git.py").write_text("# newer\n")
+    (release / "ops/scripts").mkdir(parents=True)
+    (release / "ops/scripts/deploy_o3_from_git.py").write_text("# newer\n")
     state_file = tmp_path / "state.json"
     monkeypatch.setattr(git_deploy, "STATE", state_file)
     monkeypatch.setattr(git_deploy, "checkout_release", lambda _revision: release)
@@ -627,7 +628,7 @@ def test_changed_runner_hands_off_before_validation(tmp_path, monkeypatch):
 
 def test_systemd_units_are_reconciled_atomically(tmp_path, monkeypatch):
     release = tmp_path / "release"
-    deploy = release / "deploy"
+    deploy = release / "ops/deploy"
     deploy.mkdir(parents=True)
     units = tmp_path / "systemd"
     units.mkdir()
@@ -648,10 +649,10 @@ def test_systemd_units_are_reconciled_atomically(tmp_path, monkeypatch):
 
 def test_generated_release_artifacts_do_not_make_retry_worktree_dirty():
     status = "\n".join((
-        " M o3-agent/dist/o3-agent-linux-amd64",
-        "?? o3-agent/dist/release.json",
-        "?? tools/xray-probe-go/dist/o3-cellular-probe-linux-armv7",
-        "?? tools/xray-probe-go/dist/release.json",
+        " M legacy/o3-agent/dist/o3-agent-linux-amd64",
+        "?? legacy/o3-agent/dist/release.json",
+        "?? ops/tools/xray-probe-go/dist/o3-cellular-probe-linux-armv7",
+        "?? ops/tools/xray-probe-go/dist/release.json",
     ))
 
     assert git_deploy.release_worktree_unexpected_changes(status) == []
@@ -659,14 +660,14 @@ def test_generated_release_artifacts_do_not_make_retry_worktree_dirty():
 
 def test_unexpected_release_worktree_edit_still_blocks_retry():
     assert git_deploy.release_worktree_unexpected_changes(
-        " M o3_controller/reconcile.py\n?? accidental.txt"
-    ) == [" M o3_controller/reconcile.py", "?? accidental.txt"]
+        " M legacy/o3_controller/reconcile.py\n?? accidental.txt"
+    ) == [" M legacy/o3_controller/reconcile.py", "?? accidental.txt"]
 
 
 def test_corrupt_cached_agent_binary_forces_rebuild(tmp_path, monkeypatch):
     release = tmp_path / "release"
-    install = release / "o3-agent" / "install"
-    destination = release / "o3-agent" / "dist"
+    install = release / "legacy/o3-agent" / "install"
+    destination = release / "legacy/o3-agent" / "dist"
     install.mkdir(parents=True)
     destination.mkdir(parents=True)
     for name in ("upgrade.sh", "o3-agent.service", "o3-zram", "o3-zram.service",

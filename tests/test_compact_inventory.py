@@ -1,4 +1,4 @@
-from scripts.compact_o3_inventory import compact_inbound, compact_panel
+from ops.scripts.compact_o3_inventory import compact_inbound, compact_panel
 
 
 def test_historical_inbound_compaction_drops_clients_and_keys():

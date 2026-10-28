@@ -214,7 +214,7 @@ def test_bootstrap_reconcile_is_a_durable_node_job(tmp_path: Path,
 
 
 def test_agent_installer_preserves_an_existing_docker_runtime() -> None:
-    script = Path("o3-agent/install/install.sh").read_text()
+    script = Path("legacy/o3-agent/install/install.sh").read_text()
     assert "if ! command -v docker" in script
     assert "apt-cache policy docker-ce" in script
     assert "apt-get remove -y containerd.io" in script
@@ -222,7 +222,7 @@ def test_agent_installer_preserves_an_existing_docker_runtime() -> None:
 
 
 def test_agent_upgrade_migrates_the_management_port_safely() -> None:
-    script = Path("o3-agent/install/upgrade.sh").read_text()
+    script = Path("legacy/o3-agent/install/upgrade.sh").read_text()
     assert "O3_TARGET_LISTEN" in script
     assert "old_listen" in script
     assert "O3_LISTEN=$old_listen" in script

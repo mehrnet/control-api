@@ -11,16 +11,17 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# Keep the utility directly executable both from a source checkout and from the
-# controller image, where its parent package lives one directory above it.
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+# Keep the utility directly executable from both a source checkout and the
+# controller image while legacy controller code remains isolated from src/.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+for source_root in (PROJECT_ROOT / "src", PROJECT_ROOT / "legacy"):
+    if str(source_root) not in sys.path:
+        sys.path.insert(0, str(source_root))
 
 from o3_controller.client import PanelClient, panel_client
 from o3_controller.config import load_settings
 from o3_controller.store import Store
-from scripts.optimize_o3_cores import request_json
+from optimize_o3_cores import request_json
 
 
 def digest(value: Any) -> str:

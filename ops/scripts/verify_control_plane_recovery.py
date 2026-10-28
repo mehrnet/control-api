@@ -16,7 +16,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(PROJECT_ROOT / "src"), str(PROJECT_ROOT / "legacy")]
 
 from o3_controller.store import Store
 

@@ -27,7 +27,7 @@ def load(name: str, path: Path):
 def test_management_ports_are_stable_unique_and_reusable_between_servers(tmp_path: Path):
     module = load(
         "o3_build_physical_state",
-        ROOT / "o3-agent" / "tools" / "build_physical_state.py",
+        ROOT / "legacy/o3-agent" / "tools" / "build_physical_state.py",
     )
     db = sqlite3.connect(tmp_path / "o3.sqlite3")
     db.row_factory = sqlite3.Row
@@ -53,7 +53,7 @@ def test_management_ports_are_stable_unique_and_reusable_between_servers(tmp_pat
 def test_registration_endpoint_comparison_includes_marzban_xray_api():
     module = load(
         "o3_register_nodes",
-        ROOT / "o3-agent" / "tools" / "register_nodes.py",
+        ROOT / "legacy/o3-agent" / "tools" / "register_nodes.py",
     )
     body = {"address": "192.0.2.4", "port": 60000, "api_port": 60001}
     assert module.endpoint_matches(
@@ -104,7 +104,7 @@ def test_management_verifier_prefers_inventory_ipv4_and_rejects_dns_only():
 def test_preserved_customer_port_wins_after_inbound_id_migration():
     module = load(
         "o3_build_physical_state_customer_ports",
-        ROOT / "o3-agent" / "tools" / "build_physical_state.py",
+        ROOT / "legacy/o3-agent" / "tools" / "build_physical_state.py",
     )
     # The PasarGuard inbound is now #31, but existing subscriptions still use
     # port 39203 from its former Marzban identity. Another formula listener
@@ -119,7 +119,7 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
 ):
     module = load(
         "o3_build_physical_state_native_xui",
-        ROOT / "o3-agent" / "tools" / "build_physical_state.py",
+        ROOT / "legacy/o3-agent" / "tools" / "build_physical_state.py",
     )
     database = tmp_path / "o3.sqlite3"
     output = tmp_path / "desired"
@@ -166,7 +166,7 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
              "http://192.0.2.10:63003", "token", "cell-1", 1, now, now),
         )
     monkeypatch.setattr(sys, "argv", [
-        str(ROOT / "o3-agent" / "tools" / "build_physical_state.py"),
+        str(ROOT / "legacy/o3-agent" / "tools" / "build_physical_state.py"),
         "--db", str(database), "--output", str(output), "--node-id", "sv1",
         "--node-name", "Server 1", "--node-domain", "n-test.o3.w4r.app",
         "--node-address", "192.0.2.10", "--node-digit", "1",
@@ -205,7 +205,7 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
         )
     second_output = tmp_path / "desired-sv2"
     monkeypatch.setattr(sys, "argv", [
-        str(ROOT / "o3-agent" / "tools" / "build_physical_state.py"),
+        str(ROOT / "legacy/o3-agent" / "tools" / "build_physical_state.py"),
         "--db", str(database), "--output", str(second_output), "--node-id", "sv2",
         "--node-name", "Server 2", "--node-domain", "n-second.o3.w4r.app",
         "--node-address", "192.0.2.20", "--node-digit", "2",
@@ -281,7 +281,7 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
 
     native_sv1 = tmp_path / "native-sv1"
     monkeypatch.setattr(sys, "argv", [
-        str(ROOT / "o3-agent" / "tools" / "build_physical_state.py"),
+        str(ROOT / "legacy/o3-agent" / "tools" / "build_physical_state.py"),
         "--db", str(database), "--output", str(native_sv1), "--node-id", "sv1",
         "--node-name", "Server 1", "--node-domain", "n-test.o3.w4r.app",
         "--node-address", "192.0.2.10", "--node-digit", "1",
@@ -304,7 +304,7 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
 
     native_sv2 = tmp_path / "native-sv2"
     monkeypatch.setattr(sys, "argv", [
-        str(ROOT / "o3-agent" / "tools" / "build_physical_state.py"),
+        str(ROOT / "legacy/o3-agent" / "tools" / "build_physical_state.py"),
         "--db", str(database), "--output", str(native_sv2), "--node-id", "sv2",
         "--node-name", "Server 2", "--node-domain", "n-second.o3.w4r.app",
         "--node-address", "192.0.2.20", "--node-digit", "2",
@@ -336,7 +336,7 @@ def test_native_xui_canary_builds_pinned_worker_and_keeps_external_route(
         )
     native_sv3 = tmp_path / "native-sv3"
     monkeypatch.setattr(sys, "argv", [
-        str(ROOT / "o3-agent" / "tools" / "build_physical_state.py"),
+        str(ROOT / "legacy/o3-agent" / "tools" / "build_physical_state.py"),
         "--db", str(database), "--output", str(native_sv3), "--node-id", "sv3",
         "--node-name", "Server 3", "--node-domain", "n-third.o3.w4r.app",
         "--node-address", "192.0.2.30", "--node-digit", "3",

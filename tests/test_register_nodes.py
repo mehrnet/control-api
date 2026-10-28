@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 
-SCRIPT = Path(__file__).parents[1] / "o3-agent" / "tools" / "register_nodes.py"
+SCRIPT = Path(__file__).parents[1] / "legacy/o3-agent" / "tools" / "register_nodes.py"
 
 
 def load_module():

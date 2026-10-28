@@ -58,7 +58,7 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--root", default=cellular.ROOT)
     parser.add_argument("--xray-bin", default=default_xray_binary())
     parser.add_argument(
-        "--go-bin", default="tools/xray-probe-go/o3-xray-probe-go",
+        "--go-bin", default="ops/tools/xray-probe-go/o3-xray-probe-go",
     )
     parser.add_argument("--workers", type=int, default=5)
     parser.add_argument("--cooldown-seconds", type=float, default=15.0)

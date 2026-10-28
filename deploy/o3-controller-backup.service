@@ -1,7 +1,0 @@
-[Unit]
-Description=Back up the O3 PostgreSQL controller database
-
-[Service]
-Type=oneshot
-EnvironmentFile=/opt/o3-controller/.env.o3
-ExecStart=/usr/bin/python3 /opt/o3-deploy/current/scripts/backup_o3_postgres.py /var/backups/o3-controller --retain 7 --certificates /opt/o3-controller/data/certificates

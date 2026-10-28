@@ -53,7 +53,7 @@ purchased, rebooted, enrolled or assigned customer traffic by this migration.
 
 `tests/test_providers.py` covers plaintext storage, response redaction, import idempotency,
 legacy preservation, many-to-many links, distinct token scopes and failed discovery.
-`scripts/audit_provider_migration.py` exercises the import using a temporary copy
+`ops/scripts/audit_provider_migration.py` exercises the import using a temporary copy
 of production panel metadata; it never writes production DB.
 
 Rollback for phase 1 is deploying the previous application: additive tables may

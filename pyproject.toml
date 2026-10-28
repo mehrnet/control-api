@@ -22,11 +22,11 @@ dependencies = [
 o3-controller = "o3_controller.app:main"
 
 [tool.setuptools]
-package-dir = {"" = ".", "control_api" = "src/control_api"}
+package-dir = {"" = ".", "control_api" = "src/control_api", "o3_controller" = "legacy/o3_controller"}
 packages = ["o3_controller", "control_api", "control_api.flows"]
 
 [tool.setuptools.package-data]
 o3_controller = ["server_contracts/*.xml", "assets/*.ttf", "assets/*.txt"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src", "."]
+pythonpath = ["src", "legacy", "."]

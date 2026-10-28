@@ -51,8 +51,8 @@ remain under `/opt/o3-controller`; no Git operation can overwrite them.
 
 Grant the production host's dedicated read-only SSH identity access to the
 private `mehrnet/control-api` repository through `MehrWizard`. Install
-Install the service/timer from `deploy/`, copy
-`deploy/o3-git-deploy.env.example` to
+Install the service/timer from `ops/deploy/`, copy
+`ops/deploy/o3-git-deploy.env.example` to
 `/etc/o3-git-deploy.env`, set the remote to
 `git@github.com:mehrnet/control-api.git`, and enable the timer:
 
@@ -66,9 +66,9 @@ Useful operator commands:
 ```bash
 systemctl start o3-git-deploy.service
 journalctl -u o3-git-deploy.service -n 200 --no-pager
-python3 /opt/o3-deploy/current/scripts/deploy_o3_from_git.py status
-python3 /opt/o3-deploy/current/scripts/deploy_o3_blue_green.py status
-python3 /opt/o3-deploy/current/scripts/deploy_o3_blue_green.py rollback
+python3 /opt/o3-deploy/current/ops/scripts/deploy_o3_from_git.py status
+python3 /opt/o3-deploy/current/ops/scripts/deploy_o3_blue_green.py status
+python3 /opt/o3-deploy/current/ops/scripts/deploy_o3_blue_green.py rollback
 ```
 
 The `production` branch should disallow force pushes. The server-side test gate

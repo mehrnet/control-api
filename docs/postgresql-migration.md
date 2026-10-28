@@ -8,7 +8,7 @@ The migration and runtime cutover are separate, reversible gates.
 Create a dedicated database and role, then run:
 
 ```sh
-python scripts/migrate_sqlite_to_postgres.py \
+python ops/scripts/migrate_sqlite_to_postgres.py \
   /opt/o3-controller/data/o3.sqlite3 \
   --report /var/backups/o3-controller/postgres-migration.json
 ```
@@ -29,7 +29,7 @@ silently change the live store.
 ## Backups
 
 ```sh
-python scripts/backup_o3_postgres.py /var/backups/o3-controller --retain 7
+python ops/scripts/backup_o3_postgres.py /var/backups/o3-controller --retain 7
 ```
 
 The output is a compressed PostgreSQL custom-format `.dump`. It is smaller and

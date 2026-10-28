@@ -5,7 +5,7 @@ After=docker.service
 [Service]
 Type=oneshot
 EnvironmentFile=-/etc/o3-storage-cleanup.env
-ExecStart=/opt/o3-deploy/current/deploy/host-storage-cleanup
+ExecStart=/opt/o3-deploy/current/ops/deploy/host-storage-cleanup
 Nice=15
 IOSchedulingClass=idle
 CPUWeight=10

@@ -62,7 +62,7 @@ class Settings:
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
-    config_path = Path(path or os.getenv("O3_CONFIG", "config/o3.yaml"))
+    config_path = Path(path or os.getenv("O3_CONFIG", "ops/config/o3.yaml"))
     raw = yaml.safe_load(config_path.read_text()) if config_path.exists() else {}
     def expand(value):
         if isinstance(value, str):

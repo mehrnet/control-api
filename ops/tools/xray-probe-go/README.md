@@ -49,8 +49,8 @@ controller accepts the legacy unauthenticated reporter only while no explicit
 vantage identities exist, which provides a bounded first-enrollment migration.
 
 OpenWrt uses the same static binary with one worker. The procd unit and runner
-templates are `deploy/o3-cellular-probe.openwrt.init` and
-`deploy/o3-cellular-probe.openwrt.runner`; persistent cache/state live under
+templates are `ops/deploy/o3-cellular-probe.openwrt.init` and
+`ops/deploy/o3-cellular-probe.openwrt.runner`; persistent cache/state live under
 `/var/lib/o3-probe`, while `/etc/o3-cellular-probe.env` is mode `0600`.
 
 Useful validation options are `--no-post`, `--output PATH`, `--workers 1-5`,
@@ -59,7 +59,7 @@ paths are contract-compatible with the Python reporter, allowing an atomic
 service cutover without forcing an extra Xray cycle.
 
 The legacy benchmark mode remains available. It accepts a private,
-short-lived JSON document prepared by `scripts/compare_xray_probers.py`, starts
+short-lived JSON document prepared by `ops/scripts/compare_xray_probers.py`, starts
 Xray in the same Go process, and writes a framed JSON result to standard
 output.
 
@@ -74,9 +74,9 @@ redacted endpoint and latency results under `.probe-comparisons/`.
 Build and compare:
 
 ```sh
-cd tools/xray-probe-go
+cd ops/tools/xray-probe-go
 go build -o o3-xray-probe-go .
 cd ../..
-python3 scripts/compare_xray_probers.py --order go-first
-python3 scripts/compare_xray_probers.py --order python-first
+python3 ops/scripts/compare_xray_probers.py --order go-first
+python3 ops/scripts/compare_xray_probers.py --order python-first
 ```

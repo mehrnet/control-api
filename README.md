@@ -1,5 +1,18 @@
 # O3 controller
 
+## Repository layout
+
+- `src/control_api/` is the clean MehrControl API rewrite. New application
+  behavior belongs here.
+- `legacy/` contains compatibility code still required by the deployed O3
+  controller. It is migration input, not a destination for new code.
+- `ops/` contains deployment, maintenance, migration, and bundled tool assets.
+- `tests/` holds compatibility and rewrite tests; `docs/` holds design and
+  operating documentation.
+
+Keeping these boundaries explicit lets the rewrite shrink `legacy/` instead
+of adding another layer to the old controller.
+
 O3 is an accessibility layer in front of services. It owns stable public
 endpoints, observes reachability, and changes the path beneath those endpoints
 without making panels part of O3 itself. Marzban, PasarGuard, Marzyar, and
@@ -77,9 +90,9 @@ slot. A scope with managed hosts must be reverted before it can be disabled.
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -e .
-cp config/o3.example.yaml config/o3.yaml
+cp ops/config/o3.example.yaml ops/config/o3.yaml
 python3 -c 'import uuid; print(uuid.uuid4())'
-# Put the UUID and panel credentials/API token in config/o3.yaml or env vars.
+# Put the UUID and panel credentials/API token in ops/config/o3.yaml or env vars.
 O3_ROOT_UUID=... uvicorn o3_controller.app:create_app --factory --host 127.0.0.1 --port 30000
 ```
 

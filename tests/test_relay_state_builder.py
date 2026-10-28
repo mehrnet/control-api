@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 def load_builder():
-    path = Path(__file__).parents[1] / "o3-agent" / "tools" / "build_relay_state.py"
+    path = Path(__file__).parents[1] / "legacy/o3-agent" / "tools" / "build_relay_state.py"
     spec = importlib.util.spec_from_file_location("o3_build_relay_state", path)
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None

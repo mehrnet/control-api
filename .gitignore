@@ -18,8 +18,8 @@ staged-auto-enrollment/
 *.db
 *.log
 
-config/o3.yaml
-config/o3.deploy.yaml
+ops/config/o3.yaml
+ops/config/o3.deploy.yaml
 *.target
 *-backup
 *-backup-*
@@ -28,11 +28,11 @@ config/o3.deploy.yaml
 o3_controller.pre-*/
 o3-agent.pre-*/
 .probe-comparisons/
-tools/xray-probe-go/o3-xray-probe-go
+ops/tools/xray-probe-go/o3-xray-probe-go
 
 # Host-specific emergency, migration, and runtime artifacts. These files may
 # contain production topology or credentials. Reusable, sanitized tooling
-# belongs under scripts/ or deploy/ instead of the repository root.
+# belongs under ops/scripts/ or ops/deploy/ instead of the repository root.
 /Caddyfile.remote
 /add-nodes.sql
 /create_ss_hosts.py

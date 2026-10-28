@@ -17,7 +17,7 @@ from o3_controller.client import (
     parse_marzban_host_id,
 )
 from o3_controller.store import Store
-from scripts.optimize_o3_cores import request_json
+from optimize_o3_cores import request_json
 
 
 def path_for(panel_id: str, core_id: str, tag: str) -> str:

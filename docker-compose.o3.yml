@@ -11,7 +11,7 @@ x-o3-common: &o3-common
   env_file:
     - ${O3_ENV_FILE:-.env.o3}
   volumes:
-    - ${O3_CONFIG_FILE:-./config/o3.yaml}:/app/config/o3.yaml:ro
+    - ${O3_CONFIG_FILE:-./ops/config/o3.yaml}:/app/config/o3.yaml:ro
     - ${O3_DATA_DIR:-./data}:/app/data
     - ${O3_BACKUP_DIR:-/var/backups/o3-controller}:/app/backups
   logging:
