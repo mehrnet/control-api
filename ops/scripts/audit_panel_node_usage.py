@@ -2,7 +2,9 @@
 import json
 import os
 import time
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from urllib.parse import urlencode
 
 from o3_controller.client import panel_client
 from o3_controller.store import Store
@@ -32,8 +34,22 @@ def run():
                          **{k: n[k] for k in fields if k in n}} for n in nodes]
             supported = bool(counters) and all(
                 'lifetime_uplink' in n and 'lifetime_downlink' in n for n in counters)
+            source = '/api/nodes'
+            window = None
+            if not supported:
+                end = datetime.now(timezone.utc)
+                start = end - timedelta(hours=1)
+                window = {'start': start.isoformat(), 'end': end.isoformat()}
+                usage = client.get('/api/nodes/usage?' + urlencode(window))
+                counters = [{'node_id': str(n['node_id']),
+                             'uplink': n['uplink'], 'downlink': n['downlink']}
+                            for n in usage.get('usages', [])
+                            if str(n.get('node_id')) in owned]
+                supported = bool(counters)
+                source = '/api/nodes/usage'
             results.append({'panel_id': pid, 'status': 'snapshot' if supported else 'unsupported',
                             'nodes': counters, 'controller_metered': totals.get(pid),
+                            'source': source, 'window': window,
                             'comparison': 'different intervals; not additive or billable'})
         except Exception as exc:
             results.append({'panel_id': pid, 'status': 'error', 'error': str(exc)[:300]})
