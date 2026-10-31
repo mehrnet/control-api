@@ -96,3 +96,89 @@ index 84a3f98..894677a 100644
  	// Apply to the running runtime after commit — outside the serialized writer
  	// so a slow node call can't stall traffic accounting.
  	if oldInbound.NodeID == nil {
+diff --git a/internal/web/service/traffic_writer.go b/internal/web/service/traffic_writer.go
+index 4cf4c34..36d2cd6 100644
+--- a/internal/web/service/traffic_writer.go
++++ b/internal/web/service/traffic_writer.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"runtime"
+ 	"sync"
+ 	"time"
+ 
+@@ -19,8 +20,10 @@ const (
+ )
+ 
+ type trafficWriteRequest struct {
+-	apply func() error
+-	done  chan error
++	apply  func() error
++	name   string
++	queued time.Time
++	done   chan error
+ }
+ 
+ type serializedTxContextKey struct{}
+@@ -100,12 +103,12 @@ func runTrafficWriter(ctx context.Context, queue chan *trafficWriteRequest, done
+ 	for {
+ 		select {
+ 		case req := <-queue:
+-			req.done <- safeApply(req.apply)
++			req.done <- applyTrafficWrite(req)
+ 		case <-ctx.Done():
+ 			for {
+ 				select {
+ 				case req := <-queue:
+-					req.done <- safeApply(req.apply)
++					req.done <- applyTrafficWrite(req)
+ 				default:
+ 					return
+ 				}
+@@ -127,7 +130,11 @@ func runTrafficWriter(ctx context.Context, queue chan *trafficWriteRequest, done
+ // timeout. Apply runtime changes after this returns.
+ func runSerializedTx(fn func(tx *gorm.DB) error) error {
+ 	return submitTrafficWrite(func() error {
++		started := time.Now()
+ 		return database.GetDB().Transaction(func(tx *gorm.DB) error {
++			if elapsed := time.Since(started); elapsed >= 100*time.Millisecond {
++				logger.Infof("transaction_begin_timing duration_ms=%d", elapsed.Milliseconds())
++			}
+ 			ctx := context.WithValue(tx.Statement.Context, serializedTxContextKey{}, true)
+ 			return fn(tx.WithContext(ctx))
+ 		})
+@@ -142,6 +149,18 @@ func isSerializedTx(tx *gorm.DB) bool {
+ 	return active
+ }
+ 
++// applyTrafficWrite records actual writer ownership without logging SQL or clients.
++func applyTrafficWrite(req *trafficWriteRequest) error {
++	started := time.Now()
++	wait := started.Sub(req.queued)
++	err := safeApply(req.apply)
++	elapsed := time.Since(started)
++	if wait >= 100*time.Millisecond || elapsed >= 100*time.Millisecond {
++		logger.Infof("writer_timing job=%s wait_ms=%d execution_ms=%d failed=%t", req.name, wait.Milliseconds(), elapsed.Milliseconds(), err != nil)
++	}
++	return err
++}
++
+ func safeApply(fn func() error) (err error) {
+ 	defer func() {
+ 		if r := recover(); r != nil {
+@@ -153,7 +172,13 @@ func safeApply(fn func() error) (err error) {
+ }
+ 
+ func submitTrafficWrite(fn func() error) error {
+-	req := &trafficWriteRequest{apply: fn, done: make(chan error, 1)}
++	name := "unknown"
++	if pc, _, _, ok := runtime.Caller(1); ok {
++		if f := runtime.FuncForPC(pc); f != nil {
++			name = f.Name()
++		}
++	}
++	req := &trafficWriteRequest{apply: fn, done: make(chan error, 1), name: name, queued: time.Now()}
+ 
+ 	twMu.Lock()
+ 	queue := twQueue
