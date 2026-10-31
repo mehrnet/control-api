@@ -51,3 +51,7 @@ ops/tools/xray-probe-go/o3-xray-probe-go
 # Accidental shell/editor output created in the repository root.
 /base64,hmac,subprocess,time
 /*outboundTag*
+
+# Reusable backup schedules/dispatchers are source, not host backup artifacts.
+!/ops/deploy/panel-backups/panel-backup-*.timer
+!/ops/deploy/panel-backups/panels-master-backup

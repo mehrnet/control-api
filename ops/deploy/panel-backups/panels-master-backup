@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Compatibility entrypoint: all admissions use the same hourly guard and shared lock.
+set -euo pipefail
+panels=(aex fardad n9ne premium aedark-tun sanly sanly-iramyusho kovira)
+units=()
+for panel in "${panels[@]}"; do units+=("panel-backup@${panel}.service"); done
+exec systemctl start --no-block "${units[@]}"

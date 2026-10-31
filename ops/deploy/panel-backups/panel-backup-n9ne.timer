@@ -1,0 +1,12 @@
+[Unit]
+Description=Hourly n9ne backup at minute 15 Asia/Tehran
+
+[Timer]
+OnCalendar=*-*-* *:15:00 Asia/Tehran
+Persistent=false
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=panel-backup@n9ne.service
+
+[Install]
+WantedBy=timers.target

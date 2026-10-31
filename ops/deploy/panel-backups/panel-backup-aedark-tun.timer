@@ -1,0 +1,12 @@
+[Unit]
+Description=Hourly aedark-tun backup at minute 25 Asia/Tehran
+
+[Timer]
+OnCalendar=*-*-* *:25:00 Asia/Tehran
+Persistent=false
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=panel-backup@aedark-tun.service
+
+[Install]
+WantedBy=timers.target
