@@ -112,6 +112,27 @@ index 84a3f98..34dc20e 100644
  	// Apply to the running runtime after commit — outside the serialized writer
  	// so a slow node call can't stall traffic accounting.
  	if oldInbound.NodeID == nil {
+diff --git a/internal/web/service/client_link.go b/internal/web/service/client_link.go
+index 3af9b35..e74dbeb 100644
+--- a/internal/web/service/client_link.go
++++ b/internal/web/service/client_link.go
+@@ -249,6 +249,16 @@ func (s *ClientService) syncInboundClients(tx *gorm.DB, inboundId int, clients [
+ 		return err
+ 	}
+ 
++	// Cross-inbound UUID validation only applies to TUIC. Avoid traversing
++	// every membership of every snapshot client when no TUIC inbound exists.
++	var tuicCount int64
++	if err := tx.Model(&model.Inbound{}).Where("protocol = ?", model.TUIC).Limit(1).Count(&tuicCount).Error; err != nil {
++		return err
++	}
++	if tuicCount == 0 {
++		return nil
++	}
++
+ 	affected := map[int]struct{}{inboundId: {}}
+ 	for _, ids := range chunkInts(wantedIds, sqlInChunk) {
+ 		var inboundIDs []int
 diff --git a/internal/web/service/traffic_writer.go b/internal/web/service/traffic_writer.go
 index 4cf4c34..1f48a8e 100644
 --- a/internal/web/service/traffic_writer.go
