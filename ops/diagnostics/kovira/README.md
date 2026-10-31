@@ -10,3 +10,10 @@ No credential or client configuration is logged. Traces are per inbound;
 concurrent requests must not be correlated solely by adjacent log lines.
 Production binary must be compiled for Alpine (musl/static), including real
 frontend assets. Retain the original upstream image for rollback.
+
+The patch also prioritizes only creation transactions, including the final
+HWID-limit update. One writer executes all jobs. FIFO is preserved within each
+class; after at most four creation jobs, a waiting accounting job executes.
+Running jobs are never interrupted. Accounting snapshots are not dropped or
+coalesced. Existing reset/delete ordering remains in the background class.
+The priority test is a companion upstream service-package test.

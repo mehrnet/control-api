@@ -56,8 +56,23 @@ index cc6a6b5..193e166 100644
  	defer l.mu.Unlock()
  
  	port := l.deps.APIPort()
+diff --git a/internal/web/service/client_crud.go b/internal/web/service/client_crud.go
+index 4f6a8b8..875031f 100644
+--- a/internal/web/service/client_crud.go
++++ b/internal/web/service/client_crud.go
+@@ -259,7 +259,9 @@ func (s *ClientService) Create(inboundSvc *InboundService, payload *ClientCreate
+ 	// A re-created email is a live identity again: a delete tombstone left
+ 	// standing makes the next node merge prune the new client's inbound links.
+ 	withdrawClientTombstones(client.Email)
+-	return needRestart, s.setClientLimitHwidByEmail(client.Email, payload.LimitHwid)
++	return needRestart, runClientCreationTx(func(tx *gorm.DB) error {
++		return s.setClientLimitHwidByEmailTx(tx, client.Email, payload.LimitHwid)
++	})
+ }
+ 
+ // inboundFanoutConcurrency caps how many inbounds one client op applies at
 diff --git a/internal/web/service/client_inbound_apply.go b/internal/web/service/client_inbound_apply.go
-index 84a3f98..894677a 100644
+index 84a3f98..34dc20e 100644
 --- a/internal/web/service/client_inbound_apply.go
 +++ b/internal/web/service/client_inbound_apply.go
 @@ -325,7 +325,15 @@ func (s *ClientService) checkEmailsExistForClients(inboundSvc *InboundService, c
@@ -80,8 +95,9 @@ index 84a3f98..894677a 100644
  
  	// Persist client stats + inbound atomically, serialized against the traffic
  	// poll to avoid the cross-transaction lock-order deadlock (runSerializedTx).
+-	if txErr := runSerializedTx(func(tx *gorm.DB) error {
 +	phase("writer_submit")
- 	if txErr := runSerializedTx(func(tx *gorm.DB) error {
++	if txErr := runClientCreationTx(func(tx *gorm.DB) error {
 +		phase("transaction_started")
 +		defer phase("transaction_body_finished")
  		// lockInbound is per-inbound, so the pre-tx cross-inbound checks race
@@ -97,7 +113,7 @@ index 84a3f98..894677a 100644
  	// so a slow node call can't stall traffic accounting.
  	if oldInbound.NodeID == nil {
 diff --git a/internal/web/service/traffic_writer.go b/internal/web/service/traffic_writer.go
-index 4cf4c34..36d2cd6 100644
+index 4cf4c34..fe77097 100644
 --- a/internal/web/service/traffic_writer.go
 +++ b/internal/web/service/traffic_writer.go
 @@ -4,6 +4,7 @@ import (
@@ -108,38 +124,109 @@ index 4cf4c34..36d2cd6 100644
  	"sync"
  	"time"
  
-@@ -19,8 +20,10 @@ const (
+@@ -19,8 +20,11 @@ const (
  )
  
  type trafficWriteRequest struct {
 -	apply func() error
 -	done  chan error
-+	apply  func() error
-+	name   string
-+	queued time.Time
-+	done   chan error
++	apply       func() error
++	name        string
++	queued      time.Time
++	interactive bool
++	done        chan error
  }
  
  type serializedTxContextKey struct{}
-@@ -100,12 +103,12 @@ func runTrafficWriter(ctx context.Context, queue chan *trafficWriteRequest, done
+@@ -95,25 +99,66 @@ func clearTrafficWriterState() {
+ 	twDone = nil
+ }
+ 
++// One writer remains authoritative. Up to four interactive mutations can
++// pass queued accounting jobs, then one accounting job must run.
+ func runTrafficWriter(ctx context.Context, queue chan *trafficWriteRequest, done chan struct{}) {
+ 	defer close(done)
++	pending := make([]*trafficWriteRequest, 0)
++	burst := 0
++	stopping := false
  	for {
++		if len(pending) == 0 {
++			select {
++			case req := <-queue:
++				pending = append(pending, req)
++			case <-ctx.Done():
++				stopping = true
++			}
++		}
++	drain:
++		for {
++			select {
++			case req := <-queue:
++				pending = append(pending, req)
++			default:
++				break drain
++			}
++		}
++		if len(pending) == 0 && stopping {
++			return
++		}
++		if len(pending) == 0 {
++			continue
++		}
++		index := nextTrafficWrite(pending, burst)
++		req := pending[index]
++		copy(pending[index:], pending[index+1:])
++		pending[len(pending)-1] = nil
++		pending = pending[:len(pending)-1]
++		if req.interactive {
++			burst++
++		} else {
++			burst = 0
++		}
++		req.done <- applyTrafficWrite(req)
  		select {
- 		case req := <-queue:
+-		case req := <-queue:
 -			req.done <- safeApply(req.apply)
-+			req.done <- applyTrafficWrite(req)
  		case <-ctx.Done():
- 			for {
- 				select {
- 				case req := <-queue:
+-			for {
+-				select {
+-				case req := <-queue:
 -					req.done <- safeApply(req.apply)
-+					req.done <- applyTrafficWrite(req)
- 				default:
- 					return
- 				}
-@@ -127,7 +130,11 @@ func runTrafficWriter(ctx context.Context, queue chan *trafficWriteRequest, done
+-				default:
+-					return
+-				}
+-			}
++			stopping = true
++		default:
+ 		}
+ 	}
+ }
+ 
++func nextTrafficWrite(pending []*trafficWriteRequest, burst int) int {
++	wantInteractive := burst < 4
++	for i, req := range pending {
++		if req.interactive == wantInteractive {
++			return i
++		}
++	}
++	return 0
++}
++
+ // runSerializedTx runs fn inside one DB transaction on the shared serial
+ // traffic-writer goroutine, so it can never execute concurrently with the
+ // @every 5s traffic poll (AddTraffic). Both touch the hot client_traffics and
+@@ -125,13 +170,21 @@ func runTrafficWriter(ctx context.Context, queue chan *trafficWriteRequest, done
+ // Keep network I/O (node pushes) OUT of fn: holding the single writer across a
+ // remote node call would stall all traffic accounting for up to the remote
  // timeout. Apply runtime changes after this returns.
- func runSerializedTx(fn func(tx *gorm.DB) error) error {
- 	return submitTrafficWrite(func() error {
+-func runSerializedTx(fn func(tx *gorm.DB) error) error {
+-	return submitTrafficWrite(func() error {
++func runSerializedTx(fn func(tx *gorm.DB) error) error { return runSerializedTxClass(fn, false) }
++
++func runClientCreationTx(fn func(tx *gorm.DB) error) error { return runSerializedTxClass(fn, true) }
++
++func runSerializedTxClass(fn func(tx *gorm.DB) error, interactive bool) error {
++	return submitTrafficWriteClass(func() error {
 +		started := time.Now()
  		return database.GetDB().Transaction(func(tx *gorm.DB) error {
 +			if elapsed := time.Since(started); elapsed >= 100*time.Millisecond {
@@ -148,7 +235,12 @@ index 4cf4c34..36d2cd6 100644
  			ctx := context.WithValue(tx.Statement.Context, serializedTxContextKey{}, true)
  			return fn(tx.WithContext(ctx))
  		})
-@@ -142,6 +149,18 @@ func isSerializedTx(tx *gorm.DB) bool {
+-	})
++	}, interactive)
+ }
+ 
+ func isSerializedTx(tx *gorm.DB) bool {
+@@ -142,6 +195,18 @@ func isSerializedTx(tx *gorm.DB) bool {
  	return active
  }
  
@@ -167,18 +259,22 @@ index 4cf4c34..36d2cd6 100644
  func safeApply(fn func() error) (err error) {
  	defer func() {
  		if r := recover(); r != nil {
-@@ -153,7 +172,13 @@ func safeApply(fn func() error) (err error) {
+@@ -152,8 +217,16 @@ func safeApply(fn func() error) (err error) {
+ 	return fn()
  }
  
- func submitTrafficWrite(fn func() error) error {
+-func submitTrafficWrite(fn func() error) error {
 -	req := &trafficWriteRequest{apply: fn, done: make(chan error, 1)}
++func submitTrafficWrite(fn func() error) error { return submitTrafficWriteClass(fn, false) }
++
++func submitTrafficWriteClass(fn func() error, interactive bool) error {
 +	name := "unknown"
-+	if pc, _, _, ok := runtime.Caller(1); ok {
++	if pc, _, _, ok := runtime.Caller(2); ok {
 +		if f := runtime.FuncForPC(pc); f != nil {
 +			name = f.Name()
 +		}
 +	}
-+	req := &trafficWriteRequest{apply: fn, done: make(chan error, 1), name: name, queued: time.Now()}
++	req := &trafficWriteRequest{apply: fn, done: make(chan error, 1), name: name, queued: time.Now(), interactive: interactive}
  
  	twMu.Lock()
  	queue := twQueue
