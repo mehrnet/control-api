@@ -133,6 +133,73 @@ index 3af9b35..e74dbeb 100644
  	affected := map[int]struct{}{inboundId: {}}
  	for _, ids := range chunkInts(wantedIds, sqlInChunk) {
  		var inboundIDs []int
+diff --git a/internal/web/service/inbound_node.go b/internal/web/service/inbound_node.go
+index 2b05f8d..3f1d6f0 100644
+--- a/internal/web/service/inbound_node.go
++++ b/internal/web/service/inbound_node.go
+@@ -536,6 +536,14 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
+ 	if snap == nil || nodeID <= 0 {
+ 		return false, nil
+ 	}
++	started := time.Now()
++	last := started
++	phase := func(name string) {
++		now := time.Now()
++		logger.Infof("remote_merge_timing node=%d phase=%s duration_ms=%d total_ms=%d", nodeID, name, now.Sub(last).Milliseconds(), now.Sub(started).Milliseconds())
++		last = now
++	}
++	defer phase("return")
+ 	db := database.GetDB()
+ 	now := time.Now().UnixMilli()
+ 
+@@ -694,6 +702,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
+ 		}
+ 	}
+ 
++	phase("reads")
+ 	tx := db.Begin()
+ 	committed := false
+ 	defer func() {
+@@ -717,6 +726,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
+ 	newInboundIDs := make(map[int]struct{})
+ 
+ 	snapTags := make(map[string]struct{}, len(snap.Inbounds))
++	phase("prepare")
+ 	for _, snapIb := range snap.Inbounds {
+ 		if snapIb == nil {
+ 			continue
+@@ -1247,6 +1257,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
+ 		}
+ 	}
+ 
++	phase("traffic_merge")
+ 	type oldSet struct {
+ 		inboundID int
+ 		emails    map[string]struct{}
+@@ -1384,6 +1395,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
+ 		}
+ 	}
+ 
++	phase("client_sync")
+ 	for _, old := range perInboundOld {
+ 		// The sweep's premise is that links were just rebuilt from the snapshot,
+ 		// which is exactly what a failed SyncInbound violates.
+@@ -1425,6 +1437,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
+ 		}
+ 	}
+ 
++	phase("orphan_sweep")
+ 	if err := clearSyncOrphanMarks(tx); err != nil {
+ 		logger.Warning("setRemoteTraffic: clear orphan marks failed:", err)
+ 	}
+@@ -1433,6 +1446,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
+ 		logger.Warning("setRemoteTraffic: lift activated expiries failed:", err)
+ 	}
+ 
++	phase("maintenance")
+ 	if err := tx.Commit().Error; err != nil {
+ 		return false, err
+ 	}
 diff --git a/internal/web/service/traffic_writer.go b/internal/web/service/traffic_writer.go
 index 4cf4c34..1f48a8e 100644
 --- a/internal/web/service/traffic_writer.go
