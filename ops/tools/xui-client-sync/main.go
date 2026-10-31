@@ -99,6 +99,10 @@ type config struct {
 	requestTimeout time.Duration
 	auditQuiet     time.Duration
 	retryAttempts  int
+	apiBatchSize   int
+	apiSpacing     time.Duration
+	slowThreshold  time.Duration
+	slowCooldown   time.Duration
 	listenAddress  string
 	insecureTLS    bool
 }
@@ -108,6 +112,10 @@ func loadConfig() (config, error) {
 		databaseURL:    strings.TrimSpace(os.Getenv("O3_XUI_DATABASE_URL")),
 		panelURL:       strings.TrimRight(strings.TrimSpace(os.Getenv("O3_XUI_PANEL_URL")), "/"),
 		apiToken:       strings.TrimSpace(os.Getenv("O3_XUI_API_TOKEN")),
+		apiBatchSize:   envInt("O3_XUI_API_BATCH_SIZE", 25),
+		apiSpacing:     envDuration("O3_XUI_API_SPACING", time.Second),
+		slowThreshold:  envDuration("O3_XUI_SLOW_THRESHOLD", 5*time.Second),
+		slowCooldown:   envDuration("O3_XUI_SLOW_COOLDOWN", 30*time.Second),
 		batchSize:      envInt("O3_XUI_BATCH_SIZE", 500),
 		pollInterval:   envDuration("O3_XUI_POLL_INTERVAL", 30*time.Second),
 		eventDebounce:  envDuration("O3_XUI_EVENT_DEBOUNCE", 2*time.Second),
@@ -123,6 +131,9 @@ func loadConfig() (config, error) {
 	}
 	if value.batchSize < 1 || value.batchSize > 5000 {
 		return config{}, errors.New("O3_XUI_BATCH_SIZE must be between 1 and 5000")
+	}
+	if value.apiBatchSize < 1 || value.apiBatchSize > 100 {
+		return config{}, errors.New("O3_XUI_API_BATCH_SIZE must be between 1 and 100")
 	}
 	if value.retryAttempts < 0 || value.retryAttempts > 5 {
 		return config{}, errors.New("O3_XUI_RETRY_ATTEMPTS must be between 0 and 5")
@@ -224,35 +235,43 @@ func (client *apiClient) bulk(ctx context.Context, operation string, emails []st
 	var result struct {
 		Success bool   `json:"success"`
 		Message string `json:"msg"`
+		Object  struct {
+			Errors []string `json:"errors"`
+		} `json:"obj"`
 	}
 	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
 		return fmt.Errorf("3x-ui returned HTTP %d with invalid JSON: %w", response.StatusCode, err)
 	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 || !result.Success {
+	if response.StatusCode < 200 || response.StatusCode >= 300 || !result.Success || len(result.Object.Errors) > 0 {
 		return fmt.Errorf("3x-ui bulk %s failed (HTTP %d): %s", operation, response.StatusCode, result.Message)
 	}
 	return nil
 }
 
 type synchronizer struct {
-	config      config
-	db          *pgxpool.Pool
-	api         *apiClient
-	lastSuccess atomic.Int64
-	lastEvent   atomic.Int64
-	lastChange  atomic.Int64
-	lastProcess atomic.Int64
-	lastAudit   atomic.Int64
-	processMS   atomic.Int64
-	auditMS     atomic.Int64
-	apiMS       atomic.Int64
-	apiCalls    atomic.Int64
-	dbMS        atomic.Int64
-	dbCalls     atomic.Int64
-	auditDefers atomic.Int64
-	processed   atomic.Int64
-	failures    atomic.Int64
-	pending     atomic.Int64
+	memberships        func(context.Context, []string, int64, bool) ([]string, error)
+	nextAPIMS          atomic.Int64
+	cooldownDefers     atomic.Int64
+	slowCalls          atomic.Int64
+	skippedMemberships atomic.Int64
+	config             config
+	db                 *pgxpool.Pool
+	api                *apiClient
+	lastSuccess        atomic.Int64
+	lastEvent          atomic.Int64
+	lastChange         atomic.Int64
+	lastProcess        atomic.Int64
+	lastAudit          atomic.Int64
+	processMS          atomic.Int64
+	auditMS            atomic.Int64
+	apiMS              atomic.Int64
+	apiCalls           atomic.Int64
+	dbMS               atomic.Int64
+	dbCalls            atomic.Int64
+	auditDefers        atomic.Int64
+	processed          atomic.Int64
+	failures           atomic.Int64
+	pending            atomic.Int64
 }
 
 func (syncer *synchronizer) install(ctx context.Context) error {
@@ -292,42 +311,6 @@ ORDER BY worker.id`, sourceID)
 		result = append(result, id)
 	}
 	return result, rows.Err()
-}
-
-// bulkWithRecovery verifies first after an uncertain API result. A timed-out
-// 3x-ui request can still have committed; blindly retrying that write would
-// amplify load exactly when a panel is under pressure.
-func (syncer *synchronizer) bulkWithRecovery(
-	ctx context.Context, operation string, emails []string, targets []int64, attached bool,
-) error {
-	var lastErr error
-	for attempt := 0; attempt <= syncer.config.retryAttempts; attempt++ {
-		started := time.Now()
-		err := syncer.api.bulk(ctx, operation, emails, targets)
-		syncer.apiMS.Store(time.Since(started).Milliseconds())
-		syncer.apiCalls.Add(1)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		converged, verifyErr := syncer.membershipConverged(ctx, emails, targets, attached)
-		if verifyErr != nil {
-			return fmt.Errorf("%w (verification failed: %v)", err, verifyErr)
-		}
-		if converged {
-			log.Printf("bulk %s response failed after durable state converged; acknowledging batch", operation)
-			return nil
-		}
-		if attempt == syncer.config.retryAttempts {
-			break
-		}
-		delay := time.Duration(attempt+1) * 500 * time.Millisecond
-		log.Printf("bulk %s attempt %d failed; desired membership remains pending; retrying in %s: %v", operation, attempt+1, delay, err)
-		if !sleepContext(ctx, delay) {
-			return ctx.Err()
-		}
-	}
-	return lastErr
 }
 
 func (syncer *synchronizer) pendingEvents(ctx context.Context) ([]event, []int64, error) {
@@ -420,34 +403,15 @@ func (syncer *synchronizer) process(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	syncer.pending.Store(0)
+	var remaining int64
+	if err := syncer.db.QueryRow(ctx, "SELECT count(*) FROM o3_client_sync_outbox").Scan(&remaining); err != nil {
+		return err
+	}
+	syncer.pending.Store(remaining)
 	syncer.processed.Add(int64(len(ids)))
 	syncer.lastEvent.Store(time.Now().UnixMilli())
 	syncer.lastSuccess.Store(time.Now().UnixMilli())
 	return nil
-}
-
-func (syncer *synchronizer) membershipConverged(
-	ctx context.Context, emails []string, inboundIDs []int64, attached bool,
-) (bool, error) {
-	if len(emails) == 0 || len(inboundIDs) == 0 {
-		return true, nil
-	}
-	started := time.Now()
-	defer syncer.measureDB(started)
-	var count int64
-	err := syncer.db.QueryRow(ctx, `
-SELECT count(*)
-FROM client_inbounds links
-JOIN clients client ON client.id=links.client_id
-WHERE client.email=ANY($1) AND links.inbound_id=ANY($2)`, emails, inboundIDs).Scan(&count)
-	if err != nil {
-		return false, err
-	}
-	if attached {
-		return count == int64(len(emails)*len(inboundIDs)), nil
-	}
-	return count == 0, nil
 }
 
 func (syncer *synchronizer) watchNotifications(ctx context.Context, wake chan<- struct{}) {
@@ -596,6 +560,7 @@ func (syncer *synchronizer) healthServer(server *http.Server) {
 			"audit_deferrals":      syncer.auditDefers.Load(),
 			"last_api_duration_ms": syncer.apiMS.Load(), "api_calls": syncer.apiCalls.Load(),
 			"last_db_duration_ms": syncer.dbMS.Load(), "db_calls": syncer.dbCalls.Load(),
+			"next_api_at_ms": syncer.nextAPIMS.Load(), "cooldown_deferrals": syncer.cooldownDefers.Load(), "slow_api_calls": syncer.slowCalls.Load(), "skipped_memberships": syncer.skippedMemberships.Load(), "api_batch_size": syncer.config.apiBatchSize,
 		})
 	})
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -680,6 +645,9 @@ func (syncer *synchronizer) run(ctx context.Context) error {
 				syncer.processMS.Store(time.Since(started).Milliseconds())
 				syncer.lastProcess.Store(time.Now().UnixMilli())
 				retryDelay = 0
+				if syncer.pending.Load() > 0 {
+					schedule(syncer.config.eventDebounce)
+				}
 			}
 		case <-audit.C:
 			lastChange := syncer.lastChange.Load()
