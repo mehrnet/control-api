@@ -1,0 +1,98 @@
+diff --git a/internal/web/controller/client.go b/internal/web/controller/client.go
+index da3a723..491511b 100644
+--- a/internal/web/controller/client.go
++++ b/internal/web/controller/client.go
+@@ -3,9 +3,11 @@ package controller
+ import (
+ 	"encoding/json"
+ 	"errors"
++	"github.com/mhsanaei/3x-ui/v3/internal/logger"
+ 	"net/http"
+ 	"strconv"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
+ 	"github.com/mhsanaei/3x-ui/v3/internal/web/entity"
+@@ -197,6 +199,10 @@ func (a *ClientController) getByTgId(c *gin.Context) {
+ }
+ 
+ func (a *ClientController) create(c *gin.Context) {
++	started := time.Now()
++	defer func() {
++		logger.Infof("creation_request duration_ms=%d status=%d", time.Since(started).Milliseconds(), c.Writer.Status())
++	}()
+ 	var payload service.ClientCreatePayload
+ 	if err := c.ShouldBindJSON(&payload); err != nil {
+ 		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
+diff --git a/internal/web/runtime/local.go b/internal/web/runtime/local.go
+index cc6a6b5..193e166 100644
+--- a/internal/web/runtime/local.go
++++ b/internal/web/runtime/local.go
+@@ -4,9 +4,11 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
++	"github.com/mhsanaei/3x-ui/v3/internal/logger"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"time"
+ 
+ 	"github.com/mhsanaei/3x-ui/v3/internal/amneziawg"
+ 	"github.com/mhsanaei/3x-ui/v3/internal/amneziawgnet"
+@@ -33,7 +35,14 @@ func NewLocal(deps LocalDeps) *Local {
+ func (l *Local) Name() string { return "local" }
+ 
+ func (l *Local) withAPI(fn func(api *xray.XrayAPI) error) error {
++	started := time.Now()
+ 	l.mu.Lock()
++	acquired := time.Now()
++	defer func() {
++		if time.Since(started) >= 100*time.Millisecond {
++			logger.Infof("local_api_timing lock_wait_ms=%d work_ms=%d", acquired.Sub(started).Milliseconds(), time.Since(acquired).Milliseconds())
++		}
++	}()
+ 	defer l.mu.Unlock()
+ 
+ 	port := l.deps.APIPort()
+diff --git a/internal/web/service/client_inbound_apply.go b/internal/web/service/client_inbound_apply.go
+index 84a3f98..894677a 100644
+--- a/internal/web/service/client_inbound_apply.go
++++ b/internal/web/service/client_inbound_apply.go
+@@ -325,7 +325,15 @@ func (s *ClientService) checkEmailsExistForClients(inboundSvc *InboundService, c
+ }
+ 
+ func (s *ClientService) AddInboundClient(inboundSvc *InboundService, data *model.Inbound) (bool, error) {
++	started := time.Now()
++	trace := started.UnixNano()
++	phase := func(name string) {
++		logger.Infof("creation_timing trace=%d inbound=%d phase=%s elapsed_ms=%d", trace, data.Id, name, time.Since(started).Milliseconds())
++	}
++	defer phase("finished")
++	phase("lock_wait")
+ 	defer lockInbound(data.Id).Unlock()
++	phase("lock_acquired")
+ 
+ 	clients, err := inboundSvc.GetClients(data)
+ 	if err != nil {
+@@ -528,7 +536,10 @@ func (s *ClientService) AddInboundClient(inboundSvc *InboundService, data *model
+ 
+ 	// Persist client stats + inbound atomically, serialized against the traffic
+ 	// poll to avoid the cross-transaction lock-order deadlock (runSerializedTx).
++	phase("writer_submit")
+ 	if txErr := runSerializedTx(func(tx *gorm.DB) error {
++		phase("transaction_started")
++		defer phase("transaction_body_finished")
+ 		// lockInbound is per-inbound, so the pre-tx cross-inbound checks race
+ 		// concurrent writers on other inbounds — re-run them in here (#6225).
+ 		if oldInbound.Protocol == model.WireGuard || oldInbound.Protocol == model.AmneziaWG {
+@@ -579,6 +590,8 @@ func (s *ClientService) AddInboundClient(inboundSvc *InboundService, data *model
+ 		return false, txErr
+ 	}
+ 
++	phase("transaction_committed")
++	defer phase("runtime_finished")
+ 	// Apply to the running runtime after commit — outside the serialized writer
+ 	// so a slow node call can't stall traffic accounting.
+ 	if oldInbound.NodeID == nil {
