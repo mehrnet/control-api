@@ -13,7 +13,7 @@ frontend assets. Retain the original upstream image for rollback.
 
 The patch also prioritizes only creation transactions, including the final
 HWID-limit update. One writer executes all jobs. FIFO is preserved within each
-class; after at most four creation jobs, a waiting accounting job executes.
+class; after at most 64 creation jobs or two seconds of creation execution, a waiting accounting job executes. Queue wait is excluded from this budget.
 Running jobs are never interrupted. Accounting snapshots are not dropped or
 coalesced. Existing reset/delete ordering remains in the background class.
 The priority test is a companion upstream service-package test.

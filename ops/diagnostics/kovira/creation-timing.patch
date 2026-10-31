@@ -113,7 +113,7 @@ index 84a3f98..34dc20e 100644
  	// so a slow node call can't stall traffic accounting.
  	if oldInbound.NodeID == nil {
 diff --git a/internal/web/service/traffic_writer.go b/internal/web/service/traffic_writer.go
-index 4cf4c34..fe77097 100644
+index 4cf4c34..1f48a8e 100644
 --- a/internal/web/service/traffic_writer.go
 +++ b/internal/web/service/traffic_writer.go
 @@ -4,6 +4,7 @@ import (
@@ -138,16 +138,18 @@ index 4cf4c34..fe77097 100644
  }
  
  type serializedTxContextKey struct{}
-@@ -95,25 +99,66 @@ func clearTrafficWriterState() {
+@@ -95,25 +99,77 @@ func clearTrafficWriterState() {
  	twDone = nil
  }
  
-+// One writer remains authoritative. Up to four interactive mutations can
-+// pass queued accounting jobs, then one accounting job must run.
++// One writer remains authoritative. Up to 64 interactive mutations can
++// pass queued accounting jobs, then one accounting job must run. A two-second execution budget also
++// bounds accounting deferral; queue waiting does not consume that budget.
  func runTrafficWriter(ctx context.Context, queue chan *trafficWriteRequest, done chan struct{}) {
  	defer close(done)
 +	pending := make([]*trafficWriteRequest, 0)
 +	burst := 0
++	interactiveTime := time.Duration(0)
 +	stopping := false
  	for {
 +		if len(pending) == 0 {
@@ -173,7 +175,11 @@ index 4cf4c34..fe77097 100644
 +		if len(pending) == 0 {
 +			continue
 +		}
-+		index := nextTrafficWrite(pending, burst)
++		effectiveBurst := burst
++		if interactiveTime >= 2*time.Second {
++			effectiveBurst = 64
++		}
++		index := nextTrafficWrite(pending, effectiveBurst)
 +		req := pending[index]
 +		copy(pending[index:], pending[index+1:])
 +		pending[len(pending)-1] = nil
@@ -182,8 +188,13 @@ index 4cf4c34..fe77097 100644
 +			burst++
 +		} else {
 +			burst = 0
++			interactiveTime = 0
 +		}
++		started := time.Now()
 +		req.done <- applyTrafficWrite(req)
++		if req.interactive {
++			interactiveTime += time.Since(started)
++		}
  		select {
 -		case req := <-queue:
 -			req.done <- safeApply(req.apply)
@@ -203,7 +214,7 @@ index 4cf4c34..fe77097 100644
  }
  
 +func nextTrafficWrite(pending []*trafficWriteRequest, burst int) int {
-+	wantInteractive := burst < 4
++	wantInteractive := burst < 64
 +	for i, req := range pending {
 +		if req.interactive == wantInteractive {
 +			return i
@@ -215,7 +226,7 @@ index 4cf4c34..fe77097 100644
  // runSerializedTx runs fn inside one DB transaction on the shared serial
  // traffic-writer goroutine, so it can never execute concurrently with the
  // @every 5s traffic poll (AddTraffic). Both touch the hot client_traffics and
-@@ -125,13 +170,21 @@ func runTrafficWriter(ctx context.Context, queue chan *trafficWriteRequest, done
+@@ -125,13 +181,21 @@ func runTrafficWriter(ctx context.Context, queue chan *trafficWriteRequest, done
  // Keep network I/O (node pushes) OUT of fn: holding the single writer across a
  // remote node call would stall all traffic accounting for up to the remote
  // timeout. Apply runtime changes after this returns.
@@ -240,7 +251,7 @@ index 4cf4c34..fe77097 100644
  }
  
  func isSerializedTx(tx *gorm.DB) bool {
-@@ -142,6 +195,18 @@ func isSerializedTx(tx *gorm.DB) bool {
+@@ -142,6 +206,18 @@ func isSerializedTx(tx *gorm.DB) bool {
  	return active
  }
  
@@ -259,7 +270,7 @@ index 4cf4c34..fe77097 100644
  func safeApply(fn func() error) (err error) {
  	defer func() {
  		if r := recover(); r != nil {
-@@ -152,8 +217,16 @@ func safeApply(fn func() error) (err error) {
+@@ -152,8 +228,16 @@ func safeApply(fn func() error) (err error) {
  	return fn()
  }
  

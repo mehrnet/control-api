@@ -10,10 +10,10 @@ func TestTrafficWriterBoundedInteractivePriority(t *testing.T) {
 	if got := nextTrafficWrite(pending, 0); got != 1 {
 		t.Fatalf("interactive must pass accounting backlog: %d", got)
 	}
-	if got := nextTrafficWrite(pending, 4); got != 0 {
+	if got := nextTrafficWrite(pending, 64); got != 0 {
 		t.Fatalf("accounting must run after bounded burst: %d", got)
 	}
-	if got := nextTrafficWrite([]*trafficWriteRequest{first, second}, 4); got != 0 {
+	if got := nextTrafficWrite([]*trafficWriteRequest{first, second}, 64); got != 0 {
 		t.Fatalf("preserve interactive FIFO when no accounting waits: %d", got)
 	}
 }
