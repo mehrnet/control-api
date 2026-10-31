@@ -134,10 +134,61 @@ index 3af9b35..e74dbeb 100644
  	for _, ids := range chunkInts(wantedIds, sqlInChunk) {
  		var inboundIDs []int
 diff --git a/internal/web/service/inbound_node.go b/internal/web/service/inbound_node.go
-index 2b05f8d..3f1d6f0 100644
+index 2b05f8d..153f82f 100644
 --- a/internal/web/service/inbound_node.go
 +++ b/internal/web/service/inbound_node.go
-@@ -536,6 +536,14 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
+@@ -495,37 +495,23 @@ func snapshotAttachedEmails(settings string) (map[string]struct{}, bool) {
+ // clientEmailsOwnedElsewhere returns the emails attached only to inbounds of
+ // other nodes: email is unique, so adopting one would overwrite a client this
+ // node does not serve. Attached nowhere means soft-orphaned, hence adoptable.
++// Return one row per foreign identity, rather than transferring every
++// attachment across the fleet and deduplicating it twice in memory.
+ func clientEmailsOwnedElsewhere(tx *gorm.DB, nodeID int, emails []string) (map[string]struct{}, error) {
+-	attachedEmails := func(nodeScoped bool) ([]string, error) {
+-		q := tx.Table("clients").
++	foreign := make(map[string]struct{})
++	for _, batch := range chunkStrings(emails, sqlInChunk) {
++		var rows []string
++		err := tx.Table("clients").
+ 			Joins("JOIN client_inbounds ON client_inbounds.client_id = clients.id").
+ 			Joins("JOIN inbounds ON inbounds.id = client_inbounds.inbound_id").
+-			Where("clients.email IN ?", emails)
+-		if nodeScoped {
+-			q = q.Where("inbounds.node_id = ?", nodeID)
++			Where("clients.email IN ?", batch).
++			Group("clients.email").
++			Having("SUM(CASE WHEN inbounds.node_id = ? THEN 1 ELSE 0 END) = 0", nodeID).
++			Pluck("clients.email", &rows).Error
++		if err != nil {
++			return nil, err
+ 		}
+-		var rows []string
+-		err := q.Pluck("clients.email", &rows).Error
+-		return rows, err
+-	}
+-	attached, err := attachedEmails(false)
+-	if err != nil {
+-		return nil, err
+-	}
+-	if len(attached) == 0 {
+-		return nil, nil
+-	}
+-	owned, err := attachedEmails(true)
+-	if err != nil {
+-		return nil, err
+-	}
+-	ownedSet := make(map[string]struct{}, len(owned))
+-	for _, email := range owned {
+-		ownedSet[email] = struct{}{}
+-	}
+-	foreign := make(map[string]struct{})
+-	for _, email := range attached {
+-		if _, ok := ownedSet[email]; !ok {
++		for _, email := range rows {
+ 			foreign[email] = struct{}{}
+ 		}
+ 	}
+@@ -536,6 +522,14 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
  	if snap == nil || nodeID <= 0 {
  		return false, nil
  	}
@@ -152,7 +203,7 @@ index 2b05f8d..3f1d6f0 100644
  	db := database.GetDB()
  	now := time.Now().UnixMilli()
  
-@@ -694,6 +702,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
+@@ -694,6 +688,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
  		}
  	}
  
@@ -160,7 +211,7 @@ index 2b05f8d..3f1d6f0 100644
  	tx := db.Begin()
  	committed := false
  	defer func() {
-@@ -717,6 +726,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
+@@ -717,6 +712,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
  	newInboundIDs := make(map[int]struct{})
  
  	snapTags := make(map[string]struct{}, len(snap.Inbounds))
@@ -168,7 +219,7 @@ index 2b05f8d..3f1d6f0 100644
  	for _, snapIb := range snap.Inbounds {
  		if snapIb == nil {
  			continue
-@@ -1247,6 +1257,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
+@@ -1247,6 +1243,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
  		}
  	}
  
@@ -176,7 +227,7 @@ index 2b05f8d..3f1d6f0 100644
  	type oldSet struct {
  		inboundID int
  		emails    map[string]struct{}
-@@ -1384,6 +1395,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
+@@ -1384,6 +1381,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
  		}
  	}
  
@@ -184,7 +235,7 @@ index 2b05f8d..3f1d6f0 100644
  	for _, old := range perInboundOld {
  		// The sweep's premise is that links were just rebuilt from the snapshot,
  		// which is exactly what a failed SyncInbound violates.
-@@ -1425,6 +1437,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
+@@ -1425,6 +1423,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
  		}
  	}
  
@@ -192,7 +243,7 @@ index 2b05f8d..3f1d6f0 100644
  	if err := clearSyncOrphanMarks(tx); err != nil {
  		logger.Warning("setRemoteTraffic: clear orphan marks failed:", err)
  	}
-@@ -1433,6 +1446,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
+@@ -1433,6 +1432,7 @@ func (s *InboundService) setRemoteTrafficLocked(nodeID int, snap *runtime.Traffi
  		logger.Warning("setRemoteTraffic: lift activated expiries failed:", err)
  	}
  
