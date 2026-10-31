@@ -142,6 +142,8 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		// Keep the os.File reachable until exec; its finalizer must not close the inherited descriptor.
+		defer f.Close()
 		// The node owns process lifetime; this file contains that process's exact config.
 		if _, err = f.Write(patched); err != nil {
 			f.Close()
