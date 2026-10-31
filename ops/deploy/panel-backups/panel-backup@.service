@@ -1,0 +1,14 @@
+[Unit]
+Description=Hourly serialized backup for panel %i
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/run-panel-backup %i
+Slice=panel-backups.slice
+TimeoutStartSec=90min
+TimeoutStopSec=45s
+Nice=15
+IOSchedulingClass=idle
+UMask=0077

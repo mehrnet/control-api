@@ -1,0 +1,10 @@
+[Unit]
+Description=Low-priority shared-panel backup resource budget
+
+[Slice]
+CPUWeight=10
+IOWeight=10
+IOReadBandwidthMax=/dev/sda 2M
+IOWriteBandwidthMax=/dev/sda 1M
+CPUAccounting=true
+IOAccounting=true
