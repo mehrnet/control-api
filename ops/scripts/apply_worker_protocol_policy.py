@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from o3_controller.reconcile import _agent_request, _wait_for_agent_convergence
+from o3_controller.reconcile import _agent_request, _wait_for_agent_convergence, _wait_for_agent_idle
 from o3_controller.maintenance_lease import server_maintenance
 from o3_controller.store import Store
 
@@ -83,13 +83,21 @@ def apply_policy(args, store) -> None:
     # Keep the admitted intent recoverable when the HTTP response is interrupted.
     private_json(path, desired)
     try:
-        result = _agent_request(connection, '/v1/state', 'PUT', desired, timeout=300)
-        _wait_for_agent_convergence(connection, expected_generation=desired['generation'], expected_plan_id=desired.get('plan_id',0), timeout=180)
+        result = _agent_request(connection, '/v1/state', 'PUT', desired, timeout=180)
+        _wait_for_agent_convergence(connection, expected_generation=desired['generation'], expected_plan_id=desired.get('plan_id',0), timeout=120)
         print('VERIFIED', args.server, changed, result.get('status'), flush=True)
     except Exception:
-        receiver = _agent_request(connection, '/v1/status', timeout=20)
-        if int(receiver['generation']) == int(original['generation']):
+        receiver = _wait_for_agent_idle(connection, timeout=60)
+        if int(receiver['generation']) == int(original['generation']) and receiver.get('service_health'):
             private_json(path, original)
+        else:
+            rollback = copy.deepcopy(original)
+            rollback['generation'] = max(time.time_ns(), int(receiver['generation'])+1)
+            private_json(path, rollback)
+            _agent_request(connection, '/v1/state', 'PUT', rollback, timeout=180)
+            _wait_for_agent_convergence(connection, expected_generation=rollback['generation'],
+                                       expected_plan_id=rollback.get('plan_id',0), timeout=120)
+            print('ROLLED_BACK', args.server, flush=True)
         raise
 
 
