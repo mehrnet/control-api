@@ -30,7 +30,7 @@ def private_json(path: Path, value: dict) -> None:
 
 def apply_policy(args, store) -> None:
     path = Path('/app/data/desired') / args.server / 'desired.json'
-    original = json.loads(path.read_text())
+    original = json.loads((Path(args.running_snapshot) if args.running_snapshot else path).read_text())
     assets = json.loads(path.with_name("protocol-assets.json").read_text())
     connection = store.zone_connection(args.server)
     status = _agent_request(connection, '/v1/status', timeout=20)
@@ -117,6 +117,7 @@ def main():
     parser.add_argument('--server',required=True)
     parser.add_argument('--container',action='append',default=[])
     parser.add_argument('--apply',action='store_true')
+    parser.add_argument('--running-snapshot',help='Private receiver snapshot; receiver hash must still match')
     args=parser.parse_args()
     store=Store(Path('/tmp/o3.sqlite'),database_url=os.environ['O3_DATABASE_URL'],initialize_schema=False)
     with server_maintenance(store,args.server):
