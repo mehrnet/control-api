@@ -38,6 +38,8 @@ class RawArchive:
                 last INTEGER NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL,
                 received INTEGER NOT NULL, parsed INTEGER NOT NULL DEFAULT 0,
                 error TEXT NOT NULL DEFAULT '')""")
+            db.execute("CREATE INDEX IF NOT EXISTS raw_stream_order ON batches(stream,parsed,first)")
+            db.execute("CREATE INDEX IF NOT EXISTS raw_ready ON batches(parsed,received)")
 
     @contextmanager
     def connect(self):
