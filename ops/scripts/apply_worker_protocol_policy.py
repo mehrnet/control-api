@@ -32,13 +32,17 @@ def apply_policy(args, store) -> None:
     path = Path('/app/data/desired') / args.server / 'desired.json'
     original = json.loads(path.read_text())
     assets = json.loads(path.with_name("protocol-assets.json").read_text())
-    desired = copy.deepcopy(original)
     connection = store.zone_connection(args.server)
     status = _agent_request(connection, '/v1/status', timeout=20)
     if status.get('reconciling'):
         raise RuntimeError('receiver busy')
-    if int(original['generation']) != int(status['generation']):
-        raise RuntimeError('generation mismatch')
+    # Builders can refresh the file's generation without changing its content.
+    # Ask the receiver to prove exact content equivalence before taking a snapshot.
+    original['generation'] = int(status['generation'])
+    baseline = _agent_request(connection, '/v1/plan', 'POST', original, timeout=30)
+    if not baseline.get('noop') or baseline.get('containers') or baseline.get('repair'):
+        raise RuntimeError('rendered baseline differs from the healthy running state')
+    desired = copy.deepcopy(original)
     with store.connect() as db:
         owned = {r['container_name'] for r in db.execute(
             'select container_name from o3_panel_node_registrations where zone_id=?',
