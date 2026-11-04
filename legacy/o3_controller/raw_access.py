@@ -106,6 +106,7 @@ class RawArchive:
 
     def process(self, store, limit=10):
         from .raw_access_parser import parse_records
+        from .access_evidence import EvidenceCapacityError, prune
         completed = 0
         with (self.root / "worker.lock").open("a") as lock:
             try:
@@ -130,6 +131,14 @@ class RawArchive:
                     with self.connect() as db:
                         db.execute("UPDATE batches SET parsed=1,error='' WHERE id=?", (key,))
                     completed += 1
+                except EvidenceCapacityError:
+                    # Raw files remain the source of truth. Reclaim only the
+                    # bounded derived index, then retry this same ordered batch.
+                    settings = store.access_log_settings()
+                    with store.connect() as index:
+                        prune(index, now_ms=int(time.time()*1000),
+                              retention_hours=settings["evidence_retention_hours"],
+                              max_rows=settings["evidence_max_rows"], check_quota=True)
                 except Exception as exc:
                     logger.exception("raw access batch replay failed: %s", key)
                     with self.connect() as db:

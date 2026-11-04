@@ -73,3 +73,21 @@ def test_capacity_does_not_ack_or_create_archive(tmp_path, monkeypatch):
 def test_expansion_is_bounded():
     with pytest.raises(ValueError, match='too large'):
         decode(gzip.compress(b' ' * (16 * 1024 * 1024 + 1)))
+
+
+def test_derived_capacity_reclaims_index_without_losing_raw(tmp_path, monkeypatch):
+    from o3_controller.access_evidence import EvidenceCapacityError
+    archive = RawArchive(tmp_path)
+    payload, body = batch()
+    archive.accept(body, payload)
+    store = Mock()
+    store.ingest_access_log_batch.side_effect = EvidenceCapacityError('full')
+    store.access_log_settings.return_value = dict(evidence_retention_hours=72, evidence_max_rows=1000)
+    reclaim = Mock()
+    monkeypatch.setattr('o3_controller.access_evidence.prune', reclaim)
+    store.connect.return_value.__enter__ = Mock(return_value=Mock())
+    store.connect.return_value.__exit__ = Mock(return_value=False)
+    assert archive.process(store) == 0
+    assert reclaim.call_count == 1
+    assert archive.status()['pending'] == 1
+    assert next(tmp_path.glob('*.gz')).read_bytes() == body
