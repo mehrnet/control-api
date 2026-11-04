@@ -16,8 +16,10 @@ New machines must stage their policy assets before exposing customer listeners.
 desired-state directory. `apply_worker_protocol_policy.py` previews changes by
 default. `--apply` acquires the normal server writer exclusion and blocks panel
 node mutations during maintenance, saves the prior state, and requires complete
-listener convergence. Roll out on an unused server first, then one server at a
-time. `verify_worker_protocol_policy.py` inspects the protected configuration via
+listener convergence. Roll out one worker at a time on an unused server first,
+then one worker at a time on each customer-facing server. A rendered generation
+is not evidence that the receiver applied its content: the receiver plan hash
+must match the running state before maintenance is admitted. `verify_worker_protocol_policy.py` inspects the protected configuration via
 the running process's inherited file descriptor, not just a panel setting.
 
 Alerts resolve numeric identities using the panel's user-by-ID endpoint and
@@ -26,5 +28,14 @@ remain explicitly unresolved; numeric IDs are never presented as usernames.
 
 Stock Xray access messages contain From, To, status, reason, email and detour;
 they do not contain the local outbound socket/NAT source port. Preserving raw
-logs does not create that missing field. Exact attribution requires Xray-side
-user/session-to-socket instrumentation plus host-side NAT lifecycle records.
+logs does not create that missing field. Installed Xray builds can emit a separate
+INFO diagnostic with the destination, local endpoint and remote endpoint. Capture
+and correlate that diagnostic with the authenticated user/session; the local
+endpoint can still differ from the public endpoint after host NAT. Exact public
+port attribution therefore also requires host-side NAT lifecycle records and
+final-egress correlation when the route contains relays. An accepted access
+message alone does not prove delivery: a blackhole-routed request can be accepted.
+
+Do not enable fleet-wide verbose diagnostics blindly. Validate session joins,
+volume and bounded retention on a spare first. The raw archive retains emitted
+records; it cannot reconstruct socket details that were never logged.
