@@ -9,6 +9,7 @@ REAL_PATH = "/usr/local/lib/o3/xray-real"
 
 
 def preserve_protocol_policy(containers: list[dict[str, Any]], prior: dict[str, Any]) -> None:
+    by_name = {item["name"]: item for item in prior.get("containers", [])}
     installed = {
         key: item for item in prior.get("containers", [])
         if item.get("environment", {}).get("O3_PROTOCOL_POLICY") in {POLICY,"bittorrent-v1"}
@@ -18,6 +19,11 @@ def preserve_protocol_policy(containers: list[dict[str, Any]], prior: dict[str, 
         return
     for item in containers:
         if not item["name"].startswith("o3-p"):
+            continue
+        previous = by_name.get(item["name"])
+        # A partial rolling deployment must not spread to unselected existing
+        # workers merely because they use the same image as the canary.
+        if previous and not previous.get("environment", {}).get("O3_PROTOCOL_POLICY"):
             continue
         source = installed.get(item["image"])
         if source is None:
