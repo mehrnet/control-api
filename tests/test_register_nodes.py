@@ -286,11 +286,11 @@ def test_native_xui_registration_mirrors_template_tests_and_enrolls(monkeypatch)
     module = load_module()
     calls = []
     master_inbounds = [
-        {"id": 1, "nodeId": None, "enable": True, "port": 443,
+        {"id": 1, "nodeId": None, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 443,
          "protocol": "vless", "remark": "local", "settings": "{}",
          "streamSettings": "{}", "sniffing": "{}", "tag": "in-443-tcp",
          "clientStats": [{"email": "user", "up": 10, "down": 20}]},
-        {"id": 2, "nodeId": None, "enable": True, "port": 2053,
+        {"id": 2, "nodeId": None, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 2053,
          "protocol": "vless", "tag": "in-2053-tcp"},
     ]
     worker_inbounds = []
@@ -411,7 +411,7 @@ def test_native_xui_registration_reuses_existing_node_inbounds(monkeypatch):
                 return {"status": "online"}
             if path == "/panel/api/inbounds/list":
                 return [
-                    {"id": 1, "nodeId": None, "enable": True, "port": 443,
+                    {"id": 1, "nodeId": None, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 443,
                      "protocol": "vless", "settings": "{}", "streamSettings": "{}"},
                     {"id": 2, "nodeId": 4, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 443,
                      "protocol": "vless"},
@@ -476,7 +476,7 @@ def test_native_xui_force_update_resyncs_worker_without_recreating_inbounds(monk
                 return {"status": "online"}
             if path == "/panel/api/inbounds/list":
                 return [
-                    {"id": 1, "nodeId": None, "enable": True, "port": 443,
+                    {"id": 1, "nodeId": None, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 443,
                      "protocol": "vless", "settings": "{}", "streamSettings": "{}"},
                     {"id": 2, "nodeId": 4, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 443,
                      "protocol": "vless"},
@@ -578,7 +578,7 @@ def test_native_xui_registration_adopts_async_inbound_clone(monkeypatch):
                 return {"status": "online"}
             if path == "/panel/api/inbounds/list":
                 list_calls += 1
-                rows = [{"id": 1, "nodeId": None, "enable": True, "port": 443,
+                rows = [{"id": 1, "nodeId": None, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 443,
                          "protocol": "vless", "settings": "{}", "streamSettings": "{}"}]
                 if list_calls > 1:
                     rows.append({"id": 2, "nodeId": 4, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 443,
@@ -636,9 +636,9 @@ def test_native_xui_registration_skips_and_retires_informational_inbounds(monkey
                 return {"status": "online"}
             if path == "/panel/api/inbounds/list":
                 return [
-                    {"id": 1, "nodeId": None, "enable": True, "port": 443,
+                    {"id": 1, "nodeId": None, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 443,
                      "protocol": "vless"},
-                    {"id": 9, "nodeId": None, "enable": True, "port": 1234,
+                    {"id": 9, "nodeId": None, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 1234,
                      "protocol": "vless"},
                     {"id": 2, "nodeId": 4, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 443,
                      "protocol": "vless"},
