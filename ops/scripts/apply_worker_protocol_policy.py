@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from o3_controller.reconcile import _agent_request, _wait_for_agent_convergence, _wait_for_agent_idle
+from o3_controller.reconcile import _agent_request, _apply_agent_state, _wait_for_agent_convergence, _wait_for_agent_idle
 from o3_controller.maintenance_lease import server_maintenance
 from o3_controller.store import Store
 
@@ -108,7 +108,7 @@ def apply_policy(args, store) -> None:
     # Keep the admitted intent recoverable when the HTTP response is interrupted.
     private_json(path, desired)
     try:
-        result = _agent_request(connection, '/v1/state', 'PUT', desired, timeout=180)
+        result, _ = _apply_agent_state(connection, desired, path)
         _wait_for_agent_convergence(connection, expected_generation=desired['generation'], expected_plan_id=desired.get('plan_id',0), timeout=120)
         print('VERIFIED', args.server, changed, result.get('status'), flush=True)
     except Exception:
