@@ -27,3 +27,15 @@ def test_new_image_requires_restaging_real_xray():
         module.preserve_protocol_policy([{'name': 'o3-p2', 'image': 'node:v2'}],
             {'containers': [{'name': 'o3-p1', 'image': 'node:v1',
                              'environment': {'O3_PROTOCOL_POLICY': 'bittorrent-v1'}}]})
+
+
+def test_partial_rollout_does_not_replace_unselected_existing_workers():
+    old={'image':'node:v1','name':'o3-p1',
+         'environment':{'O3_PROTOCOL_POLICY':'bittorrent-v2'},
+         'mounts':[{'source':'/bin/xray-policy-v2','target':'/usr/local/bin/xray'},
+                   {'source':'/bin/original','target':module.REAL_PATH}]}
+    prior={'containers':[old,{'image':'node:v1','name':'o3-p2'}]}
+    items=[{'image':'node:v1','name':'o3-p1'},{'image':'node:v1','name':'o3-p2'}]
+    module.preserve_protocol_policy(items,prior)
+    assert items[0]['environment']['O3_PROTOCOL_POLICY']=='bittorrent-v2'
+    assert 'environment' not in items[1]
