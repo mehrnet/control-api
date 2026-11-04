@@ -28,12 +28,22 @@ def private_json(path: Path, value: dict) -> None:
             os.unlink(temporary)
 
 
+def permits_verified_edge_format_warning(baseline, status, acknowledged):
+    """Admit only the verified legacy diagnostic; never other runtime drift."""
+    return bool(
+        acknowledged
+        and baseline.get('repair_reasons') == ['edge-accounting-state-missing-or-stale']
+        and all(status.get(key) is True for key in
+                ('service_health', 'data_plane_health', 'data_plane_complete'))
+    )
+
+
 def apply_policy(args, store) -> None:
     path = Path('/app/data/desired') / args.server / 'desired.json'
     original = json.loads((Path(args.running_snapshot) if args.running_snapshot else path).read_text())
     assets = json.loads(path.with_name("protocol-assets.json").read_text())
     connection = store.zone_connection(args.server)
-    status = _agent_request(connection, '/v1/status', timeout=20)
+    status = _agent_request(connection, '/v1/status?verify_runtime=1', timeout=30)
     if status.get('reconciling'):
         raise RuntimeError('receiver busy')
     # Builders can refresh the file's generation without changing its content.
@@ -44,12 +54,8 @@ def apply_policy(args, store) -> None:
         baseline.get('repair_reasons') == ['edge-accounting-state-missing-or-stale']
         and not any(route.get('edge_accounted') for route in original.get('routes',[]))
     )
-    acknowledged_format_warning = (
-        getattr(args, 'acknowledge_edge_schema_format_warning', False)
-        and baseline.get('repair_reasons') == ['edge-accounting-state-missing-or-stale']
-        and all(status.get(key) is True for key in
-                ('service_health', 'data_plane_health', 'data_plane_complete'))
-    )
+    acknowledged_format_warning = permits_verified_edge_format_warning(
+        baseline, status, getattr(args, 'acknowledge_edge_schema_format_warning', False))
     if (baseline.get('hash') != status.get('state_hash') or baseline.get('containers')
             or (baseline.get('repair') and not (expected_idle_accounting or acknowledged_format_warning))):
         raise RuntimeError('rendered baseline differs from the healthy running state')
