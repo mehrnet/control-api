@@ -413,7 +413,7 @@ def test_native_xui_registration_reuses_existing_node_inbounds(monkeypatch):
                 return [
                     {"id": 1, "nodeId": None, "enable": True, "port": 443,
                      "protocol": "vless", "settings": "{}", "streamSettings": "{}"},
-                    {"id": 2, "nodeId": 4, "enable": True, "port": 443,
+                    {"id": 2, "nodeId": 4, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 443,
                      "protocol": "vless"},
                 ]
             if path == "/panel/api/hosts/list":
@@ -478,7 +478,7 @@ def test_native_xui_force_update_resyncs_worker_without_recreating_inbounds(monk
                 return [
                     {"id": 1, "nodeId": None, "enable": True, "port": 443,
                      "protocol": "vless", "settings": "{}", "streamSettings": "{}"},
-                    {"id": 2, "nodeId": 4, "enable": True, "port": 443,
+                    {"id": 2, "nodeId": 4, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 443,
                      "protocol": "vless"},
                 ]
             if path == "/panel/api/hosts/list":
@@ -581,7 +581,7 @@ def test_native_xui_registration_adopts_async_inbound_clone(monkeypatch):
                 rows = [{"id": 1, "nodeId": None, "enable": True, "port": 443,
                          "protocol": "vless", "settings": "{}", "streamSettings": "{}"}]
                 if list_calls > 1:
-                    rows.append({"id": 2, "nodeId": 4, "enable": True, "port": 443,
+                    rows.append({"id": 2, "nodeId": 4, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 443,
                                  "protocol": "vless"})
                 return rows
             if path == "/panel/api/hosts/list":
@@ -640,9 +640,9 @@ def test_native_xui_registration_skips_and_retires_informational_inbounds(monkey
                      "protocol": "vless"},
                     {"id": 9, "nodeId": None, "enable": True, "port": 1234,
                      "protocol": "vless"},
-                    {"id": 2, "nodeId": 4, "enable": True, "port": 443,
+                    {"id": 2, "nodeId": 4, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 443,
                      "protocol": "vless"},
-                    {"id": 10, "nodeId": 4, "enable": True, "port": 1234,
+                    {"id": 10, "nodeId": 4, "sniffing": {"enabled": True, "metadataOnly": False, "routeOnly": True, "destOverride": ["http","tls","quic"]}, "enable": True, "port": 1234,
                      "protocol": "vless"},
                 ]
             if path == "/panel/api/hosts/list":

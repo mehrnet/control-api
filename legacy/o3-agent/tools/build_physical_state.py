@@ -1192,6 +1192,12 @@ exec /app/DockerEntrypoint.sh
         """SELECT id FROM route_plans
            WHERE status IN ('preview','active') ORDER BY id DESC LIMIT 1"""
     ).fetchone()
+    # An explicit O3 worker policy must survive a later inventory/state rebuild.
+    from o3_controller.worker_protocol_policy import preserve_protocol_policy
+    retained_path = output / "desired.json"
+    if retained_path.exists():
+        preserve_protocol_policy(containers, json.loads(retained_path.read_text()))
+
     state = {
         "version": 1,
         "generation": int(time.time()),
