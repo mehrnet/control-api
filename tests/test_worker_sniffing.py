@@ -16,7 +16,9 @@ def test_existing_owned_copy_is_corrected_without_client_changes():
           'streamSettings':'{"security":"reality"}','sniffing':'{}'}
     original=deepcopy(item); calls=[]
     class Session:
-        def call(self,path,method,value):calls.append((path,method,value))
+        def call(self,path,method="GET",value=None):
+            if path.endswith('/list'):return [{**item,"sniffing":calls[-1][2]['sniffing']}]
+            calls.append((path,method,value))
     assert ensure_owned_inbound(Session(),item,tuple(item))
     payload=calls[0][2]
     assert calls[0][0]=='/panel/api/inbounds/update/9'

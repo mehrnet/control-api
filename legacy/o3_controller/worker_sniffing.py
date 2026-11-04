@@ -25,4 +25,10 @@ def ensure_owned_inbound(session, item, fields):
     if "nodeId" in item:
         payload["nodeId"] = item["nodeId"]
     session.call(f"/panel/api/inbounds/update/{int(item['id'])}", "POST", payload)
+    refreshed = session.call("/panel/api/inbounds/list") or []
+    actual = next((row for row in refreshed if int(row.get("id") or 0)==int(item["id"])), None)
+    value = actual.get("sniffing") if actual else None
+    actual_sniffing = json.loads(value) if isinstance(value,str) else value
+    if actual_sniffing != desired:
+        raise RuntimeError("3x-ui did not persist owned inbound sniffing policy")
     return True
