@@ -33,7 +33,7 @@ ENV O3_AGENT_DIST=/app/source/legacy/o3-agent/dist \
     PYTHONPATH=/app/source/src:/app/source/legacy:/app/source
 
 FROM source AS test
-RUN pip install --no-cache-dir pytest && pytest -q
+RUN pip install --no-cache-dir pytest httpx && pytest -q
 
 FROM source AS runtime
 ARG O3_GIT_REVISION=development
