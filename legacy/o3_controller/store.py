@@ -4435,9 +4435,9 @@ class Store:
 
     def ingest_access_log_batch(self, zone_id: str, instance_id: str, boot_id: str,
                                 events: list[dict[str, Any]], first_sequence: int,
-                                last_sequence: int, received_at_ms: int) -> dict[str, Any]:
+                                last_sequence: int, received_at_ms: int, *, allow_empty: bool = False) -> dict[str, Any]:
         """Deduplicate one ordered agent batch and atomically add minute counters."""
-        if not events or first_sequence <= 0 or last_sequence < first_sequence:
+        if (not events and not allow_empty) or first_sequence <= 0 or last_sequence < first_sequence:
             raise ValueError("invalid or empty access-log batch")
         evidence_settings = self.access_log_settings()
         evidence_enabled = evidence_settings["evidence_enabled"]

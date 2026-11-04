@@ -423,3 +423,40 @@ func TestAgentRestartsReplayEveryAccessBatchAcrossControllerOutage(t *testing.T)
 		t.Fatalf("expected %d durable events after restarts, got %d", total, len(accepted))
 	}
 }
+
+func TestRawCaptureRetainsUnmatchedAndPartialDockerLines(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "access-spool"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "docker.log")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	collector := New("n", "i", "b", "token", dir, func(context.Context) ([]Source, error) {
+		return []Source{{ContainerName: "c", PanelID: "p", Path: path}}, nil
+	})
+	collector.UpdateConfig(Config{Enabled: true, RawRecords: true, BatchEvents: 50, MaxSpoolBytes: 16 << 20})
+	collector.refreshSources(context.Background())
+	raw := "{\"log\":\"not an access event\"}\n"
+	if err := os.WriteFile(path, []byte(raw+"partial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	collector.readSources()
+	if len(collector.pending) != 1 || collector.pending[0].RawDocker != raw {
+		t.Fatalf("raw data lost: %+v", collector.pending)
+	}
+	collector.flush(filepath.Join(dir, "access-spool"))
+	files, _ := filepath.Glob(filepath.Join(dir, "access-spool", "*.json.gz"))
+	if len(files) != 1 {
+		t.Fatalf("missing spool: %v", files)
+	}
+	payload, err := readBatch(files[0])
+	if err != nil || payload.Version != 2 {
+		t.Fatalf("invalid raw envelope: %+v %v", payload, err)
+	}
+	collector.enforceSpool(filepath.Join(dir, "access-spool"))
+	if _, err := os.Stat(files[0]); err != nil {
+		t.Fatal("unacknowledged raw spool removed", err)
+	}
+}

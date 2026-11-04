@@ -895,7 +895,12 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "launcher_sha256": hashlib.sha256(launcher).hexdigest(),
         }
 
+    def agent_update_held(zone_id: str) -> bool:
+        return zone_id in store.controller_setting("agent_update_holds", [])
+
     def dispatch_agent_update(zone_id: str, wanted_release: str) -> dict[str, Any]:
+        if agent_update_held(zone_id):
+            return {"zone_id": zone_id, "status": "held"}
         zone = store.zone_connection(zone_id)
         if zone is None:
             return {"zone_id": zone_id, "status": "retired"}
@@ -964,6 +969,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         skipped = []
         for zone in store.zone_connections():
             zone_id = str(zone["zone_id"])
+            if agent_update_held(zone_id):
+                skipped.append(zone_id)
+                continue
             heartbeat = str(zone.get("last_heartbeat_at") or "")
             try:
                 heartbeat_age = (now - datetime.fromisoformat(
@@ -1516,6 +1524,15 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             background_workers.append(worker)
             return worker
 
+        def raw_access_loop():
+            from .raw_access import RawArchive
+            archive = RawArchive(store.path.parent / "access-raw")
+            while not stop_event.is_set():
+                count = archive.process(store)
+                if stop_event.wait(0.1 if count else 2):
+                    return
+
+        start_worker("raw-access-parser", raw_access_loop)
         worker = start_worker("access-log-compiler", access_log_compiler_loop)
         app.state.o3_access_log_compiler = worker
         reconciliation_workers = {}
@@ -3928,6 +3945,12 @@ exec sudo "$tmp"
     app.include_router(create_evidence_router(
         prefix=prefix, store=store, require_root_session=require_root_session))
 
+    @app.get(prefix + "/api/v1/admin/access-raw/status")
+    def raw_access_status(request: Request) -> dict[str, Any]:
+        require_root_session(request)
+        from .raw_access import RawArchive
+        return RawArchive(store.path.parent / "access-raw").status()
+
     @app.get(prefix + "/api/v1/settings/access-logs")
     def access_log_settings(request: Request) -> dict[str, Any]:
         require_account_session(request)
@@ -5243,6 +5266,7 @@ exec sudo "$tmp"
                 "status": status, "ipv4": ipv4, **extra,
                 "access_logs": {
                     "enabled": bool(access["enabled"]),
+                    "raw_records": True,
                     "retention_hours": int(access["retention_hours"]),
                     "max_spool_bytes": int(access["agent_spool_bytes"]),
                     "batch_events": int(access["batch_events"]),
@@ -5260,7 +5284,8 @@ exec sudo "$tmp"
                 },
             }
             try:
-                response["agent_release"] = agent_update_payload(zone_id)
+                if not agent_update_held(zone_id):
+                    response["agent_release"] = agent_update_payload(zone_id)
             except RuntimeError:
                 # Development checkouts and the old replica in a blue/green
                 # rollout may not have a release manifest yet.
@@ -5391,15 +5416,18 @@ exec sudo "$tmp"
                 status_code=499,
             )
         body = bytes(chunks)
+        compressed_body = body
         try:
             if request.headers.get("content-encoding", "").lower() == "gzip":
-                body = gzip.decompress(body)
+                from .raw_access import decode
+                payload = decode(body)
+                body = json.dumps(payload).encode()
             if len(body) > 16 * 1024 * 1024:
                 raise ValueError("expanded batch is too large")
             payload = json.loads(body)
         except Exception as exc:
             raise HTTPException(status_code=400, detail="invalid access-log batch") from exc
-        if not isinstance(payload, dict) or int(payload.get("version") or 0) != 1:
+        if not isinstance(payload, dict) or int(payload.get("version") or 0) not in (1, 2):
             raise HTTPException(status_code=400, detail="unsupported access-log batch")
         if str(payload.get("node_id") or "") != zone_id:
             raise HTTPException(status_code=409, detail="batch node identity does not match endpoint")
@@ -5425,50 +5453,18 @@ exec sudo "$tmp"
         events = payload.get("events")
         if not isinstance(events, list) or not 1 <= len(events) <= 2000:
             raise HTTPException(status_code=400, detail="batch must contain 1–2000 events")
-        access_settings = await run_in_threadpool(store.access_log_settings)
-        if not access_settings["enabled"]:
-            # Acknowledge and intentionally discard already-spooled batches so
-            # disabling collection converges without retry storms on agents.
-            return {
-                "status": "disabled", "accepted": 0, "duplicate": False,
-                "ack_sequence": int(payload.get("last_sequence") or 0), "gap": None,
-            }
-        now_ms = int(time.time() * 1000)
-        clean = []
+        from .raw_access import RawArchive
+        archive = RawArchive(store.path.parent / "access-raw")
+        if request.headers.get("content-encoding", "").lower() != "gzip":
+            compressed_body = gzip.compress(body, mtime=0)
         try:
-            for event in events:
-                if not isinstance(event, dict):
-                    raise ValueError("event is not an object")
-                observed = int(event.get("observed_at_ms") or 0)
-                if observed < now_ms - 8 * 24 * 3_600_000 or observed > now_ms + 5 * 60_000:
-                    raise ValueError("event timestamp is outside the accepted window")
-                destination_port = int(event.get("destination_port") or 0)
-                if not 0 <= destination_port <= 65535:
-                    raise ValueError("invalid destination port")
-                source_port = int(event.get("source_port") or 0)
-                public_port = int(event.get("public_port") or 0)
-                translated_source_port = int(event.get("translated_source_port") or 0)
-                if (not 0 <= source_port <= 65535 or not 0 <= public_port <= 65535
-                        or not 0 <= translated_source_port <= 65535):
-                    raise ValueError("invalid source or public port")
-                clean.append({**event, "observed_at_ms": observed,
-                              "source_port": source_port, "public_port": public_port,
-                              "translated_source_port": translated_source_port,
-                              "destination_port": destination_port})
-            first_sequence = int(payload.get("first_sequence") or 0)
-            last_sequence = int(payload.get("last_sequence") or 0)
-            async with node_ingest_lock(zone_id=zone_id, telemetry=False):
-                result = await run_in_threadpool(
-                    store.ingest_access_log_batch,
-                    zone_id, instance_id, boot_id, clean,
-                    first_sequence, last_sequence, now_ms,
-                )
-        except EvidenceCapacityError as exc:
-            raise HTTPException(status_code=503, detail=str(exc),
+            result = await run_in_threadpool(archive.accept, compressed_body, payload)
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="raw archive unavailable",
                                 headers={"Retry-After": "30"}) from exc
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"status": "accepted", **result}
+        return {"status": "archived", **result}
 
     @app.post(prefix + "/agent/telemetry/{zone_id}")
     async def ingest_agent_telemetry(zone_id: str, request: Request) -> dict[str, Any]:
