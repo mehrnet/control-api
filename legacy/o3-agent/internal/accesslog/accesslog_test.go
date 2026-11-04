@@ -460,3 +460,23 @@ func TestRawCaptureRetainsUnmatchedAndPartialDockerLines(t *testing.T) {
 		t.Fatal("unacknowledged raw spool removed", err)
 	}
 }
+
+func TestRawSpoolPressurePausesEdgeSamplingWithoutAdvancingCounters(t *testing.T) {
+	collector := New("n", "i", "b", "token", t.TempDir(), nil)
+	collector.UpdateConfig(Config{Enabled: true, RawRecords: true, MaxSpoolBytes: 16 << 20})
+	called := false
+	collector.edgeProvider = func(context.Context) ([]EdgeSample, error) {
+		called = true
+		return nil, nil
+	}
+	collector.status.SpoolBytes = 16 << 20
+	collector.readEdge(context.Background())
+	if called || len(collector.pending) != 0 {
+		t.Fatal("full raw spool must pause edge sampling")
+	}
+	collector.status.SpoolBytes = 0
+	collector.readEdge(context.Background())
+	if !called {
+		t.Fatal("sampling must resume after acknowledged uploads free space")
+	}
+}
