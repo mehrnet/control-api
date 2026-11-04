@@ -44,11 +44,19 @@ def apply_policy(args, store) -> None:
         baseline.get('repair_reasons') == ['edge-accounting-state-missing-or-stale']
         and not any(route.get('edge_accounted') for route in original.get('routes',[]))
     )
+    acknowledged_format_warning = (
+        getattr(args, 'acknowledge_edge_schema_format_warning', False)
+        and baseline.get('repair_reasons') == ['edge-accounting-state-missing-or-stale']
+        and all(status.get(key) is True for key in
+                ('service_health', 'data_plane_health', 'data_plane_complete'))
+    )
     if (baseline.get('hash') != status.get('state_hash') or baseline.get('containers')
-            or (baseline.get('repair') and not expected_idle_accounting)):
+            or (baseline.get('repair') and not (expected_idle_accounting or acknowledged_format_warning))):
         raise RuntimeError('rendered baseline differs from the healthy running state')
     if expected_idle_accounting:
         print('BASELINE_WARNING', args.server, 'unused accounting table has no counted routes', flush=True)
+    if acknowledged_format_warning:
+        print('BASELINE_WARNING', args.server, 'operator verified decimal-63 observational schema; billing meter is separate', flush=True)
     desired = copy.deepcopy(original)
     with store.connect() as db:
         owned = {r['container_name'] for r in db.execute(
@@ -118,6 +126,8 @@ def main():
     parser.add_argument('--container',action='append',default=[])
     parser.add_argument('--apply',action='store_true')
     parser.add_argument('--running-snapshot',help='Private receiver snapshot; receiver hash must still match')
+    parser.add_argument('--acknowledge-edge-schema-format-warning', action='store_true',
+                        help='Only after live nft JSON confirms mask 63, expected tuple types and a separate healthy billing meter')
     args=parser.parse_args()
     store=Store(Path('/tmp/o3.sqlite'),database_url=os.environ['O3_DATABASE_URL'],initialize_schema=False)
     with server_maintenance(store,args.server):

@@ -39,3 +39,12 @@ message alone does not prove delivery: a blackhole-routed request can be accepte
 Do not enable fleet-wide verbose diagnostics blindly. Validate session joins,
 volume and bounded retention on a spare first. The raw archive retains emitted
 records; it cannot reconstruct socket details that were never logged.
+
+Older agents check the textual mask `0x3f`, while nftables can print decimal
+`63`. This can falsely report observational edge-schema drift. For maintenance,
+`--acknowledge-edge-schema-format-warning` requires an operator to verify live
+nft JSON tuple types and both sampled protocols, plus the separate billing
+meter. Only that single repair reason is admitted, with exact receiver content
+equivalence and complete healthy listeners. Other drift remains a hard stop.
+Applying state may rebuild the observational table; archive its snapshot first.
+Do not use this option to bypass an unexamined accounting failure.
