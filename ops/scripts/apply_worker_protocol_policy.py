@@ -40,8 +40,15 @@ def apply_policy(args, store) -> None:
     # Ask the receiver to prove exact content equivalence before taking a snapshot.
     original['generation'] = int(status['generation'])
     baseline = _agent_request(connection, '/v1/plan', 'POST', original, timeout=30)
-    if not baseline.get('noop') or baseline.get('containers') or baseline.get('repair'):
+    expected_idle_accounting = (
+        baseline.get('repair_reasons') == ['edge-accounting-state-missing-or-stale']
+        and not any(route.get('edge_accounted') for route in original.get('routes',[]))
+    )
+    if (baseline.get('hash') != status.get('state_hash') or baseline.get('containers')
+            or (baseline.get('repair') and not expected_idle_accounting)):
         raise RuntimeError('rendered baseline differs from the healthy running state')
+    if expected_idle_accounting:
+        print('BASELINE_WARNING', args.server, 'unused accounting table has no counted routes', flush=True)
     desired = copy.deepcopy(original)
     with store.connect() as db:
         owned = {r['container_name'] for r in db.execute(
