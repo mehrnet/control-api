@@ -31,7 +31,6 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from .access_evidence import EvidenceCapacityError
 from .client import PanelError, panel_client
 from .config import Settings, load_settings
 from .dns import CloudflareError, DNSPreviewService
