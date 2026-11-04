@@ -140,8 +140,8 @@ def prune(db: Any, *, now_ms: int, retention_hours: int, max_rows: int,
                 if count < 5000:
                     break
     if removed or quota_removed:
-        db.execute("UPDATE access_evidence_budget SET retained_rows=max(0,retained_rows-?) "
-                   "WHERE budget_id='global'", (removed + quota_removed,))
+        db.execute("UPDATE access_evidence_budget SET retained_rows=CASE WHEN retained_rows>=? THEN retained_rows-? ELSE 0 END "
+                   "WHERE budget_id='global'", (removed + quota_removed, removed + quota_removed))
     return {'evidence_expired_rows': int(removed),
             'evidence_quota_removed_rows': int(quota_removed)}
 
