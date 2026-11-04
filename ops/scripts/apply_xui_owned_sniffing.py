@@ -6,6 +6,17 @@ from o3_controller.config import load_settings
 from o3_controller.store import Store
 from o3_controller.maintenance_lease import server_maintenance
 from o3_controller.worker_sniffing import ensure_owned_inbound,protected_sniffing
+class OwnedInboundSession:
+    """Scope the shared policy helper's inventory readback to this owned ID."""
+    def __init__(self, session, inbound_id):
+        self.session, self.inbound_id = session, int(inbound_id)
+
+    def call(self, path, method="GET", value=None):
+        if path == "/panel/api/inbounds/list":
+            return [self.session.call(f"/panel/api/inbounds/get/{self.inbound_id}")]
+        return self.session.call(path, method, value)
+
+
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('--server',required=True);p.add_argument('--panel',required=True);p.add_argument('--apply',action='store_true');a=p.parse_args()
 c=load_settings();s=Store(c.database_path,database_url=c.database_url,initialize_schema=False)
 import o3_controller
@@ -35,6 +46,6 @@ with server_maintenance(s,a.server):
     changed+=1
     if a.apply:
      print(json.dumps({"server":a.server,"scope":label,"inbound_id":item["id"],"transition":"updating"}),flush=True)
-     ensure_owned_inbound(session,item,m.XUI_INBOUND_CREATE_FIELDS)
+     ensure_owned_inbound(OwnedInboundSession(session,item["id"]),item,m.XUI_INBOUND_CREATE_FIELDS)
      print(json.dumps({"server":a.server,"scope":label,"inbound_id":item["id"],"transition":"verified"}),flush=True)
   print(json.dumps({'server':a.server,'scope':label,'owned_inbounds':len(items),'needs_update':changed,'applied':a.apply}),flush=True)
