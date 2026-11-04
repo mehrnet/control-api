@@ -1451,6 +1451,14 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             try:
                 quota_check = time.monotonic() >= next_quota_check
                 report = store.compile_access_logs(check_quota=quota_check)
+                if quota_check:
+                    from .access_evidence import queue_alerts, deliver_alerts
+                    evidence_now = int(time.time() * 1000)
+                    with store.connect() as db:
+                        report["abuse_alerts_queued"] = queue_alerts(db, now_ms=evidence_now)
+                    report["abuse_alerts_delivered"] = deliver_alerts(
+                        store, notification_service, now_ms=evidence_now)
+
                 access_removed = int(report.get("removed_rows") or 0) + int(
                     report.get("quota_removed_rows") or 0
                 )
@@ -3914,6 +3922,10 @@ exec sudo "$tmp"
         prefix=prefix, service=flow_service,
         principal_for=require_account_session,
     ))
+
+    from .access_evidence_api import create_evidence_router
+    app.include_router(create_evidence_router(
+        prefix=prefix, store=store, require_root_session=require_root_session))
 
     @app.get(prefix + "/api/v1/settings/access-logs")
     def access_log_settings(request: Request) -> dict[str, Any]:

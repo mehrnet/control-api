@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import hashlib
 import ipaddress
 import re
@@ -20,6 +21,7 @@ from .egress import normalize_egress, resolve_bindings
 from .topology import DEFAULT_CELL_ID, DEFAULT_CLUSTER_ID
 from .postgres_compat import PostgresConnection, create_pool
 from .zone_policy import edge_eligible
+from . import access_evidence
 
 
 RECONCILIATION_LANES = ("edge", "node", "recovery", "panel", "maintenance")
@@ -628,6 +630,7 @@ class Store:
         if self.is_postgres:
             with self.connect() as db:
                 self._serialize_schema_init(db)
+                access_evidence.initialize(db)
                 missing = [table for table in ("scans", "panel_registry", "o3_zones") if not db.execute(
                     "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name=?",
                     (table,),
@@ -1452,6 +1455,7 @@ class Store:
                     self._ensure_route_plan_snapshot(db, int(plan_row["id"]))
             return
         with self.connect() as db:
+            access_evidence.initialize(db)
             db.executescript(
                 """
                 PRAGMA journal_mode=WAL;
@@ -4347,6 +4351,9 @@ class Store:
             # buffer, not historical telemetry.  Aggregated access records
             # continue to follow retention_hours.
             "hop_raw_minutes": 10,
+            "evidence_enabled": True,
+            "evidence_retention_hours": 72,
+            "evidence_max_rows": 1_000_000,
         }
 
     def access_log_settings(self) -> dict[str, Any]:
@@ -4371,6 +4378,9 @@ class Store:
     def save_access_log_settings(self, data: dict[str, Any]) -> dict[str, Any]:
         current = self.access_log_settings()
         value = {
+            "evidence_enabled": bool(data.get("evidence_enabled", current["evidence_enabled"])),
+            "evidence_retention_hours": int(data.get("evidence_retention_hours", current["evidence_retention_hours"])),
+            "evidence_max_rows": int(data.get("evidence_max_rows", current["evidence_max_rows"])),
             "enabled": bool(data.get("enabled", current["enabled"])),
             "retention_hours": int(data.get("retention_hours", current["retention_hours"])),
             "controller_quota_bytes": int(data.get(
@@ -4387,6 +4397,10 @@ class Store:
                 "hop_raw_minutes", current["hop_raw_minutes"]
             )),
         }
+        if not 1 <= value["evidence_retention_hours"] <= 168:
+            raise ValueError("evidence_retention_hours must be between 1 and 168")
+        if not 1000 <= value["evidence_max_rows"] <= 10_000_000:
+            raise ValueError("evidence_max_rows must be between 1000 and 10000000")
         if not 1 <= value["retention_hours"] <= 168:
             raise ValueError("retention_hours must be between 1 and 168")
         if not 64 * 1024**2 <= value["controller_quota_bytes"] <= 4 * 1024**3:
@@ -4425,6 +4439,7 @@ class Store:
         """Deduplicate one ordered agent batch and atomically add minute counters."""
         if not events or first_sequence <= 0 or last_sequence < first_sequence:
             raise ValueError("invalid or empty access-log batch")
+        evidence_enabled = self.access_log_settings()["evidence_enabled"]
         with self.connect() as db:
             if self.is_postgres:
                 # Blue/green replicas can briefly receive retries at the same
@@ -4466,6 +4481,8 @@ class Store:
                 sequence = int(event.get("sequence") or 0)
                 if sequence <= previous or sequence > last_sequence:
                     continue
+                if evidence_enabled:
+                    access_evidence.persist(db, zone_id, instance_id, boot_id, event, received_at_ms)
                 accepted += 1
                 source_port = int(event.get("source_port") or 0)
                 outcome = str(event.get("outcome") or "accepted")[:16].lower()
@@ -4610,7 +4627,10 @@ class Store:
                         [key + tuple(value) for key, value in hop_counters.items()],
                     )
             except Exception:
-                pass
+                logging.getLogger(__name__).exception(
+                    "access hop evidence write failed zone_id=%s instance_id=%s "
+                    "boot_id=%s first_sequence=%s last_sequence=%s",
+                    zone_id, instance_id, boot_id, first_sequence, last_sequence)
         return {"accepted": accepted, "duplicate": False,
                 "ack_sequence": last_sequence, "gap": gap}
 
@@ -4865,8 +4885,12 @@ class Store:
             except (TypeError, ValueError, json.JSONDecodeError):
                 storage_bytes = 0
             database_bytes = int(self.database_storage()["database_bytes"])
+        with self.connect() as db:
+            evidence_report = access_evidence.prune(
+                db, now_ms=now_ms, retention_hours=int(settings["evidence_retention_hours"]),
+                max_rows=int(settings["evidence_max_rows"]), check_quota=check_quota)
         counters = self.refresh_operational_counters()
-        return {"processed_rows": processed_rows, "compiled_minutes": compiled_minutes,
+        return {**evidence_report, "processed_rows": processed_rows, "compiled_minutes": compiled_minutes,
                 "compiled_hours": compiled_hours, "compiled_days": compiled_days,
                 "removed_rows": int(removed), "quota_removed_rows": int(quota_removed),
                 "storage_bytes": int(storage_bytes), "database_bytes": int(database_bytes),
