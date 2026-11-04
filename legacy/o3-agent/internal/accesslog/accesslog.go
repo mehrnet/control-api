@@ -727,6 +727,12 @@ func (c *Collector) enforceSpool(spool string) {
 	c.mu.RLock()
 	config := c.config
 	c.mu.RUnlock()
+	if config.RawRecords {
+		// Raw transport never classifies or evicts queued records. In
+		// particular, do not decompress the backlog on every timer tick.
+		c.updateSpoolStatus(spool)
+		return
+	}
 	files, _ := filepath.Glob(filepath.Join(spool, "*.json.gz"))
 	sort.Strings(files)
 	type entry struct {
@@ -748,11 +754,6 @@ func (c *Collector) enforceSpool(spool string) {
 			entries = append(entries, entry{path, info.Size(), info.ModTime(), len(value.Events), batchPriority(value)})
 			total += info.Size()
 		}
-	}
-	if config.RawRecords {
-		// Unacknowledged raw evidence is never evicted by age or priority.
-		c.updateSpoolStatus(spool)
-		return
 	}
 	cutoff := time.Now().Add(-time.Duration(config.RetentionHours) * time.Hour)
 	dropped := false

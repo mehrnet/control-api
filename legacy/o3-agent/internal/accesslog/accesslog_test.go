@@ -480,3 +480,26 @@ func TestRawSpoolPressurePausesEdgeSamplingWithoutAdvancingCounters(t *testing.T
 		t.Fatal("sampling must resume after acknowledged uploads free space")
 	}
 }
+
+func TestRawSpoolMaintenanceDoesNotDecodeQueuedPayloads(t *testing.T) {
+	dir := t.TempDir()
+	collector := New("n", "i", "b", "token", dir, nil)
+	spool := filepath.Join(dir, "access-spool")
+	if err := os.MkdirAll(spool, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(spool, "00000000000000000001-00000000000000000001.json.gz")
+	payload := []byte("maintenance must not interpret payloads")
+	if err := os.WriteFile(path, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	collector.UpdateConfig(Config{Enabled: true, RawRecords: true, MaxSpoolBytes: 16 << 20})
+	collector.enforceSpool(spool)
+	saved, err := os.ReadFile(path)
+	if err != nil || string(saved) != string(payload) {
+		t.Fatal("raw maintenance interpreted or moved queued data", err)
+	}
+	if collector.status.CorruptBatches != 0 || collector.status.SpoolBatches != 1 {
+		t.Fatalf("unexpected maintenance status: %+v", collector.status)
+	}
+}
