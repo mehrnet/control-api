@@ -26,8 +26,28 @@ CREATE TABLE IF NOT EXISTS access_abuse_alerts (
 );
 CREATE INDEX IF NOT EXISTS access_abuse_alerts_pending
  ON access_abuse_alerts(status,next_attempt_ms);
+CREATE TABLE IF NOT EXISTS access_evidence_budget (
+ budget_id TEXT PRIMARY KEY, retained_rows BIGINT NOT NULL
+);
+INSERT INTO access_evidence_budget(budget_id,retained_rows)
+ SELECT 'global',count(*) FROM access_session_evidence WHERE 1=1
+ ON CONFLICT(budget_id) DO NOTHING;
+
 
 """
+
+
+class EvidenceCapacityError(RuntimeError):
+    """Backpressure preserves unacknowledged evidence in the agent spool."""
+
+
+def reserve(db: Any, inserted: int, maximum: int) -> None:
+    if inserted and not db.execute(
+        """UPDATE access_evidence_budget SET retained_rows=retained_rows+?
+           WHERE budget_id='global' AND retained_rows+?<=?""",
+        (inserted, inserted, maximum),
+    ).rowcount:
+        raise EvidenceCapacityError('Authenticated evidence row budget reached; retry after retention cleanup')
 
 
 def initialize(db: Any) -> None:
@@ -37,10 +57,10 @@ def initialize(db: Any) -> None:
 
 
 def persist(db: Any, zone_id: str, instance_id: str, boot_id: str,
-            event: dict[str, Any], received_at_ms: int) -> None:
+            event: dict[str, Any], received_at_ms: int) -> int:
     """Run inside the ingest cursor transaction: failure must prevent ACK."""
     if not event.get('user_key'):
-        return
+        return 0
     # Explicit allowlist: no credentials or unbounded caller-provided objects.
     fields = ('observed_at_ms', 'panel_id', 'container_name', 'user_key',
               'inbound_tag', 'source_ip', 'source_port', 'public_port',
@@ -52,7 +72,7 @@ def persist(db: Any, zone_id: str, instance_id: str, boot_id: str,
             clean[key] = value[:255]
     clean['evidence_kind'] = 'authenticated_xray_access'
     clean['outbound_public_tuple_verified'] = False
-    db.execute(
+    return db.execute(
         """INSERT INTO access_session_evidence
         (zone_id,instance_id,boot_id,sequence,observed_at_ms,received_at_ms,
          panel_id,user_key,container_name,destination_port,outcome,event_json)
@@ -62,7 +82,7 @@ def persist(db: Any, zone_id: str, instance_id: str, boot_id: str,
          str(clean.get('panel_id') or ''), str(clean['user_key']),
          str(clean.get('container_name') or ''), int(clean.get('destination_port') or 0),
          str(clean.get('outcome') or 'accepted'), json.dumps(clean, separators=(',', ':'))),
-    )
+    ).rowcount
 
 
 def search(db: Any, *, zone_id: str, start_ms: int, end_ms: int,
@@ -102,17 +122,26 @@ def prune(db: Any, *, now_ms: int, retention_hours: int, max_rows: int,
             """DELETE FROM access_session_evidence WHERE
             (zone_id,instance_id,boot_id,sequence) IN
             (SELECT zone_id,instance_id,boot_id,sequence FROM access_session_evidence
-             WHERE """ + clause + ' ORDER BY observed_at_ms LIMIT 1000)', args,
+             WHERE """ + clause + ' ORDER BY observed_at_ms LIMIT 5000)', args,
         ).rowcount
     removed = remove('observed_at_ms<?', (now_ms - retention_hours * 3_600_000,))
     quota_removed = 0
+    # Maintain headroom every pass; admission enforces the hard cap atomically.
     if check_quota:
+        target = max(1, int(max_rows * 0.9))
         boundary = db.execute(
             'SELECT observed_at_ms FROM access_session_evidence '
-            'ORDER BY observed_at_ms DESC LIMIT 1 OFFSET ?', (max_rows,),
+            'ORDER BY observed_at_ms DESC LIMIT 1 OFFSET ?', (target,),
         ).fetchone()
         if boundary:
-            quota_removed = remove('observed_at_ms<=?', (int(boundary[0]),))
+            for _ in range(20):
+                count = remove('observed_at_ms<=?', (int(boundary[0]),))
+                quota_removed += count
+                if count < 5000:
+                    break
+    if removed or quota_removed:
+        db.execute("UPDATE access_evidence_budget SET retained_rows=max(0,retained_rows-?) "
+                   "WHERE budget_id='global'", (removed + quota_removed,))
     return {'evidence_expired_rows': int(removed),
             'evidence_quota_removed_rows': int(quota_removed)}
 
@@ -200,7 +229,8 @@ def status(db: Any) -> dict[str, Any]:
     newest = db.execute('SELECT observed_at_ms FROM access_session_evidence '
                         'ORDER BY observed_at_ms DESC LIMIT 1').fetchone()
     pending = db.execute("SELECT count(*) FROM access_abuse_alerts WHERE status='pending'").fetchone()
-    return {'oldest_event_ms': int(oldest[0]) if oldest else None,
+    budget = db.execute("SELECT retained_rows FROM access_evidence_budget WHERE budget_id='global'").fetchone()
+    return {'retained_rows': int(budget[0]) if budget else None, 'oldest_event_ms': int(oldest[0]) if oldest else None,
             'newest_event_ms': int(newest[0]) if newest else None,
             'pending_alerts': int(pending[0]),
             'authenticated_access_durable': True,

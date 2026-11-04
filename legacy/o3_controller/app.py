@@ -31,6 +31,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
+from .access_evidence import EvidenceCapacityError
 from .client import PanelError, panel_client
 from .config import Settings, load_settings
 from .dns import CloudflareError, DNSPreviewService
@@ -5462,6 +5463,9 @@ exec sudo "$tmp"
                     zone_id, instance_id, boot_id, clean,
                     first_sequence, last_sequence, now_ms,
                 )
+        except EvidenceCapacityError as exc:
+            raise HTTPException(status_code=503, detail=str(exc),
+                                headers={"Retry-After": "30"}) from exc
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"status": "accepted", **result}
