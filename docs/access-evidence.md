@@ -29,13 +29,15 @@ The existing root access-log settings API accepts:
 - `evidence_retention_hours`: default 72, range 1–168.
 - `evidence_max_rows`: default 1,000,000, range 1,000–10,000,000.
 
-The row budget is an incremental maintenance target, not a strict byte quota
-or a guaranteed 72-hour history. The compiler removes at most 1,000 expired
-rows and 1,000 over-budget rows per pass. Under sustained load, operators must
-monitor database growth and provision adequate capacity; the row ceiling can
-be temporarily exceeded while cleanup catches up. Quota/expiry deletion counts
-are present in access-log compiler health details. Existing aggregates retain
-their separate retention settings.
+The row budget is enforced in the ingest transaction. When full, the controller
+returns HTTP 503 with Retry-After; the agent keeps unacknowledged batches in its
+durable spool. Cursor and aggregates roll back with the evidence transaction.
+The compiler prunes expired data and reclaims up to 100,000 old rows per minute
+toward 90% utilization to leave admission headroom. Evidence oldest/newest times,
+retained rows and deletion counts expose the actual retained window. A 72-hour
+configuration is not a retention guarantee when the row cap is reached.
+Persistent overload can fill the bounded agent spool; monitor its existing
+pressure/drop telemetry. Traffic metering uses an independent ingestion path.
 
 ## Root investigation APIs
 

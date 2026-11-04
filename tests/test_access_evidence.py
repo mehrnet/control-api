@@ -53,8 +53,8 @@ def test_retention_and_quota_are_explicit_and_incremental(tmp_path):
             evidence.persist(db, 'server', 'instance', 'boot', event(seq, seq * 3_600_000), 1)
         report = evidence.prune(db, now_ms=5 * 3_600_000, retention_hours=3,
                                 max_rows=2, check_quota=True)
-        assert report == {'evidence_expired_rows': 1, 'evidence_quota_removed_rows': 1}
-        assert db.execute('SELECT count(*) FROM access_session_evidence').fetchone()[0] == 2
+        assert report == {'evidence_expired_rows': 1, 'evidence_quota_removed_rows': 2}
+        assert db.execute('SELECT count(*) FROM access_session_evidence').fetchone()[0] == 1
 
 
 def test_search_scopes_server_user_and_time(tmp_path):
@@ -148,3 +148,22 @@ def test_investigation_endpoints_reject_unauthenticated_requests(tmp_path):
         response = client.get(prefix + path,
                               params={'zone_id': 's', 'start_ms': 1, 'end_ms': 2})
         assert response.status_code in (401, 403)
+
+
+def test_hard_evidence_budget_rolls_back_batch_and_allows_retry_after_cleanup(tmp_path):
+    s = Store(tmp_path / 'test.db')
+    s.save_access_log_settings({'evidence_max_rows': 1000})
+    now = event()['observed_at_ms']
+    first = [event(seq) for seq in range(1, 1001)]
+    s.ingest_access_log_batch('s', 'i', 'b', first, 1, 1000, now)
+    with pytest.raises(evidence.EvidenceCapacityError):
+        s.ingest_access_log_batch('s', 'i', 'b', [event(1001)], 1001, 1001, now)
+    with s.connect() as db:
+        assert db.execute('SELECT last_sequence FROM access_log_ingest_cursors').fetchone()[0] == 1000
+        assert db.execute('SELECT retained_rows FROM access_evidence_budget').fetchone()[0] == 1000
+        assert db.execute('SELECT count(*) FROM access_session_evidence').fetchone()[0] == 1000
+        evidence.prune(db, now_ms=now, retention_hours=72, max_rows=1000, check_quota=True)
+    s.ingest_access_log_batch('s', 'i', 'b', [event(1001)], 1001, 1001, now)
+    with s.connect() as db:
+        assert db.execute('SELECT last_sequence FROM access_log_ingest_cursors').fetchone()[0] == 1001
+        assert db.execute('SELECT retained_rows FROM access_evidence_budget').fetchone()[0] <= 1000

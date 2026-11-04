@@ -4439,7 +4439,9 @@ class Store:
         """Deduplicate one ordered agent batch and atomically add minute counters."""
         if not events or first_sequence <= 0 or last_sequence < first_sequence:
             raise ValueError("invalid or empty access-log batch")
-        evidence_enabled = self.access_log_settings()["evidence_enabled"]
+        evidence_settings = self.access_log_settings()
+        evidence_enabled = evidence_settings["evidence_enabled"]
+        evidence_inserted = 0
         with self.connect() as db:
             if self.is_postgres:
                 # Blue/green replicas can briefly receive retries at the same
@@ -4482,7 +4484,8 @@ class Store:
                 if sequence <= previous or sequence > last_sequence:
                     continue
                 if evidence_enabled:
-                    access_evidence.persist(db, zone_id, instance_id, boot_id, event, received_at_ms)
+                    evidence_inserted += access_evidence.persist(
+                        db, zone_id, instance_id, boot_id, event, received_at_ms)
                 accepted += 1
                 source_port = int(event.get("source_port") or 0)
                 outcome = str(event.get("outcome") or "accepted")[:16].lower()
@@ -4539,6 +4542,8 @@ class Store:
                     hop_value[0] += max(1, int(event.get("count") or 1))
                     hop_value[1] = min(hop_value[1], observed)
                     hop_value[2] = max(hop_value[2], observed)
+            access_evidence.reserve(db, evidence_inserted,
+                                    int(evidence_settings["evidence_max_rows"]))
             destination_table = self._access_dest_table()
             db.executemany(
                 f"""INSERT INTO {destination_table}
@@ -4888,7 +4893,7 @@ class Store:
         with self.connect() as db:
             evidence_report = access_evidence.prune(
                 db, now_ms=now_ms, retention_hours=int(settings["evidence_retention_hours"]),
-                max_rows=int(settings["evidence_max_rows"]), check_quota=check_quota)
+                max_rows=int(settings["evidence_max_rows"]), check_quota=True)
         counters = self.refresh_operational_counters()
         return {**evidence_report, "processed_rows": processed_rows, "compiled_minutes": compiled_minutes,
                 "compiled_hours": compiled_hours, "compiled_days": compiled_days,
