@@ -25,6 +25,7 @@ import (
 )
 
 type Config struct {
+	RawRecords           bool   `json:"raw_records"`
 	Enabled              bool   `json:"enabled"`
 	RetentionHours       int    `json:"retention_hours"`
 	MaxSpoolBytes        int64  `json:"max_spool_bytes"`
@@ -40,6 +41,7 @@ type Source struct {
 }
 
 type Event struct {
+	RawDocker            string `json:"raw_docker,omitempty"`
 	Sequence             uint64 `json:"sequence"`
 	ObservedAtMS         int64  `json:"observed_at_ms"`
 	PanelID              string `json:"panel_id"`
@@ -454,6 +456,7 @@ func (c *Collector) isEnabled() bool {
 func (c *Collector) refreshSources(ctx context.Context) {
 	c.mu.RLock()
 	enabled := c.config.Enabled
+	raw := c.config.RawRecords
 	c.mu.RUnlock()
 	if !enabled {
 		return
@@ -479,6 +482,9 @@ func (c *Collector) refreshSources(ctx context.Context) {
 			inode := fileInode(info)
 			if value.Inode != inode {
 				value.Inode, value.Offset = inode, info.Size()
+				if raw {
+					value.Offset = 0
+				}
 			}
 		}
 		c.tails[source.ContainerName] = &tail{source: source, cursor: value}
@@ -497,9 +503,16 @@ func (c *Collector) readSources() {
 	c.mu.RLock()
 	enabled := c.config.Enabled
 	batchSize := c.config.BatchEvents
+	rawRecords := c.config.RawRecords
+	spoolLimit := c.config.MaxSpoolBytes
+	spoolBytes := c.status.SpoolBytes
 	c.mu.RUnlock()
-	if !enabled {
+	if !enabled || (rawRecords && spoolBytes >= spoolLimit) {
 		return
+	}
+	rawBytes := 0
+	for _, event := range c.pending {
+		rawBytes += len(event.RawDocker)
 	}
 	for name, item := range c.tails {
 		info, err := os.Stat(item.source.Path)
@@ -520,10 +533,18 @@ func (c *Collector) readSources() {
 			continue
 		}
 		reader := bufio.NewReaderSize(file, 64*1024)
-		for len(c.pending) < batchSize {
+		for len(c.pending) < batchSize && (!rawRecords || rawBytes < 1<<20) {
 			line, readErr := reader.ReadBytes('\n')
-			if len(line) > 0 {
+			if len(line) > 0 && readErr == nil {
 				item.cursor.Offset += int64(len(line))
+				if rawRecords {
+					rawBytes += len(line)
+					c.sequence++
+					c.pending = append(c.pending, Event{Sequence: c.sequence,
+						ObservedAtMS: time.Now().UnixMilli(), PanelID: item.source.PanelID,
+						ContainerName: item.source.ContainerName, RawDocker: string(line)})
+					continue
+				}
 				var wrapped dockerLine
 				if json.Unmarshal(line, &wrapped) == nil {
 					observed := time.Now().UTC()
@@ -543,7 +564,7 @@ func (c *Collector) readSources() {
 		}
 		file.Close()
 		c.cursors[name] = item.cursor
-		if len(c.pending) >= batchSize {
+		if len(c.pending) >= batchSize || (rawRecords && rawBytes >= 1<<20) {
 			break
 		}
 	}
@@ -567,6 +588,12 @@ func (c *Collector) flush(spool string) {
 		BootID: c.bootID, KernelBootID: c.kernelBootID,
 		LeaseGeneration: c.leaseGeneration.Load(), FirstSequence: events[0].Sequence,
 		LastSequence: events[len(events)-1].Sequence, Events: events, Cursors: cursors}
+	for _, event := range events {
+		if event.RawDocker != "" {
+			payload.Version = 2
+			break
+		}
+	}
 	var compressed bytes.Buffer
 	writer := gzip.NewWriter(&compressed)
 	if err := json.NewEncoder(writer).Encode(payload); err != nil {
@@ -597,6 +624,13 @@ func (c *Collector) flush(spool string) {
 }
 
 func (c *Collector) discardDisabled(spool string) {
+	c.mu.RLock()
+	raw := c.config.RawRecords
+	c.mu.RUnlock()
+	if raw {
+		c.flush(spool)
+		return
+	}
 	c.pending = c.pending[:0]
 	for name, item := range c.tails {
 		if info, err := os.Stat(item.source.Path); err == nil {
@@ -710,6 +744,11 @@ func (c *Collector) enforceSpool(spool string) {
 			entries = append(entries, entry{path, info.Size(), info.ModTime(), len(value.Events), batchPriority(value)})
 			total += info.Size()
 		}
+	}
+	if config.RawRecords {
+		// Unacknowledged raw evidence is never evicted by age or priority.
+		c.updateSpoolStatus(spool)
+		return
 	}
 	cutoff := time.Now().Add(-time.Duration(config.RetentionHours) * time.Hour)
 	dropped := false

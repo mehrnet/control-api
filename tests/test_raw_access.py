@@ -1,0 +1,75 @@
+import gzip
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from o3_controller.raw_access import RawArchive, decode
+from o3_controller.raw_access_parser import parse_records
+
+
+def batch(first=1, text=None):
+    payload = dict(version=2, node_id='n', instance_id='i', boot_id='b',
+                   first_sequence=first, last_sequence=first,
+                   events=[dict(sequence=first, observed_at_ms=1234, panel_id='p',
+                                container_name='x', raw_docker=json.dumps(dict(log=text or 'noise')))])
+    return payload, gzip.compress(json.dumps(payload).encode())
+
+
+def test_archive_exact_bytes_duplicate_and_conflict(tmp_path):
+    archive = RawArchive(tmp_path)
+    payload, body = batch()
+    assert archive.accept(body, payload)['ack_sequence'] == 1
+    assert next(tmp_path.glob('*.gz')).read_bytes() == body
+    assert archive.accept(body, payload)['duplicate']
+    with pytest.raises(ValueError, match='conflicting'):
+        archive.accept(gzip.compress(json.dumps(payload).encode(), mtime=1), payload)
+
+
+def test_background_replay_and_empty_records(tmp_path):
+    archive = RawArchive(tmp_path)
+    payload, body = batch()
+    archive.accept(body, payload)
+    store = Mock()
+    assert archive.process(store) == 1
+    assert archive.process(store) == 0
+    assert store.ingest_access_log_batch.call_args.args[3] == []
+    assert store.ingest_access_log_batch.call_args.kwargs == {'allow_empty': True}
+
+
+def test_failure_preserves_archive_and_blocks_later_stream_batch(tmp_path):
+    archive = RawArchive(tmp_path)
+    for number in (1, 2):
+        payload, body = batch(number)
+        archive.accept(body, payload)
+    store = Mock()
+    store.ingest_access_log_batch.side_effect = RuntimeError('database unavailable')
+    assert archive.process(store) == 0
+    assert store.ingest_access_log_batch.call_count == 1
+    assert len(list(tmp_path.glob('*.gz'))) == 2
+    store.ingest_access_log_batch.side_effect = None
+    assert archive.process(store) == 1
+    assert archive.process(store) == 1
+
+
+def test_parser_real_email_ipv6_and_protocol_prefix():
+    payload, _ = batch(text='from tcp:[2001:db8::1]:1234 accepted tcp:example.org:443 [in >> out] email: 33536.real_user')
+    event = parse_records(payload)[0]
+    assert event['user_key'] == '33536.real_user'
+    assert event['source_ip'] == '2001:db8::1'
+    assert event['source_port'] == 1234
+    assert event['inbound_tag'] == 'in'
+
+
+def test_capacity_does_not_ack_or_create_archive(tmp_path, monkeypatch):
+    archive = RawArchive(tmp_path)
+    monkeypatch.setenv('O3_RAW_ACCESS_MAX_BYTES', '1')
+    payload, body = batch()
+    with pytest.raises(OSError):
+        archive.accept(body, payload)
+    assert not list(tmp_path.glob('*.gz'))
+
+
+def test_expansion_is_bounded():
+    with pytest.raises(ValueError, match='too large'):
+        decode(gzip.compress(b' ' * (16 * 1024 * 1024 + 1)))
