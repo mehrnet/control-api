@@ -382,7 +382,7 @@ func (c *Collector) Wait(timeout time.Duration) bool {
 }
 
 func (c *Collector) readEdge(ctx context.Context) {
-	if !c.isEnabled() || c.edgeProvider == nil {
+	if !c.isEnabled() || c.edgeProvider == nil || c.rawSpoolFull() {
 		return
 	}
 	samples, err := c.edgeProvider(ctx)
@@ -499,15 +499,19 @@ func (c *Collector) refreshSources(ctx context.Context) {
 	c.mu.Unlock()
 }
 
+func (c *Collector) rawSpoolFull() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.config.RawRecords && c.status.SpoolBytes >= c.config.MaxSpoolBytes
+}
+
 func (c *Collector) readSources() {
 	c.mu.RLock()
 	enabled := c.config.Enabled
 	batchSize := c.config.BatchEvents
 	rawRecords := c.config.RawRecords
-	spoolLimit := c.config.MaxSpoolBytes
-	spoolBytes := c.status.SpoolBytes
 	c.mu.RUnlock()
-	if !enabled || (rawRecords && spoolBytes >= spoolLimit) {
+	if !enabled || c.rawSpoolFull() {
 		return
 	}
 	rawBytes := 0
