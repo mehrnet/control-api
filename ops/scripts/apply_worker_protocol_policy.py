@@ -131,13 +131,23 @@ def main():
     parser.add_argument('--server',required=True)
     parser.add_argument('--container',action='append',default=[])
     parser.add_argument('--apply',action='store_true')
+    parser.add_argument('--sequential',action='store_true',help='Keep one server lease while applying selected workers individually')
     parser.add_argument('--running-snapshot',help='Private receiver snapshot; receiver hash must still match')
     parser.add_argument('--acknowledge-edge-schema-format-warning', action='store_true',
                         help='Only after live nft JSON confirms mask 63, expected tuple types and a separate healthy billing meter')
     args=parser.parse_args()
+    if args.sequential and not args.container:
+        parser.error('--sequential requires explicit --container selections')
     store=Store(Path('/tmp/o3.sqlite'),database_url=os.environ['O3_DATABASE_URL'],initialize_schema=False)
     with server_maintenance(store,args.server):
-        apply_policy(args,store)
+        if args.sequential:
+            for index, name in enumerate(args.container):
+                step = copy.copy(args)
+                step.container = [name]
+                step.running_snapshot = args.running_snapshot if index == 0 else None
+                apply_policy(step, store)
+        else:
+            apply_policy(args,store)
 
 
 if __name__ == '__main__':
