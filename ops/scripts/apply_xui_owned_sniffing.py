@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Preview or repair sniffing only on explicitly registered 3x-ui copies."""
 import argparse,importlib.util,json
+from contextlib import nullcontext
 from pathlib import Path
 from o3_controller.config import load_settings
 from o3_controller.store import Store
@@ -22,7 +23,7 @@ c=load_settings();s=Store(c.database_path,database_url=c.database_url,initialize
 import o3_controller
 root=Path(o3_controller.__file__).resolve().parent.parent/'o3-agent/tools/register_nodes.py'
 spec=importlib.util.spec_from_file_location('registration_tool',root);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
-with server_maintenance(s,a.server):
+with server_maintenance(s,a.server) if a.apply else nullcontext():
  with s.connect() as db:
   records=db.execute('select remote_node_id,container_name from o3_panel_node_registrations where zone_id=? and panel_id=?',(a.server,a.panel)).fetchall()
  if len(records)!=1:raise RuntimeError('ambiguous ownership')
