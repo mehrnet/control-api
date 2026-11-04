@@ -1,0 +1,208 @@
+"""Durable authenticated Xray evidence; never imply an outbound NAT identity."""
+from __future__ import annotations
+
+import json
+import hashlib
+from typing import Any
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS access_session_evidence (
+ zone_id TEXT NOT NULL, instance_id TEXT NOT NULL, boot_id TEXT NOT NULL,
+ sequence BIGINT NOT NULL, observed_at_ms BIGINT NOT NULL,
+ received_at_ms BIGINT NOT NULL, panel_id TEXT NOT NULL, user_key TEXT NOT NULL,
+ container_name TEXT NOT NULL, destination_port INTEGER NOT NULL,
+ outcome TEXT NOT NULL, event_json TEXT NOT NULL,
+ PRIMARY KEY(zone_id,instance_id,boot_id,sequence)
+);
+CREATE INDEX IF NOT EXISTS access_evidence_time ON access_session_evidence(observed_at_ms);
+CREATE INDEX IF NOT EXISTS access_evidence_user ON access_session_evidence(panel_id,user_key,observed_at_ms);
+CREATE INDEX IF NOT EXISTS access_evidence_server ON access_session_evidence(zone_id,observed_at_ms);
+CREATE TABLE IF NOT EXISTS access_abuse_alerts (
+ alert_id TEXT PRIMARY KEY, zone_id TEXT NOT NULL, panel_id TEXT NOT NULL,
+ user_key TEXT NOT NULL, observed_at_ms BIGINT NOT NULL, payload_json TEXT NOT NULL,
+ status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+ next_attempt_ms BIGINT NOT NULL DEFAULT 0, last_error TEXT,
+ claim_until_ms BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS access_abuse_alerts_pending
+ ON access_abuse_alerts(status,next_attempt_ms);
+
+"""
+
+
+def initialize(db: Any) -> None:
+    for statement in SCHEMA.split(';'):
+        if statement.strip():
+            db.execute(statement)
+
+
+def persist(db: Any, zone_id: str, instance_id: str, boot_id: str,
+            event: dict[str, Any], received_at_ms: int) -> None:
+    """Run inside the ingest cursor transaction: failure must prevent ACK."""
+    if not event.get('user_key'):
+        return
+    # Explicit allowlist: no credentials or unbounded caller-provided objects.
+    fields = ('observed_at_ms', 'panel_id', 'container_name', 'user_key',
+              'inbound_tag', 'source_ip', 'source_port', 'public_port',
+              'translated_source_port', 'destination', 'destination_port',
+              'network', 'outcome', 'count')
+    clean = {key: event[key] for key in fields if key in event}
+    for key, value in list(clean.items()):
+        if isinstance(value, str):
+            clean[key] = value[:255]
+    clean['evidence_kind'] = 'authenticated_xray_access'
+    clean['outbound_public_tuple_verified'] = False
+    db.execute(
+        """INSERT INTO access_session_evidence
+        (zone_id,instance_id,boot_id,sequence,observed_at_ms,received_at_ms,
+         panel_id,user_key,container_name,destination_port,outcome,event_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+        (zone_id, instance_id, boot_id, int(event['sequence']),
+         int(event['observed_at_ms']), received_at_ms,
+         str(clean.get('panel_id') or ''), str(clean['user_key']),
+         str(clean.get('container_name') or ''), int(clean.get('destination_port') or 0),
+         str(clean.get('outcome') or 'accepted'), json.dumps(clean, separators=(',', ':'))),
+    )
+
+
+def search(db: Any, *, zone_id: str, start_ms: int, end_ms: int,
+           panel_id: str | None = None, user_key: str | None = None,
+           limit: int = 100, after_ms: int | None = None) -> dict[str, Any]:
+    if not zone_id or not 0 <= start_ms < end_ms or end_ms - start_ms > 86_400_000:
+        raise ValueError('zone_id and a time window of at most 24 hours are required')
+    if not 1 <= limit <= 500:
+        raise ValueError('limit must be between 1 and 500')
+    clauses = ['zone_id=?', 'observed_at_ms>=?', 'observed_at_ms<?']
+    args: list[Any] = [zone_id, start_ms, end_ms]
+    for column, value in [('panel_id', panel_id), ('user_key', user_key)]:
+        if value is not None:
+            clauses.append(column + '=?')
+            args.append(value)
+    if after_ms is not None:
+        raise ValueError('timestamp-only pagination is unsafe; narrow the time window instead')
+    rows = db.execute(
+        'SELECT * FROM access_session_evidence WHERE ' + ' AND '.join(clauses)
+        + ' ORDER BY observed_at_ms,instance_id,boot_id,sequence LIMIT ?',
+        (*args, limit + 1),
+    ).fetchall()
+    items = []
+    for row in rows[:limit]:
+        record = dict(row)
+        record['event'] = json.loads(record.pop('event_json'))
+        items.append(record)
+    return {'records': items, 'truncated': len(rows) > limit,
+            'outbound_public_tuple_available': False,
+            'warning': 'Client source ports and relay NAT ports are not public Xray egress ports.'}
+
+
+def prune(db: Any, *, now_ms: int, retention_hours: int, max_rows: int,
+          check_quota: bool) -> dict[str, int]:
+    def remove(clause: str, args: tuple) -> int:
+        return db.execute(
+            """DELETE FROM access_session_evidence WHERE
+            (zone_id,instance_id,boot_id,sequence) IN
+            (SELECT zone_id,instance_id,boot_id,sequence FROM access_session_evidence
+             WHERE """ + clause + ' ORDER BY observed_at_ms LIMIT 1000)', args,
+        ).rowcount
+    removed = remove('observed_at_ms<?', (now_ms - retention_hours * 3_600_000,))
+    quota_removed = 0
+    if check_quota:
+        boundary = db.execute(
+            'SELECT observed_at_ms FROM access_session_evidence '
+            'ORDER BY observed_at_ms DESC LIMIT 1 OFFSET ?', (max_rows,),
+        ).fetchone()
+        if boundary:
+            quota_removed = remove('observed_at_ms<=?', (int(boundary[0]),))
+    return {'evidence_expired_rows': int(removed),
+            'evidence_quota_removed_rows': int(quota_removed)}
+
+
+def detect_peer_patterns(db: Any, *, now_ms: int) -> list[dict[str, Any]]:
+    """Heuristic leads for review, never protocol proof or automatic suspension."""
+    rows = db.execute(
+        """SELECT zone_id,panel_id,user_key,count(*) AS events
+           FROM access_session_evidence
+           WHERE observed_at_ms>=? AND outcome='accepted'
+             AND (destination_port BETWEEN 6881 AND 6999
+                  OR destination_port IN (51413,6969,1337))
+           GROUP BY zone_id,panel_id,user_key HAVING count(*)>=200
+           ORDER BY count(*) DESC LIMIT 50""", (now_ms - 900_000,),
+    ).fetchall()
+    return [{'zone_id': r['zone_id'], 'panel_id': r['panel_id'],
+             'user_key': r['user_key'], 'events': int(r['events']),
+             'window_start_ms': now_ms - 900_000, 'window_end_ms': now_ms,
+             'classification': 'peer_port_pattern', 'confirmed_bittorrent': False,
+             'automatic_suspension': False} for r in rows]
+
+
+def queue_alerts(db: Any, *, now_ms: int) -> int:
+    added = 0
+    for candidate in detect_peer_patterns(db, now_ms=now_ms):
+        key = ':'.join(str(candidate[k]) for k in ('zone_id', 'panel_id', 'user_key'))
+        key += ':' + str(now_ms // 3_600_000)
+        alert_id = hashlib.sha256(key.encode()).hexdigest()
+        added += db.execute(
+            """INSERT INTO access_abuse_alerts
+            (alert_id,zone_id,panel_id,user_key,observed_at_ms,payload_json)
+            VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+            (alert_id, candidate['zone_id'], candidate['panel_id'], candidate['user_key'],
+             now_ms, json.dumps(candidate)),
+        ).rowcount
+    return int(added)
+
+
+def deliver_alerts(store: Any, notifier: Any, *, now_ms: int) -> int:
+    """Bound delivery retries; only one worker claims each pending alert."""
+    with store.connect() as db:
+        candidates = db.execute(
+            """SELECT * FROM access_abuse_alerts WHERE status='pending'
+               AND next_attempt_ms<=? AND claim_until_ms<=?
+               ORDER BY observed_at_ms LIMIT 5""", (now_ms, now_ms),
+        ).fetchall()
+    delivered = 0
+    for row in candidates:
+        with store.connect() as db:
+            claimed = db.execute(
+                """UPDATE access_abuse_alerts SET claim_until_ms=?,attempts=attempts+1
+                   WHERE alert_id=? AND status='pending' AND claim_until_ms<=?""",
+                (now_ms + 300_000, row['alert_id'], now_ms),
+            ).rowcount
+        if not claimed:
+            continue
+        payload = json.loads(row['payload_json'])
+        payload.update(alert_id=row['alert_id'], severity='warning',
+                       message=(f"Possible peer-to-peer activity on {row['zone_id']}: "
+                                f"panel {row['panel_id']}, user/log ID {row['user_key']}; "
+                                f"{payload['events']} authenticated peer-port events in 15 minutes. "
+                                "Review required; BitTorrent/content attribution is unproven."))
+        error = None
+        try:
+            result = notifier.publish_system('access.abuse.suspected', payload)
+            logs = result.get('deliveries') or []
+            if not logs or any(log.get('status') != 'success' for log in logs):
+                error = 'No successful complete notification delivery; check system destinations'
+        except Exception as exc:
+            error = type(exc).__name__
+        with store.connect() as db:
+            db.execute(
+                """UPDATE access_abuse_alerts SET status=?,next_attempt_ms=?,
+                   last_error=?,claim_until_ms=0 WHERE alert_id=? AND claim_until_ms=?""",
+                ('pending' if error else 'delivered', now_ms + 3_600_000,
+                 error, row['alert_id'], now_ms + 300_000),
+            )
+        delivered += int(error is None)
+    return delivered
+
+
+def status(db: Any) -> dict[str, Any]:
+    oldest = db.execute('SELECT observed_at_ms FROM access_session_evidence '
+                        'ORDER BY observed_at_ms LIMIT 1').fetchone()
+    newest = db.execute('SELECT observed_at_ms FROM access_session_evidence '
+                        'ORDER BY observed_at_ms DESC LIMIT 1').fetchone()
+    pending = db.execute("SELECT count(*) FROM access_abuse_alerts WHERE status='pending'").fetchone()
+    return {'oldest_event_ms': int(oldest[0]) if oldest else None,
+            'newest_event_ms': int(newest[0]) if newest else None,
+            'pending_alerts': int(pending[0]),
+            'authenticated_access_durable': True,
+            'public_egress_correlation_available': False,
+            'retention_guaranteed': False}
