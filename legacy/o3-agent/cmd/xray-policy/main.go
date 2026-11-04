@@ -38,6 +38,10 @@ func protect(raw []byte) ([]byte, error) {
 					return nil, err
 				}
 			}
+			if string(sniff["enabled"]) != "true" || string(sniff["metadataOnly"]) == "true" {
+				// Detection must not begin rewriting previously unmodified destinations.
+				sniff["routeOnly"] = json.RawMessage("true")
+			}
 			sniff["enabled"] = json.RawMessage("true")
 			sniff["metadataOnly"] = json.RawMessage("false")
 			// Preserve destinations on previously unsniffed inbounds.

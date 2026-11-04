@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+from o3_controller.worker_sniffing import protected_sniffing, ensure_owned_inbound
+
 import argparse
 import hashlib
 import http.cookiejar
@@ -153,8 +155,13 @@ def ensure_xui_node_inbounds(master: XUISession, remote_id: str) -> dict[str, An
     for source in local:
         identity = (int(source.get("port") or 0), str(source.get("protocol") or ""))
         if identity in existing:
+            current = next(item for item in inbounds
+                           if int(item.get("nodeId") or 0) == node_id
+                           and (int(item.get("port") or 0), str(item.get("protocol") or "")) == identity)
+            ensure_owned_inbound(master, current, XUI_INBOUND_CREATE_FIELDS)
             continue
         payload = {key: source[key] for key in XUI_INBOUND_CREATE_FIELDS if key in source}
+        payload["sniffing"] = json.dumps(protected_sniffing(source.get("sniffing")), separators=(",", ":"))
         payload.update({
             "nodeId": node_id,
             "excludeFromSub": True,
@@ -263,6 +270,10 @@ def ensure_xui_worker_inbounds(master: XUISession, worker: XUISession,
         (int(item.get("port") or 0), str(item.get("protocol") or ""))
         for item in worker_inbounds
     }
+    for existing_inbound in worker_inbounds:
+        identity = (int(existing_inbound.get("port") or 0), str(existing_inbound.get("protocol") or ""))
+        if identity in desired:
+            ensure_owned_inbound(worker, existing_inbound, XUI_INBOUND_CREATE_FIELDS)
     created: list[dict[str, Any]] = []
     attach_by_inbound: list[tuple[int, list[str]]] = []
     for identity in sorted(desired - present):
@@ -288,6 +299,7 @@ def ensure_xui_worker_inbounds(master: XUISession, worker: XUISession,
             key: source[key] for key in XUI_INBOUND_CREATE_FIELDS
             if key in source and key != "clientStats"
         }
+        payload["sniffing"] = json.dumps(protected_sniffing(source.get("sniffing")), separators=(",", ":"))
         payload["settings"] = json.dumps(settings_value, separators=(",", ":"))
         try:
             row = worker.call("/panel/api/inbounds/add", "POST", payload) or {}

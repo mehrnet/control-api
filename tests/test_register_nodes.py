@@ -24,6 +24,8 @@ def test_native_xui_retirement_detaches_only_excluded_worker_inbounds():
 
     class Session:
         def call(self, path, method="GET", value=None, form=False):
+            if path.startswith("/panel/api/inbounds/update/"):
+                return value
             calls.append((path, method, value))
             if path == "/panel/api/inbounds/list":
                 return [
@@ -48,6 +50,8 @@ def test_native_xui_retirement_refuses_subscription_visible_inbounds():
 
     class Session:
         def call(self, path, method="GET", value=None, form=False):
+            if path.startswith("/panel/api/inbounds/update/"):
+                return value
             calls.append((path, method, value))
             return [{"id": 101, "nodeId": 7, "excludeFromSub": False}]
 
@@ -299,6 +303,8 @@ def test_native_xui_registration_mirrors_template_tests_and_enrolls(monkeypatch)
             calls.append((self.base, "login"))
 
         def call(self, path, method="GET", value=None, form=False):
+            if path.startswith("/panel/api/inbounds/update/"):
+                return value
             calls.append((self.base, path, method, value, form))
             if path == "/panel/api/xray/":
                 return {"xraySetting": {"outbounds": [{"protocol": "freedom"}]},
@@ -392,6 +398,8 @@ def test_native_xui_registration_reuses_existing_node_inbounds(monkeypatch):
             pass
 
         def call(self, path, method="GET", value=None, form=False):
+            if path.startswith("/panel/api/inbounds/update/"):
+                return value
             if path == "/panel/api/setting/all":
                 return {}
             if path == "/panel/api/xray/":
@@ -450,6 +458,8 @@ def test_native_xui_force_update_resyncs_worker_without_recreating_inbounds(monk
             pass
 
         def call(self, path, method="GET", value=None, form=False):
+            if path.startswith("/panel/api/inbounds/update/"):
+                return value
             if path in {"/panel/api/setting/all", "/panel/api/xray/"}:
                 return {}
             if path == "/panel/api/nodes/list":
@@ -512,6 +522,8 @@ def test_native_xui_worker_rehydration_attaches_retained_clients_after_empty_cre
             self.rows = rows
 
         def call(self, path, method="GET", value=None, form=False):
+            if path.startswith("/panel/api/inbounds/update/"):
+                return value
             calls.append((path, method, value))
             if path == "/panel/api/inbounds/list":
                 return self.rows
@@ -552,6 +564,8 @@ def test_native_xui_registration_adopts_async_inbound_clone(monkeypatch):
             pass
 
         def call(self, path, method="GET", value=None, form=False):
+            if path.startswith("/panel/api/inbounds/update/"):
+                return value
             nonlocal list_calls
             if path == "/panel/api/setting/all":
                 return {}
@@ -609,6 +623,8 @@ def test_native_xui_registration_skips_and_retires_informational_inbounds(monkey
             pass
 
         def call(self, path, method="GET", value=None, form=False):
+            if path.startswith("/panel/api/inbounds/update/"):
+                return value
             if path == "/panel/api/setting/all":
                 return {}
             if path == "/panel/api/xray/":

@@ -44,7 +44,7 @@ func TestExistingBlockAndSniffing(t *testing.T) {
 		t.Fatal("duplicate blackhole")
 	}
 	s := c["inbounds"].([]any)[0].(map[string]any)["sniffing"].(map[string]any)
-	if s["enabled"] != true || s["metadataOnly"] != false || s["routeOnly"] != false {
+	if s["enabled"] != true || s["metadataOnly"] != false || s["routeOnly"] != true {
 		t.Fatal("sniffing not preserved/enabled")
 	}
 }
