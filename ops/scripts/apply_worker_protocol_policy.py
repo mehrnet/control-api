@@ -10,7 +10,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from o3_controller.reconcile import _agent_request
+from o3_controller.reconcile import _agent_request, _wait_for_agent_convergence
+from o3_controller.maintenance_lease import server_maintenance
 from o3_controller.store import Store
 
 
@@ -27,16 +28,10 @@ def private_json(path: Path, value: dict) -> None:
             os.unlink(temporary)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--server', required=True)
-    parser.add_argument('--container', action='append', default=[])
-    parser.add_argument('--apply', action='store_true')
-    args = parser.parse_args()
-    store = Store(Path('/tmp/o3.sqlite'), database_url=os.environ['O3_DATABASE_URL'],
-                  initialize_schema=False)
+def apply_policy(args, store) -> None:
     path = Path('/app/data/desired') / args.server / 'desired.json'
     original = json.loads(path.read_text())
+    assets = json.loads(path.with_name("protocol-assets.json").read_text())
     desired = copy.deepcopy(original)
     connection = store.zone_connection(args.server)
     status = _agent_request(connection, '/v1/status', timeout=20)
@@ -55,25 +50,23 @@ def main() -> None:
             continue
         if name not in owned:
             raise RuntimeError('worker has no O3 ownership registration')
-        image = container['image']
-        if 'marzban-node' in image:
-            kind, binary = 'marzban', '/usr/local/bin/xray'
-        elif 'pasarguard/node' in image:
-            kind, binary = 'pasarguard', '/usr/local/bin/xray'
-        elif '3x-ui' in image:
-            kind, binary = 'xui', '/app/bin/xray-linux-amd64'
-        else:
-            raise RuntimeError('unknown O3 image ' + image)
-        if container.get('environment', {}).get('O3_PROTOCOL_POLICY') == 'bittorrent-v1':
+        if container.get('environment', {}).get('O3_PROTOCOL_POLICY') == 'bittorrent-v2':
             continue
+        image = container.get('environment', {}).get('O3_PROTOCOL_POLICY_IMAGE_REF',container['image'])
+        staged = assets[name]
+        if staged['image_ref'] != image:
+            raise RuntimeError('staged image does not match desired worker')
+        binary = staged['binary']
+        container['image'] = staged['image_id']
         real = '/usr/local/lib/o3/xray-real'
         container['mounts'] = [m for m in container.get('mounts', [])
                                if m['target'] not in (binary, real)]
         container['mounts'] += [
-            {'source': '/var/lib/o3/bin/xray-policy-v1', 'target': binary, 'read_only': True},
-            {'source': f'/var/lib/o3/bin/xray-real-{kind}-v1', 'target': real, 'read_only': True},
+            {'source': '/var/lib/o3/bin/xray-policy-v2', 'target': binary, 'read_only': True},
+            {'source': staged['real_path'], 'target': real, 'read_only': True},
         ]
-        container.setdefault('environment', {})['O3_PROTOCOL_POLICY'] = 'bittorrent-v1'
+        container.setdefault('environment', {})['O3_PROTOCOL_POLICY'] = 'bittorrent-v2'
+        container['environment']['O3_PROTOCOL_POLICY_IMAGE_REF'] = image
         changed.append(name)
     if not changed:
         print('ALREADY_APPLIED', args.server)
@@ -91,12 +84,24 @@ def main() -> None:
     private_json(path, desired)
     try:
         result = _agent_request(connection, '/v1/state', 'PUT', desired, timeout=300)
-        print('ACCEPTED', args.server, changed, result.get('status'), flush=True)
+        _wait_for_agent_convergence(connection, expected_generation=desired['generation'], expected_plan_id=desired.get('plan_id',0), timeout=180)
+        print('VERIFIED', args.server, changed, result.get('status'), flush=True)
     except Exception:
         receiver = _agent_request(connection, '/v1/status', timeout=20)
         if int(receiver['generation']) == int(original['generation']):
             private_json(path, original)
         raise
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--server',required=True)
+    parser.add_argument('--container',action='append',default=[])
+    parser.add_argument('--apply',action='store_true')
+    args=parser.parse_args()
+    store=Store(Path('/tmp/o3.sqlite'),database_url=os.environ['O3_DATABASE_URL'],initialize_schema=False)
+    with server_maintenance(store,args.server):
+        apply_policy(args,store)
 
 
 if __name__ == '__main__':

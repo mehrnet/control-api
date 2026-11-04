@@ -14625,6 +14625,10 @@ class Store:
         expiry = now_ms + max(30, int(lease_seconds)) * 1000
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if db.execute("""SELECT 1 FROM reconciliation_jobs WHERE exclusion_key=?
+                          AND status='running' AND claim_owner='manual-policy'
+                          AND lease_expires_at_ms>?""", ('zone:'+zone_id, now_ms)).fetchone():
+                return None
             row = db.execute(
                 "SELECT * FROM panel_node_mutations WHERE mutation_key=?",
                 (mutation_key,),

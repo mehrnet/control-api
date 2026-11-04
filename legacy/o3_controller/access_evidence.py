@@ -199,11 +199,9 @@ def deliver_alerts(store: Any, notifier: Any, *, now_ms: int) -> int:
         if not claimed:
             continue
         payload = json.loads(row['payload_json'])
-        payload.update(alert_id=row['alert_id'], severity='warning',
-                       message=(f"Possible peer-to-peer activity on {row['zone_id']}: "
-                                f"panel {row['panel_id']}, user/log ID {row['user_key']}; "
-                                f"{payload['events']} authenticated peer-port events in 15 minutes. "
-                                "Review required; BitTorrent/content attribution is unproven."))
+        from .access_alert_context import enrich
+        payload.update(alert_id=row['alert_id'], severity='warning')
+        payload = enrich(store, payload)
         error = None
         try:
             result = notifier.publish_system('access.abuse.suspected', payload)
