@@ -31,15 +31,73 @@ func (CommandRunner) EdgeTableExists() bool {
 }
 
 func (CommandRunner) EdgeSchemaCurrent() bool {
-	output, err := exec.Command(
-		"nft", "list", "table", "ip", EdgeTableName,
-	).CombinedOutput()
-	if err != nil {
+	output, err := exec.Command("nft", "-j", "list", "table", "ip", EdgeTableName).Output()
+	return err == nil && edgeSchemaCurrent(output)
+}
+
+func edgeSchemaCurrent(data []byte) bool {
+	var doc struct {
+		NFTables []map[string]json.RawMessage `json:"nftables"`
+	}
+	if json.Unmarshal(data, &doc) != nil {
 		return false
 	}
-	value := string(output)
-	return strings.Contains(value, "type ipv4_addr . inet_service . inet_service . inet_service") &&
-		strings.Contains(value, "sport & 0x3f")
+	sets := map[string]bool{}
+	emptyPorts := map[string]bool{}
+	sampled := map[string]bool{}
+	for _, item := range doc.NFTables {
+		if raw, ok := item["set"]; ok {
+			var ports struct {
+				Name string            `json:"name"`
+				Elem []json.RawMessage `json:"elem"`
+			}
+			if json.Unmarshal(raw, &ports) == nil && (ports.Name == "tcp_ports" || ports.Name == "udp_ports") {
+				emptyPorts[ports.Name] = len(ports.Elem) == 0
+			}
+
+			var set struct {
+				Name string            `json:"name"`
+				Type []string          `json:"type"`
+				Elem []json.RawMessage `json:"elem"`
+			}
+			if json.Unmarshal(raw, &set) == nil && strings.Join(set.Type, ".") == "ipv4_addr.inet_service.inet_service.inet_service" {
+				sets[set.Name] = true
+			}
+		}
+		if raw, ok := item["rule"]; ok {
+			var rule struct {
+				Chain string `json:"chain"`
+				Expr  []struct {
+					Match struct {
+						Op    string                     `json:"op"`
+						Left  map[string]json.RawMessage `json:"left"`
+						Right json.RawMessage            `json:"right"`
+					} `json:"match"`
+				} `json:"expr"`
+			}
+			if json.Unmarshal(raw, &rule) != nil || rule.Chain != "postrouting" {
+				continue
+			}
+			for _, expr := range rule.Expr {
+				match := expr.Match
+				var operands []json.RawMessage
+				var zero, mask int
+				if match.Op != "==" || json.Unmarshal(match.Right, &zero) != nil || zero != 0 || json.Unmarshal(match.Left["&"], &operands) != nil || len(operands) != 2 || json.Unmarshal(operands[1], &mask) != nil || mask != 63 {
+					continue
+				}
+				var value struct {
+					Payload struct {
+						Protocol string `json:"protocol"`
+						Field    string `json:"field"`
+					} `json:"payload"`
+				}
+				if json.Unmarshal(operands[0], &value) == nil && value.Payload.Field == "sport" {
+					sampled[value.Payload.Protocol] = true
+				}
+			}
+		}
+	}
+	return sets["tcp_nat"] && sets["udp_nat"] && (sampled["tcp"] || emptyPorts["tcp_ports"]) && (sampled["udp"] || emptyPorts["udp_ports"])
 }
 
 func (CommandRunner) EdgeCounters(ctx context.Context) ([]EdgeCounter, error) {

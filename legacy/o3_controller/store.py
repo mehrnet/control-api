@@ -6548,6 +6548,8 @@ class Store:
             )]
             result_plan = dict(plan)
             result_plan["summary"] = json.loads(result_plan["summary"])
+        from .relay_dependencies import project_assignments
+        assignments = project_assignments(self, assignments)
         return {"plan": result_plan, "assignments": assignments,
                 "probe_runs": runs, "probe_results": probes}
 
@@ -8104,8 +8106,9 @@ class Store:
                      state='failed',last_failed_at=excluded.last_failed_at,
                      consecutive_failures=panel_inventory_heads.consecutive_failures+1,
                      last_error=excluded.last_error,
-                     next_due_at_ms=? + min(1800,
-                       15 * (1 << min(6,panel_inventory_heads.consecutive_failures))) * 1000,
+                     next_due_at_ms=? + 15 * (1 << CASE
+                       WHEN panel_inventory_heads.consecutive_failures > 6 THEN 6
+                       ELSE panel_inventory_heads.consecutive_failures END) * 1000,
                      updated_at=excluded.updated_at""",
                 (str(panel_id), now, now_ms + 15_000, str(error)[:2000], now, now_ms),
             )

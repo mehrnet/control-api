@@ -961,6 +961,14 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
             verified=True,
         )
 
+    if zone['role'] == 'physical' and not verified_unchanged:
+        from .relay_dependencies import dependent_relays
+        for relay_id in dependent_relays(store, [zone_id]):
+            store.enqueue_reconciliation(f'zone:{relay_id}', 'zone.reconcile',
+                scope_type='zone', scope_id=relay_id, trigger='backend.acknowledged',
+                priority=80, payload={'zone_id': relay_id},
+                reason=f'backend {zone_id} acknowledged a new desired state')
+
     return {
         "zone_id": zone_id,
         "role": "server" if zone["role"] == "physical" else "relay",

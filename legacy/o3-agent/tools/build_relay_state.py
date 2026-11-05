@@ -81,6 +81,32 @@ def main() -> None:
     args = parser.parse_args()
 
     store, db = open_controller_store(args.db)
+    from o3_controller.relay_dependencies import dependencies, compile_routes
+    if args.node_id in dependencies(store):
+        plan = db.execute("SELECT id FROM route_plans WHERE status IN ('preview','active') ORDER BY id DESC LIMIT 1").fetchone()
+        assignments = [] if not plan else [dict(row) for row in db.execute(
+            "SELECT * FROM route_assignments WHERE plan_id=?", (plan['id'],))]
+        def source_routes(backend_id):
+            zone = store.zone_connection(backend_id)
+            if zone is None:
+                raise ValueError('relay backend unavailable')
+            # The receiver's applied routes are authoritative. A rendered cache
+            # can be newer than the generation actually serving customers.
+            return observability(zone).get('routes') or []
+        routes = compile_routes(store, args.node_id, assignments, source_routes)
+        output = Path(args.output)
+        output.mkdir(parents=True, exist_ok=True, mode=0o700)
+        desired = output / 'desired.json'
+        desired.write_text(json.dumps({'version': 1, 'generation': time.time_ns(),
+            'plan_id': int(plan['id']) if plan else 0, 'node_id': args.node_id,
+            'role': 'relay', 'network': {'name': '', 'subnet': ''}, 'routes': routes}, indent=2)+'\n')
+        desired.chmod(0o600)
+        summary = {'node_id': args.node_id, 'routes': len(routes),
+                   'managed_backends': dependencies(store)[args.node_id]}
+        (output / 'summary.json').write_text(json.dumps(summary))
+        print(json.dumps(summary))
+        db.close()
+        return
     scan = db.execute(
         "SELECT id FROM scans WHERE status IN ('ok','degraded','partial') ORDER BY id DESC LIMIT 1"
     ).fetchone()
