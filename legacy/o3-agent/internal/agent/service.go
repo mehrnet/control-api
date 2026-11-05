@@ -219,13 +219,17 @@ func verifyLocalDataPlane(ctx context.Context, routes []model.RouteSpec, include
 		result.Complete = true
 		return result
 	}
-	checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	budget, dialTimeout, concurrency := 4*time.Second, 350*time.Millisecond, 16
+	if relay {
+		budget, dialTimeout, concurrency = 8*time.Second, 1500*time.Millisecond, 4
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	jobs := make(chan endpoint)
 	var mu sync.Mutex
 	failedPanels := map[string]bool{}
 	failedBackends := map[string]bool{}
-	workers := 16
+	workers := concurrency
 	if len(unique) < workers {
 		workers = len(unique)
 	}
@@ -234,7 +238,7 @@ func verifyLocalDataPlane(ctx context.Context, routes []model.RouteSpec, include
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			dialer := net.Dialer{Timeout: 350 * time.Millisecond}
+			dialer := net.Dialer{Timeout: dialTimeout}
 			for target := range jobs {
 				conn, err := dialer.DialContext(checkCtx, "tcp", target.address)
 				mu.Lock()

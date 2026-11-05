@@ -120,7 +120,7 @@ class PanelClient:
             self._context.verify_mode = ssl.CERT_NONE
         self._opener = build_proxy_opener(self.config.proxy_url, context=self._context)
 
-    def _request(self, path: str, method: str = "GET", body: bytes | None = None) -> Any:
+    def _request(self, path: str, method: str = "GET", body: bytes | None = None, *, max_bytes: int | None = None) -> Any:
         headers = {"Accept": "application/json", "User-Agent": PANEL_USER_AGENT}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -133,7 +133,9 @@ class PanelClient:
             with self._opener.open(
                 request, timeout=self.config.timeout_seconds
             ) as response:
-                raw = response.read()
+                raw = response.read(max_bytes+1) if max_bytes else response.read()
+                if max_bytes and len(raw)>max_bytes:
+                    raise PanelError('core inventory response exceeds safe size limit')
                 return json.loads(raw) if raw else {}
         except Exception as exc:
             raise PanelError(f"{self.config.id}: {method} {path}: {exc}") from exc
@@ -509,8 +511,8 @@ class PanelClient:
                     if row.get("core_config_id") is not None
                     and not str(row.get("name") or "").startswith("O3 ")
                 })
-            query = urllib.parse.urlencode([("ids", value) for value in core_ids])
-            cores = self.get(f"/api/o3/inventory/cores?{query}") if query else {"cores": []}
+            from .pasarguard_inventory import core_projection
+            cores = {"cores": core_projection(self, core_ids, fingerprint=True)}
             projection = {
                 "hosts": hosts,
                 "nodes": [
@@ -570,9 +572,9 @@ class PanelClient:
         result["adapter"] = "pasarguard" if is_pasarguard else "marzban"
 
         # PasarGuard's regular core endpoints serialize complete Xray configs,
-        # including every client.  Never call them.  The simple endpoint gives
-        # us names while the O3 extension projects listener topology inside
-        # PasarGuard without copying or returning settings.clients.
+        # including clients. Prefer the extension; stock panels use bounded
+        # native responses projected immediately at the adapter boundary.
+        # The simple endpoint remains the source of core names.
         if is_pasarguard:
             try:
                 simple = self.get("/api/cores/simple?all=true")
@@ -635,17 +637,16 @@ class PanelClient:
             )
             if query:
                 try:
-                    inventory = self.get(f"/api/o3/inventory/cores?{query}")
-                    projected = inventory.get("cores", []) if isinstance(inventory, dict) else []
+                    from .pasarguard_inventory import core_projection
+                    projected = core_projection(self, used_core_ids)
                     for core in projected:
                         if not isinstance(core, dict):
                             continue
                         metadata = names.get(str(core.get("id")), {})
                         detailed_cores.append(compact_core({**metadata, **core}))
                 except PanelError as exc:
-                    # Deliberately do not fall back to /api/core/{id}; a missing
-                    # extension must degrade inventory instead of downloading
-                    # a potentially enormous client-bearing payload.
+                    # A failed or oversized native response degrades inventory;
+                    # never publish a guessed empty topology.
                     result["errors"].append(str(exc))
         else:
             # Marzban and Marzyar may return complete Xray configurations.
