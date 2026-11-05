@@ -210,6 +210,8 @@ def fetch_json_allow_error(url: str) -> tuple[int, dict]:
 
 
 def render_upstreams(primary: str, standby: str | None = None) -> str:
+    # Endpoint backpressure (e.g. full raw archive) is not replica failure.
+    # Active readiness probes and transport failures determine availability.
     upstreams = [f"http://127.0.0.1:{PORTS[primary]}"]
     if standby and standby != primary:
         upstreams.append(f"http://127.0.0.1:{PORTS[standby]}")
@@ -222,7 +224,6 @@ def render_upstreams(primary: str, standby: str | None = None) -> str:
         "\thealth_status 2xx\n"
         "\tfail_duration 10s\n"
         "\tmax_fails 1\n"
-        "\tunhealthy_status 5xx\n"
         "\tlb_try_duration 2s\n"
         "\tlb_try_interval 100ms\n"
         "\tlb_retry_match {\n"
