@@ -125,3 +125,9 @@ Public-port searches can therefore locate the authenticated socket during an
 observed established lifetime as well as at connection creation. Unseen intervals
 or absent user records still cannot be inferred. This compaction never changes
 the archived gzip, delivery sequence, or billing counters.
+
+Kernel lifetime persistence uses bounded batches: one indexed fetch for the
+batch's flow keys, then pipelined inserts/updates in the same transaction as the
+ingest cursor and evidence budget. The single-record replay path delegates to
+the same implementation. This avoids a database round trip for every state
+event while retaining atomic quota rejection and idempotent replay.

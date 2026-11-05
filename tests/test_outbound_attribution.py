@@ -160,3 +160,23 @@ def test_public_port_lookup_uses_observed_connection_lifetime(tmp_path):
         assert result['records'][0]['event']['outbound_public_tuple_verified'] is True
         assert not lookup(db,public_ip='89.167.44.187',public_port=51000,start_ms=23000,end_ms=23500)['records']
         assert access_evidence.status(db)['public_egress_correlation_available'] is True
+
+
+def test_nat_batch_uses_bounded_database_roundtrips(tmp_path):
+    from o3_controller.nat_lifetimes import persist_batch
+    store=Store(tmp_path/'state.sqlite');nat=records()[1]
+    class Counted:
+        calls=0
+        def __init__(self,db):self.db=db
+        def execute(self,*args):self.calls+=1;return self.db.execute(*args)
+        def executemany(self,*args):self.calls+=1;return self.db.executemany(*args)
+    events=[{**nat,'sequence':n,'conntrack_id':str(n)} for n in range(1,1001)]
+    with store.connect() as db:
+        counted=Counted(db)
+        assert persist_batch(counted,'zone','instance','boot',events)==1000
+        assert counted.calls==2  # One indexed fetch plus one pipelined insert.
+        for event in events:event.update(conntrack_event='DESTROY',observed_at_ms=11000,last_seen_ms=11000,sequence=event['sequence']+1000)
+        counted.calls=0
+        assert persist_batch(counted,'zone','instance','boot',events)==0
+        assert counted.calls==2
+        assert db.execute('SELECT count(*) FROM outbound_nat_evidence WHERE closed=1').fetchone()[0]==1000
