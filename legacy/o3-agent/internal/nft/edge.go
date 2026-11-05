@@ -60,8 +60,12 @@ func edgeSchemaCurrent(data []byte) bool {
 				Type []string          `json:"type"`
 				Elem []json.RawMessage `json:"elem"`
 			}
-			if json.Unmarshal(raw, &set) == nil && strings.Join(set.Type, ".") == "ipv4_addr.inet_service.inet_service.inet_service" {
-				sets[set.Name] = true
+			if json.Unmarshal(raw, &set) == nil {
+				expected := "ipv4_addr.inet_service.inet_service.inet_service"
+				if set.Name == "tcp_attempts" || set.Name == "udp_attempts" {
+					expected = "ipv4_addr.inet_service"
+				}
+				sets[set.Name] = strings.Join(set.Type, ".") == expected
 			}
 		}
 		if raw, ok := item["rule"]; ok {
@@ -97,7 +101,7 @@ func edgeSchemaCurrent(data []byte) bool {
 			}
 		}
 	}
-	return sets["tcp_nat"] && sets["udp_nat"] && (sampled["tcp"] || emptyPorts["tcp_ports"]) && (sampled["udp"] || emptyPorts["udp_ports"])
+	return sets["tcp_attempts"] && sets["udp_attempts"] && sets["tcp_nat"] && sets["udp_nat"] && (sampled["tcp"] || emptyPorts["tcp_ports"]) && (sampled["udp"] || emptyPorts["udp_ports"])
 }
 
 func (CommandRunner) EdgeCounters(ctx context.Context) ([]EdgeCounter, error) {
@@ -243,10 +247,10 @@ func RenderEdge(routes []model.RouteSpec, replace bool) string {
 		}
 		b.WriteString("flush chain ip " + EdgeTableName + " prerouting\n")
 		if len(tcp) > 0 {
-			b.WriteString("add rule ip " + EdgeTableName + " prerouting ct state new tcp flags & (syn | ack) == syn tcp dport @tcp_ports update @tcp_attempts { ip saddr . tcp sport . tcp dport counter }\n")
+			b.WriteString("add rule ip " + EdgeTableName + " prerouting ct state new tcp flags & (syn | ack) == syn tcp dport @tcp_ports update @tcp_attempts { ip saddr . tcp dport counter }\n")
 		}
 		if len(udp) > 0 {
-			b.WriteString("add rule ip " + EdgeTableName + " prerouting ct state new udp dport @udp_ports update @udp_attempts { ip saddr . udp sport . udp dport counter }\n")
+			b.WriteString("add rule ip " + EdgeTableName + " prerouting ct state new udp dport @udp_ports update @udp_attempts { ip saddr . udp dport counter }\n")
 		}
 		return b.String()
 	}
