@@ -88,7 +88,11 @@ def observed(zone: dict, cpu: float = 12) -> dict:
     }
 
 
-def test_collects_in_parallel_and_keeps_partial_failure(tmp_path: Path) -> None:
+def test_collects_in_parallel_and_keeps_partial_failure(tmp_path: Path, monkeypatch) -> None:
+    # Snapshot equality must not depend on crossing a telemetry-age second.
+    # Monotonic scheduling remains real so the overlap assertion still matters.
+    fixed_now = time.time()
+    monkeypatch.setattr("o3_controller.telemetry.time.time", lambda: fixed_now)
     store = Store(tmp_path / "o3.sqlite3")
     add_zone(store, "sv1")
     add_zone(store, "sv2")
