@@ -61,11 +61,6 @@ def apply(store, server, name, staged, apply_now):
     try:
         _apply_agent_state(zone,desired,path)
         _wait_for_agent_convergence(zone,desired['generation'],desired.get('plan_id',0),timeout=150)
-        verify_capture_source(zone,name,selected[0])
-        store.record_audit_event(actor_id='operator',actor_role='root',action='worker.socket-audit.enabled',
-            resource_type='server',resource_id=server,reason='Version-matched metadata capture; listener stability verified',
-            details={'container':name,'version':selected[0]['environment']['O3_SOCKET_AUDIT_VERSION']})
-        print(json.dumps({'status':'verified','server':server,'container':name}),flush=True)
     except Exception:
         receiver=_wait_for_agent_idle(zone,timeout=60)
         original['generation']=max(time.time_ns(),int(receiver['generation'])+1)
@@ -74,6 +69,20 @@ def apply(store, server, name, staged, apply_now):
         _wait_for_agent_convergence(zone,original['generation'],original.get('plan_id',0),timeout=150)
         print(json.dumps({'status':'rolled_back','server':server,'container':name}),flush=True)
         raise
+    # A capture outage must pause rollout without restarting a healthy proxy.
+    # Only listener/runtime convergence failures above justify service rollback.
+    try:
+        verify_capture_source(zone,name,selected[0])
+    except Exception:
+        store.record_audit_event(actor_id='operator',actor_role='root',action='worker.socket-audit.capture-pending',
+            resource_type='server',resource_id=server,reason='Listeners stable; private capture source not verified; rollout paused',
+            details={'container':name})
+        print(json.dumps({'status':'capture_pending','server':server,'container':name,'runtime_healthy':True}),flush=True)
+        raise
+    store.record_audit_event(actor_id='operator',actor_role='root',action='worker.socket-audit.enabled',
+        resource_type='server',resource_id=server,reason='Version-matched metadata capture; listener stability verified',
+        details={'container':name,'version':selected[0]['environment']['O3_SOCKET_AUDIT_VERSION']})
+    print(json.dumps({'status':'verified','server':server,'container':name}),flush=True)
 
 
 def main():
