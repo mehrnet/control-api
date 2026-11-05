@@ -11289,12 +11289,18 @@ class Store:
             active = db.execute(
                 "SELECT id FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1"
             ).fetchone()
+            from .relay_dependencies import KEY as relay_key
+            configured = db.execute('SELECT value_json FROM controller_settings WHERE setting_key=?', (relay_key,)).fetchone()
+            ingress = json.loads(configured['value_json']) if configured else {}
+            backends = list(ingress.get(zone_id, []))
+            owners = sorted(owner for owner, members in ingress.items() if zone_id in members)
+            indirect = (' OR physical_zone IN (' + ','.join('?' for _ in backends) + ')') if backends else ''
             assignments = [] if active is None else [dict(row) for row in db.execute(
                 """SELECT panel_id,host_id,route_host,public_port,relay_zone,physical_zone
                    FROM route_assignments WHERE plan_id=?
-                     AND (relay_zone=? OR physical_zone=?)
+                     AND (relay_zone=? OR physical_zone=?""" + indirect + """)
                    ORDER BY panel_id,host_id""",
-                (int(active["id"]), zone_id, zone_id),
+                (int(active["id"]), zone_id, zone_id, *backends),
             ).fetchall()]
             routes = [dict(row) for row in db.execute(
                 "SELECT * FROM o3_route_bindings WHERE target_zone=? ORDER BY route_number",
@@ -11310,6 +11316,8 @@ class Store:
             "active_plan_id": int(active["id"]) if active else None,
             "assignments": assignments,
             "route_bindings": routes,
+            "managed_ingress_backends": backends,
+            "managed_ingress_relays": owners,
             "registrations": registrations,
             "safe_to_retire": not assignments and not routes,
             "safe_to_delete": not assignments and not routes and not registrations,

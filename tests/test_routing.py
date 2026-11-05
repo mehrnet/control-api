@@ -735,3 +735,17 @@ def test_operator_excluded_zone_is_not_routable():
         "enabled": 1, "edge_enabled": 0, "lifecycle_state": "active",
         "provision_state": "ready", "role": "physical",
     }) is False
+
+
+def test_managed_ingress_cannot_retire_while_its_backend_has_customer_routes(tmp_path):
+    store, run_id = seed(tmp_path)
+    RoutingOrchestrator(store).build_plan(run_id)
+    store.save_controller_setting('managed_relay_dependencies', {'external-ingress':['sv1']})
+    physical = store.active_zone_dependencies('sv1')
+    relay = store.active_zone_dependencies('external-ingress')
+    assert physical['managed_ingress_relays'] == ['external-ingress']
+    assert relay['managed_ingress_backends'] == ['sv1']
+    assert relay['assignments']
+    assert {r['physical_zone'] for r in relay['assignments']} == {'sv1'}
+    assert not relay['safe_to_retire'] and not relay['safe_to_delete']
+    assert store.active_zone_dependencies('unrelated')['safe_to_delete']
