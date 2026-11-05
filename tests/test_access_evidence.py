@@ -38,7 +38,7 @@ def test_evidence_failure_rolls_back_cursor_and_aggregates(tmp_path, monkeypatch
     s = Store(tmp_path / 'test.db')
     def fail(*args):
         raise sqlite3.OperationalError('disk full')
-    monkeypatch.setattr(evidence, 'persist', fail)
+    monkeypatch.setattr(evidence, 'persist_batch', fail)
     with pytest.raises(sqlite3.OperationalError):
         s.ingest_access_log_batch('server', 'instance', 'boot', [event()], 1, 1, 100)
     with s.connect() as db:
@@ -168,3 +168,24 @@ def test_hard_evidence_budget_rolls_back_batch_and_allows_retry_after_cleanup(tm
     with s.connect() as db:
         assert db.execute('SELECT last_sequence FROM access_log_ingest_cursors').fetchone()[0] == 1001
         assert db.execute('SELECT retained_rows FROM access_evidence_budget').fetchone()[0] <= 1000
+
+
+def test_batch_evidence_pipelines_once_and_replay_preserves_row_budget(tmp_path):
+    s = Store(tmp_path / 'batch.db')
+    class CountingDB:
+        def __init__(self, db):
+            self.db = db
+            self.calls = 0
+        def executemany(self, sql, rows):
+            self.calls += 1
+            return self.db.executemany(sql, rows)
+    events = [event(sequence) for sequence in range(1, 1001)]
+    with s.connect() as db:
+        counted = CountingDB(db)
+        assert evidence.persist_batch(counted, 's', 'i', 'b', events, 1) == 1000
+        assert counted.calls == 1
+        assert evidence.persist_batch(counted, 's', 'i', 'b', events, 1) == 0
+        assert counted.calls == 2
+        assert db.execute('SELECT count(*) FROM access_session_evidence').fetchone()[0] == 1000
+        payload = db.execute('SELECT event_json FROM access_session_evidence LIMIT 1').fetchone()[0]
+        assert 'never-store' not in payload

@@ -65,8 +65,27 @@ def persist(db: Any, zone_id: str, instance_id: str, boot_id: str,
     if event.get('kind') == 'conntrack_nat':
         from .outbound_attribution import persist as persist_nat
         return persist_nat(db, zone_id, instance_id, boot_id, event)
-    if not event.get('user_key'):
+    return persist_batch(db, zone_id, instance_id, boot_id, [event], received_at_ms)
+
+
+def persist_batch(db: Any, zone_id: str, instance_id: str, boot_id: str,
+                  events: list[dict[str, Any]], received_at_ms: int) -> int:
+    """Pipeline authenticated evidence writes; cursor and quota remain atomic."""
+    if len(events) > 2000:
+        raise ValueError('access evidence batch exceeds admission limit')
+    rows = [_evidence_row(zone_id, instance_id, boot_id, event, received_at_ms)
+            for event in events if event.get('user_key') and event.get('kind') != 'conntrack_nat']
+    if not rows:
         return 0
+    return db.executemany(
+        """INSERT INTO access_session_evidence
+        (zone_id,instance_id,boot_id,sequence,observed_at_ms,received_at_ms,
+         panel_id,user_key,container_name,destination_port,outcome,event_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""", rows,
+    ).rowcount
+
+
+def _evidence_row(zone_id, instance_id, boot_id, event, received_at_ms):
     # Explicit allowlist: no credentials or unbounded caller-provided objects.
     fields = ('observed_at_ms', 'panel_id', 'container_name', 'user_key',
               'inbound_tag', 'source_ip', 'source_port', 'public_port',
@@ -79,17 +98,11 @@ def persist(db: Any, zone_id: str, instance_id: str, boot_id: str,
             clean[key] = value[:255]
     clean['evidence_kind'] = 'authenticated_xray_access'
     clean['outbound_public_tuple_verified'] = False
-    return db.execute(
-        """INSERT INTO access_session_evidence
-        (zone_id,instance_id,boot_id,sequence,observed_at_ms,received_at_ms,
-         panel_id,user_key,container_name,destination_port,outcome,event_json)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
-        (zone_id, instance_id, boot_id, int(event['sequence']),
-         int(event['observed_at_ms']), received_at_ms,
-         str(clean.get('panel_id') or ''), str(clean['user_key']),
-         str(clean.get('container_name') or ''), int(clean.get('destination_port') or 0),
-         str(clean.get('outcome') or 'accepted'), json.dumps(clean, separators=(',', ':'))),
-    ).rowcount
+    return (zone_id, instance_id, boot_id, int(event['sequence']),
+            int(event['observed_at_ms']), received_at_ms,
+            str(clean.get('panel_id') or ''), str(clean['user_key']),
+            str(clean.get('container_name') or ''), int(clean.get('destination_port') or 0),
+            str(clean.get('outcome') or 'accepted'), json.dumps(clean, separators=(',', ':')))
 
 
 def search(db: Any, *, zone_id: str, start_ms: int, end_ms: int,
