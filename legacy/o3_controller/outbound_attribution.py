@@ -3,6 +3,7 @@ import ipaddress
 import json
 import re
 from decimal import Decimal
+from functools import lru_cache
 
 SCHEMA = '''CREATE TABLE IF NOT EXISTS outbound_nat_evidence (
  zone_id TEXT NOT NULL, instance_id TEXT NOT NULL, boot_id TEXT NOT NULL,
@@ -43,6 +44,16 @@ def parse_socket(text):
     except (ValueError, KeyError, TypeError): return None
 
 
+@lru_cache(maxsize=16384)
+def _canonical_ip(value):
+    # Kernel tuples repeat server/container addresses frequently. Bound both
+    # cache cardinality and key length; retain strict ipaddress validation.
+    if len(value) > 64:
+        raise ValueError('invalid kernel IP address')
+    address = ipaddress.ip_address(value)
+    return str(address), address.is_global
+
+
 def parse_conntrack(text):
     if not re.search(r'\[(?:NEW|UPDATE|DESTROY)\]', text) or not re.search(r'\b(?:tcp\s+6|udp\s+17)\b', text): return None
     pairs = re.findall(r'\bsrc=(\S+) dst=(\S+) sport=(\d+) dport=(\d+)', text)
@@ -50,16 +61,16 @@ def parse_conntrack(text):
     if len(pairs) != 2 or not identity: return None
     original, reply = pairs
     try:
-        # Restrict to a real TCP SNAT mapping; ingress DNAT and anonymous peers are excluded.
-        local, destination, public = map(ipaddress.ip_address, (original[0], original[1], reply[1]))
-        if not public.is_global or destination != ipaddress.ip_address(reply[0]): return None
+        # Restrict to a real TCP/UDP SNAT mapping; ingress DNAT and anonymous peers are excluded.
+        local, destination, public = map(_canonical_ip, (original[0], original[1], reply[1]))
+        if not public[1] or destination[0] != _canonical_ip(reply[0])[0]: return None
         if int(original[3]) != int(reply[2]): return None
         ports = [int(original[2]), int(original[3]), int(reply[3])]
         if not all(1 <= n <= 65535 for n in ports): return None
         timestamp=re.match(r'^\[(\d+\.\d+)\]',text)
         timing={'observed_at_ms':int(Decimal(timestamp[1])*1000)} if timestamp else {}
-        return dict(**timing,kind='conntrack_nat', network='udp' if re.search(r'\budp\s+17\b',text) else 'tcp', local_ip=str(local), local_port=ports[0],
-                    destination=str(destination), destination_port=ports[1], public_ip=str(public),
+        return dict(**timing,kind='conntrack_nat', network='udp' if re.search(r'\budp\s+17\b',text) else 'tcp', local_ip=local[0], local_port=ports[0],
+                    destination=destination[0], destination_port=ports[1], public_ip=public[0],
                     public_port=ports[2], conntrack_id=identity[1], conntrack_event=re.search(r'\[(NEW|UPDATE|DESTROY)\]',text)[1])
     except ValueError: return None
 
