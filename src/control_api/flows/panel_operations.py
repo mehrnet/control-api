@@ -698,7 +698,9 @@ def register_panel_operations(
         panel = panels.store.panel_config(selected)
         if panel is None:
             raise RuntimeError(f"panel {selected} no longer exists")
-        if not panel.version_host_id:
+        registry_panel = next((row for row in panels.store.panel_registry()
+                               if row['panel_id'] == selected), {})
+        if not registry_panel.get('version_host_id'):
             raise RuntimeError("configure a subscription revision host first")
         scan_job_key = str(payload.get("scan_work_key") or "")
         scan_job = (
