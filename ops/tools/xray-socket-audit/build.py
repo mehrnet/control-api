@@ -2,6 +2,7 @@
 """Build a version-matched, opt-in audit core without changing upstream policy."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,5 +30,5 @@ with tempfile.TemporaryDirectory(prefix='o3-xray-audit-') as temporary:
     freedom.write_text(source.replace(anchor, anchor + '\n\to3AuditSocket(ctx, conn)'))
     shutil.copyfile(Path(__file__).with_name('audit.go'), root / 'proxy/freedom/o3_audit.go')
     subprocess.run(['go', 'test', './proxy/freedom'], cwd=root, check=True)
-    subprocess.run(['go', 'build', '-buildvcs=false', '-trimpath', '-ldflags=-s -w', '-o', str(a.output.resolve()), './main'], cwd=root, check=True)
+    subprocess.run(['go', 'build', '-buildvcs=false', '-trimpath', '-ldflags=-s -w', '-o', str(a.output.resolve()), './main'], cwd=root, check=True, env={**os.environ, 'CGO_ENABLED':'0', 'GOOS':'linux', 'GOARCH':'amd64'})
 print(json.dumps({'version': a.version, 'module': module, 'module_sum': metadata['Sum'], 'audit': 'opt-in TCP only'}))
