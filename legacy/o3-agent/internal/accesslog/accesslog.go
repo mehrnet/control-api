@@ -35,6 +35,7 @@ type Config struct {
 }
 
 type Source struct {
+	ID            string // Optional independent cursor for multiple raw sources of one container.
 	ContainerName string
 	PanelID       string
 	Path          string
@@ -97,6 +98,7 @@ type tail struct {
 }
 
 type Status struct {
+	IndependentSources    []string  `json:"independent_sources,omitempty"`
 	Enabled               bool      `json:"enabled"`
 	Sources               int       `json:"sources"`
 	PendingEvents         int       `json:"pending_events"`
@@ -467,34 +469,53 @@ func (c *Collector) refreshSources(ctx context.Context) {
 		return
 	}
 	seen := map[string]bool{}
+	independent := []string{}
 	for _, source := range sources {
 		if source.Path == "" {
 			continue
 		}
-		seen[source.ContainerName] = true
-		if existing := c.tails[source.ContainerName]; existing != nil && existing.source.Path == source.Path {
+		if source.ID != "" {
+			file, openErr := openRawSource(source.Path, true)
+			if openErr != nil {
+				c.setError(openErr)
+				continue
+			}
+			file.Close()
+		}
+		key := source.ID
+		if key == "" {
+			key = source.ContainerName
+		}
+		seen[key] = true
+		if source.ID != "" {
+			independent = append(independent, source.ID)
+		}
+		if existing := c.tails[key]; existing != nil && existing.source.Path == source.Path {
 			existing.source = source
 			continue
 		}
-		value := c.cursors[source.ContainerName]
+		value := c.cursors[key]
+		samePath := value.Path == source.Path
 		value.Path = source.Path
 		if info, err := os.Stat(source.Path); err == nil {
 			inode := fileInode(info)
-			if value.Inode != inode {
+			if value.Inode != inode && !(raw && samePath && hasRetainedSource(source.Path, value)) {
 				value.Inode, value.Offset = inode, info.Size()
 				if raw {
 					value.Offset = 0
 				}
 			}
 		}
-		c.tails[source.ContainerName] = &tail{source: source, cursor: value}
+		c.tails[key] = &tail{source: source, cursor: value}
 	}
 	for name := range c.tails {
 		if !seen[name] {
 			delete(c.tails, name)
 		}
 	}
+	sort.Strings(independent)
 	c.mu.Lock()
+	c.status.IndependentSources = independent
 	c.status.Sources = len(c.tails)
 	c.mu.Unlock()
 }
@@ -524,11 +545,27 @@ func (c *Collector) readSources() {
 			continue
 		}
 		inode := fileInode(info)
+		readPath := item.source.Path
+		drainingPrevious := false
 		if item.cursor.Inode != inode || info.Size() < item.cursor.Offset {
-			item.cursor = cursor{Path: item.source.Path, Inode: inode}
+			if item.cursor.Inode != inode && hasRetainedSource(item.source.Path, item.cursor) {
+				readPath = item.source.Path + ".1"
+				drainingPrevious = true
+			} else {
+				item.cursor = cursor{Path: item.source.Path, Inode: inode}
+			}
 		}
-		file, err := os.Open(item.source.Path)
+		file, err := openRawSource(readPath, item.source.ID != "")
 		if err != nil {
+			continue
+		}
+		openedInfo, statErr := file.Stat()
+		wantedInode := inode
+		if drainingPrevious {
+			wantedInode = item.cursor.Inode
+		}
+		if statErr != nil || fileInode(openedInfo) != wantedInode {
+			file.Close()
 			continue
 		}
 		_, err = file.Seek(item.cursor.Offset, io.SeekStart)
@@ -537,8 +574,10 @@ func (c *Collector) readSources() {
 			continue
 		}
 		reader := bufio.NewReaderSize(file, 64*1024)
+		var lastReadErr error
 		for len(c.pending) < batchSize && (!rawRecords || rawBytes < 1<<20) {
 			line, readErr := reader.ReadBytes('\n')
+			lastReadErr = readErr
 			if len(line) > 0 && readErr == nil {
 				item.cursor.Offset += int64(len(line))
 				if rawRecords {
@@ -567,6 +606,9 @@ func (c *Collector) readSources() {
 			}
 		}
 		file.Close()
+		if drainingPrevious && lastReadErr == io.EOF {
+			item.cursor = cursor{Path: item.source.Path, Inode: inode}
+		}
 		c.cursors[name] = item.cursor
 		if len(c.pending) >= batchSize || (rawRecords && rawBytes >= 1<<20) {
 			break

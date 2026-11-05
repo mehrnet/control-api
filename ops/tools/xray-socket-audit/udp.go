@@ -3,7 +3,6 @@ package freedom
 import (
 	"context"
 	"net"
-	"os"
 	"sync"
 	"time"
 )
@@ -16,7 +15,7 @@ type o3DatagramAudit struct {
 }
 
 func o3NewDatagramAudit(ctx context.Context) *o3DatagramAudit {
-	if os.Getenv("XRAY_O3_SOCKET_AUDIT") != "1" {
+	if !o3AuditEnabled() {
 		return nil
 	}
 	return &o3DatagramAudit{ctx: ctx, seen: make(map[string]time.Time)}

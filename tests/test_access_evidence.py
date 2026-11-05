@@ -189,3 +189,22 @@ def test_batch_evidence_pipelines_once_and_replay_preserves_row_budget(tmp_path)
         assert db.execute('SELECT count(*) FROM access_session_evidence').fetchone()[0] == 1000
         payload = db.execute('SELECT event_json FROM access_session_evidence LIMIT 1').fetchone()[0]
         assert 'never-store' not in payload
+
+
+def test_peer_review_uses_socket_metadata_when_native_access_output_is_absent(tmp_path):
+    s = Store(tmp_path / 'socket-only.db')
+    rows = [{**event(seq), 'kind':'xray_socket_open', 'outcome':'xray_socket_open'} for seq in range(1, 211)]
+    with s.connect() as db:
+        evidence.persist_batch(db, 'server', 'i', 'b', rows, 1)
+        candidate = evidence.detect_peer_patterns(db, now_ms=1_800_000_000_001)[0]
+        assert candidate['events'] == 210
+        assert candidate['evidence_source'] == 'authenticated_outbound_socket'
+        assert candidate['automatic_suspension'] is False
+
+
+def test_peer_review_never_sums_access_and_socket_copies_of_the_same_activity(tmp_path):
+    s = Store(tmp_path / 'duplicate-source.db')
+    with s.connect() as db:
+        evidence.persist_batch(db, 'server', 'i', 'b', [event(seq) for seq in range(1,151)], 1)
+        evidence.persist_batch(db, 'server', 'i', 'b', [{**event(seq), 'kind':'xray_socket_open', 'outcome':'xray_socket_open'} for seq in range(151,301)], 1)
+        assert evidence.detect_peer_patterns(db, now_ms=1_800_000_000_001) == []
