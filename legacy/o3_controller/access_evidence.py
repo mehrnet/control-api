@@ -151,6 +151,14 @@ def prune(db: Any, *, now_ms: int, retention_hours: int, max_rows: int,
         (SELECT zone_id,instance_id,boot_id,sequence FROM outbound_nat_evidence WHERE observed_at_ms<? LIMIT 5000)''',
         (now_ms-retention_hours*3_600_000,)).rowcount
     removed += nat_removed
+    if check_quota:
+        budget = db.execute("SELECT retained_rows FROM access_evidence_budget WHERE budget_id='global'").fetchone()
+        excess = max(0, int(budget[0] if budget else 0) - removed - quota_removed - max(1, int(max_rows * 0.9)))
+        if excess:
+            quota_removed += db.execute("""DELETE FROM outbound_nat_evidence WHERE
+                (zone_id,instance_id,boot_id,sequence) IN
+                (SELECT zone_id,instance_id,boot_id,sequence FROM outbound_nat_evidence
+                 ORDER BY observed_at_ms LIMIT ?)""", (min(excess, 5000),)).rowcount
     if removed or quota_removed:
         db.execute("UPDATE access_evidence_budget SET retained_rows=CASE WHEN retained_rows>=? THEN retained_rows-? ELSE 0 END "
                    "WHERE budget_id='global'", (removed + quota_removed, removed + quota_removed))

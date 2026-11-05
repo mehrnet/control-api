@@ -70,3 +70,14 @@ def test_public_tuple_lookup_only_returns_correlated_user(tmp_path):
         result=lookup(db,public_ip='89.167.44.187',public_port=51000,start_ms=9000,end_ms=11000)
         assert result['records'][0]['event']['user_key']=='actual.email'
         assert not lookup(db,public_ip='89.167.44.187',public_port=51001,start_ms=9000,end_ms=11000)['records']
+
+
+def test_nat_index_quota_reclaims_headroom_without_expiring_raw(tmp_path):
+    store=Store(tmp_path/'state.sqlite')
+    nat=records()[1]
+    rows=[{**nat,'sequence':seq} for seq in range(1,1001)]
+    store.ingest_access_log_batch('zone','instance','boot',rows,1,1000,10001)
+    with store.connect() as db:
+        report=access_evidence.prune(db,now_ms=11000,retention_hours=72,max_rows=1000,check_quota=True)
+        assert report['evidence_quota_removed_rows']==100
+        assert db.execute('SELECT retained_rows FROM access_evidence_budget').fetchone()[0]==900
