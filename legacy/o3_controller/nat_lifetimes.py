@@ -10,7 +10,9 @@ def persist_batch(db,zone,instance,boot,events):
     if len(events)>2000:raise ValueError('NAT batch exceeds admission limit')
     keyed=[(hashlib.sha256(json.dumps([zone,instance,boot,*(e[k] for k in FIELDS)]).encode()).hexdigest(),e) for e in events]
     keys=list({key for key,_ in keyed})
-    rows=db.execute('SELECT * FROM outbound_nat_evidence WHERE flow_key IN ('+','.join('?' for _ in keys)+') LIMIT ?',(*keys,len(keys)*16+1)).fetchall()
+    # PostgreSQL cannot infer this partial-index predicate from a large IN
+    # list. Spell it out to avoid a full evidence-table scan per batch.
+    rows=db.execute("SELECT * FROM outbound_nat_evidence WHERE flow_key<>'' AND flow_key IN ("+','.join('?' for _ in keys)+') LIMIT ?',(*keys,len(keys)*16+1)).fetchall()
     if len(rows)>len(keys)*16:raise ValueError('ambiguous NAT lifetime cardinality exceeds replay bound')
     cache={};inserts=[];updates={}
     for record in rows:cache.setdefault(record['flow_key'],[]).append(dict(record))
