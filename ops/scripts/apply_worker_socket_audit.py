@@ -14,6 +14,18 @@ from o3_controller.reconcile import _agent_request, _apply_agent_state, _wait_fo
 from ops.scripts.apply_worker_protocol_policy import private_json
 
 
+def verify_capture_source(zone, name, selected):
+    if selected.get('environment',{}).get('O3_SOCKET_AUDIT_SINK') != 'raw-v1':
+        return
+    deadline=time.monotonic()+30
+    while time.monotonic()<deadline:
+        current=_agent_request(zone,'/v1/status',timeout=10)
+        if name+':socket-audit' in current.get('access_logs',{}).get('independent_sources',[]):
+            return
+        time.sleep(2)
+    raise RuntimeError('private socket source was not discovered; capture is not verified')
+
+
 def apply(store, server, name, staged, apply_now):
     zone=store.zone_connection(server)
     if zone is None or zone['role']!='physical':raise RuntimeError('enabled physical server required')
@@ -22,6 +34,8 @@ def apply(store, server, name, staged, apply_now):
             raise RuntimeError('worker is not an O3-owned panel registration')
     path=store.path.parent/'desired'/server/'desired.json'
     original=json.loads(path.read_text());status=_agent_request(zone,'/v1/status?verify_runtime=1',timeout=30)
+    if any(p.get('sink_version')==1 for p in staged['profiles'].values()) and 'xray-private-socket-source-v1' not in status.get('capabilities',[]):
+        raise RuntimeError('upgrade the agent raw file source capability before capture activation')
     if status.get('reconciling') or not status.get('runtime_healthy') or not status.get('data_plane_complete'):
         raise RuntimeError('baseline is not idle and healthy')
     original['generation']=int(status['generation'])
@@ -31,8 +45,9 @@ def apply(store, server, name, staged, apply_now):
     desired=copy.deepcopy(original)
     selected=[c for c in desired['containers'] if c['name']==name]
     if len(selected)!=1 or name not in staged['workers']:raise RuntimeError('explicit staged worker required')
-    apply_profiles(selected,staged['profiles'])
+    apply_profiles(selected,staged['profiles'],replace_existing=True)
     if selected[0]==next(c for c in original['containers'] if c['name']==name):
+        verify_capture_source(zone,name,selected[0])
         print(json.dumps({'status':'already_applied','server':server,'container':name}),flush=True);return
     desired['generation']=max(time.time_ns(),int(status['generation'])+1)
     preview=_agent_request(zone,'/v1/plan','POST',desired,timeout=30)
@@ -46,6 +61,7 @@ def apply(store, server, name, staged, apply_now):
     try:
         _apply_agent_state(zone,desired,path)
         _wait_for_agent_convergence(zone,desired['generation'],desired.get('plan_id',0),timeout=150)
+        verify_capture_source(zone,name,selected[0])
         store.record_audit_event(actor_id='operator',actor_role='root',action='worker.socket-audit.enabled',
             resource_type='server',resource_id=server,reason='Version-matched metadata capture; listener stability verified',
             details={'container':name,'version':selected[0]['environment']['O3_SOCKET_AUDIT_VERSION']})

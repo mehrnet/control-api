@@ -42,6 +42,11 @@ def preserve_protocol_policy(containers: list[dict[str, Any]], prior: dict[str, 
         # Audit activation is explicit per worker; rebuilding must neither
         # silently disable it nor spread it to unrelated workers of the image.
         if source is previous and previous.get('environment', {}).get('XRAY_O3_SOCKET_AUDIT') == '1':
-            for key in ('XRAY_O3_SOCKET_AUDIT','O3_SOCKET_AUDIT_VERSION','O3_SOCKET_AUDIT_SHA256','O3_SOCKET_AUDIT_ORIGINAL'):
+            sink_mounts=[copy.deepcopy(m) for m in previous.get('mounts',[]) if m['target']=='/run/o3-socket-audit']
+            if len(sink_mounts)>1:
+                raise ValueError('duplicate socket audit sink mount')
+            if sink_mounts:
+                item['mounts']=[m for m in item['mounts'] if m['target']!='/run/o3-socket-audit']+sink_mounts
+            for key in ('O3_SOCKET_AUDIT_SINK','XRAY_O3_SOCKET_AUDIT','O3_SOCKET_AUDIT_VERSION','O3_SOCKET_AUDIT_SHA256','O3_SOCKET_AUDIT_ORIGINAL'):
                 if key in previous['environment']:
                     item['environment'][key] = previous['environment'][key]

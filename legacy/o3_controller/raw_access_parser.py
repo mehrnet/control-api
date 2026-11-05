@@ -17,7 +17,7 @@ def endpoint(value):
 
 
 def parse_records(payload):
-    from .outbound_attribution import parse_socket, parse_conntrack
+    from .outbound_attribution import parse_socket, parse_conntrack, parse_capture_gap
     result = []
     for record in payload["events"]:
         if "raw_docker" not in record:
@@ -29,6 +29,7 @@ def parse_records(payload):
         if wrapped.get('time'):
             observed = int(datetime.fromisoformat(wrapped['time'].replace('Z', '+00:00')).timestamp()*1000)
         special = parse_socket(text)
+        if special is None:special = parse_capture_gap(text)
         if special is None and record.get('container_name') == '__host_conntrack__':
             special = parse_conntrack(text)
         if special:

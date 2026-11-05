@@ -43,6 +43,8 @@ with tempfile.TemporaryDirectory(prefix='o3-xray-audit-') as temporary:
     freedom.write_text(source)
     shutil.copyfile(Path(__file__).with_name('audit.go'), root / 'proxy/freedom/o3_audit.go')
     shutil.copyfile(Path(__file__).with_name('udp.go'), root / 'proxy/freedom/o3_udp_audit.go')
-    subprocess.run(['go', 'test', './proxy/freedom'], cwd=root, check=True)
+    for name in ('sink.go','queue.go','sink_test.go'):
+        shutil.copyfile(Path(__file__).with_name(name), root / ('proxy/freedom/o3_'+name))
+    subprocess.run(['go', 'test', '-race', './proxy/freedom'], cwd=root, check=True)
     subprocess.run(['go', 'build', '-buildvcs=false', '-trimpath', '-ldflags=-s -w', '-o', str(a.output.resolve()), './main'], cwd=root, check=True, env={**os.environ, 'CGO_ENABLED':'0', 'GOOS':'linux', 'GOARCH':'amd64'})
 print(json.dumps({'version': a.version, 'module': module, 'module_sum': metadata['Sum'], 'audit': 'opt-in authenticated TCP and per-destination UDP'}))

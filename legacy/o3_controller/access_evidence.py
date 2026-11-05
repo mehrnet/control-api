@@ -18,6 +18,7 @@ CREATE INDEX IF NOT EXISTS access_evidence_time ON access_session_evidence(obser
 CREATE INDEX IF NOT EXISTS access_evidence_user ON access_session_evidence(panel_id,user_key,observed_at_ms);
 CREATE INDEX IF NOT EXISTS access_evidence_server ON access_session_evidence(zone_id,observed_at_ms);
 CREATE INDEX IF NOT EXISTS access_evidence_socket ON access_session_evidence(zone_id,observed_at_ms) WHERE outcome='xray_socket_open';
+CREATE INDEX IF NOT EXISTS access_evidence_gap ON access_session_evidence(observed_at_ms) WHERE outcome='xray_capture_gap';
 CREATE TABLE IF NOT EXISTS access_abuse_alerts (
  alert_id TEXT PRIMARY KEY, zone_id TEXT NOT NULL, panel_id TEXT NOT NULL,
  user_key TEXT NOT NULL, observed_at_ms BIGINT NOT NULL, payload_json TEXT NOT NULL,
@@ -74,7 +75,7 @@ def persist_batch(db: Any, zone_id: str, instance_id: str, boot_id: str,
     if len(events) > 2000:
         raise ValueError('access evidence batch exceeds admission limit')
     rows = [_evidence_row(zone_id, instance_id, boot_id, event, received_at_ms)
-            for event in events if event.get('user_key') and event.get('kind') != 'conntrack_nat']
+            for event in events if (event.get('user_key') or event.get('kind')=='xray_capture_gap') and event.get('kind') != 'conntrack_nat']
     if not rows:
         return 0
     return db.executemany(
@@ -100,7 +101,7 @@ def _evidence_row(zone_id, instance_id, boot_id, event, received_at_ms):
     clean['outbound_public_tuple_verified'] = False
     return (zone_id, instance_id, boot_id, int(event['sequence']),
             int(event['observed_at_ms']), received_at_ms,
-            str(clean.get('panel_id') or ''), str(clean['user_key']),
+            str(clean.get('panel_id') or ''), str(clean.get('user_key') or ''),
             str(clean.get('container_name') or ''), int(clean.get('destination_port') or 0),
             str(clean.get('outcome') or 'accepted'), json.dumps(clean, separators=(',', ':')))
 
@@ -191,17 +192,24 @@ def prune(db: Any, *, now_ms: int, retention_hours: int, max_rows: int,
 
 def detect_peer_patterns(db: Any, *, now_ms: int) -> list[dict[str, Any]]:
     """Heuristic leads for review, never protocol proof or automatic suspension."""
-    rows = db.execute(
-        """SELECT zone_id,panel_id,user_key,count(*) AS events
-           FROM access_session_evidence
-           WHERE observed_at_ms>=? AND outcome='accepted'
-             AND (destination_port BETWEEN 6881 AND 6999
-                  OR destination_port IN (51413,6969,1337))
-           GROUP BY zone_id,panel_id,user_key HAVING count(*)>=200
-           ORDER BY count(*) DESC LIMIT 50""", (now_ms - 900_000,),
-    ).fetchall()
+    rows = db.execute("""WITH evidence AS (
+        SELECT zone_id,panel_id,user_key,
+            SUM(CASE WHEN outcome='accepted' THEN 1 ELSE 0 END) AS access_events,
+            SUM(CASE WHEN outcome='xray_socket_open' THEN 1 ELSE 0 END) AS socket_events
+        FROM access_session_evidence WHERE observed_at_ms>=? AND user_key<>''
+          AND outcome IN ('accepted','xray_socket_open')
+          AND (destination_port BETWEEN 6881 AND 6999
+               OR destination_port IN (51413,6969,1337))
+        GROUP BY zone_id,panel_id,user_key), counts AS (
+        SELECT *,CASE WHEN socket_events>access_events THEN socket_events ELSE access_events END AS events
+        FROM evidence)
+        SELECT *,CASE WHEN socket_events>=access_events THEN 'authenticated_outbound_socket'
+                     ELSE 'authenticated_xray_access' END AS evidence_source
+        FROM counts WHERE events>=200 ORDER BY events DESC LIMIT 50""",
+        (now_ms-900_000,)).fetchall()
+
     return [{'zone_id': r['zone_id'], 'panel_id': r['panel_id'],
-             'user_key': r['user_key'], 'events': int(r['events']),
+             'user_key': r['user_key'], 'events': int(r['events']), 'evidence_source': r['evidence_source'],
              'window_start_ms': now_ms - 900_000, 'window_end_ms': now_ms,
              'classification': 'peer_port_pattern', 'confirmed_bittorrent': False,
              'automatic_suspension': False} for r in rows]
@@ -272,7 +280,12 @@ def status(db: Any) -> dict[str, Any]:
     pending = db.execute("SELECT count(*) FROM access_abuse_alerts WHERE status='pending'").fetchone()
     budget = db.execute("SELECT retained_rows FROM access_evidence_budget WHERE budget_id='global'").fetchone()
     captured = db.execute("SELECT EXISTS(SELECT 1 FROM access_session_evidence WHERE outcome='xray_socket_open') AND EXISTS(SELECT 1 FROM outbound_nat_evidence)").fetchone()[0]
-    return {'retained_rows': int(budget[0]) if budget else None, 'oldest_event_ms': int(oldest[0]) if oldest else None,
+    gaps=db.execute("SELECT event_json,observed_at_ms FROM access_session_evidence WHERE outcome='xray_capture_gap' ORDER BY observed_at_ms DESC LIMIT 1001").fetchall()
+    dropped=sum(int(json.loads(row['event_json']).get('count') or 0) for row in gaps[:1000])
+    return {'retained_rows': int(budget[0]) if budget else None,
+            'retained_capture_gaps':min(len(gaps),1000),'retained_dropped_socket_samples_at_least':dropped,
+            'last_capture_gap_ms':int(gaps[0]['observed_at_ms']) if gaps else None,
+            'capture_gap_history_truncated':len(gaps)>1000, 'oldest_event_ms': int(oldest[0]) if oldest else None,
             'newest_event_ms': int(newest[0]) if newest else None,
             'pending_alerts': int(pending[0]),
             'authenticated_access_durable': True,

@@ -75,6 +75,16 @@ def parse_conntrack(text):
     except ValueError: return None
 
 
+def parse_capture_gap(text):
+    if not text.startswith('O3_CAPTURE_GAP '):return None
+    try:
+        row=json.loads(text[len('O3_CAPTURE_GAP '):])
+        if row.get('version')!=1 or row.get('kind')!='xray_capture_gap':return None
+        if not 0<int(row['count'])<=2**63-1 or int(row['observed_at_ms'])<=0:return None
+        return {key:row[key] for key in ('kind','count','observed_at_ms','pid','process_started')}
+    except (ValueError,KeyError,TypeError):return None
+
+
 def persist(db, zone, instance, boot, event):
     from .nat_lifetimes import persist_batch
     return persist_batch(db,zone,instance,boot,[event])

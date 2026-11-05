@@ -3,7 +3,6 @@ package freedom
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net"
 	"os"
 	"sync"
@@ -17,7 +16,7 @@ var o3AuditMu sync.Mutex
 
 // Metadata only. One record per authenticated TCP socket; never payloads or credentials.
 func o3AuditSocket(ctx context.Context, conn net.Conn) {
-	if os.Getenv("XRAY_O3_SOCKET_AUDIT") != "1" {
+	if !o3AuditEnabled() {
 		return
 	}
 	inbound := session.InboundFromContext(ctx)
@@ -48,10 +47,8 @@ func o3WriteSocket(ctx context.Context, network, localIP string, localPort int, 
 	if err != nil {
 		return
 	}
-	o3AuditMu.Lock()
-	defer o3AuditMu.Unlock()
-	// Dedicated JSON on stderr survives panel logger configuration and is archived verbatim.
-	fmt.Fprintln(os.Stderr, "O3_SOCKET "+string(data))
+	// Never hold proxy traffic behind disk I/O or a supervisor's log pipe.
+	o3QueueSocket(data)
 }
 
 var o3ProcessStarted = time.Now().UnixNano()

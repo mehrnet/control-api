@@ -503,3 +503,130 @@ func TestRawSpoolMaintenanceDoesNotDecodeQueuedPayloads(t *testing.T) {
 		t.Fatalf("unexpected maintenance status: %+v", collector.status)
 	}
 }
+
+func TestIndependentRawSourcesKeepActualContainerAndDurableCursors(t *testing.T) {
+	dir := t.TempDir()
+	spool := filepath.Join(dir, "access-spool")
+	_ = os.MkdirAll(spool, 0700)
+	first, second := filepath.Join(dir, "docker.jsonl"), filepath.Join(dir, "sockets.jsonl")
+	_ = os.WriteFile(first, []byte("{\"log\":\"docker\"}\n"), 0600)
+	_ = os.WriteFile(second, []byte("{\"log\":\"O3_SOCKET original data\"}\n"), 0600)
+	provider := func(context.Context) ([]Source, error) {
+		return []Source{{ContainerName: "c", PanelID: "p", Path: first}, {ID: "c:socket-audit", ContainerName: "c", PanelID: "p", Path: second}}, nil
+	}
+	c := New("n", "i", "b", "token", dir, provider)
+	c.UpdateConfig(Config{Enabled: true, RawRecords: true, BatchEvents: 50, MaxSpoolBytes: 16 << 20})
+	c.refreshSources(context.Background())
+	c.readSources()
+	if len(c.pending) != 2 || len(c.cursors) != 2 {
+		t.Fatalf("colliding source cursors: %+v", c.cursors)
+	}
+	for _, event := range c.pending {
+		if event.ContainerName != "c" || event.PanelID != "p" {
+			t.Fatal("source id leaked into container ownership")
+		}
+	}
+	c.flush(spool)
+	next := New("n", "i", "b", "token", dir, provider)
+	next.UpdateConfig(Config{Enabled: true, RawRecords: true, BatchEvents: 50, MaxSpoolBytes: 16 << 20})
+	next.refreshSources(context.Background())
+	next.readSources()
+	if len(next.pending) != 0 {
+		t.Fatal("restart replayed already-spooled raw records")
+	}
+}
+
+func TestRawRotationDrainsPreviousInodeAcrossBatches(t *testing.T) {
+	dir := t.TempDir()
+	spool := filepath.Join(dir, "access-spool")
+	_ = os.MkdirAll(spool, 0700)
+	path := filepath.Join(dir, "events.jsonl")
+	var body bytes.Buffer
+	for i := 0; i < 150; i++ {
+		fmt.Fprintf(&body, "{\"log\":\"original-%d\"}\n", i)
+	}
+	_ = os.WriteFile(path, body.Bytes(), 0600)
+	c := New("n", "i", "b", "token", dir, func(context.Context) ([]Source, error) {
+		return []Source{{ContainerName: "c", PanelID: "p", Path: path}}, nil
+	})
+	c.UpdateConfig(Config{Enabled: true, RawRecords: true, BatchEvents: 50, MaxSpoolBytes: 16 << 20})
+	c.refreshSources(context.Background())
+	c.readSources()
+	c.flush(spool)
+	_ = os.Rename(path, path+".1")
+	_ = os.WriteFile(path, []byte("{\"log\":\"new-inode\"}\n"), 0600)
+	c = New("n", "i", "b", "token", dir, func(context.Context) ([]Source, error) {
+		return []Source{{ContainerName: "c", PanelID: "p", Path: path}}, nil
+	})
+	c.UpdateConfig(Config{Enabled: true, RawRecords: true, BatchEvents: 50, MaxSpoolBytes: 16 << 20})
+	c.refreshSources(context.Background())
+	for i := 0; i < 5; i++ {
+		c.readSources()
+		c.flush(spool)
+	}
+	files, _ := filepath.Glob(filepath.Join(spool, "*.json.gz"))
+	seen := map[string]bool{}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		z, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b batch
+		if err = json.NewDecoder(z).Decode(&b); err != nil {
+			t.Fatal(err)
+		}
+		z.Close()
+		for _, event := range b.Events {
+			if seen[event.RawDocker] {
+				t.Fatal("duplicate original record")
+			}
+			seen[event.RawDocker] = true
+		}
+	}
+	if len(seen) != 151 || c.sequence != 151 {
+		t.Fatalf("rotation lost unread source data: records=%d sequence=%d", len(seen), c.sequence)
+	}
+}
+
+func TestPrivateSourceCannotFollowAWorkloadSymlink(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(dir, "secret")
+	link := filepath.Join(dir, "events.jsonl")
+	_ = os.WriteFile(secret, []byte("{\"log\":\"private-host-data\"}\n"), 0600)
+	if err := os.Symlink(secret, link); err != nil {
+		t.Fatal(err)
+	}
+	c := New("n", "i", "b", "token", dir, func(context.Context) ([]Source, error) {
+		return []Source{{ID: "c:socket-audit", ContainerName: "c", Path: link}}, nil
+	})
+	c.UpdateConfig(Config{Enabled: true, RawRecords: true, BatchEvents: 50, MaxSpoolBytes: 16 << 20})
+	c.refreshSources(context.Background())
+	c.readSources()
+	if len(c.pending) != 0 || len(c.Snapshot().IndependentSources) != 0 {
+		t.Fatal("private source followed a symlink")
+	}
+}
+
+func TestInMemoryRawTailDrainsRetainedGenerationBeforeCurrent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+	_ = os.WriteFile(path, []byte("{\"log\":\"one\"}\n"), 0600)
+	c := New("n", "i", "b", "token", dir, func(context.Context) ([]Source, error) { return []Source{{ContainerName: "c", Path: path}}, nil })
+	c.UpdateConfig(Config{Enabled: true, RawRecords: true, BatchEvents: 50, MaxSpoolBytes: 16 << 20})
+	c.refreshSources(context.Background())
+	c.readSources()
+	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	_, _ = f.WriteString("{\"log\":\"two\"}\n")
+	_ = f.Close()
+	_ = os.Rename(path, path+".1")
+	_ = os.WriteFile(path, []byte("{\"log\":\"three\"}\n"), 0600)
+	c.readSources()
+	c.readSources()
+	if len(c.pending) != 3 || c.pending[1].RawDocker != "{\"log\":\"two\"}\n" || c.pending[2].RawDocker != "{\"log\":\"three\"}\n" {
+		t.Fatal("retained generation was skipped or reordered")
+	}
+}

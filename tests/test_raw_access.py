@@ -174,3 +174,21 @@ def test_broken_parser_pool_preserves_batch_and_resets_for_retry(tmp_path, monke
     assert archive.status()['pending'] == 1
     store.ingest_access_log_batch.assert_not_called()
     pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+
+
+def test_native_capture_gap_is_visible_without_counting_it_as_user_activity(tmp_path):
+    from o3_controller.store import Store
+    from o3_controller import access_evidence
+    text='O3_CAPTURE_GAP '+json.dumps(dict(version=1,kind='xray_capture_gap',count=7,observed_at_ms=1234,pid=1,process_started=1000))
+    payload, _ = batch(text=text)
+    events=parse_records(payload)
+    assert len(events)==1 and events[0]['count']==7
+    store=Store(tmp_path/'state.db')
+    store.ingest_access_log_batch('n','i','b',events,1,1,1235)
+    with store.connect() as db:
+        report=access_evidence.status(db)
+        assert report['retained_capture_gaps']==1
+        assert report['retained_dropped_socket_samples_at_least']==7
+        assert report['capture_coverage_guaranteed'] is False
+        assert db.execute('SELECT count(*) FROM access_log_minute').fetchone()[0]==0
+        assert access_evidence.detect_peer_patterns(db,now_ms=1235)==[]

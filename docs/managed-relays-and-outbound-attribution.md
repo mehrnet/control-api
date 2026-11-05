@@ -35,7 +35,7 @@ Normal Xray access logs contain the authenticated user and destination, **not**
 the outbound socket or public NAT port. Client source ports and ingress relay
 ports must never be presented as Xray egress ports.
 
-The opt-in core audit hook emits `O3_SOCKET` JSON after a successful authenticated
+The opt-in direct/freedom audit hook emits `O3_SOCKET` JSON after a successful authenticated
 TCP outbound dial or per-destination UDP write. It records the actual local/remote socket, user email,
 inbound tag, process identity and Xray session ID. It does not inspect payloads
 or emit credentials. `ops/tools/xray-socket-audit/build.py` builds a pinned,
@@ -159,3 +159,41 @@ cleanup/ingestion lock cycles without discarding raw batches or weakening quota
 admission. `python -m ops.scripts.verify_evidence_cleanup` exercises two concurrent
 connections in a new isolated schema, checks locked-row preservation and quota
 consistency, then removes that schema. It never deletes production evidence.
+
+## Native supervisor compatibility
+
+Container environment flags and Docker output alone do not establish capture:
+Marzban can replace the core environment, and native supervisors can discard core
+stderr. File-sink profiles (`sink_version: 1`) explicitly bind each worker's private
+`/var/lib/o3-agent/socket-raw/<container>` to `/run/o3-socket-audit`. The audited core
+uses that mount as its opt-in signal and writes wrapped original metadata directly
+to `events.jsonl`, retaining at most two 32 MiB generations. Capture I/O failures
+must never stop proxy service. No payloads, UUIDs or private keys are recorded.
+
+The agent advertises `xray-private-socket-source-v1`, registers a separate durable
+cursor (`<container>:socket-audit`) while retaining the actual panel/container
+identity, and forwards original file records through the same gzip spool/archive.
+An unread retained inode is drained before its replacement, even across batches.
+More rotations than the retained generations can still cause gaps during prolonged
+capture outages. The controller never treats missing evidence as proof of no use.
+
+Activation requires that agent capability and checks actual source discovery after
+listener convergence. Old approved profiles do not implicitly acquire file mounts.
+Explicit sink profiles and mounts survive desired-state rebuilds without spreading
+to unrelated workers. Peer-pattern review accepts socket-only metadata when native
+access output is unavailable; it uses the larger individual source count rather
+than adding duplicate access/socket copies. These remain review leads, not proof
+of content or an automatic suspension policy.
+
+Core metadata emission uses a bounded, nonblocking queue (4,096 records, each at
+most 8 KiB). A slow/full log filesystem cannot hold a proxy dial behind capture
+writes or rotation fsync. Queue/write loss is reported as `O3_CAPTURE_GAP` records
+when the sink recovers; controller Admin evidence status reports retained gap
+records and dropped-sample lower bounds. Gaps are never counted as user traffic
+or peer-port activity. Unflushed metadata can still be lost if a core process dies.
+The file sink and its error path are tested with a stripped environment, discarded
+and closed stderr, I/O failure, rotation, and queue overflow on both pinned cores.
+Explicitly staged worker artifacts take precedence over broad approved image
+profiles during background rebuilds. Only the operator's `replace_existing`
+activation path can change that pin; approving defaults cannot silently downgrade
+or spread a partial upgrade. Rollback restores the preceding complete manifest.

@@ -2,6 +2,7 @@
 """Validate host artifacts against the actual core version of each O3 worker."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -53,6 +54,21 @@ for item in state.get('containers',[]):
         if checked.returncode:
             error=Path('/root/o3-audit-config-test-error.log');error.write_bytes(checked.stdout+checked.stderr);error.chmod(0o600)
             raise RuntimeError('candidate config validation failed; inspect private host diagnostic for '+item['name'])
+    if asset.get('sink_version') == 1:
+        if Path(item['name']).name != item['name']:
+            raise RuntimeError('unsafe worker sink name')
+        sink=Path('/var/lib/o3-agent/socket-raw')/item['name']
+        if sink.is_symlink():raise RuntimeError('private socket directory must not be a symlink')
+        sink.mkdir(mode=0o700,parents=True,exist_ok=True);sink.chmod(0o700)
+        descriptor=os.open(sink/'events.jsonl',os.O_CREAT|os.O_APPEND|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+        os.fchmod(descriptor,0o600);os.close(descriptor)
+        write_check=subprocess.run(['docker','run','--rm','--network','none','--read-only',
+            '--cap-drop','ALL','--memory','64m','--pids-limit','32',
+            '--mount','type=bind,source='+str(sink)+',target=/run/o3-socket-audit',
+            '--entrypoint','/bin/sh',item['image'],'-c',
+            'touch /run/o3-socket-audit/.admission && rm /run/o3-socket-audit/.admission'],capture_output=True,timeout=30)
+        if write_check.returncode:
+            raise RuntimeError('worker image cannot write its private socket capture directory')
     if item['image'] in profiles and profiles[item['image']]!=asset:raise RuntimeError('one image has conflicting core versions')
     profiles[item['image']]=asset;workers[item['name']]=dict(version=version,image=item['image'])
 print(json.dumps(dict(profiles=profiles,workers=workers)))
