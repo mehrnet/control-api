@@ -109,7 +109,6 @@ class RawArchive:
     def process(self, store, limit=10):
         from .raw_access_parser import parse_records
         from .access_evidence import EvidenceCapacityError, prune
-        completed = 0
         with (self.root / "worker.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -120,7 +119,8 @@ class RawArchive:
                     AND NOT EXISTS (SELECT 1 FROM batches earlier WHERE earlier.stream=b.stream
                     AND earlier.parsed=0 AND earlier.first<b.first)
                     ORDER BY received,first LIMIT ?""", (limit,)).fetchall()
-            for key, digest, received in rows:
+            def replay(row):
+                key, digest, received = row
                 try:
                     body = (self.root / (key + ".json.gz")).read_bytes()
                     if hashlib.sha256(body).hexdigest() != digest:
@@ -132,7 +132,7 @@ class RawArchive:
                         payload["last_sequence"], received, allow_empty=True)
                     with self.connect() as db:
                         db.execute("UPDATE batches SET parsed=1,error='' WHERE id=?", (key,))
-                    completed += 1
+                    return 1
                 except EvidenceCapacityError:
                     # Raw files remain the source of truth. Reclaim only the
                     # bounded derived index, then retry this same ordered batch.
@@ -145,4 +145,11 @@ class RawArchive:
                     logger.exception("raw access batch replay failed: %s", key)
                     with self.connect() as db:
                         db.execute("UPDATE batches SET error=? WHERE id=?", (str(exc)[:1000], key))
-        return completed
+                return 0
+            # The selection admits only the oldest batch of each stream. Keep
+            # the process-wide lock until every independent stream has settled.
+            if store.is_postgres is True and len(rows) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=4, thread_name_prefix='raw-replay') as pool:
+                    return sum(pool.map(replay, rows))
+            return sum(replay(row) for row in rows)
