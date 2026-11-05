@@ -422,3 +422,19 @@ def test_retire_node_registrations_runs_controller_side_cleanup(tmp_path, monkey
 
     assert result["registrations"] == 1
     assert commands[0][-2:] == ["sv2", "--retire-all"]
+
+
+def test_idle_relay_zero_listener_count_can_converge(monkeypatch):
+    from o3_controller import reconcile
+    status=dict(generation=42,plan_id=7,runtime_verified=True,data_plane_health=True,
+                data_plane_complete=True,data_plane_completed=0,data_plane_expected=0,
+                service_health=True,routing_map_health=True,last_error='',
+                capabilities=['route-plan-revision-v1','complete-data-plane-verification-v1'])
+    calls=[]
+    def observed(*args,**kwargs):
+        calls.append(1)
+        return status
+    monkeypatch.setattr(reconcile,'_agent_request',observed)
+    monkeypatch.setattr(reconcile.time,'sleep',lambda _:None)
+    assert reconcile._wait_for_agent_convergence({'zone_id':'relay'},42,7,timeout=1)==status
+    assert len(calls)==2

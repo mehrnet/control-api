@@ -738,3 +738,21 @@ func TestObservabilityRelayIsAuthenticatedAndReportsAppliedState(t *testing.T) {
 		t.Fatalf("unexpected route: %+v", route)
 	}
 }
+
+func TestRelayHealthChecksUpstreamCustomerListener(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := uint16(listener.Addr().(*net.TCPAddr).Port)
+	routes := []model.RouteSpec{{Mode: "relay", Scope: "hop", Protocol: "both", PanelID: "p", DestinationIP: "127.0.0.1", DestinationPort: port}}
+	live := verifyLocalDataPlane(context.Background(), routes)
+	if !live.Healthy || live.Expected != 1 || live.Completed != 1 {
+		t.Fatalf("live upstream rejected: %+v", live)
+	}
+	listener.Close()
+	failed := verifyLocalDataPlane(context.Background(), routes)
+	if failed.Healthy || len(failed.Failures) != 1 {
+		t.Fatalf("closed upstream accepted: %+v", failed)
+	}
+}

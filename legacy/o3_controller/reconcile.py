@@ -697,7 +697,7 @@ def _wait_for_agent_convergence(zone: dict[str, Any], expected_generation: int,
             and (not complete_supported or (
                 bool(last.get("data_plane_complete", False))
                 and int(last.get("data_plane_completed") or 0)
-                    == int(last.get("data_plane_expected") or -1)
+                    == int(last.get("data_plane_expected", -1))
             ))
             and bool(last.get("service_health"))
             and bool(last.get("routing_map_health"))
