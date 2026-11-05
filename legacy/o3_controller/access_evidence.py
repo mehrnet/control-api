@@ -51,6 +51,8 @@ def reserve(db: Any, inserted: int, maximum: int) -> None:
 
 
 def initialize(db: Any) -> None:
+    from .outbound_attribution import initialize as initialize_outbound
+    initialize_outbound(db)
     for statement in SCHEMA.split(';'):
         if statement.strip():
             db.execute(statement)
@@ -59,13 +61,17 @@ def initialize(db: Any) -> None:
 def persist(db: Any, zone_id: str, instance_id: str, boot_id: str,
             event: dict[str, Any], received_at_ms: int) -> int:
     """Run inside the ingest cursor transaction: failure must prevent ACK."""
+    if event.get('kind') == 'conntrack_nat':
+        from .outbound_attribution import persist as persist_nat
+        return persist_nat(db, zone_id, instance_id, boot_id, event)
     if not event.get('user_key'):
         return 0
     # Explicit allowlist: no credentials or unbounded caller-provided objects.
     fields = ('observed_at_ms', 'panel_id', 'container_name', 'user_key',
               'inbound_tag', 'source_ip', 'source_port', 'public_port',
               'translated_source_port', 'destination', 'destination_port',
-              'network', 'outcome', 'count')
+              'network', 'outcome', 'count', 'outbound_tag', 'kind', 'local_ip', 'local_port',
+              'session_id', 'process_started', 'pid')
     clean = {key: event[key] for key in fields if key in event}
     for key, value in list(clean.items()):
         if isinstance(value, str):
@@ -109,9 +115,11 @@ def search(db: Any, *, zone_id: str, start_ms: int, end_ms: int,
     for row in rows[:limit]:
         record = dict(row)
         record['event'] = json.loads(record.pop('event_json'))
+        from .outbound_attribution import correlate
+        record['outbound_attribution'] = correlate(db, record)
         items.append(record)
     return {'records': items, 'truncated': len(rows) > limit,
-            'outbound_public_tuple_available': False,
+            'outbound_public_tuple_available': any(r['outbound_attribution']['verified'] for r in items),
             'warning': 'Client source ports and relay NAT ports are not public Xray egress ports.'}
 
 
@@ -139,6 +147,10 @@ def prune(db: Any, *, now_ms: int, retention_hours: int, max_rows: int,
                 quota_removed += count
                 if count < 5000:
                     break
+    nat_removed = db.execute('''DELETE FROM outbound_nat_evidence WHERE (zone_id,instance_id,boot_id,sequence) IN
+        (SELECT zone_id,instance_id,boot_id,sequence FROM outbound_nat_evidence WHERE observed_at_ms<? LIMIT 5000)''',
+        (now_ms-retention_hours*3_600_000,)).rowcount
+    removed += nat_removed
     if removed or quota_removed:
         db.execute("UPDATE access_evidence_budget SET retained_rows=CASE WHEN retained_rows>=? THEN retained_rows-? ELSE 0 END "
                    "WHERE budget_id='global'", (removed + quota_removed, removed + quota_removed))

@@ -2744,6 +2744,9 @@ exec sudo "$tmp"
                 selected = configure(store, server_id, backend_ids)
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        store.record_audit_event(actor_id='operator', actor_role='root',
+            action='relay.dependencies.configure', resource_type='zone', resource_id=server_id,
+            reason='Operator changed managed relay backend dependencies', details={'backend_ids': selected})
         job = store.enqueue_reconciliation(f'zone:{server_id}', 'zone.reconcile',
             scope_type='zone', scope_id=server_id, trigger='operator.relay-dependencies',
             priority=90, payload={'zone_id': server_id}, reason='managed relay dependencies updated')

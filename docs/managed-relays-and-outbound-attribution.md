@@ -1,0 +1,69 @@
+# Managed ingress relays and outbound evidence
+
+Ingress relays are registered servers with role `relay`, fixed role selection and
+`edge_enabled=false`. They do not enter the automatic edge placement pool.
+`managed_relay_dependencies` records explicit relay → physical backend IDs.
+Only a root operator may configure this relationship using
+`PUT /api/v1/servers/{server_id}/relay-dependencies` with `backend_ids`.
+The backend's explicitly configured user-facing IPv4 must already match the relay.
+A backend cannot belong to two managed ingress relays.
+
+Compilation reads the current route plan and receiver-applied backend routes.
+Only assigned customer ports are forwarded; management ports and unassigned warm
+ports are excluded. Missing receiver routes or conflicting port ownership reject
+compilation before apply. Backend acknowledgement queues dependent relay
+reconciliation. Existing assignment ownership remains on the physical server;
+API topology projects the actual ingress relay and physical hop separately.
+Relay interface traffic is operational telemetry, not an additional billing meter.
+
+Canary upgrades must preserve the agent generation, forwarding rules and listener
+health. Keep a private binary/environment backup and a controller update hold
+until the candidate is published as a normal agent release. An agent restart does
+not require restarting customer containers. Never use a customer relay as a canary
+for a new Xray core.
+
+## nftables and inventory retry portability
+
+Agent schema verification consumes numeric `nft -j` expressions, so the mask 63
+is equivalent to the textual presentation `0x3f`. Missing protocol rules fail;
+empty port sets are valid for an idle server. Panel retry backoff uses portable
+SQL `CASE`, avoiding PostgreSQL's incompatible scalar `min()` call.
+
+## Outbound attribution boundary
+
+Normal Xray access logs contain the authenticated user and destination, **not**
+the outbound socket or public NAT port. Client source ports and ingress relay
+ports must never be presented as Xray egress ports.
+
+The opt-in core audit hook emits `O3_SOCKET` JSON after a successful authenticated
+TCP outbound dial. It records the actual local/remote socket, user email,
+inbound tag, process identity and Xray session ID. It does not inspect payloads
+or emit credentials. `ops/tools/xray-socket-audit/build.py` builds a pinned,
+version-matched core; `XRAY_O3_SOCKET_AUDIT=1` enables its hook. Unsupported
+versions fail build admission. Keep the original core for rollback.
+
+`o3-conntrack-raw` streams kernel NEW/UPDATE/DESTROY metadata into a private,
+bounded JSONL file. The agent tails it only when `O3_CONNTRACK_RAW_PATH` is set.
+Install `conntrack` and the supplied systemd unit explicitly on the canary first.
+The helper performs no interpretation, policy decisions or user attribution.
+The existing durable gzip spool, byte-preserving controller archive and ordered
+background parser carry both sources. The helper keeps at most two 32 MiB files;
+spool pressure, rotation and kernel ENOBUFS can cause gaps, which must be monitored.
+This is evidence collection, not a guarantee that every connection is captured.
+
+The controller joins the complete local/remote TCP tuple in the same server boot
+within two seconds. Multiple NAT identities, duplicate socket claims or missing
+records remain unresolved. Correlated results include the public IP/port and
+kernel conntrack ID. Root-only endpoints:
+
+- `GET /api/v1/admin/access-evidence` includes per-record attribution.
+- `GET /api/v1/admin/access-evidence/outbound` accepts `public_ip`, `public_port`,
+  `start_ms`, `end_ms` and an optional bounded `limit`. Searches are audited.
+
+A captured match is evidence of a TCP connection, not evidence of BitTorrent or a
+particular downloaded work. Historic uninstrumented traffic cannot be recovered.
+UDP's shared packet sockets, encrypted multi-hop egress and external provider NAT
+are deliberately **not** declared verified by the TCP hook. Completing those cases
+requires additional instrumentation at the actual egress, never a timestamp-only
+or destination-only guess. Do not claim fleet-wide attribution until a real NAT
+canary and each version-matched core rollout have been verified.

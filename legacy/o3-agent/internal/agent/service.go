@@ -438,6 +438,9 @@ func (s *Service) accessSources(ctx context.Context) ([]accesslog.Source, error)
 			})
 		}
 	}
+	if path := os.Getenv("O3_CONNTRACK_RAW_PATH"); path != "" {
+		sources = append(sources, accesslog.Source{ContainerName: "__host_conntrack__", Path: path})
+	}
 	return sources, nil
 }
 

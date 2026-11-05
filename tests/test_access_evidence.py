@@ -144,9 +144,9 @@ def test_investigation_endpoints_reject_unauthenticated_requests(tmp_path):
                       account_id='account1', account_secret='A' * 43)
     client = TestClient(create_app(config))
     prefix = '/' + config.root_uuid + '/api/v1/admin/access-evidence'
-    for path in ['', '/status', '/alerts', '/peer-patterns']:
+    for path in ['', '/status', '/alerts', '/peer-patterns', '/outbound']:
         response = client.get(prefix + path,
-                              params={'zone_id': 's', 'start_ms': 1, 'end_ms': 2})
+                              params={'zone_id': 's', 'start_ms': 1, 'end_ms': 2, 'public_ip':'8.8.8.8', 'public_port':443})
         assert response.status_code in (401, 403)
 
 

@@ -1,0 +1,21 @@
+[Unit]
+Description=O3 raw outbound kernel tuple evidence
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/o3-conntrack-raw
+Restart=on-failure
+RestartSec=10
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/o3-agent
+CapabilityBoundingSet=CAP_NET_ADMIN
+MemoryMax=64M
+CPUQuota=20%
+
+[Install]
+WantedBy=multi-user.target

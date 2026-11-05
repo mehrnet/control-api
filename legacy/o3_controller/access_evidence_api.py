@@ -35,6 +35,23 @@ def create_evidence_router(*, prefix: str, store: Any,
             return {"candidates": detect_peer_patterns(db, now_ms=int(time.time() * 1000)),
                     "classification": "heuristic_review_required"}
 
+    @router.get("/api/v1/admin/access-evidence/outbound")
+    def outbound_search(request: Request, public_ip: str, public_port: int,
+                        start_ms: int, end_ms: int, limit: int = 100):
+        principal = require_root_session(request)
+        from .outbound_attribution import lookup
+        try:
+            with store.connect() as db:
+                result = lookup(db, public_ip=public_ip, public_port=public_port,
+                                start_ms=start_ms, end_ms=end_ms, limit=limit)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        store.record_audit_event(actor_id=str(principal.get('account_id') or ''), actor_role='root',
+            action='access.outbound.read', resource_type='access_evidence', resource_id=public_ip,
+            reason='Operator searched captured public TCP egress tuple',
+            details={'public_port':public_port,'start_ms':start_ms,'end_ms':end_ms,'records':len(result['records'])})
+        return result
+
     @router.get("/api/v1/admin/access-evidence")
     def access_evidence_search(request: Request, zone_id: str, start_ms: int,
                                end_ms: int, panel_id: str | None = None,
