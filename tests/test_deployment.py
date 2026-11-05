@@ -173,6 +173,9 @@ def test_caddy_fragment_has_ordered_health_failover():
     )
     assert "lb_policy first" in value
     assert "health_uri /readyz" in value
+    assert "health_status 2xx" in value
+    assert "max_fails 1" in value
+    assert "unhealthy_status" not in value  # A per-endpoint 503 must not eject a healthy replica.
     assert "lb_retry_match" in value
     assert "method GET HEAD OPTIONS" in value
 
