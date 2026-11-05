@@ -10,7 +10,7 @@ from o3_controller.config import load_settings
 from o3_controller.store import Store
 from o3_controller.worker_socket_audit import apply_profiles, KEY
 from o3_controller.maintenance_lease import server_maintenance
-from o3_controller.reconcile import _agent_request, _apply_agent_state, _wait_for_agent_convergence, _wait_for_agent_idle
+from o3_controller.reconcile import desired_state_fingerprint, _agent_request, _apply_agent_state, _wait_for_agent_convergence, _wait_for_agent_idle
 from ops.scripts.apply_worker_protocol_policy import private_json
 
 
@@ -24,6 +24,15 @@ def verify_capture_source(zone, name, selected):
             return
         time.sleep(2)
     raise RuntimeError('private socket source was not discovered; capture is not verified')
+
+
+def record_verified_state(store, server, desired, status):
+    # Record receiver proof without asserting that panel registrations changed
+    # or were re-verified. Otherwise a logging-only generation appears as drift
+    # to the ordinary reconciler and can trigger unnecessary remote work.
+    if int(desired.get('plan_id') or 0)>0 and status.get('state_hash'):
+        store.mark_zone_plan_current(server,int(desired['plan_id']),int(desired['generation']),
+            desired_hash=desired_state_fingerprint(desired),agent_hash=status['state_hash'],verified=True)
 
 
 def apply(store, server, name, staged, apply_now):
@@ -47,6 +56,7 @@ def apply(store, server, name, staged, apply_now):
     if len(selected)!=1 or name not in staged['workers']:raise RuntimeError('explicit staged worker required')
     apply_profiles(selected,staged['profiles'],replace_existing=True)
     if selected[0]==next(c for c in original['containers'] if c['name']==name):
+        record_verified_state(store,server,original,status)
         verify_capture_source(zone,name,selected[0])
         print(json.dumps({'status':'already_applied','server':server,'container':name}),flush=True);return
     desired['generation']=max(time.time_ns(),int(status['generation'])+1)
@@ -60,7 +70,7 @@ def apply(store, server, name, staged, apply_now):
     private_json(path,desired)
     try:
         _apply_agent_state(zone,desired,path)
-        _wait_for_agent_convergence(zone,desired['generation'],desired.get('plan_id',0),timeout=150)
+        verified=_wait_for_agent_convergence(zone,desired['generation'],desired.get('plan_id',0),timeout=150)
     except Exception:
         receiver=_wait_for_agent_idle(zone,timeout=60)
         original['generation']=max(time.time_ns(),int(receiver['generation'])+1)
@@ -69,6 +79,7 @@ def apply(store, server, name, staged, apply_now):
         _wait_for_agent_convergence(zone,original['generation'],original.get('plan_id',0),timeout=150)
         print(json.dumps({'status':'rolled_back','server':server,'container':name}),flush=True)
         raise
+    record_verified_state(store,server,desired,verified)
     # A capture outage must pause rollout without restarting a healthy proxy.
     # Only listener/runtime convergence failures above justify service rollback.
     try:

@@ -470,7 +470,8 @@ def refresh_node_registrations(settings: Settings, store: Store, zone_id: str, *
             command.extend(["--only-container", str(container_name)])
         if force_existing:
             command.append("--force-update-existing")
-        output = _run(command)
+        from .registration_batch import run_registration
+        output = run_registration(command, _run, store, zone_id, operation_id)
         registrations = json.loads(output)
         registration_file = state_dir / "registrations.json"
         failed = [row for row in registrations if str(row.get("status")) == "error"]
@@ -902,7 +903,8 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
             command.extend(["--operation-id", operation_id])
         if force_node_refresh or registration_changed:
             command.append("--force-update-existing")
-        output = _run(command)
+        from .registration_batch import run_registration
+        output = run_registration(command, _run, store, zone_id, operation_id)
         registrations = json.loads(output)
         failed = [row for row in registrations if str(row.get("status")) == "error"]
         if failed:
