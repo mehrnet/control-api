@@ -68,7 +68,7 @@ def persist(db, zone, instance, boot, event):
     event_type=event.get('conntrack_event','NEW')
     closed=int(bool(event.get('nat_closed')) or event_type=='DESTROY')
     key=hashlib.sha256(json.dumps([zone,instance,boot,*(event[k] for k in fields)]).encode()).hexdigest()
-    existing=db.execute('SELECT sequence,observed_at_ms,last_seen_ms,closed FROM outbound_nat_evidence WHERE flow_key=? AND flow_key<>'' AND observed_at_ms<=? ORDER BY observed_at_ms DESC LIMIT 1',(key,observed)).fetchone()
+    existing=db.execute("SELECT sequence,observed_at_ms,last_seen_ms,closed FROM outbound_nat_evidence WHERE flow_key=? AND flow_key<>'' AND observed_at_ms<=? ORDER BY observed_at_ms DESC LIMIT 1",(key,observed)).fetchone()
     if existing:
         end=int(existing['last_seen_ms'] or existing['observed_at_ms'])
         if event_type=='NEW' and int(existing['observed_at_ms'])==observed:
