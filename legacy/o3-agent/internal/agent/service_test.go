@@ -634,7 +634,14 @@ func TestVerifiedStatusReportsRuntimeHealth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
 	state := relayState()
+	state.Routes[0].DestinationIP = "127.0.0.1"
+	state.Routes[0].DestinationPort = uint16(listener.Addr().(*net.TCPAddr).Port)
 	hash, _ := state.ContentHash()
 	if err := s.store.SaveApplied(model.AppliedState{DesiredState: state, Hash: hash, AppliedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
