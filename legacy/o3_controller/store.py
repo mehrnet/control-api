@@ -4479,11 +4479,16 @@ class Store:
                 if value and not str(value).startswith(("http://", "https://"))
             }
             accepted = 0
+            if evidence_enabled:
+                from .nat_lifetimes import persist_batch
+                nat_events=[event for event in events if event.get('kind')=='conntrack_nat'
+                            and previous < int(event.get('sequence') or 0) <= last_sequence]
+                evidence_inserted += persist_batch(db,zone_id,instance_id,boot_id,nat_events)
             for event in events:
                 sequence = int(event.get("sequence") or 0)
                 if sequence <= previous or sequence > last_sequence:
                     continue
-                if evidence_enabled:
+                if evidence_enabled and event.get('kind') != 'conntrack_nat':
                     evidence_inserted += access_evidence.persist(
                         db, zone_id, instance_id, boot_id, event, received_at_ms)
                 accepted += 1

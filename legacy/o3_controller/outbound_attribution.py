@@ -1,6 +1,5 @@
 """Exact authenticated socket/NAT evidence. Missing or ambiguous tuples stay unresolved."""
 import ipaddress
-import hashlib
 import json
 import re
 
@@ -63,37 +62,8 @@ def parse_conntrack(text):
 
 
 def persist(db, zone, instance, boot, event):
-    fields = ('network','local_ip','local_port','destination','destination_port','public_ip','public_port','conntrack_id')
-    observed=int(event['observed_at_ms']);last=max(observed,int(event.get('last_seen_ms') or observed))
-    event_type=event.get('conntrack_event','NEW')
-    closed=int(bool(event.get('nat_closed')) or event_type=='DESTROY')
-    key=hashlib.sha256(json.dumps([zone,instance,boot,*(event[k] for k in fields)]).encode()).hexdigest()
-    existing=db.execute("SELECT sequence,observed_at_ms,last_seen_ms,closed FROM outbound_nat_evidence WHERE flow_key=? AND flow_key<>'' AND observed_at_ms<=? ORDER BY observed_at_ms DESC LIMIT 1",(key,observed)).fetchone()
-    if existing:
-        end=int(existing['last_seen_ms'] or existing['observed_at_ms'])
-        if event_type=='NEW' and int(existing['observed_at_ms'])==observed:
-            pass
-        elif event_type!='NEW' and not existing['closed']:
-            pass
-        elif event_type!='NEW' and observed<=end:
-            return 0
-        else:
-            existing=None
-    if existing:
-        db.execute("""UPDATE outbound_nat_evidence SET last_seen_ms=?,closed=?
-            WHERE zone_id=? AND instance_id=? AND boot_id=? AND sequence=?""",
-            (max(last,int(existing['last_seen_ms'] or existing['observed_at_ms'])),int(existing['closed'] or closed),zone,instance,boot,existing['sequence']))
-        return 0
-    count=db.execute("""INSERT INTO outbound_nat_evidence
-        (zone_id,instance_id,boot_id,sequence,observed_at_ms,network,local_ip,local_port,
-         destination,destination_port,public_ip,public_port,conntrack_id,flow_key,last_seen_ms,closed)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
-        (zone,instance,boot,int(event['sequence']),observed,*(event[k] for k in fields),key,last,closed)).rowcount
-    if not count:
-        db.execute("""UPDATE outbound_nat_evidence SET flow_key=?,last_seen_ms=?,closed=?
-            WHERE zone_id=? AND instance_id=? AND boot_id=? AND sequence=? AND flow_key=''""",
-            (key,last,closed,zone,instance,boot,int(event['sequence'])))
-    return count
+    from .nat_lifetimes import persist_batch
+    return persist_batch(db,zone,instance,boot,[event])
 
 
 def correlate(db, record):
