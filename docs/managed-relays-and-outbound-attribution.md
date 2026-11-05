@@ -236,3 +236,12 @@ archive budget is 8 GiB (`O3_RAW_ACCESS_MAX_BYTES`); exhaustion rejects admissio
 without ACK so agents retain unacknowledged batches. This is bounded buffering,
 not unlimited retention: local spool and rotated source capacity remain finite.
 Choose an explicit retention/storage policy before the controller budget fills.
+
+Logging-only activations persist the verified receiver generation/hash, retaining
+the previous panel-registration acknowledgement. This prevents a successful
+maintenance generation from appearing as unacknowledged orchestration drift.
+A registration subprocess that exits nonzero releases only its own exact
+server/generation/operation claims through claim-token and epoch checks. Those
+claims become failed/unverified, never committed. Live work and uncertain timeout
+outcomes retain their fences. Claim tokens from child stdout are not copied into
+the operation error summary.

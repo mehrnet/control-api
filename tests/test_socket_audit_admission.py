@@ -23,7 +23,7 @@ def test_capture_failure_does_not_restart_healthy_worker(tmp_path, monkeypatch, 
     monkeypatch.setattr(admission,'_agent_request',lambda *a,**kw:next(responses))
     changes=[]
     monkeypatch.setattr(admission,'_apply_agent_state',lambda zone,state,path:changes.append(deepcopy(state)))
-    convergence=Mock(side_effect=[RuntimeError('listeners failed'),None] if runtime_failure else None)
+    convergence=Mock(return_value=status,side_effect=[RuntimeError('listeners failed'),None] if runtime_failure else None)
     monkeypatch.setattr(admission,'_wait_for_agent_convergence',convergence)
     monkeypatch.setattr(admission,'_wait_for_agent_idle',lambda *a,**kw:status)
     capture=Mock(side_effect=RuntimeError('capture missing'))
@@ -35,6 +35,9 @@ def test_capture_failure_does_not_restart_healthy_worker(tmp_path, monkeypatch, 
     if runtime_failure:
         assert changes[-1]['containers']==original['containers']
         capture.assert_not_called()
+        store.mark_zone_plan_current.assert_not_called()
     else:
         assert changes[-1]['containers']!=original['containers']
+        store.mark_zone_plan_current.assert_called_once()
+        assert 'registration_hash' not in store.mark_zone_plan_current.call_args.kwargs
         assert store.record_audit_event.call_args.kwargs['action']=='worker.socket-audit.capture-pending'
