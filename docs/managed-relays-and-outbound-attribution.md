@@ -80,3 +80,27 @@ Terminal scan jobs no longer leave their older inventory head permanently in
 `fetching`; active jobs and independently started newer scans remain protected.
 Relay probes use a smaller concurrency and a remote-network timeout budget;
 physical servers retain their existing local-listener probe behavior.
+
+## UDP capture and staged activation
+
+The version-matched hook now records successful authenticated UDP writes at their
+actual destination, after upstream resolution and final policy checks. It records
+one metadata sample per writer/destination per 15 seconds, with at most 256
+bookkeeping entries per writer. Payload bytes are never recorded. A wildcard bind
+also records the socket namespace's interface addresses; the controller requires
+exactly one matching kernel tuple among those addresses. No unique match means
+no verified attribution. A UDP evidence sample proves the sampled datagram path,
+not every packet of a long-lived association.
+
+`stage_worker_socket_audit.py` checks each worker's running core version against
+immutable, content-addressed artifacts. `apply_worker_socket_audit.py` requires
+an explicit O3 registration, a healthy receiver and exact baseline equivalence;
+it changes one container at a time under the existing server writer lease.
+Listener convergence is checked after replacement, and a failed candidate is
+rolled back. DNS and route assignments are unchanged. The rollback snapshot
+retains the original core mount and all original settings privately.
+
+Capture survives desired-state rebuilds for selected workers. Root-owned
+`outbound_socket_audit_profiles` may explicitly approve image profiles per server
+for replacements/new workers only after that server's canary and rollout pass.
+Do not approve a server-wide profile while only testing a single worker.

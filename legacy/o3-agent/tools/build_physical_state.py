@@ -1197,6 +1197,10 @@ exec /app/DockerEntrypoint.sh
     retained_path = output / "desired.json"
     if retained_path.exists():
         preserve_protocol_policy(containers, json.loads(retained_path.read_text()))
+    from o3_controller.worker_socket_audit import apply_profiles, KEY as SOCKET_AUDIT_KEY
+    profiles_row = db.execute('SELECT value_json FROM controller_settings WHERE setting_key=?', (SOCKET_AUDIT_KEY,)).fetchone()
+    if profiles_row:
+        apply_profiles(containers, json.loads(profiles_row['value_json']).get(args.node_id, {}))
 
     state = {
         "version": 1,

@@ -81,3 +81,25 @@ def test_nat_index_quota_reclaims_headroom_without_expiring_raw(tmp_path):
         report=access_evidence.prune(db,now_ms=11000,retention_hours=72,max_rows=1000,check_quota=True)
         assert report['evidence_quota_removed_rows']==100
         assert db.execute('SELECT retained_rows FROM access_evidence_budget').fetchone()[0]==900
+
+
+def test_udp_wildcard_binds_resolve_only_with_unique_kernel_tuple(tmp_path):
+    from o3_controller.outbound_attribution import parse_socket
+    store=Store(tmp_path/'state.sqlite')
+    socket,nat=records()
+    socket.update(network='udp',local_ip='0.0.0.0',local_addresses=['172.30.1.2'])
+    nat.update(network='udp')
+    # Datagram evidence may bind a wildcard, but its namespace's actual addresses are explicit.
+    parsed=parse_socket('O3_SOCKET '+json.dumps({**socket,'version':1}))
+    assert parsed['local_addresses']==['172.30.1.2']
+    assert parse_socket('O3_SOCKET '+json.dumps({**socket,'version':1,'local_addresses':[]})) is None
+    assert parse_conntrack(NAT.replace('tcp 6 120 SYN_SENT','udp 17 30'))['network']=='udp'
+    store.ingest_access_log_batch('zone','instance','boot',[socket,nat],1,2,10001)
+    with store.connect() as db:
+        r=access_evidence.search(db,zone_id='zone',start_ms=9000,end_ms=11000)['records'][0]
+        assert r['outbound_attribution']['status']=='correlated_udp'
+        assert r['outbound_attribution']['local_ip']=='172.30.1.2'
+        other={**nat,'sequence':3,'conntrack_id':'different','public_port':52000}
+        from o3_controller.outbound_attribution import persist
+        persist(db,'zone','instance','boot',other)
+        assert correlate(db,r)['status']=='ambiguous'

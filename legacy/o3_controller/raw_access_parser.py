@@ -32,7 +32,7 @@ def parse_records(payload):
         if special is None and record.get('container_name') == '__host_conntrack__':
             special = parse_conntrack(text)
         if special:
-            result.append({**special, 'sequence':record['sequence'], 'observed_at_ms':observed,
+            result.append({**special, 'sequence':record['sequence'], 'observed_at_ms':int(special.get('observed_at_ms') or observed),
                            'panel_id':record.get('panel_id',''), 'container_name':record['container_name'],
                            'outcome':special['kind']})
             continue

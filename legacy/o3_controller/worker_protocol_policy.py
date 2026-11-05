@@ -11,7 +11,7 @@ REAL_PATH = "/usr/local/lib/o3/xray-real"
 def preserve_protocol_policy(containers: list[dict[str, Any]], prior: dict[str, Any]) -> None:
     by_name = {item["name"]: item for item in prior.get("containers", [])}
     installed = {
-        key: item for item in prior.get("containers", [])
+        key: item for item in sorted(prior.get("containers", []), key=lambda row: row.get("environment", {}).get("XRAY_O3_SOCKET_AUDIT") != "1")
         if item.get("environment", {}).get("O3_PROTOCOL_POLICY") in {POLICY,"bittorrent-v1"}
         for key in {item["image"], item.get("environment", {}).get("O3_PROTOCOL_POLICY_IMAGE_REF",item["image"])}
     }
@@ -25,7 +25,7 @@ def preserve_protocol_policy(containers: list[dict[str, Any]], prior: dict[str, 
         # workers merely because they use the same image as the canary.
         if previous and not previous.get("environment", {}).get("O3_PROTOCOL_POLICY"):
             continue
-        source = installed.get(item["image"])
+        source = previous if previous and previous.get('environment', {}).get('O3_PROTOCOL_POLICY') and item['image'] in {previous['image'], previous.get('environment',{}).get('O3_PROTOCOL_POLICY_IMAGE_REF')} else installed.get(item["image"])
         if source is None:
             raise ValueError("Stage and validate the O3 Xray policy assets for the new worker image first")
         mounts = [copy.deepcopy(m) for m in source.get("mounts", [])
@@ -38,3 +38,10 @@ def preserve_protocol_policy(containers: list[dict[str, Any]], prior: dict[str, 
         item.setdefault("environment", {})["O3_PROTOCOL_POLICY"] = source["environment"]["O3_PROTOCOL_POLICY"]
         if source.get("environment", {}).get("O3_PROTOCOL_POLICY_IMAGE_REF"):
             item["environment"]["O3_PROTOCOL_POLICY_IMAGE_REF"] = source["environment"]["O3_PROTOCOL_POLICY_IMAGE_REF"]
+
+        # Audit activation is explicit per worker; rebuilding must neither
+        # silently disable it nor spread it to unrelated workers of the image.
+        if source is previous and previous.get('environment', {}).get('XRAY_O3_SOCKET_AUDIT') == '1':
+            for key in ('XRAY_O3_SOCKET_AUDIT','O3_SOCKET_AUDIT_VERSION','O3_SOCKET_AUDIT_SHA256','O3_SOCKET_AUDIT_ORIGINAL'):
+                if key in previous['environment']:
+                    item['environment'][key] = previous['environment'][key]
