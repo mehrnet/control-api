@@ -31,7 +31,7 @@ func TestEdgeKernelTransactions(t *testing.T) {
 			} else {
 				first += "add element ip o3_edge tcp_attempts { 198.51.100.7 . 31583 counter packets 3 bytes 180 }\n"
 			}
-			first = "table ip o3_agent { chain sentinel { } }\n" + first
+			first = "table ip o3_agent {\n chain sentinel {\n }\n}\n" + first
 			for name, body := range map[string]string{"first": first, "next": next} {
 				if err := os.WriteFile(filepath.Join(directory, name), []byte(body), 0600); err != nil {
 					t.Fatal(err)
