@@ -4484,13 +4484,14 @@ class Store:
                 nat_events=[event for event in events if event.get('kind')=='conntrack_nat'
                             and previous < int(event.get('sequence') or 0) <= last_sequence]
                 evidence_inserted += persist_batch(db,zone_id,instance_id,boot_id,nat_events)
+                evidence_inserted += access_evidence.persist_batch(
+                    db, zone_id, instance_id, boot_id,
+                    [event for event in events if previous < int(event.get('sequence') or 0) <= last_sequence],
+                    received_at_ms)
             for event in events:
                 sequence = int(event.get("sequence") or 0)
                 if sequence <= previous or sequence > last_sequence:
                     continue
-                if evidence_enabled and event.get('kind') != 'conntrack_nat':
-                    evidence_inserted += access_evidence.persist(
-                        db, zone_id, instance_id, boot_id, event, received_at_ms)
                 accepted += 1
                 if event.get('kind') in ('conntrack_nat', 'xray_socket_open'):
                     continue  # Evidence supplements access logs; never duplicate counters.
