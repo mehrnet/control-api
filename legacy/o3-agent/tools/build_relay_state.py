@@ -81,11 +81,12 @@ def main() -> None:
     args = parser.parse_args()
 
     store, db = open_controller_store(args.db, initialize_schema=False)
-    from o3_controller.relay_dependencies import dependencies, compile_routes
+    from o3_controller.relay_dependencies import dependencies, compile_routes, planned_assignments
+    if store is None:
+        from o3_controller.store import Store
+        store = Store(Path(args.db), initialize_schema=False)
     if args.node_id in dependencies(store):
-        plan = db.execute("SELECT id FROM route_plans WHERE status IN ('preview','active') ORDER BY id DESC LIMIT 1").fetchone()
-        assignments = [] if not plan else [dict(row) for row in db.execute(
-            "SELECT * FROM route_assignments WHERE plan_id=?", (plan['id'],))]
+        plan_id, assignments = planned_assignments(db, dependencies(store)[args.node_id])
         def source_routes(backend_id):
             zone = store.zone_connection(backend_id)
             if zone is None:
@@ -98,7 +99,7 @@ def main() -> None:
         output.mkdir(parents=True, exist_ok=True, mode=0o700)
         desired = output / 'desired.json'
         desired.write_text(json.dumps({'version': 1, 'generation': time.time_ns(),
-            'plan_id': int(plan['id']) if plan else 0, 'node_id': args.node_id,
+            'plan_id': plan_id, 'node_id': args.node_id,
             'role': 'relay', 'network': {'name': '', 'subnet': ''}, 'routes': routes}, indent=2)+'\n')
         desired.chmod(0o600)
         summary = {'node_id': args.node_id, 'routes': len(routes),

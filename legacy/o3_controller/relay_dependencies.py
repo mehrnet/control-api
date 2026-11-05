@@ -100,3 +100,21 @@ def project_assignments(store, assignments):
                                  {'zone_id': backend, 'role': 'physical'}]
         result.append(row)
     return result
+
+
+def planned_assignments(db, backend_ids):
+    """Stage additions without allowing an unpromoted preview to replace active forwarding."""
+    active = db.execute("SELECT id FROM route_plans WHERE status='active' ORDER BY id DESC LIMIT 1").fetchone()
+    if active is None:
+        raise ValueError('managed relay requires an active route plan; refusing to clear forwarding')
+    rows = [dict(r) for r in db.execute('SELECT * FROM route_assignments WHERE plan_id=?', (active['id'],))]
+    owned = [r for r in rows if r.get('physical_zone') in backend_ids]
+    occupied = {int(r['public_port']) for r in owned}
+    preview = db.execute("SELECT id FROM route_plans WHERE status='preview' ORDER BY id DESC LIMIT 1").fetchone()
+    if preview:
+        for row in db.execute('SELECT * FROM route_assignments WHERE plan_id=?', (preview['id'],)):
+            candidate = dict(row)
+            if candidate.get('physical_zone') in backend_ids and int(candidate['public_port']) not in occupied:
+                owned.append(candidate)
+                occupied.add(int(candidate['public_port']))
+    return int(active['id']), owned
