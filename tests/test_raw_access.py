@@ -91,3 +91,29 @@ def test_derived_capacity_reclaims_index_without_losing_raw(tmp_path, monkeypatc
     assert reclaim.call_count == 1
     assert archive.status()['pending'] == 1
     assert next(tmp_path.glob('*.gz')).read_bytes() == body
+
+
+def test_parallel_replay_preserves_stream_order_and_global_exclusion(tmp_path):
+    from threading import Barrier, Lock
+    archive = RawArchive(tmp_path)
+    for node in ('one', 'two'):
+        for seq in (1, 2):
+            payload, _ = batch(seq)
+            payload['node_id'] = node
+            archive.accept(gzip.compress(json.dumps(payload).encode()), payload)
+    barrier, mutex = Barrier(2), Lock()
+    seen = []
+    class Store:
+        is_postgres = True
+        def ingest_access_log_batch(self, node, instance, boot, events, first, last, received, **kw):
+            assert archive.process(self) == 0
+            barrier.wait(timeout=5)
+            with mutex:
+                seen.append((node, first))
+    store = Store()
+    assert archive.process(store) == 2
+    assert sorted(seen) == [('one', 1), ('two', 1)]
+    assert archive.status()['pending'] == 2
+    assert archive.process(store) == 2
+    assert sorted(seen) == [('one', 1), ('one', 2), ('two', 1), ('two', 2)]
+    assert archive.status()['pending'] == 0

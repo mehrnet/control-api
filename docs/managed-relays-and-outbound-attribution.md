@@ -131,3 +131,11 @@ batch's flow keys, then pipelined inserts/updates in the same transaction as the
 ingest cursor and evidence budget. The single-record replay path delegates to
 the same implementation. This avoids a database round trip for every state
 event while retaining atomic quota rejection and idempotent replay.
+
+Authenticated access rows also use a single pipelined insert per batch, sharing
+one allowlisted row encoder with single-record callers. Raw replay processes at
+most four independent PostgreSQL streams concurrently. The archive's process lock
+covers selection through completion, and only the oldest pending batch per stream
+is selected; a failure therefore still blocks later records for that stream.
+SQLite replay remains serial. Cursor advancement, evidence admission and usage
+aggregates remain in their original per-stream transaction.
