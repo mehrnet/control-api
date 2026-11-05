@@ -120,6 +120,11 @@ func TestRenderEdgeTracksOnlyCanonicalIngressAndPreservesDynamicSets(t *testing.
 		t.Fatalf("downstream route was recorded:\n%s", initial)
 	}
 	update := RenderEdge(routes, true)
+	for _, proto := range []string{"tcp", "udp"} {
+		if strings.Contains(update, "ip saddr . "+proto+" sport") || !strings.Contains(update, "ip saddr . "+proto+" dport counter") {
+			t.Fatal("update must use the same two-field attempt key as initial creation")
+		}
+	}
 	if strings.Contains(update, "flush set ip o3_edge tcp_attempts") || strings.Contains(update, "delete table") {
 		t.Fatalf("policy update must preserve live source counters:\n%s", update)
 	}
