@@ -117,4 +117,4 @@ def planned_assignments(db, backend_ids):
             if candidate.get('physical_zone') in backend_ids and int(candidate['public_port']) not in occupied:
                 owned.append(candidate)
                 occupied.add(int(candidate['public_port']))
-    return int(active['id']), owned
+    return int(preview['id'] if preview else active['id']), owned

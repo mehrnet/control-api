@@ -51,5 +51,5 @@ def test_preview_stages_additions_without_removing_or_retargeting_active_ports()
     db.executemany('INSERT INTO route_plans VALUES (?,?)',[(1,'active'),(2,'preview')])
     db.executemany('INSERT INTO route_assignments VALUES (?,?,?)',[(1,'a',31001),(1,'a',31002),(2,'b',31001),(2,'b',31003)])
     plan,rows=planned_assignments(db,['a','b'])
-    assert plan==1
+    assert plan==2  # Acknowledge the staged revision without replacing active bindings.
     assert {(r['physical_zone'],r['public_port']) for r in rows}=={('a',31001),('a',31002),('b',31003)}
