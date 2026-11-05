@@ -1531,7 +1531,7 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             from .raw_access import RawArchive
             archive = RawArchive(store.path.parent / "access-raw")
             while not stop_event.is_set():
-                count = archive.process(store)
+                count = archive.process(store, limit=64, per_stream=8)
                 if stop_event.wait(0.1 if count else 2):
                     return
 

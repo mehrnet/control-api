@@ -139,3 +139,9 @@ covers selection through completion, and only the oldest pending batch per strea
 is selected; a failure therefore still blocks later records for that stream.
 SQLite replay remains serial. Cursor advancement, evidence admission and usage
 aggregates remain in their original per-stream transaction.
+Each selected stream may replay a bounded serial window (eight batches in the
+background worker, 64 total selected batches). Failure stops that window at its
+first failed batch. Selection ranks by sequence before receipt time, so retries
+or reordered uploads cannot bypass an earlier batch. PostgreSQL NAT lookups
+explicitly include `flow_key<>''`, making their partial index eligible even for
+large parameter lists; without it PostgreSQL may scan the full evidence table.
