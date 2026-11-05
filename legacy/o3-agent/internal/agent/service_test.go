@@ -753,12 +753,16 @@ func TestRelayHealthChecksUpstreamCustomerListener(t *testing.T) {
 	}
 	port := uint16(listener.Addr().(*net.TCPAddr).Port)
 	routes := []model.RouteSpec{{Mode: "relay", Scope: "hop", Protocol: "both", PanelID: "p", DestinationIP: "127.0.0.1", DestinationPort: port}}
-	live := verifyLocalDataPlane(context.Background(), routes)
+	live := verifyLocalDataPlane(context.Background(), routes, true)
 	if !live.Healthy || live.Expected != 1 || live.Completed != 1 {
 		t.Fatalf("live upstream rejected: %+v", live)
 	}
 	listener.Close()
-	failed := verifyLocalDataPlane(context.Background(), routes)
+	physical := verifyLocalDataPlane(context.Background(), routes)
+	if !physical.Healthy || physical.Expected != 0 {
+		t.Fatalf("remote administrative forwarding changed physical listener health: %+v", physical)
+	}
+	failed := verifyLocalDataPlane(context.Background(), routes, true)
 	if failed.Healthy || len(failed.Failures) != 1 {
 		t.Fatalf("closed upstream accepted: %+v", failed)
 	}
