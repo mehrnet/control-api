@@ -202,3 +202,37 @@ Raw upload catch-up is sequential and bounded to four successful batches or
 unacknowledged files intact. Quiet sources and legacy structured mode retain their
 single-upload behavior. This removes the old two-batches/second catch-up ceiling
 without concurrent requests, sequence reordering or collection starvation.
+
+### Operational verification and lifecycle safety
+
+The native-worker canary uses an existing Netping user and unchanged VMess
+inbound. Tiny authenticated HTTP and DNS requests must produce TCP and UDP socket
+records in the worker's private file, arrive through the normal agent gzip
+archive with matching digests, and reverse-resolve uniquely from their public
+IP/port through the controller. Manually inserting a canary archive does not
+satisfy this gate. Missing or ambiguous kernel/socket evidence remains unresolved.
+Ordinary access records do not consume the bounded socket-claim search window;
+only actual socket-open claims for the destination port are considered.
+
+A capture-discovery failure pauses activation without rolling back or restarting
+an otherwise healthy worker. Service/listener convergence failures still restore
+the preceding desired state. Parallel maintenance batches must use different
+servers and different panels; a failure stops new admissions after existing work
+finishes. Normal server writer leases and consecutive listener checks still apply.
+
+Pre-auth attempt counters use `(client address, public destination port)` in both
+initial creation and in-place updates. The schema gate rejects legacy three-field
+attempt sets. Migration replaces only the observational `o3_edge` table; forwarding
+and billing tables are separate. Opt-in `O3_TEST_NFT_NETNS=1` kernel tests exercise
+counter-preserving updates and legacy migration inside disposable network
+namespaces, retaining an unrelated forwarding sentinel table.
+
+Managed ingress dependencies are included in server lifecycle checks even when
+the stored placement points directly to physical backends. A relay serving those
+assignments cannot be retired or deleted as if it had no customer routes.
+
+Raw controller archives are not automatically deleted. The default compressed
+archive budget is 8 GiB (`O3_RAW_ACCESS_MAX_BYTES`); exhaustion rejects admission
+without ACK so agents retain unacknowledged batches. This is bounded buffering,
+not unlimited retention: local spool and rotated source capacity remain finite.
+Choose an explicit retention/storage policy before the controller budget fills.

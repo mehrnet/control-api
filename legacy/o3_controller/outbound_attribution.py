@@ -107,8 +107,8 @@ def correlate(db, record):
         return {'status':'ambiguous' if candidates else 'missing_nat', 'verified':False}
     # Reject socket reuse and duplicate claims across processes/containers in the same interval.
     others = db.execute('''SELECT event_json FROM access_session_evidence
-        WHERE zone_id=? AND boot_id=? AND observed_at_ms BETWEEN ? AND ? LIMIT 10001''',
-        (record['zone_id'],record['boot_id'],observed-2000,observed+2000)).fetchall()
+        WHERE zone_id=? AND boot_id=? AND outcome='xray_socket_open' AND destination_port=? AND observed_at_ms BETWEEN ? AND ? LIMIT 10001''',
+        (record['zone_id'],record['boot_id'],event['destination_port'],observed-2000,observed+2000)).fetchall()
     matches = [json.loads(r['event_json']) for r in others]
     keys = ('network','local_port','destination','destination_port')
     matches = [e for e in matches if e.get('kind')=='xray_socket_open' and all(e.get(k)==event.get(k) for k in keys)
@@ -130,9 +130,9 @@ def lookup(db, *, public_ip, public_port, start_ms, end_ms, limit=100):
     result = {}; truncated = len(mappings)>limit
     for mapping in mappings[:limit]:
         truncated |= int(mapping['last_seen_ms'] or mapping['observed_at_ms']) > mapping['observed_at_ms']+86_400_000
-        rows = db.execute('''SELECT * FROM access_session_evidence WHERE zone_id=? AND boot_id=?
+        rows = db.execute('''SELECT * FROM access_session_evidence WHERE zone_id=? AND boot_id=? AND outcome='xray_socket_open' AND destination_port=?
             AND observed_at_ms BETWEEN ? AND ? LIMIT 10001''',
-            (mapping['zone_id'],mapping['boot_id'],mapping['observed_at_ms']-2000,min(int(mapping['last_seen_ms'] or mapping['observed_at_ms'])+2000, mapping['observed_at_ms']+86_400_000))).fetchall()
+            (mapping['zone_id'],mapping['boot_id'],mapping['destination_port'],mapping['observed_at_ms']-2000,min(int(mapping['last_seen_ms'] or mapping['observed_at_ms'])+2000, mapping['observed_at_ms']+86_400_000))).fetchall()
         truncated |= len(rows)>10000
         for row in rows[:10000]:
             record=dict(row);record['event']=json.loads(record.pop('event_json'))
