@@ -117,6 +117,7 @@ def search(db: Any, *, zone_id: str, start_ms: int, end_ms: int,
         record['event'] = json.loads(record.pop('event_json'))
         from .outbound_attribution import correlate
         record['outbound_attribution'] = correlate(db, record)
+        record['event']['outbound_public_tuple_verified'] = record['outbound_attribution']['verified']
         items.append(record)
     return {'records': items, 'truncated': len(rows) > limit,
             'outbound_public_tuple_available': any(r['outbound_attribution']['verified'] for r in items),
@@ -134,31 +135,36 @@ def prune(db: Any, *, now_ms: int, retention_hours: int, max_rows: int,
         ).rowcount
     removed = remove('observed_at_ms<?', (now_ms - retention_hours * 3_600_000,))
     quota_removed = 0
-    # Maintain headroom every pass; admission enforces the hard cap atomically.
-    if check_quota:
-        target = max(1, int(max_rows * 0.9))
-        boundary = db.execute(
-            'SELECT observed_at_ms FROM access_session_evidence '
-            'ORDER BY observed_at_ms DESC LIMIT 1 OFFSET ?', (target,),
-        ).fetchone()
-        if boundary:
-            for _ in range(20):
-                count = remove('observed_at_ms<=?', (int(boundary[0]),))
-                quota_removed += count
-                if count < 5000:
-                    break
-    nat_removed = db.execute('''DELETE FROM outbound_nat_evidence WHERE (zone_id,instance_id,boot_id,sequence) IN
-        (SELECT zone_id,instance_id,boot_id,sequence FROM outbound_nat_evidence WHERE observed_at_ms<? LIMIT 5000)''',
+    nat_removed = db.execute("""DELETE FROM outbound_nat_evidence WHERE (zone_id,instance_id,boot_id,sequence) IN
+        (SELECT zone_id,instance_id,boot_id,sequence FROM outbound_nat_evidence WHERE observed_at_ms<? LIMIT 5000)""",
         (now_ms-retention_hours*3_600_000,)).rowcount
     removed += nat_removed
     if check_quota:
         budget = db.execute("SELECT retained_rows FROM access_evidence_budget WHERE budget_id='global'").fetchone()
-        excess = max(0, int(budget[0] if budget else 0) - removed - quota_removed - max(1, int(max_rows * 0.9)))
-        if excess:
-            quota_removed += db.execute("""DELETE FROM outbound_nat_evidence WHERE
-                (zone_id,instance_id,boot_id,sequence) IN
-                (SELECT zone_id,instance_id,boot_id,sequence FROM outbound_nat_evidence
-                 ORDER BY observed_at_ms LIMIT ?)""", (min(excess, 5000),)).rowcount
+        excess=max(0,int(budget[0] if budget else 0)-removed-max(1,int(max_rows*0.9)))
+        # Both indexes share the budget. Evict chronologically across them;
+        # prioritizing NAT removal would immediately erase new socket joins.
+        for _ in range(40):
+            if not excess:break
+            batch=min(excess,5000)
+            boundary=db.execute("""SELECT observed_at_ms FROM (
+                SELECT observed_at_ms FROM (SELECT observed_at_ms FROM access_session_evidence
+                    ORDER BY observed_at_ms LIMIT ?) AS access_candidates
+                UNION ALL
+                SELECT observed_at_ms FROM (SELECT observed_at_ms FROM outbound_nat_evidence
+                    ORDER BY observed_at_ms LIMIT ?) AS nat_candidates
+                ) AS candidates ORDER BY observed_at_ms LIMIT 1 OFFSET ?""",(batch,batch,batch-1)).fetchone()
+            if not boundary:break
+            freed=0
+            for table in ('access_session_evidence','outbound_nat_evidence'):
+                if freed>=batch:break
+                count=db.execute('DELETE FROM '+table+""" WHERE (zone_id,instance_id,boot_id,sequence) IN
+                    (SELECT zone_id,instance_id,boot_id,sequence FROM """+table+"""
+                     WHERE observed_at_ms<=? ORDER BY observed_at_ms LIMIT ?)""",
+                    (int(boundary[0]),batch-freed)).rowcount
+                freed+=count
+            if not freed:break
+            quota_removed+=freed;excess-=freed
     if removed or quota_removed:
         db.execute("UPDATE access_evidence_budget SET retained_rows=CASE WHEN retained_rows>=? THEN retained_rows-? ELSE 0 END "
                    "WHERE budget_id='global'", (removed + quota_removed, removed + quota_removed))

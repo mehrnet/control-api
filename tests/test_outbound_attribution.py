@@ -103,3 +103,16 @@ def test_udp_wildcard_binds_resolve_only_with_unique_kernel_tuple(tmp_path):
         from o3_controller.outbound_attribution import persist
         persist(db,'zone','instance','boot',other)
         assert correlate(db,r)['status']=='ambiguous'
+
+
+def test_recent_nat_is_not_sacrificed_to_older_access_index_quota(tmp_path):
+    store=Store(tmp_path/'state.sqlite')
+    socket,nat=records()
+    events=[{**socket,'sequence':n,'observed_at_ms':1000+n} for n in range(1,1000)]
+    nat.update(sequence=1000,observed_at_ms=5000)
+    store.ingest_access_log_batch('zone','instance','boot',events+[nat],1,1000,10001)
+    with store.connect() as db:
+        access_evidence.prune(db,now_ms=11000,retention_hours=72,max_rows=1000,check_quota=True)
+        assert db.execute('SELECT count(*) FROM outbound_nat_evidence').fetchone()[0]==1
+        assert db.execute('SELECT count(*) FROM access_session_evidence').fetchone()[0]==899
+        assert db.execute('SELECT retained_rows FROM access_evidence_budget').fetchone()[0]==900
