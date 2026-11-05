@@ -74,3 +74,20 @@ def test_due_panel_inventory_keeps_panels_independent(tmp_path):
     assert due[0]["panel_id"] == "panel-b"
     assert due[0]["last_error"] == "offline"
     assert failed["consecutive_failures"] == 1
+
+
+def test_terminal_scan_owner_does_not_strand_fetching_head(tmp_path):
+    from datetime import datetime, timezone
+    store=Store(tmp_path/'store.sqlite')
+    add_panel(store)
+    store.request_panel_inventory('panel-a')
+    store.enqueue_reconciliation('panel-scan:panel-a','panel.scan',scope_type='panel',scope_id='panel-a',
+        trigger='test',payload={'panel_id':'panel-a'})
+    store.start_panel_inventory('panel-a')
+    assert store.due_panel_inventories()==[]  # Pending/running work owns the fetch.
+    with store.connect() as db:
+        db.execute("UPDATE reconciliation_jobs SET status='dead',finished_at=? WHERE work_key=?",
+                   (datetime.now(timezone.utc).isoformat(),'panel-scan:panel-a'))
+    assert [r['panel_id'] for r in store.due_panel_inventories()]==['panel-a']
+    store.start_panel_inventory('panel-a')  # A newer independently started fetch is not the dead run.
+    assert store.due_panel_inventories()==[]
