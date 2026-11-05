@@ -8153,7 +8153,12 @@ class Store:
                    FROM panel_registry p
                    LEFT JOIN panel_inventory_heads h ON h.panel_id=p.panel_id
                    WHERE p.enabled=1 AND p.deleted=0
-                     AND coalesce(h.state,'missing')!='fetching'
+                     AND (coalesce(h.state,'missing')!='fetching' OR EXISTS (
+                         SELECT 1 FROM reconciliation_jobs j
+                         WHERE j.work_key='panel-scan:' || p.panel_id
+                           AND j.status IN ('done','dead','cancelled')
+                           AND j.finished_at>=h.last_started_at
+                     ))
                      AND (h.panel_id IS NULL OR h.state='queued'
                           OR h.next_due_at_ms IS NULL OR h.next_due_at_ms<=?)
                    ORDER BY coalesce(h.next_due_at_ms,0),p.panel_id LIMIT ?""",
