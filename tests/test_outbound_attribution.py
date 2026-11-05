@@ -188,3 +188,21 @@ def test_nat_uses_kernel_timestamp_even_if_capture_delivery_is_delayed():
     parsed=parse_records({'events':[dict(sequence=1,observed_at_ms=1793866900000,panel_id='',container_name='__host_conntrack__',
                                          raw_docker=json.dumps({'log':'[1793866847.656297] '+NAT,'time':'2026-11-05T08:21:00Z'}))]})
     assert parsed[0]['observed_at_ms']==1793866847656
+
+
+def test_unrelated_access_volume_cannot_hide_a_unique_socket_match(tmp_path):
+    from o3_controller.outbound_attribution import lookup
+    store=Store(tmp_path/'state.sqlite');socket,nat=records()
+    # More ordinary access records than the bounded socket collision window.
+    # These are not outbound socket claims and must not consume that bound.
+    normal=[{**socket,'sequence':n,'kind':'authenticated_xray_access','outcome':'accepted'} for n in range(1,10021)]
+    for start in range(0,len(normal),2000):
+        batch=normal[start:start+2000]
+        store.ingest_access_log_batch('zone','instance','boot',batch,batch[0]['sequence'],batch[-1]['sequence'],10001)
+    socket['sequence']=10021;nat['sequence']=10022
+    store.ingest_access_log_batch('zone','instance','boot',[socket,nat],10021,10022,10001)
+    with store.connect() as db:
+        result=lookup(db,public_ip='89.167.44.187',public_port=51000,start_ms=9000,end_ms=11000)
+        assert len(result['records'])==1 and not result['truncated']
+        assert result['records'][0]['event']['user_key']=='actual.email'
+        assert result['records'][0]['outbound_attribution']['verified']
