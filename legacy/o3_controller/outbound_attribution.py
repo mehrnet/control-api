@@ -10,6 +10,7 @@ SCHEMA = '''CREATE TABLE IF NOT EXISTS outbound_nat_evidence (
  destination TEXT NOT NULL, destination_port INTEGER NOT NULL,
  public_ip TEXT NOT NULL, public_port INTEGER NOT NULL, conntrack_id TEXT NOT NULL,
  PRIMARY KEY(zone_id,instance_id,boot_id,sequence));
+ CREATE INDEX IF NOT EXISTS outbound_nat_time ON outbound_nat_evidence(observed_at_ms);
  CREATE INDEX IF NOT EXISTS outbound_nat_socket ON outbound_nat_evidence
  (zone_id,network,local_ip,local_port,destination,destination_port,observed_at_ms);
  CREATE INDEX IF NOT EXISTS outbound_nat_public ON outbound_nat_evidence

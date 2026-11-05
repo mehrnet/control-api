@@ -51,6 +51,7 @@ def test_retention_and_quota_are_explicit_and_incremental(tmp_path):
     with s.connect() as db:
         for seq in range(1, 5):
             evidence.persist(db, 'server', 'instance', 'boot', event(seq, seq * 3_600_000), 1)
+        evidence.reserve(db, 4, 1000)  # The production ingest transaction reserves inserted evidence.
         report = evidence.prune(db, now_ms=5 * 3_600_000, retention_hours=3,
                                 max_rows=2, check_quota=True)
         assert report == {'evidence_expired_rows': 1, 'evidence_quota_removed_rows': 2}
