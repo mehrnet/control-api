@@ -200,11 +200,12 @@ type dataPlaneCheck struct {
 // listener inside the intended container. Container/node-daemon health alone
 // is insufficient: a panel can report a node connected while Xray failed to
 // start, which previously left the agent looking healthy during an outage.
-func verifyLocalDataPlane(ctx context.Context, routes []model.RouteSpec) dataPlaneCheck {
+func verifyLocalDataPlane(ctx context.Context, routes []model.RouteSpec, includeRelay ...bool) dataPlaneCheck {
+	relay := len(includeRelay) > 0 && includeRelay[0]
 	type endpoint struct{ address, panel, backend string }
 	unique := map[string]endpoint{}
 	for _, route := range routes {
-		if (route.Mode != "local" && route.Mode != "relay") || route.Scope == "management" ||
+		if (route.Mode != "local" && !(relay && route.Mode == "relay")) || route.Scope == "management" ||
 			(route.Protocol != "tcp" && route.Protocol != "both") {
 			continue
 		}
@@ -948,7 +949,7 @@ func (s *Service) repairLocalDataPlane(
 			resultErr = fmt.Errorf("persist data-plane repair state: %w", err)
 		}
 	}()
-	check := verifyLocalDataPlane(ctx, applied.Routes)
+	check := verifyLocalDataPlane(ctx, applied.Routes, applied.Role == "relay")
 	failed := failedDataPlaneContainers(check, applied.Containers)
 	failedNames := make(map[string]bool, len(failed))
 	for _, container := range failed {
@@ -1275,7 +1276,7 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 	response["routing_map_health"] = nftAvailable && s.nft.TableExists()
 	if r.URL.Query().Get("verify_runtime") == "1" && applied.Generation > 0 {
 		plan, verifyErr := s.buildPlan(r.Context(), applied.DesiredState)
-		dataPlane := verifyLocalDataPlane(r.Context(), applied.Routes)
+		dataPlane := verifyLocalDataPlane(r.Context(), applied.Routes, role == "relay")
 		response["runtime_verified"] = verifyErr == nil
 		response["runtime_healthy"] = verifyErr == nil && plan.Noop && dataPlane.Healthy
 		response["data_plane_health"] = dataPlane.Healthy
@@ -1521,7 +1522,7 @@ func (s *Service) buildSnapshot(ctx context.Context, compactMeters bool) (map[st
 	if appliedErr != nil {
 		return nil, appliedErr
 	}
-	dataPlane := verifyLocalDataPlane(ctx, applied.Routes)
+	dataPlane := verifyLocalDataPlane(ctx, applied.Routes, applied.Role == "relay")
 	s.statusMu.RLock()
 	control := map[string]any{
 		"node_id": s.cfg.NodeID, "role": observation.Identity.Role,
