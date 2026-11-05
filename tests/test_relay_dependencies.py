@@ -38,3 +38,18 @@ def test_topology_adds_real_ingress_without_rewriting_stored_placement():
 
 def test_unconfigured_relay_uses_legacy_compiler():
     assert compile_routes(store(),'other',[],lambda _:[]) is None
+
+
+def test_preview_stages_additions_without_removing_or_retargeting_active_ports():
+    import sqlite3
+    from o3_controller.relay_dependencies import planned_assignments
+    db=sqlite3.connect(':memory:'); db.row_factory=sqlite3.Row
+    db.execute('CREATE TABLE route_plans(id INTEGER,status TEXT)')
+    db.execute('CREATE TABLE route_assignments(plan_id INTEGER,physical_zone TEXT,public_port INTEGER)')
+    with pytest.raises(ValueError,match='active route plan'):
+        planned_assignments(db,['a','b'])
+    db.executemany('INSERT INTO route_plans VALUES (?,?)',[(1,'active'),(2,'preview')])
+    db.executemany('INSERT INTO route_assignments VALUES (?,?,?)',[(1,'a',31001),(1,'a',31002),(2,'b',31001),(2,'b',31003)])
+    plan,rows=planned_assignments(db,['a','b'])
+    assert plan==1
+    assert {(r['physical_zone'],r['public_port']) for r in rows}=={('a',31001),('a',31002),('b',31003)}
