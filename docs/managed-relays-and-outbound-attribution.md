@@ -67,3 +67,16 @@ are deliberately **not** declared verified by the TCP hook. Completing those cas
 requires additional instrumentation at the actual egress, never a timestamp-only
 or destination-only guess. Do not claim fleet-wide attribution until a real NAT
 canary and each version-matched core rollout have been verified.
+
+## Stock panel scan recovery
+
+A missing O3 projection endpoint on a stock PasarGuard panel now falls back to
+its scoped native core API. Each response is limited to 32 MiB and immediately
+projected through the same client/secret allowlist. Only sanitized topology is
+cached for at most 60 seconds for fingerprints; explicit inventory scans fetch
+fresh data. Authentication failures, server errors, incomplete projections and
+oversized responses still fail rather than publishing empty inventory.
+Terminal scan jobs no longer leave their older inventory head permanently in
+`fetching`; active jobs and independently started newer scans remain protected.
+Relay probes use a smaller concurrency and a remote-network timeout budget;
+physical servers retain their existing local-listener probe behavior.
