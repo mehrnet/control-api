@@ -180,3 +180,11 @@ def test_nat_batch_uses_bounded_database_roundtrips(tmp_path):
         assert persist_batch(counted,'zone','instance','boot',events)==0
         assert counted.calls==2
         assert db.execute('SELECT count(*) FROM outbound_nat_evidence WHERE closed=1').fetchone()[0]==1000
+
+
+def test_nat_uses_kernel_timestamp_even_if_capture_delivery_is_delayed():
+    row=parse_conntrack('[1793866847.656297] '+NAT)
+    assert row['observed_at_ms']==1793866847656
+    parsed=parse_records({'events':[dict(sequence=1,observed_at_ms=1793866900000,panel_id='',container_name='__host_conntrack__',
+                                         raw_docker=json.dumps({'log':'[1793866847.656297] '+NAT,'time':'2026-11-05T08:21:00Z'}))]})
+    assert parsed[0]['observed_at_ms']==1793866847656
