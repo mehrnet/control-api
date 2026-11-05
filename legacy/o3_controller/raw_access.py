@@ -106,19 +106,29 @@ class RawArchive:
         return dict(batches=total, compressed_bytes=size, pending=pending,
                     failed=failed, oldest_pending_ms=oldest)
 
-    def process(self, store, limit=10):
+    def process(self, store, limit=10, *, per_stream=1):
         from .raw_access_parser import parse_records
         from .access_evidence import EvidenceCapacityError, prune
+        if not 1 <= limit <= 128 or not 1 <= per_stream <= 16:
+            raise ValueError('raw replay selection exceeds bounded admission')
         with (self.root / "worker.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return 0
             with self.connect() as db:
-                rows = db.execute("""SELECT id,digest,received FROM batches b WHERE parsed=0
-                    AND NOT EXISTS (SELECT 1 FROM batches earlier WHERE earlier.stream=b.stream
-                    AND earlier.parsed=0 AND earlier.first<b.first)
-                    ORDER BY received,first LIMIT ?""", (limit,)).fetchall()
+                rows = db.execute("""WITH pending AS (
+                    SELECT id,digest,received,stream,first,
+                        row_number() OVER (PARTITION BY stream ORDER BY first) AS position
+                    FROM batches WHERE parsed=0),
+                    heads AS (SELECT stream,received AS oldest FROM pending WHERE position=1)
+                    SELECT pending.id,pending.digest,pending.received,pending.stream
+                    FROM pending JOIN heads USING(stream) WHERE position<=?
+                    ORDER BY heads.oldest,pending.stream,position LIMIT ?""",
+                    (per_stream,limit)).fetchall()
+            streams = {}
+            for key,digest,received,stream in rows:
+                streams.setdefault(stream,[]).append((key,digest,received))
             def replay(row):
                 key, digest, received = row
                 try:
@@ -146,10 +156,18 @@ class RawArchive:
                     with self.connect() as db:
                         db.execute("UPDATE batches SET error=? WHERE id=?", (str(exc)[:1000], key))
                 return 0
-            # The selection admits only the oldest batch of each stream. Keep
-            # the process-wide lock until every independent stream has settled.
-            if store.is_postgres is True and len(rows) > 1:
+            def replay_stream(rows):
+                completed = 0
+                for row in rows:
+                    if not replay(row):
+                        break  # A failed oldest batch blocks this stream only.
+                    completed += 1
+                return completed
+            # Parallelize independent streams, never records within a stream.
+            # Small serial windows prevent a quiet/slow stream from imposing a
+            # global synchronization barrier on each busy stream's next batch.
+            if store.is_postgres is True and len(streams) > 1:
                 from concurrent.futures import ThreadPoolExecutor
                 with ThreadPoolExecutor(max_workers=4, thread_name_prefix='raw-replay') as pool:
-                    return sum(pool.map(replay, rows))
-            return sum(replay(row) for row in rows)
+                    return sum(pool.map(replay_stream, streams.values()))
+            return sum(replay_stream(rows) for rows in streams.values())

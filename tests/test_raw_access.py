@@ -117,3 +117,29 @@ def test_parallel_replay_preserves_stream_order_and_global_exclusion(tmp_path):
     assert archive.process(store) == 2
     assert sorted(seen) == [('one', 1), ('one', 2), ('two', 1), ('two', 2)]
     assert archive.status()['pending'] == 0
+
+
+def test_stream_windows_preserve_sequence_even_with_reordered_receipts(tmp_path):
+    archive = RawArchive(tmp_path)
+    for seq in (3, 2, 1):
+        payload, body = batch(seq)
+        archive.accept(body, payload)
+    store = Mock(is_postgres=False)
+    assert archive.process(store, limit=2, per_stream=8) == 2
+    assert [call.args[4] for call in store.ingest_access_log_batch.call_args_list] == [1, 2]
+    assert archive.process(store, limit=64, per_stream=8) == 1
+    assert store.ingest_access_log_batch.call_args.args[4] == 3
+
+
+def test_window_failure_never_advances_later_batches(tmp_path):
+    archive = RawArchive(tmp_path)
+    for seq in (1, 2, 3):
+        payload, body = batch(seq)
+        archive.accept(body, payload)
+    store = Mock(is_postgres=False)
+    store.ingest_access_log_batch.side_effect = [None, RuntimeError('offline')]
+    assert archive.process(store, limit=64, per_stream=8) == 1
+    assert store.ingest_access_log_batch.call_count == 2
+    assert archive.status()['pending'] == 2
+    store.ingest_access_log_batch.side_effect = None
+    assert archive.process(store, limit=64, per_stream=8) == 2
