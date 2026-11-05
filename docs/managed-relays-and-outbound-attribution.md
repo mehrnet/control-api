@@ -36,7 +36,7 @@ the outbound socket or public NAT port. Client source ports and ingress relay
 ports must never be presented as Xray egress ports.
 
 The opt-in core audit hook emits `O3_SOCKET` JSON after a successful authenticated
-TCP outbound dial. It records the actual local/remote socket, user email,
+TCP outbound dial or per-destination UDP write. It records the actual local/remote socket, user email,
 inbound tag, process identity and Xray session ID. It does not inspect payloads
 or emit credentials. `ops/tools/xray-socket-audit/build.py` builds a pinned,
 version-matched core; `XRAY_O3_SOCKET_AUDIT=1` enables its hook. Unsupported
@@ -51,7 +51,7 @@ background parser carry both sources. The helper keeps at most two 32 MiB files;
 spool pressure, rotation and kernel ENOBUFS can cause gaps, which must be monitored.
 This is evidence collection, not a guarantee that every connection is captured.
 
-The controller joins the complete local/remote TCP tuple in the same server boot
+The controller joins the complete local/remote socket tuple in the same server boot
 within two seconds. Multiple NAT identities, duplicate socket claims or missing
 records remain unresolved. Correlated results include the public IP/port and
 kernel conntrack ID. Root-only endpoints:
@@ -60,13 +60,13 @@ kernel conntrack ID. Root-only endpoints:
 - `GET /api/v1/admin/access-evidence/outbound` accepts `public_ip`, `public_port`,
   `start_ms`, `end_ms` and an optional bounded `limit`. Searches are audited.
 
-A captured match is evidence of a TCP connection, not evidence of BitTorrent or a
+A captured match is connection evidence, not evidence of BitTorrent or a
 particular downloaded work. Historic uninstrumented traffic cannot be recovered.
-UDP's shared packet sockets, encrypted multi-hop egress and external provider NAT
-are deliberately **not** declared verified by the TCP hook. Completing those cases
-requires additional instrumentation at the actual egress, never a timestamp-only
-or destination-only guess. Do not claim fleet-wide attribution until a real NAT
-canary and each version-matched core rollout have been verified.
+UDP wildcard sockets are resolved only against their captured namespace interface
+addresses and a unique kernel tuple. Encrypted multi-hop egress and external provider
+NAT still require instrumentation at the actual egress; they cannot be inferred
+from an ingress relay or destination alone. Do not claim fleet-wide attribution
+until the TCP/UDP NAT canaries and each version-matched rollout have passed.
 
 ## Stock panel scan recovery
 
@@ -104,3 +104,15 @@ Capture survives desired-state rebuilds for selected workers. Root-owned
 `outbound_socket_audit_profiles` may explicitly approve image profiles per server
 for replacements/new workers only after that server's canary and rollout pass.
 Do not approve a server-wide profile while only testing a single worker.
+
+
+## Evidence retention and rebuilding
+
+The access and NAT indexes share one admission budget and evict oldest records
+across both tables. A new NAT row must not be preferentially discarded to retain
+older access rows. Raw gzip files remain unchanged when indexes are compacted.
+`python -m ops.scripts.reindex_socket_evidence --server ID --minutes 15` verifies
+archive digests and idempotently restores only socket/NAT evidence, within bounded
+file/time limits. It does not move ingest cursors or replay connection/billing
+counters. Missing evidence beyond the configured archive/index budgets is never
+presented as proof that a user was inactive.
