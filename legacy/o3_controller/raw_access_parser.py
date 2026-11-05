@@ -51,4 +51,22 @@ def parse_records(payload):
             "user_key": email[1] if email else "", "inbound_tag": re.split(r"\s+(?:>>|->)\s+", route or "")[0],
             "source_ip": source_ip, "source_port": source_port, "destination": destination_ip,
             "destination_port": destination_port, "network": network, "outcome": outcome, "outbound_tag": re.split(r"\s+(?:>>|->)\s+", route or "")[-1]})
+    return compact_nat_records(result)
+
+
+def compact_nat_records(events):
+    """Collapse kernel state chatter only in the derived index; archives stay raw."""
+    flows={};result=[]
+    keys=('network','local_ip','local_port','destination','destination_port','public_ip','public_port','conntrack_id')
+    for event in events:
+        if event.get('kind')!='conntrack_nat':result.append(event);continue
+        key=tuple(event[k] for k in keys)
+        previous=flows.get(key)
+        if previous and event.get('conntrack_event')!='NEW' and not previous.get('nat_closed'):
+            previous['last_seen_ms']=max(int(previous.get('last_seen_ms') or previous['observed_at_ms']),event['observed_at_ms'])
+            previous['nat_closed']=event.get('conntrack_event')=='DESTROY'
+        else:
+            event['last_seen_ms']=event['observed_at_ms']
+            event['nat_closed']=event.get('conntrack_event')=='DESTROY'
+            flows[key]=event;result.append(event)
     return result

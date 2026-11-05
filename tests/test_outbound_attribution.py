@@ -75,7 +75,7 @@ def test_public_tuple_lookup_only_returns_correlated_user(tmp_path):
 def test_nat_index_quota_reclaims_headroom_without_expiring_raw(tmp_path):
     store=Store(tmp_path/'state.sqlite')
     nat=records()[1]
-    rows=[{**nat,'sequence':seq} for seq in range(1,1001)]
+    rows=[{**nat,'sequence':seq,'conntrack_id':str(seq)} for seq in range(1,1001)]
     store.ingest_access_log_batch('zone','instance','boot',rows,1,1000,10001)
     with store.connect() as db:
         report=access_evidence.prune(db,now_ms=11000,retention_hours=72,max_rows=1000,check_quota=True)
@@ -116,3 +116,47 @@ def test_recent_nat_is_not_sacrificed_to_older_access_index_quota(tmp_path):
         assert db.execute('SELECT count(*) FROM outbound_nat_evidence').fetchone()[0]==1
         assert db.execute('SELECT count(*) FROM access_session_evidence').fetchone()[0]==899
         assert db.execute('SELECT retained_rows FROM access_evidence_budget').fetchone()[0]==900
+
+
+def test_kernel_state_chatter_becomes_one_lifetime_not_eight_index_rows(tmp_path):
+    store=Store(tmp_path/'state.sqlite')
+    events=[]
+    for seq,(kind,observed) in enumerate([('NEW',10000),('UPDATE',10500),('DESTROY',11000)],1):
+        events.append(dict(sequence=seq,observed_at_ms=observed,panel_id='',container_name='__host_conntrack__',
+                           raw_docker=json.dumps({'log':NAT.replace('[NEW]','['+kind+']')})))
+    parsed=parse_records({'events':events})
+    assert len(parsed)==1 and parsed[0]['last_seen_ms']==11000 and parsed[0]['nat_closed']
+    store.ingest_access_log_batch('zone','instance','boot',parsed,1,3,11001)
+    nat=records()[1];nat.update(sequence=4,observed_at_ms=15000)
+    store.ingest_access_log_batch('zone','instance','boot',[nat],4,4,15001)
+    nat.update(sequence=5,observed_at_ms=15500,conntrack_event='UPDATE',last_seen_ms=15500)
+    store.ingest_access_log_batch('zone','instance','boot',[nat],5,5,15501)
+    with store.connect() as db:
+        rows=db.execute('SELECT observed_at_ms,last_seen_ms,closed FROM outbound_nat_evidence ORDER BY observed_at_ms').fetchall()
+        assert [tuple(row) for row in rows]==[(10000,11000,1),(15000,15500,0)]
+        assert db.execute('SELECT retained_rows FROM access_evidence_budget').fetchone()[0]==2
+        assert db.execute('SELECT last_sequence FROM access_log_ingest_cursors').fetchone()[0]==5
+
+
+def test_reused_kernel_id_in_overlapping_time_tolerance_is_ambiguous(tmp_path):
+    store=Store(tmp_path/'state.sqlite')
+    socket,nat=records();socket['observed_at_ms']=12000
+    first={**nat,'sequence':2,'observed_at_ms':10000,'last_seen_ms':11000,'nat_closed':True}
+    second={**nat,'sequence':3,'observed_at_ms':12500}
+    store.ingest_access_log_batch('zone','instance','boot',[socket,first,second],1,3,12501)
+    with store.connect() as db:
+        r=access_evidence.search(db,zone_id='zone',start_ms=9000,end_ms=13000)['records'][0]
+        assert r['outbound_attribution']['status']=='ambiguous'
+
+
+def test_public_port_lookup_uses_observed_connection_lifetime(tmp_path):
+    from o3_controller.outbound_attribution import lookup
+    store=Store(tmp_path/'state.sqlite')
+    socket,nat=records();nat.update(last_seen_ms=20000,nat_closed=True)
+    store.ingest_access_log_batch('zone','instance','boot',[socket,nat],1,2,20001)
+    with store.connect() as db:
+        result=lookup(db,public_ip='89.167.44.187',public_port=51000,start_ms=19000,end_ms=19500)
+        assert result['records'][0]['event']['user_key']=='actual.email'
+        assert result['records'][0]['event']['outbound_public_tuple_verified'] is True
+        assert not lookup(db,public_ip='89.167.44.187',public_port=51000,start_ms=23000,end_ms=23500)['records']
+        assert access_evidence.status(db)['public_egress_correlation_available'] is True
