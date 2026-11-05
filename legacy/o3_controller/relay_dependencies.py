@@ -56,12 +56,14 @@ def compile_routes(store, relay_id, assignments, observed):
     backends = dependencies(store).get(relay_id)
     if backends is None:
         return None
-    result = {}; sources = {}
+    result = {}; sources = {}; zones = {}
     for assignment in assignments:
         backend_id = assignment.get('physical_zone')
         if backend_id not in backends or assignment.get('destination_type', 'physical') != 'physical':
             continue
-        zone = store.zone_connection(backend_id)
+        if backend_id not in zones:
+            zones[backend_id] = store.zone_connection(backend_id)
+        zone = zones[backend_id]
         if not zone or zone['role'] != 'physical':
             raise ValueError('managed relay backend unavailable')
         address = str(ipaddress.IPv4Address(zone['address']))
@@ -88,10 +90,11 @@ def compile_routes(store, relay_id, assignments, observed):
 
 def project_assignments(store, assignments):
     owners = {backend: relay for relay, backends in dependencies(store).items() for backend in backends}
+    relays = {relay: store.zone_connection(relay) for relay in set(owners.values())}
     result = []
     for source in assignments:
         row = dict(source); backend = row.get('physical_zone'); relay = owners.get(backend)
-        if relay and store.zone_connection(relay):
+        if relay and relays.get(relay):
             row.update(edge_zone=relay, ingress_zone_id=relay)
             row['route_hops'] = [{'zone_id': relay, 'role': 'relay'},
                                  {'zone_id': backend, 'role': 'physical'}]

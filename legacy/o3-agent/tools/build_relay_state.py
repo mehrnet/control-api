@@ -80,7 +80,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    store, db = open_controller_store(args.db)
+    store, db = open_controller_store(args.db, initialize_schema=False)
     from o3_controller.relay_dependencies import dependencies, compile_routes
     if args.node_id in dependencies(store):
         plan = db.execute("SELECT id FROM route_plans WHERE status IN ('preview','active') ORDER BY id DESC LIMIT 1").fetchone()

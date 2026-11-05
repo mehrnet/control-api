@@ -355,7 +355,16 @@ class TelemetryCollector:
         if detail:
             return self.detailed_zones()
         zones = self.latest_zones()
+        from .relay_dependencies import dependencies
+        relay_backends = dependencies(self.store)
         for zone in zones:
+            if zone.get('role') == 'relay':
+                host = (zone.get('observability') or {}).get('host') or {}
+                network = host.get('network') or {}
+                zone.update({key: network.get(key) for key in
+                             ('rx_bytes_per_second','tx_bytes_per_second','rx_bytes_total','tx_bytes_total')})
+                zone['traffic_scope'] = 'relay_interface_not_billable'
+                zone['managed_backend_ids'] = relay_backends.get(str(zone.get('zone_id') or zone.get('id')), [])
             zone["server_id"] = str(zone.get("zone_id") or zone.get("id") or "")
             for field in PRIVATE_ZONE_FIELDS:
                 zone.pop(field, None)

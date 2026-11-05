@@ -1,0 +1,72 @@
+import json
+import pytest
+from o3_controller.store import Store
+from o3_controller.raw_access_parser import parse_records
+from o3_controller import access_evidence
+from o3_controller.outbound_attribution import parse_conntrack, correlate
+
+NAT = '[NEW] tcp 6 120 SYN_SENT src=172.30.1.2 dst=8.8.8.8 sport=41000 dport=443 [UNREPLIED] src=8.8.8.8 dst=89.167.44.187 sport=443 dport=51000 mark=0 id=789'
+
+
+def records():
+    socket=dict(version=1,kind='xray_socket_open',user_key='actual.email',pid=12,process_started=123,
+                session_id=45,observed_at_ms=10000,network='tcp',inbound_tag='in',local_ip='172.30.1.2',
+                local_port=41000,destination='8.8.8.8',destination_port=443)
+    return parse_records(dict(events=[dict(sequence=i+1,observed_at_ms=10000,panel_id='panel' if i==0 else '',
+        container_name='worker' if i==0 else '__host_conntrack__',raw_docker=json.dumps({'log':line}))
+        for i,line in enumerate(['O3_SOCKET '+json.dumps(socket),NAT])]))
+
+
+def test_parser_retains_authenticated_socket_and_exact_snat_tuple():
+    socket,nat=records()
+    assert socket['user_key']=='actual.email' and socket['local_port']==41000
+    assert nat['public_port']==51000 and nat['conntrack_id']=='789'
+    assert parse_conntrack(NAT.replace('dst=89.167.44.187','dst=10.0.0.1')) is None
+    assert parse_conntrack(NAT.replace('sport=443 dport=51000','sport=80 dport=51000')) is None
+    assert parse_conntrack(NAT.replace('id=789','')) is None
+
+
+def test_exact_join_is_replay_safe_and_never_guesses(tmp_path):
+    store=Store(tmp_path/'state.sqlite')
+    events=records()
+    store.ingest_access_log_batch('zone','instance','boot',events,1,2,10001)
+    store.ingest_access_log_batch('zone','instance','boot',events,1,2,10001)
+    with store.connect() as db:
+        result=access_evidence.search(db,zone_id='zone',start_ms=9000,end_ms=11000)
+        assert len(result['records'])==1
+        assert result['records'][0]['outbound_attribution']['public_port']==51000
+        assert result['outbound_public_tuple_available']
+        record=result['records'][0]
+        wrong={**record,'boot_id':'another-boot'}
+        assert not correlate(db,wrong)['verified']
+        db.execute('UPDATE outbound_nat_evidence SET destination_port=80')
+        assert correlate(db,record)['status']=='missing_nat'
+
+
+def test_tuple_reuse_is_ambiguous(tmp_path):
+    store=Store(tmp_path/'state.sqlite')
+    events=records()
+    other={**events[0],'sequence':3,'user_key':'other.email'}
+    store.ingest_access_log_batch('zone','instance','boot',events+[other],1,3,10001)
+    with store.connect() as db:
+        result=access_evidence.search(db,zone_id='zone',start_ms=9000,end_ms=11000)
+        assert all(r['outbound_attribution']['status']=='ambiguous' for r in result['records'])
+
+
+def test_nat_retention_releases_budget(tmp_path):
+    store=Store(tmp_path/'state.sqlite')
+    store.ingest_access_log_batch('zone','instance','boot',records(),1,2,10001)
+    with store.connect() as db:
+        access_evidence.prune(db,now_ms=10000000,retention_hours=1,max_rows=1000,check_quota=False)
+        assert db.execute('SELECT count(*) FROM outbound_nat_evidence').fetchone()[0]==0
+        assert db.execute('SELECT retained_rows FROM access_evidence_budget').fetchone()[0]==0
+
+
+def test_public_tuple_lookup_only_returns_correlated_user(tmp_path):
+    from o3_controller.outbound_attribution import lookup
+    store=Store(tmp_path/'state.sqlite')
+    store.ingest_access_log_batch('zone','instance','boot',records(),1,2,10001)
+    with store.connect() as db:
+        result=lookup(db,public_ip='89.167.44.187',public_port=51000,start_ms=9000,end_ms=11000)
+        assert result['records'][0]['event']['user_key']=='actual.email'
+        assert not lookup(db,public_ip='89.167.44.187',public_port=51001,start_ms=9000,end_ms=11000)['records']

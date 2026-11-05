@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""Build a version-matched, opt-in audit core without changing upstream policy."""
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+PINS = {'26.3.27': 'v1.260327.0', '26.10.10': 'v1.260327.1-0.20261010092107-701af60772cd'}
+p = argparse.ArgumentParser()
+p.add_argument('--version', choices=PINS, required=True)
+p.add_argument('--output', type=Path, required=True)
+a = p.parse_args()
+module = 'github.com/xtls/xray-core@' + PINS[a.version]
+metadata = json.loads(subprocess.check_output(['go', 'mod', 'download', '-json', module], text=True))
+if metadata.get('Error') or not metadata.get('Sum'):
+    raise SystemExit('verified Go module download required')
+with tempfile.TemporaryDirectory(prefix='o3-xray-audit-') as temporary:
+    root = Path(temporary) / 'core'
+    shutil.copytree(metadata['Dir'], root)
+    for file in root.rglob('*'):
+        file.chmod(0o755 if file.is_dir() else 0o644)
+    freedom = root / 'proxy/freedom/freedom.go'
+    source = freedom.read_text()
+    anchor = 'errors.LogInfo(ctx, "connection opened to ", destination, ", local endpoint ", conn.LocalAddr(), ", remote endpoint ", conn.RemoteAddr())'
+    if source.count(anchor) != 1:
+        raise SystemExit('upstream dial hook changed; refusing an unreviewed build')
+    freedom.write_text(source.replace(anchor, anchor + '\n\to3AuditSocket(ctx, conn)'))
+    shutil.copyfile(Path(__file__).with_name('audit.go'), root / 'proxy/freedom/o3_audit.go')
+    subprocess.run(['go', 'test', './proxy/freedom'], cwd=root, check=True)
+    subprocess.run(['go', 'build', '-buildvcs=false', '-trimpath', '-ldflags=-s -w', '-o', str(a.output.resolve()), './main'], cwd=root, check=True)
+print(json.dumps({'version': a.version, 'module': module, 'module_sum': metadata['Sum'], 'audit': 'opt-in TCP only'}))

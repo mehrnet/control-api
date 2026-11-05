@@ -4487,6 +4487,8 @@ class Store:
                     evidence_inserted += access_evidence.persist(
                         db, zone_id, instance_id, boot_id, event, received_at_ms)
                 accepted += 1
+                if event.get('kind') in ('conntrack_nat', 'xray_socket_open'):
+                    continue  # Evidence supplements access logs; never duplicate counters.
                 source_port = int(event.get("source_port") or 0)
                 outcome = str(event.get("outcome") or "accepted")[:16].lower()
                 # Schema-2 agents emitted one edge_attempt per ephemeral
