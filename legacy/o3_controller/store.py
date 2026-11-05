@@ -4901,7 +4901,8 @@ class Store:
         with self.connect() as db:
             evidence_report = access_evidence.prune(
                 db, now_ms=now_ms, retention_hours=int(settings["evidence_retention_hours"]),
-                max_rows=int(settings["evidence_max_rows"]), check_quota=True)
+                max_rows=int(settings["evidence_max_rows"]), check_quota=True,
+                skip_locked=self.is_postgres)
         counters = self.refresh_operational_counters()
         return {**evidence_report, "processed_rows": processed_rows, "compiled_minutes": compiled_minutes,
                 "compiled_hours": compiled_hours, "compiled_days": compiled_days,

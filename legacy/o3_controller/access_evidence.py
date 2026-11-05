@@ -139,18 +139,21 @@ def search(db: Any, *, zone_id: str, start_ms: int, end_ms: int,
 
 
 def prune(db: Any, *, now_ms: int, retention_hours: int, max_rows: int,
-          check_quota: bool) -> dict[str, int]:
+          check_quota: bool, skip_locked: bool = False) -> dict[str, int]:
+    # Cleanup must not wait on an ingest transaction whose final quota update
+    # can depend on us. Locked evidence remains eligible for the next pass.
+    claim = ' FOR UPDATE SKIP LOCKED' if skip_locked else ''
     def remove(clause: str, args: tuple) -> int:
         return db.execute(
             """DELETE FROM access_session_evidence WHERE
             (zone_id,instance_id,boot_id,sequence) IN
             (SELECT zone_id,instance_id,boot_id,sequence FROM access_session_evidence
-             WHERE """ + clause + ' ORDER BY observed_at_ms LIMIT 5000)', args,
+             WHERE """ + clause + ' ORDER BY observed_at_ms LIMIT 5000' + claim + ')', args,
         ).rowcount
     removed = remove('observed_at_ms<?', (now_ms - retention_hours * 3_600_000,))
     quota_removed = 0
     nat_removed = db.execute("""DELETE FROM outbound_nat_evidence WHERE (zone_id,instance_id,boot_id,sequence) IN
-        (SELECT zone_id,instance_id,boot_id,sequence FROM outbound_nat_evidence WHERE observed_at_ms<? LIMIT 5000)""",
+        (SELECT zone_id,instance_id,boot_id,sequence FROM outbound_nat_evidence WHERE observed_at_ms<? LIMIT 5000""" + claim + ')',
         (now_ms-retention_hours*3_600_000,)).rowcount
     removed += nat_removed
     if check_quota:
@@ -174,7 +177,7 @@ def prune(db: Any, *, now_ms: int, retention_hours: int, max_rows: int,
                 if freed>=batch:break
                 count=db.execute('DELETE FROM '+table+""" WHERE (zone_id,instance_id,boot_id,sequence) IN
                     (SELECT zone_id,instance_id,boot_id,sequence FROM """+table+"""
-                     WHERE observed_at_ms<=? ORDER BY observed_at_ms LIMIT ?)""",
+                     WHERE observed_at_ms<=? ORDER BY observed_at_ms LIMIT ?""" + claim + ')',
                     (int(boundary[0]),batch-freed)).rowcount
                 freed+=count
             if not freed:break
