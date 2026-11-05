@@ -28,10 +28,13 @@ for item in state.get('containers',[]):
     # Validate the actual active policy config inside an isolated copy of the
     # same image; do not restart or modify the running worker during staging.
     processes=subprocess.check_output(['docker','top',item['name'],'-eo','pid,args'],text=True)
-    config=None
+    config=None;asset_environment={}
     for line in processes.splitlines()[1:]:
         if 'xray-real' not in line:continue
-        for fd in Path('/proc/'+line.split()[0]+'/fd').glob('*'):
+        process_root=Path('/proc/'+line.split()[0])
+        runtime_environment=dict(pair.split('=',1) for pair in (process_root/'environ').read_text().split('\0') if '=' in pair)
+        asset_environment={key:runtime_environment[key] for key in ('XRAY_LOCATION_ASSET',) if key in runtime_environment}
+        for fd in (process_root/'fd').glob('*'):
             try:
                 if 'o3-xray-policy' in str(fd.resolve()):config=fd.read_bytes();break
             except OSError:continue
@@ -40,6 +43,7 @@ for item in state.get('containers',[]):
         config_path=Path(temporary)/'config.json';config_path.write_bytes(config);config_path.chmod(0o600)
         command=['docker','run','--rm','--network','none','--read-only','--cap-drop','ALL',
                  '--pids-limit','64','--memory','256m','--cpus','0.5']
+        for key,value in asset_environment.items():command+=['-e',key+'='+value]
         for mount in item.get('mounts',[]):
             command+=['--mount','type=bind,source='+mount['source']+',target='+mount['target']+',readonly']
         command+=['--mount','type=bind,source='+str(source)+',target=/o3-audit-core,readonly',
