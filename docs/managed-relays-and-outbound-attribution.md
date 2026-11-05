@@ -153,3 +153,9 @@ transactions, quota and failure/retry decisions. Broken parser pools are recreat
 on the next replay; no cursor or archive acknowledgement is advanced on failure.
 Repeated kernel IP validation uses a cardinality- and key-length-bounded cache;
 canonicalization and public-address checks retain the same strict validation.
+PostgreSQL retention/quota cleanup claims candidates with `FOR UPDATE SKIP LOCKED`.
+Rows currently being updated by ingestion remain for a later bounded pass, avoiding
+cleanup/ingestion lock cycles without discarding raw batches or weakening quota
+admission. `python -m ops.scripts.verify_evidence_cleanup` exercises two concurrent
+connections in a new isolated schema, checks locked-row preservation and quota
+consistency, then removes that schema. It never deletes production evidence.

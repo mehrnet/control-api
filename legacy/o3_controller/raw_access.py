@@ -187,7 +187,8 @@ class RawArchive:
                     with store.connect() as index:
                         prune(index, now_ms=int(time.time()*1000),
                               retention_hours=settings["evidence_retention_hours"],
-                              max_rows=settings["evidence_max_rows"], check_quota=True)
+                              max_rows=settings["evidence_max_rows"], check_quota=True,
+                              skip_locked=store.is_postgres is True)
                 except Exception as exc:
                     logger.exception("raw access batch replay failed: %s", key)
                     with self.connect() as db:
