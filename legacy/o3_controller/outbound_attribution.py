@@ -2,6 +2,7 @@
 import ipaddress
 import json
 import re
+from decimal import Decimal
 
 SCHEMA = '''CREATE TABLE IF NOT EXISTS outbound_nat_evidence (
  zone_id TEXT NOT NULL, instance_id TEXT NOT NULL, boot_id TEXT NOT NULL,
@@ -55,7 +56,9 @@ def parse_conntrack(text):
         if int(original[3]) != int(reply[2]): return None
         ports = [int(original[2]), int(original[3]), int(reply[3])]
         if not all(1 <= n <= 65535 for n in ports): return None
-        return dict(kind='conntrack_nat', network='udp' if re.search(r'\budp\s+17\b',text) else 'tcp', local_ip=str(local), local_port=ports[0],
+        timestamp=re.match(r'^\[(\d+\.\d+)\]',text)
+        timing={'observed_at_ms':int(Decimal(timestamp[1])*1000)} if timestamp else {}
+        return dict(**timing,kind='conntrack_nat', network='udp' if re.search(r'\budp\s+17\b',text) else 'tcp', local_ip=str(local), local_port=ports[0],
                     destination=str(destination), destination_port=ports[1], public_ip=str(public),
                     public_port=ports[2], conntrack_id=identity[1], conntrack_event=re.search(r'\[(NEW|UPDATE|DESTROY)\]',text)[1])
     except ValueError: return None
