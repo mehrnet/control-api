@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 root=Path('/var/lib/o3/bin')
 assets=json.loads(Path(sys.argv[1]).read_text())
@@ -24,6 +25,30 @@ for item in state.get('containers',[]):
     source.chmod(0o755)
     result=subprocess.check_output([str(source),'version'],text=True)
     if not re.search(r'Xray '+re.escape(version)+r'\b',result):raise RuntimeError('candidate version mismatch')
+    # Validate the actual active policy config inside an isolated copy of the
+    # same image; do not restart or modify the running worker during staging.
+    processes=subprocess.check_output(['docker','top',item['name'],'-eo','pid,args'],text=True)
+    config=None
+    for line in processes.splitlines()[1:]:
+        if 'xray-real' not in line:continue
+        for fd in Path('/proc/'+line.split()[0]+'/fd').glob('*'):
+            try:
+                if 'o3-xray-policy' in str(fd.resolve()):config=fd.read_bytes();break
+            except OSError:continue
+    if config is None:raise RuntimeError('cannot find active protected core config for '+item['name'])
+    with tempfile.TemporaryDirectory(prefix='o3-audit-core-test-') as temporary:
+        config_path=Path(temporary)/'config.json';config_path.write_bytes(config);config_path.chmod(0o600)
+        command=['docker','run','--rm','--network','none','--read-only','--cap-drop','ALL',
+                 '--pids-limit','64','--memory','256m','--cpus','0.5']
+        for mount in item.get('mounts',[]):
+            command+=['--mount','type=bind,source='+mount['source']+',target='+mount['target']+',readonly']
+        command+=['--mount','type=bind,source='+str(source)+',target=/o3-audit-core,readonly',
+                  '--mount','type=bind,source='+str(config_path)+',target=/o3-audit-config.json,readonly',
+                  '--entrypoint','/o3-audit-core',item['image'],'run','-test','-c','/o3-audit-config.json']
+        checked=subprocess.run(command,capture_output=True,timeout=90)
+        if checked.returncode:
+            error=Path('/root/o3-audit-config-test-error.log');error.write_bytes(checked.stdout+checked.stderr);error.chmod(0o600)
+            raise RuntimeError('candidate config validation failed; inspect private host diagnostic for '+item['name'])
     if item['image'] in profiles and profiles[item['image']]!=asset:raise RuntimeError('one image has conflicting core versions')
     profiles[item['image']]=asset;workers[item['name']]=dict(version=version,image=item['image'])
 print(json.dumps(dict(profiles=profiles,workers=workers)))
