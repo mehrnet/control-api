@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-func run(path string) error {
+func run(path, sourceCIDR string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
@@ -22,7 +22,11 @@ func run(path string) error {
 		return err
 	}
 	defer func() { file.Close() }()
-	command := exec.Command("conntrack", "-E", "-p", "tcp", "-e", "NEW,UPDATE,DESTROY", "-o", "timestamp,extended,id", "-b", "8388608")
+	args := []string{"-E", "-e", "NEW,UPDATE,DESTROY", "-o", "timestamp,extended,id", "-b", "8388608"}
+	if sourceCIDR != "" {
+		args = append(args, "--orig-src", sourceCIDR)
+	}
+	command := exec.Command("conntrack", args...)
 	stdout, err := command.StdoutPipe()
 	if err != nil {
 		return err
@@ -71,8 +75,9 @@ func run(path string) error {
 
 func main() {
 	path := flag.String("output", "/var/lib/o3-agent/conntrack.jsonl", "raw metadata file")
+	sourceCIDR := flag.String("source-cidr", "", "optional managed container source subnet")
 	flag.Parse()
-	if err := run(*path); err != nil {
+	if err := run(*path, *sourceCIDR); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

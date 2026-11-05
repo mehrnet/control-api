@@ -71,7 +71,7 @@ def persist(db: Any, zone_id: str, instance_id: str, boot_id: str,
               'inbound_tag', 'source_ip', 'source_port', 'public_port',
               'translated_source_port', 'destination', 'destination_port',
               'network', 'outcome', 'count', 'outbound_tag', 'kind', 'local_ip', 'local_port',
-              'session_id', 'process_started', 'pid')
+              'session_id', 'process_started', 'pid', 'local_addresses')
     clean = {key: event[key] for key in fields if key in event}
     for key, value in list(clean.items()):
         if isinstance(value, str):

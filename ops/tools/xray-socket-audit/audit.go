@@ -32,10 +32,18 @@ func o3AuditSocket(ctx context.Context, conn net.Conn) {
 	if !ok {
 		return
 	}
+	o3WriteSocket(ctx, "tcp", local.IP.String(), local.Port, remote.IP.String(), remote.Port, nil)
+}
+
+func o3WriteSocket(ctx context.Context, network, localIP string, localPort int, destination string, destinationPort int, localAddresses []string) {
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || inbound.User == nil || inbound.User.Email == "" {
+		return
+	}
 	row := map[string]any{"version": 1, "kind": "xray_socket_open", "user_key": inbound.User.Email,
 		"session_id": uint32(xctx.IDFromContext(ctx)), "pid": os.Getpid(), "process_started": o3ProcessStarted,
-		"observed_at_ms": time.Now().UnixMilli(), "network": "tcp", "inbound_tag": inbound.Tag,
-		"local_ip": local.IP.String(), "local_port": local.Port, "destination": remote.IP.String(), "destination_port": remote.Port}
+		"observed_at_ms": time.Now().UnixMilli(), "network": network, "inbound_tag": inbound.Tag,
+		"local_ip": localIP, "local_port": localPort, "destination": destination, "destination_port": destinationPort, "local_addresses": localAddresses}
 	data, err := json.Marshal(row)
 	if err != nil {
 		return
