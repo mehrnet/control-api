@@ -204,7 +204,7 @@ func verifyLocalDataPlane(ctx context.Context, routes []model.RouteSpec) dataPla
 	type endpoint struct{ address, panel, backend string }
 	unique := map[string]endpoint{}
 	for _, route := range routes {
-		if route.Mode != "local" || route.Scope == "management" ||
+		if (route.Mode != "local" && route.Mode != "relay") || route.Scope == "management" ||
 			(route.Protocol != "tcp" && route.Protocol != "both") {
 			continue
 		}
