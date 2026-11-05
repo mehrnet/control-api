@@ -576,8 +576,9 @@ def test_panel_background_jobs_are_dispatched_by_flow_registry(tmp_path: Path) -
     store = Mock()
     store.panel_config.return_value = SimpleNamespace(
         id="a", name="Panel A", base_url="https://panel-a.test",
-        panel_type="xui", version_host_id="revision-host",
+        panel_type="xui",
     )
+    store.panel_registry.return_value = [{"panel_id":"a", "version_host_id":"revision-host"}]
     store.controller_setting.side_effect = lambda key, default=None: (
         0 if key in {
             "storage_accounting_last_ms", "last_route_rollback_drill_ms",
