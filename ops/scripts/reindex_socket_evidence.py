@@ -32,6 +32,9 @@ def run(store,zone,minutes,maximum):
         events=[e for e in parse_records(payload) if e.get('kind') in ('conntrack_nat','xray_socket_open')]
         if not events:continue
         with store.connect() as db:
+            if store.is_postgres:
+                db.execute('SELECT pg_advisory_xact_lock(hashtext(?))',
+                           (f"o3-access:{zone}:{payload['instance_id']}:{payload['boot_id']}",))
             count=sum(access_evidence.persist(db,zone,payload['instance_id'],payload['boot_id'],e,int(time.time()*1000)) for e in events)
             access_evidence.reserve(db,count,settings['evidence_max_rows'])
             inserted+=count

@@ -116,3 +116,12 @@ archive digests and idempotently restores only socket/NAT evidence, within bound
 file/time limits. It does not move ingest cursors or replay connection/billing
 counters. Missing evidence beyond the configured archive/index budgets is never
 presented as proof that a user was inactive.
+
+The derived NAT index now stores a connection lifetime, not every kernel state
+transition. Events within an archived batch are compacted by exact tuple and
+conntrack identity; subsequent updates extend that lifetime. A NEW after closure
+creates a separate generation, and overlapping generations remain ambiguous.
+Public-port searches can therefore locate the authenticated socket during an
+observed established lifetime as well as at connection creation. Unseen intervals
+or absent user records still cannot be inferred. This compaction never changes
+the archived gzip, delivery sequence, or billing counters.

@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS access_session_evidence (
 CREATE INDEX IF NOT EXISTS access_evidence_time ON access_session_evidence(observed_at_ms);
 CREATE INDEX IF NOT EXISTS access_evidence_user ON access_session_evidence(panel_id,user_key,observed_at_ms);
 CREATE INDEX IF NOT EXISTS access_evidence_server ON access_session_evidence(zone_id,observed_at_ms);
+CREATE INDEX IF NOT EXISTS access_evidence_socket ON access_session_evidence(zone_id,observed_at_ms) WHERE outcome='xray_socket_open';
 CREATE TABLE IF NOT EXISTS access_abuse_alerts (
  alert_id TEXT PRIMARY KEY, zone_id TEXT NOT NULL, panel_id TEXT NOT NULL,
  user_key TEXT NOT NULL, observed_at_ms BIGINT NOT NULL, payload_json TEXT NOT NULL,
@@ -254,9 +255,11 @@ def status(db: Any) -> dict[str, Any]:
                         'ORDER BY observed_at_ms DESC LIMIT 1').fetchone()
     pending = db.execute("SELECT count(*) FROM access_abuse_alerts WHERE status='pending'").fetchone()
     budget = db.execute("SELECT retained_rows FROM access_evidence_budget WHERE budget_id='global'").fetchone()
+    captured = db.execute("SELECT EXISTS(SELECT 1 FROM access_session_evidence WHERE outcome='xray_socket_open') AND EXISTS(SELECT 1 FROM outbound_nat_evidence)").fetchone()[0]
     return {'retained_rows': int(budget[0]) if budget else None, 'oldest_event_ms': int(oldest[0]) if oldest else None,
             'newest_event_ms': int(newest[0]) if newest else None,
             'pending_alerts': int(pending[0]),
             'authenticated_access_durable': True,
-            'public_egress_correlation_available': False,
+            'public_egress_correlation_available': bool(captured),
+            'public_egress_protocols': ['tcp','udp'], 'capture_coverage_guaranteed': False,
             'retention_guaranteed': False}
