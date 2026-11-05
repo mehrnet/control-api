@@ -143,3 +143,34 @@ def test_window_failure_never_advances_later_batches(tmp_path):
     assert archive.status()['pending'] == 2
     store.ingest_access_log_batch.side_effect = None
     assert archive.process(store, limit=64, per_stream=8) == 2
+
+
+def test_isolated_parser_rejects_corrupt_original_archive(tmp_path):
+    from o3_controller.raw_access import _parsed_archive
+    import hashlib
+    payload, body = batch(text='from tcp:192.0.2.1:1234 accepted tcp:example.org:443 email: test')
+    path = tmp_path / 'original.gz'
+    path.write_bytes(body)
+    identity, events = _parsed_archive(str(path), hashlib.sha256(body).hexdigest(), True)
+    assert identity['node_id'] == 'n'
+    assert events[0]['user_key'] == 'test'
+    assert path.read_bytes() == body
+    with pytest.raises(ValueError, match='checksum'):
+        _parsed_archive(str(path), 'invalid-digest', True)
+
+
+def test_broken_parser_pool_preserves_batch_and_resets_for_retry(tmp_path, monkeypatch):
+    import o3_controller.raw_access as module
+    from concurrent.futures.process import BrokenProcessPool
+    archive = RawArchive(tmp_path)
+    payload, body = batch()
+    archive.accept(body, payload)
+    pool = Mock()
+    pool.submit.side_effect = BrokenProcessPool('parser exited')
+    monkeypatch.setattr(module, '_PARSE_POOL', pool)
+    store = Mock(is_postgres=True)
+    assert archive.process(store) == 0
+    assert module._PARSE_POOL is None
+    assert archive.status()['pending'] == 1
+    store.ingest_access_log_batch.assert_not_called()
+    pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)

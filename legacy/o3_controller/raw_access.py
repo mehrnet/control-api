@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import sqlite3
 import time
+import threading
 
 logger = logging.getLogger(__name__)
 MAX_EXPANDED = 16 * 1024 * 1024
@@ -25,6 +26,45 @@ def decode(body: bytes) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("invalid batch envelope")
     return payload
+
+
+_PARSE_POOL = None
+_PARSE_POOL_LOCK = threading.Lock()
+
+
+def _parse_archive(path, digest):
+    """Pure bounded parsing: child processes never open application databases."""
+    from .raw_access_parser import parse_records
+    body = Path(path).read_bytes()
+    if hashlib.sha256(body).hexdigest() != digest:
+        raise ValueError('archive checksum mismatch')
+    payload = decode(body)
+    events = parse_records(payload)
+    identity = {key: payload[key] for key in
+                ('node_id', 'instance_id', 'boot_id', 'first_sequence', 'last_sequence')}
+    return identity, events
+
+
+def _parsed_archive(path, digest, parallel):
+    global _PARSE_POOL
+    if not parallel:
+        return _parse_archive(path, digest)
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
+    from multiprocessing import get_context
+    with _PARSE_POOL_LOCK:
+        if _PARSE_POOL is None:
+            # Spawn avoids inheriting live database connections or thread locks.
+            _PARSE_POOL = ProcessPoolExecutor(max_workers=2, mp_context=get_context('spawn'))
+        pool = _PARSE_POOL
+    try:
+        return pool.submit(_parse_archive, path, digest).result()
+    except BrokenProcessPool:
+        with _PARSE_POOL_LOCK:
+            if _PARSE_POOL is pool:
+                _PARSE_POOL = None
+                pool.shutdown(wait=False, cancel_futures=True)
+        raise  # Retain this batch; the next ordered replay recreates the pool.
 
 
 class RawArchive:
@@ -107,7 +147,6 @@ class RawArchive:
                     failed=failed, oldest_pending_ms=oldest)
 
     def process(self, store, limit=10, *, per_stream=1):
-        from .raw_access_parser import parse_records
         from .access_evidence import EvidenceCapacityError, prune
         if not 1 <= limit <= 128 or not 1 <= per_stream <= 16:
             raise ValueError('raw replay selection exceeds bounded admission')
@@ -132,11 +171,9 @@ class RawArchive:
             def replay(row):
                 key, digest, received = row
                 try:
-                    body = (self.root / (key + ".json.gz")).read_bytes()
-                    if hashlib.sha256(body).hexdigest() != digest:
-                        raise ValueError("archive checksum mismatch")
-                    payload = decode(body)
-                    events = parse_records(payload)
+                    payload, events = _parsed_archive(
+                        str(self.root / (key + '.json.gz')), digest,
+                        store.is_postgres is True)
                     store.ingest_access_log_batch(payload["node_id"], payload["instance_id"],
                         payload["boot_id"], events, payload["first_sequence"],
                         payload["last_sequence"], received, allow_empty=True)

@@ -145,3 +145,11 @@ first failed batch. Selection ranks by sequence before receipt time, so retries
 or reordered uploads cannot bypass an earlier batch. PostgreSQL NAT lookups
 explicitly include `flow_key<>''`, making their partial index eligible even for
 large parameter lists; without it PostgreSQL may scan the full evidence table.
+CPU-heavy checksum verification, gzip decoding and raw parsing run in at most two
+spawned parser processes on PostgreSQL deployments. They receive archive paths
+and digests, return only stream identity and parsed records, and never open
+application databases. The parent retains the archive lock, per-stream ordering,
+transactions, quota and failure/retry decisions. Broken parser pools are recreated
+on the next replay; no cursor or archive acknowledgement is advanced on failure.
+Repeated kernel IP validation uses a cardinality- and key-length-bounded cache;
+canonicalization and public-address checks retain the same strict validation.
