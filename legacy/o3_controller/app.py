@@ -272,6 +272,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             str(row["relay_zone"]) for row in assignments
             if row.get("path_mode", "relay") != "direct"
         })
+        from .relay_dependencies import dependent_relays
+        relays = sorted(set(relays) | set(dependent_relays(store, physical)))
         if physical:
             refresh_fleet_manifest(settings)
         def stage(zone_ids: list[str]) -> float:
@@ -1124,6 +1126,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             and row.get("relay_zone")
             and str(row.get("relay_zone")) != zone_id
         })
+        from .relay_dependencies import dependent_relays as managed_dependent_relays
+        dependent_relays = sorted(set(dependent_relays) | set(managed_dependent_relays(store, [zone_id])))
         for relay_id in dependent_relays:
             store.enqueue_reconciliation(
                 f"zone:{relay_id}", "zone.reconcile", scope_type="zone",
@@ -2719,6 +2723,31 @@ exec sudo "$tmp"
             reason=f"operator requested server {zone_id} reconciliation",
         )
         return {"status": "queued", "server": server, "zone": server, "job": job}
+
+    @app.get(prefix + "/api/v1/relay-dependencies")
+    def relay_dependency_settings(request: Request):
+        require_root_session(request)
+        from .relay_dependencies import dependencies
+        return {"dependencies": dependencies(store)}
+
+    @app.put(prefix + "/api/v1/servers/{server_id}/relay-dependencies")
+    async def configure_relay_dependencies(server_id: str, request: Request):
+        require_root_session(request)
+        from .relay_dependencies import configure
+        body = await request.json()
+        backend_ids = body.get('backend_ids')
+        if not isinstance(backend_ids, list) or not all(isinstance(x, str) for x in backend_ids):
+            raise HTTPException(status_code=400, detail='backend_ids must be a list of server IDs')
+        try:
+            from .maintenance_lease import server_maintenance
+            with server_maintenance(store, server_id):
+                selected = configure(store, server_id, backend_ids)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        job = store.enqueue_reconciliation(f'zone:{server_id}', 'zone.reconcile',
+            scope_type='zone', scope_id=server_id, trigger='operator.relay-dependencies',
+            priority=90, payload={'zone_id': server_id}, reason='managed relay dependencies updated')
+        return {'server_id': server_id, 'backend_ids': selected, 'job': job['work_key']}
 
     @app.get(prefix + "/api/v1/probe-vantages")
     def probe_vantages(request: Request) -> dict[str, Any]:
