@@ -342,7 +342,7 @@ func (c *Collector) run(ctx context.Context) {
 			}
 			c.enforceSpool(spool)
 		case <-upload.C:
-			c.uploadOne(ctx, spool)
+			c.uploadBurst(ctx, spool)
 		case <-edge.C:
 			c.readEdge(ctx)
 		}
@@ -697,33 +697,33 @@ func (c *Collector) discardDisabled(spool string) {
 	c.saveState()
 }
 
-func (c *Collector) uploadOne(ctx context.Context, spool string) {
+func (c *Collector) uploadOne(ctx context.Context, spool string) bool {
 	c.mu.RLock()
 	config := c.config
 	c.mu.RUnlock()
 	if !config.Enabled || config.UploadURL == "" {
-		return
+		return false
 	}
 	files, _ := filepath.Glob(filepath.Join(spool, "*.json.gz"))
 	sort.Strings(files)
 	if len(files) == 0 {
 		c.updateSpoolStatus(spool)
-		return
+		return false
 	}
 	data, err := os.ReadFile(files[0])
 	if err != nil {
 		c.setError(err)
-		return
+		return false
 	}
 	value, err := readBatchBytes(data)
 	if err != nil {
 		c.quarantineBatch(spool, files[0], fmt.Errorf("decode queued batch: %w", err))
-		return
+		return false
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, config.UploadURL, bytes.NewReader(data))
 	if err != nil {
 		c.setError(err)
-		return
+		return false
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("X-O3-Node-ID", c.nodeID)
@@ -736,26 +736,26 @@ func (c *Collector) uploadOne(ctx context.Context, spool string) {
 	resp, err := c.client.Do(req)
 	if err != nil {
 		c.setError(err)
-		return
+		return false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		message, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		c.setError(fmt.Errorf("access-log upload returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(message))))
-		return
+		return false
 	}
 	var ack uploadAck
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&ack); err != nil {
 		c.setError(fmt.Errorf("access-log upload returned an invalid acknowledgement: %w", err))
-		return
+		return false
 	}
 	if ack.AckSequence < value.LastSequence {
 		c.setError(fmt.Errorf("access-log acknowledgement is behind batch: ack=%d batch=%d", ack.AckSequence, value.LastSequence))
-		return
+		return false
 	}
 	if err := os.Remove(files[0]); err != nil && !errors.Is(err, os.ErrNotExist) {
 		c.setError(err)
-		return
+		return false
 	}
 	syncDirectory(spool)
 	c.mu.Lock()
@@ -763,6 +763,7 @@ func (c *Collector) uploadOne(ctx context.Context, spool string) {
 	c.status.LastError = ""
 	c.mu.Unlock()
 	c.updateSpoolStatus(spool)
+	return true
 }
 
 func (c *Collector) enforceSpool(spool string) {

@@ -197,3 +197,8 @@ Explicitly staged worker artifacts take precedence over broad approved image
 profiles during background rebuilds. Only the operator's `replace_existing`
 activation path can change that pin; approving defaults cannot silently downgrade
 or spread a partial upgrade. Rollback restores the preceding complete manifest.
+Raw upload catch-up is sequential and bounded to four successful batches or
+250 ms per upload tick. A failed/non-progressing request stops that burst, leaving
+unacknowledged files intact. Quiet sources and legacy structured mode retain their
+single-upload behavior. This removes the old two-batches/second catch-up ceiling
+without concurrent requests, sequence reordering or collection starvation.
