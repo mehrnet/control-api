@@ -631,6 +631,8 @@ class Store:
             with self.connect() as db:
                 self._serialize_schema_init(db)
                 access_evidence.initialize(db)
+                from .zone_dns_schema import migrate_record_identity
+                migrate_record_identity(db, postgres=True)
                 missing = [table for table in ("scans", "panel_registry", "o3_zones") if not db.execute(
                     "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name=?",
                     (table,),
