@@ -21,14 +21,26 @@ class RecordSets:
             raise RuntimeError('provider rejected write')
         created = record_id is None
         if created:
-            self.serial += 1
-            record_id = str(self.serial)
+            matches = self.records(zone, value['name'])
+            if len(matches) > 1:
+                raise RuntimeError('ambiguous recovery')
+            if matches:
+                record_id = matches[0]['id']
+                created = False
+            else:
+                return self.create_record(zone, value), True
         result = {'id': record_id, **value}
         self.values[record_id] = result
         return result, created
 
     def create_record(self, zone, value):
-        return self.update_or_create_record(zone, None, value)[0]
+        self.serial += 1
+        record_id = str(self.serial)
+        if self.fail:
+            raise RuntimeError('provider rejected write')
+        result = {'id': record_id, **value}
+        self.values[record_id] = result
+        return result
 
     def delete_record(self, zone, record_id):
         self.values.pop(record_id, None)

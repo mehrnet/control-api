@@ -173,10 +173,14 @@ class ZoneDNSManager:
                 if actual is not None and _record_value(actual) == value:
                     updated, created = actual, False
                 else:
-                    updated, created = self._call(
-                        client.update_or_create_record,
-                        str(cf_zone["id"]), str(actual["id"]) if actual else None, value
-                    )
+                    if actual is None:
+                        updated = self._call(client.create_record, str(cf_zone["id"]), value)
+                        created = True
+                    else:
+                        updated, created = self._call(
+                            client.update_or_create_record,
+                            str(cf_zone["id"]), str(actual["id"]), value
+                        )
                     changes.append({
                         "zone_id": str(cf_zone["id"]), "record_id": str(updated["id"]),
                         "before": _record_value(actual) if actual else None,
