@@ -143,7 +143,8 @@ class ZoneDNSManager:
         client = self._client()
         cloudflare_zones = self._zones(client)
         old_tracking = self.store.zone_dns_records(owner)
-        tracked = {normalize_name(row["fqdn"]): row for row in old_tracking}
+        tracked = {(normalize_name(row["fqdn"]), row["record_type"], row["content"]): row
+                   for row in old_tracking}
         changes: list[dict[str, Any]] = []
         deleted: list[dict[str, Any]] = []
         result: list[dict[str, Any]] = []
@@ -154,11 +155,21 @@ class ZoneDNSManager:
                 fqdn = normalize_name(value["name"])
                 desired_names.add(fqdn)
                 cf_zone = self._cloudflare_zone(cloudflare_zones, fqdn)
-                prior_tracking = tracked.get(fqdn)
-                actual = self._actual(
-                    client, str(cf_zone["id"]), fqdn,
-                    str(prior_tracking["record_id"]) if prior_tracking else None,
-                )
+                prior_tracking = tracked.get((fqdn, value["type"], value["content"]))
+                matches = self._call(client.records, str(cf_zone["id"]), fqdn)
+                actual = next((row for row in matches
+                               if row.get("type") == value["type"]
+                               and row.get("content") == value["content"]), None)
+                if actual is None and prior_tracking:
+                    actual = next((row for row in matches
+                                   if str(row["id"]) == str(prior_tracking["record_id"])), None)
+                # Retain the established record ID for single-address moves.
+                if actual is None and len(matches) == 1 and sum(
+                    normalize_name(item["name"]) == fqdn for item in desired
+                ) == 1:
+                    actual = matches[0]
+                if any(row.get("type") == "CNAME" for row in matches) and value["type"] != "CNAME":
+                    raise ZoneDNSError(f"{fqdn} has a conflicting CNAME")
                 if actual is not None and _record_value(actual) == value:
                     updated, created = actual, False
                 else:
@@ -177,8 +188,10 @@ class ZoneDNSManager:
                     "content": value["content"],
                 })
 
-            for fqdn, row in tracked.items():
-                if fqdn in desired_names:
+            retained_ids = {row["record_id"] for row in result}
+            for row in old_tracking:
+                fqdn = normalize_name(row["fqdn"])
+                if row["record_id"] in retained_ids:
                     continue
                 actual = self._actual(
                     client, str(row["cloudflare_zone_id"]), fqdn, str(row["record_id"]),
@@ -200,7 +213,7 @@ class ZoneDNSManager:
                 try:
                     restored = self._call(client.create_record, item["zone_id"], item["before"])
                     for row in repaired:
-                        if normalize_name(row["fqdn"]) == normalize_name(item["before"]["name"]):
+                        if str(row["record_id"]) == str(item["tracking"]["record_id"]):
                             row["record_id"] = str(restored["id"])
                 except Exception:
                     pass
@@ -223,19 +236,26 @@ class ZoneDNSManager:
                 raise
             raise ZoneDNSError(str(exc)) from exc
 
+    def _desired_for_zone(self, zone: dict[str, Any]) -> list[dict[str, Any]]:
+        primary = self._target_ip(zone)
+        configured = self.store.controller_setting("server_inbound_ipv4_addresses", {})
+        values = configured.get(str(zone["zone_id"]), [primary])
+        if not isinstance(values, list) or not values or len(values) > 16:
+            raise ZoneDNSError("inbound IPv4 addresses must be a nonempty array of at most 16 IPs")
+        try:
+            addresses = list(dict.fromkeys(str(ipaddress.IPv4Address(value)) for value in values))
+        except (ValueError, TypeError) as exc:
+            raise ZoneDNSError("invalid inbound IPv4 address") from exc
+        if primary not in addresses:
+            raise ZoneDNSError("inbound IPv4 array must retain the primary advertised address")
+        names = {self.zone_hostname(zone)}
+        names.update(normalize_name(row["fqdn"])
+                     for row in self.store.zone_dns_records(str(zone["zone_id"])))
+        return [{"type": "A", "name": name, "content": address, "ttl": 1, "proxied": False}
+                for name in sorted(names) for address in addresses]
+
     def sync(self, zone: dict[str, Any]) -> list[dict[str, Any]]:
-        desired = self.desired_records(zone)
-        # Compatibility aliases are never created for new nodes, but aliases
-        # already owned by O3 remain live and follow a verified IP move.
-        target = self._target_ip(zone)
-        stable_name = normalize_name(desired[0]["name"])
-        for row in self.store.zone_dns_records(str(zone["zone_id"])):
-            fqdn = normalize_name(str(row["fqdn"]))
-            if fqdn == stable_name:
-                continue
-            desired.append({"type": "A", "name": fqdn, "content": target,
-                            "ttl": 1, "proxied": False})
-        return self._sync_records(str(zone["zone_id"]), desired)
+        return self._sync_records(str(zone["zone_id"]), self._desired_for_zone(zone))
 
     def sync_route(self, route_number: int) -> list[dict[str, Any]]:
         number = int(route_number)
@@ -253,6 +273,26 @@ class ZoneDNSManager:
     def sync_many(self, zones: list[dict[str, Any]],
                   route_numbers: list[int], *, workers: int = 8) -> dict[str, Any]:
         """Reconcile all infrastructure aliases with one snapshot/batch per zone."""
+        # Multiple A records require identity by record ID/content, not name.
+        # Keep the established batch path for ordinary single-address owners.
+        pooled_records: list[dict[str, Any]] = []
+        pooled_failures: list[dict[str, str]] = []
+        ordinary = []
+        for zone in zones:
+            desired = self._desired_for_zone(zone)
+            tracked = self.store.zone_dns_records(str(zone["zone_id"]))
+            if len({row["name"] for row in desired}) < len(desired) or len(
+                {row["fqdn"] for row in tracked}
+            ) < len(tracked):
+                try:
+                    pooled_records.extend(self.sync(zone))
+                except Exception as exc:
+                    pooled_failures.append({"scope": str(zone["zone_id"]), "error": str(exc)})
+            else:
+                ordinary.append(zone)
+        zones = ordinary
+        if not zones and not route_numbers:
+            return {"records": pooled_records, "failures": pooled_failures}
         client = self._client()
         cloudflare_zones = self._zones(client)
 
@@ -273,7 +313,7 @@ class ZoneDNSManager:
                         records.extend(future.result())
                     except Exception as exc:
                         failures.append({"scope": futures[future], "error": str(exc)})
-            return {"records": records, "failures": failures}
+            return {"records": pooled_records + records, "failures": pooled_failures + failures}
 
         desired_by_owner: dict[str, list[dict[str, Any]]] = {}
         for zone in zones:
@@ -399,7 +439,7 @@ class ZoneDNSManager:
                 continue
             self.store.replace_zone_dns_records(owner, rows)
             records.extend(rows)
-        return {"records": records, "failures": failures}
+        return {"records": pooled_records + records, "failures": pooled_failures + failures}
 
     def delete(self, zone_id: str) -> int:
         records = self.store.zone_dns_records(zone_id)
@@ -428,7 +468,7 @@ class ZoneDNSManager:
                 try:
                     restored = self._call(client.create_record, item["zone_id"], item["before"])
                     for row in repaired:
-                        if normalize_name(row["fqdn"]) == normalize_name(item["before"]["name"]):
+                        if str(row["record_id"]) == str(item["tracking"]["record_id"]):
                             row["record_id"] = str(restored["id"])
                 except Exception:
                     pass

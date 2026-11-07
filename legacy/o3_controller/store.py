@@ -2109,7 +2109,7 @@ class Store:
                     content TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    PRIMARY KEY(zone_id,fqdn)
+                    PRIMARY KEY(zone_id,record_id)
                 );
                 CREATE TABLE IF NOT EXISTS o3_route_bindings (
                     route_number INTEGER PRIMARY KEY CHECK(route_number BETWEEN 0 AND 9),
@@ -2916,6 +2916,8 @@ class Store:
                     ON traffic_meter_totals(panel_id,zone_id,backend_id);
                 """
             )
+            from .zone_dns_schema import migrate_record_identity
+            migrate_record_identity(db, postgres=self.is_postgres)
             if not self.is_postgres:
                 # Superseded by the panel/time index used by the only detail
                 # query. Keeping both duplicates high-cardinality user keys.
