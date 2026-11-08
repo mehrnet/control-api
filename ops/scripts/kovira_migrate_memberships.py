@@ -10,7 +10,7 @@ from o3_controller.client import panel_client
 from o3_controller.config import load_settings
 from o3_controller.store import Store
 
-TARGETS = {20, 23, 26, 1016, 1024, 1031, 1038}
+TARGETS = {20, 26, 1016, 1024, 1031, 1038}
 
 
 def main():
