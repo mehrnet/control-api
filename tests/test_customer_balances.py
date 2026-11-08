@@ -179,3 +179,19 @@ def test_reconciliation_concurrency_rounding_reset_and_rollback(billing, monkeyp
     monkeypatch.setattr(r.balances,'adjust',original)
     r.run()
     assert billing.read('fardad')['wallet']['cash'] == '-1.250000'
+
+
+def test_pre_metering_history_is_charged_once_and_overlap_rejected(billing):
+    from o3_controller.customer_reconciliation import CustomerReconciliation
+    r=CustomerReconciliation(billing.store);r.initialize()
+    set_total(billing,'premium',10**12)
+    with billing.store.connect() as db:
+        start=db.execute("SELECT first_seen_ms FROM panel_traffic_totals WHERE panel_id='premium'").fetchone()['first_seen_ms']
+    billing.store.upsert_panel_traffic_history('premium','audited-pre-metering',
+        first_seen_ms=start-100000,last_seen_ms=start-1,cutoff_ms=start-1,
+        rx_bytes=0,tx_bytes=10**12,sample_count=1)
+    r.run();r.run()
+    assert billing.read('fardad')['wallet']['cash']=='-2.500000'
+    with billing.store.connect() as db:
+        db.execute("UPDATE panel_traffic_history SET cutoff_ms=? WHERE panel_id='premium'",(start+1,))
+    with pytest.raises(RuntimeError,match='overlaps'):r.run()

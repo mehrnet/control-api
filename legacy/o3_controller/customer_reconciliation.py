@@ -51,11 +51,17 @@ class CustomerReconciliation:
                 old = db.execute('SELECT * FROM customer_usage_checkpoints WHERE panel_id=?', (pid,)).fetchone()
                 if old and old['account_id'] != account:
                     raise RuntimeError('charged panel ownership changed; explicit financial migration required')
-                total = db.execute('SELECT rx_bytes,tx_bytes,last_seen_ms FROM panel_traffic_totals WHERE panel_id=?', (pid,)).fetchone()
+                total = db.execute('SELECT rx_bytes,tx_bytes,first_seen_ms,last_seen_ms FROM panel_traffic_totals WHERE panel_id=?', (pid,)).fetchone()
                 if total is None:
                     report.append({'panel_id': pid, 'status': 'no_recorded_usage'})
                     continue
                 observed = int(total['rx_bytes']) + int(total['tx_bytes'])
+                # Retained pre-metering imports are additive only when their
+                # audited cutoff precedes the canonical live-meter baseline.
+                for historic in db.execute('SELECT * FROM panel_traffic_history WHERE panel_id=?', (pid,)):
+                    if int(historic['cutoff_ms']) > int(total['first_seen_ms']):
+                        raise RuntimeError('historical import overlaps live meters for ' + pid)
+                    observed += int(historic['rx_bytes']) + int(historic['tx_bytes'])
                 previous_bytes = int(old['charged_bytes']) if old else 0
                 previous_units = int(old['charged_units']) if old else 0
                 if observed < previous_bytes:
@@ -80,7 +86,7 @@ class CustomerReconciliation:
                 report.append({'panel_id': pid, 'account_id': account, 'charged_bytes': observed,
                                'charged': money(delta), 'status': 'charged' if delta else 'current'})
         result = {'panels': report, 'rate_per_tb': '1.25', 'bytes_per_tb': TB,
-                  'source': 'panel_traffic_totals', 'metering_complete': False}
+                  'source': 'panel_traffic_totals+nonoverlapping_history', 'metering_complete': False}
         self.store.record_worker_health('customer-usage-reconciliation', success=True,
             duration_ms=round((time.monotonic()-started)*1000), details=result)
         return result
