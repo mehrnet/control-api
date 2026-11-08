@@ -1,0 +1,118 @@
+"""Compile isolated HTTP ingress routes for panel-owned XHTTP listeners."""
+import base64
+import json
+import ipaddress
+import re
+
+KEY = 'bcdn_ingress'
+NAME = 'o3-bcdn-ingress'
+TAG = 'bcdn-direct'
+
+
+def inbound(port: int, path: str) -> dict:
+    validate_path(path)
+    if not 1024 <= port <= 65535:
+        raise ValueError('invalid inbound port')
+    return {'tag': TAG, 'listen': '0.0.0.0', 'port': port, 'protocol': 'vless',
+            'settings': {'clients': [], 'decryption': 'none'},
+            'streamSettings': {'network': 'xhttp', 'security': 'none',
+                               'xhttpSettings': {'path': path, 'mode': 'packet-up',
+                                                 'uplinkHTTPMethod': 'GET',
+                                                 'xPaddingBytes': '50-250'}}}
+
+
+def validate_path(path: str) -> None:
+    if not re.fullmatch(r'/p/[a-z0-9]{4,32}/', path):
+        raise ValueError('ingress path must contain an opaque panel ID')
+
+
+def render(routes: list[dict]) -> str:
+    lines = ['worker_processes auto;', 'pid /tmp/nginx.pid;',
+             'error_log /dev/stderr warn;',
+             'events { worker_connections 8192; }', 'http {',
+             '  access_log off;', '  server_tokens off;',
+             '  client_body_temp_path /tmp/client_body;',
+             '  proxy_temp_path /tmp/proxy_temp;',
+             '  server {', '    listen 8080;', '    client_max_body_size 0;',
+             '    location = /_health { return 200 "ok\\n"; }',
+             '    location / { return 404; }']
+    seen = set()
+    for route in sorted(routes, key=lambda row: row['path']):
+        path = route['path']; validate_path(path)
+        if path in seen:
+            raise ValueError('duplicate ingress path')
+        seen.add(path)
+        address = ipaddress.IPv4Address(route['ipv4'])
+        if not address.is_private or address.is_loopback or address.is_unspecified:
+            raise ValueError('ingress backend must be a private container IPv4')
+        port = int(route['port'])
+        if not 1024 <= port <= 65535:
+            raise ValueError('invalid backend port')
+        lines += [f'    location ^~ {path} {{', f'      proxy_pass http://{address}:{port};',
+                  '      proxy_http_version 1.1;', '      proxy_set_header Connection "";',
+                  '      proxy_set_header Host $host;',
+                  '      proxy_request_buffering off;', '      proxy_buffering off;',
+                  '      proxy_cache off;', '      proxy_next_upstream off;',
+                  '      proxy_connect_timeout 5s;', '      proxy_read_timeout 3600s;',
+                  '      proxy_send_timeout 3600s;', '    }']
+    return '\n'.join(lines + ['  }', '}', ''])
+
+
+BOOTSTRAP = '''#!/bin/sh
+set -eu
+conf=/etc/o3-ingress/nginx.conf
+nginx -t -c "$conf"
+nginx -c "$conf"
+previous=$(sha256sum "$conf")
+trap 'nginx -s quit -c "$conf"; exit 0' TERM INT
+while kill -0 "$(cat /tmp/nginx.pid)" 2>/dev/null; do
+  sleep 5 & wait $! || true
+  current=$(sha256sum "$conf")
+  if [ "$current" != "$previous" ] && nginx -t -c "$conf"; then
+    nginx -s reload -c "$conf"
+    previous=$current
+  fi
+done
+exit 1
+'''
+
+
+def compile_state(state: dict, config: dict, ipv4: str) -> None:
+    if not config.get('enabled'):
+        return
+    image = config.get('image', '')
+    if not re.fullmatch(r'nginx:[a-z0-9.-]+@sha256:[a-f0-9]{64}', image):
+        raise ValueError('ingress requires a pinned nginx image digest')
+    by_name = {c['name']: c for c in state['containers']}
+    routes = []
+    for route in config.get('routes', []):
+        target = by_name.get(route['container'])
+        if target is None:
+            raise ValueError('ingress target container is absent')
+        routes.append({**route, 'ipv4': target['ipv4']})
+    text = render(routes)
+    state['containers'].append({
+        'name': NAME, 'panel_id': 'o3-ingress', 'image': image, 'ipv4': ipv4,
+        'mounts': [{'source': f'/var/lib/o3/{NAME}', 'target': '/etc/o3-ingress'}],
+        'entrypoint': '/bin/sh', 'command': ['/etc/o3-ingress/start.sh'],
+        'health_tcp_port': 8080, 'health_timeout_seconds': 60,
+        'pull': 'if-not-present', 'recreate': True,
+    })
+    for name, content, mode in [('nginx.conf', text, 0o644), ('start.sh', BOOTSTRAP, 0o755)]:
+        state['materials'].append({'container': NAME, 'path': name,
+                                   'content_base64': base64.b64encode(content.encode()).decode(),
+                                   'mode': mode})
+    state['routes'].append({'public_port': 8080, 'destination_ip': ipv4, 'destination_port': 8080,
+                            'protocol': 'tcp', 'mode': 'local', 'panel_id': 'o3-ingress', 'scope': 'management',
+                            'inbound_id': 'bcdn-http-ingress'})
+    state['retire_containers'] = [n for n in state.get('retire_containers', []) if n != NAME]
+
+
+def is_ingress_inbound(value: dict) -> bool:
+    if value.get('tag') != TAG and value.get('remark') != TAG:
+        return False
+    stream = value.get('streamSettings') or {}
+    if isinstance(stream, str):
+        stream = json.loads(stream)
+    return (value.get('protocol') == 'vless' and stream.get('network') == 'xhttp'
+            and stream.get('security', 'none') == 'none')

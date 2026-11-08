@@ -24,6 +24,7 @@ from typing import Any
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
+from o3_controller.bcdn_ingress import TAG as BCDN_TAG, is_ingress_inbound
 from o3_controller.tool_store import open_controller_store
 
 
@@ -701,6 +702,8 @@ exec /app/DockerEntrypoint.sh
                     inbound_payload = json.loads(inbound["payload"] or "{}")
                 except (TypeError, json.JSONDecodeError):
                     inbound_payload = {}
+                if is_ingress_inbound(inbound_payload):
+                    continue  # HTTP ingress reaches this listener privately.
                 source_inbound_id = inbound_payload.get("source_inbound_id")
                 if (
                     source_inbound_id is not None
@@ -1128,6 +1131,8 @@ exec /app/DockerEntrypoint.sh
             return profile_targets[selected["id"]]
 
         for inbound in inbound_rows:
+            if inbound["tag"] == BCDN_TAG:
+                continue  # Do not publish ten formula ports for the HTTP-only listener.
             inbound_number = inbound["inbound_number"]
             if not 0 <= inbound_number <= 99:
                 raise SystemExit(f"inbound ID outside two-digit range: {panel_id}/{inbound_number}")
@@ -1219,6 +1224,12 @@ exec /app/DockerEntrypoint.sh
         "materials": material_specs,
         "routes": routes,
     }
+    from o3_controller.bcdn_ingress import KEY as BCDN_KEY, NAME as BCDN_NAME, compile_state
+    ingress_row = db.execute('SELECT value_json FROM controller_settings WHERE setting_key=?',
+                             (BCDN_KEY,)).fetchone()
+    ingress_config = json.loads(ingress_row['value_json']) if ingress_row else {}
+    if ingress_config.get('enabled'):
+        compile_state(state, ingress_config, allocated_ip(BCDN_NAME, '172.31.0.249'))
     write_private(output / "desired.json", json.dumps(state, ensure_ascii=False, indent=2) + "\n")
     write_private(output / "registrations.json", json.dumps(registrations, ensure_ascii=False, indent=2) + "\n")
     summary = {
