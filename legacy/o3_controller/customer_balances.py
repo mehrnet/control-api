@@ -5,6 +5,7 @@ agent mutations are performed by this module.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 import time
@@ -17,7 +18,8 @@ SCALE = 1_000_000
 MAX_MONEY = 10**15
 KINDS = {'credit', 'debit', 'bonus_credit', 'bonus_debit', 'charge'}
 WARNING = ('Recorded O3 edge traffic only. CDN path coverage and panel-counter '
-           'reconciliation are incomplete; these measurements are not automatic invoices.')
+           'reconciliation are incomplete. Charges cover recorded ingress bytes only; '
+           'missing usage is not estimated.')
 
 
 def money(value: int) -> str:
@@ -110,6 +112,10 @@ class CustomerBalances:
                 if not db.execute('SELECT 1 FROM panel_registry WHERE panel_id=? AND deleted=0', (pid,)).fetchone():
                     raise ValueError('unknown panel: ' + pid)
                 owner = db.execute('SELECT account_id FROM customer_billing_panels WHERE panel_id=?', (pid,)).fetchone()
+                checkpoint_table = db.execute("SELECT 1 FROM information_schema.tables WHERE table_name='customer_usage_checkpoints'").fetchone() if self.store.is_postgres else db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='customer_usage_checkpoints'").fetchone()
+                checkpoint = db.execute('SELECT account_id FROM customer_usage_checkpoints WHERE panel_id=?', (pid,)).fetchone() if checkpoint_table else None
+                if checkpoint and checkpoint['account_id'] != account_id:
+                    raise ValueError('charged panel ownership requires an explicit financial migration')
                 if owner and owner['account_id'] != account_id:
                     raise ValueError('panel already belongs to another billing customer: ' + pid)
             if login_id:
@@ -159,11 +165,21 @@ class CustomerBalances:
             row = db.execute('SELECT * FROM customer_wallets WHERE account_id=?', (account_id,)).fetchone()
             history = db.execute('''SELECT * FROM customer_balance_ledger
                 WHERE account_id=? ORDER BY created_at DESC,id DESC LIMIT 100''', (account_id,)).fetchall()
-        return {'wallet': self._wallet(account_id, row, root=root),
+        with self.store.connect() as db:
+            charges = [dict(r) for r in db.execute('''SELECT panel_id,sum(amount_units) AS units,
+                sum(-cash_delta) AS cash_units,sum(-bonus_delta) AS bonus_units
+                FROM customer_balance_ledger WHERE account_id=? AND kind='charge'
+                GROUP BY panel_id''', (account_id,))]
+        return {'panel_charges': [{'panel_id': r['panel_id'], 'charged': money(int(r['units'])),
+                                  'cash_consumed': money(int(r['cash_units'])),
+                                  'bonus_consumed': money(int(r['bonus_units']))} for r in charges],
+                'wallet': self._wallet(account_id, row, root=root),
                 'transactions': [self.transaction(r) for r in history],
-                'transaction_limit': 100, 'automatic_charging_enabled': False}
+                'transaction_limit': 100,
+                'automatic_charging_enabled': bool(self.store.controller_setting('customer_usage_billing', {}).get('enabled')),
+                'billing_policy': self.store.controller_setting('customer_usage_billing', {})}
 
-    def adjust(self, account_id: str, payload: dict, actor_id: str) -> dict:
+    def adjust(self, account_id: str, payload: dict, actor_id: str, *, connection=None) -> dict:
         kind = payload.get('kind')
         if not isinstance(kind, str) or kind not in KINDS:
             raise ValueError('unsupported adjustment kind')
@@ -181,8 +197,8 @@ class CustomerBalances:
         canonical = {'kind': kind, 'units': units, 'reason': reason.strip(), 'panel_id': panel_id}
         digest = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
         now = datetime.now(timezone.utc).isoformat()
-        with self.store.connect() as db:
-            if not self.store.is_postgres:
+        with (nullcontext(connection) if connection is not None else self.store.connect()) as db:
+            if connection is None and not self.store.is_postgres:
                 db.execute('BEGIN IMMEDIATE')
             db.execute('''INSERT INTO customer_wallets(account_id,updated_at) VALUES (?,?)
                           ON CONFLICT(account_id) DO NOTHING''', (account_id, now))
@@ -256,9 +272,10 @@ class CustomerBalances:
                 totals = {r['panel_id']: dict(r) for r in db.execute(
                     'SELECT panel_id,rx_bytes,tx_bytes,last_seen_ms FROM panel_traffic_totals '
                     'WHERE panel_id IN (' + placeholders + ')', ids)}
+        charges = {r['panel_id']: r for r in self.read(account_id, root=root)['panel_charges']}
         series = [{k: int(r[k] or 0) for k in ('at_ms', 'rx_bytes', 'tx_bytes')} for r in points]
         return {'range': view, 'start_ms': start, 'end_ms': end, 'bucket_ms': step,
-                'series': series, 'panels': [{**p, **totals.get(p['panel_id'],
+                'series': series, 'panels': [{**p, **charges.get(p['panel_id'], {'charged': '0.000000', 'cash_consumed': '0.000000', 'bonus_consumed': '0.000000'}), **totals.get(p['panel_id'],
                     {'rx_bytes': 0, 'tx_bytes': 0, 'last_seen_ms': None})} for p in panels],
                 'rx_bytes': sum(r['rx_bytes'] for r in series),
                 'tx_bytes': sum(r['tx_bytes'] for r in series),

@@ -18,6 +18,7 @@ def billing(tmp_path):
         store.upsert_panel({'id': pid, 'name': pid, 'base_url': 'https://example.test'})
     balances = CustomerBalances(store)
     balances.initialize()
+    store.save_controller_setting('customer_usage_billing', {'enabled': True, 'rate_per_tb': '1.25', 'bytes_per_tb': 10**12})
     balances.save_customer('fardad', 'Fardad', ['fardad', 'premium'])
     balances.save_customer('aex', 'AEX', ['aex'])
     return balances
@@ -124,3 +125,57 @@ def test_routes_root_only_adjustments_scoped_reads(tmp_path):
     assert status == 200
     assert json.loads(body)['wallet']['cash'] == '100.000000'
     assert request(app, 'GET', '/app/api/v1/billing')[0] == 401
+
+
+def set_total(billing, pid, value):
+    now = int(time.time()*1000)
+    with billing.store.connect() as db:
+        db.execute('''INSERT INTO panel_traffic_totals
+            (panel_id,first_seen_ms,last_seen_ms,rx_bytes,tx_bytes,rx_packets,tx_packets)
+            VALUES (?,?,?,0,?,0,0) ON CONFLICT(panel_id) DO UPDATE SET
+            tx_bytes=excluded.tx_bytes,last_seen_ms=excluded.last_seen_ms''', (pid,now,now,value))
+
+
+def test_historical_and_incremental_panel_charges_share_wallet(billing):
+    from o3_controller.customer_reconciliation import CustomerReconciliation
+    r = CustomerReconciliation(billing.store)
+    r.initialize()
+    set_total(billing, 'fardad', 10*10**12)
+    set_total(billing, 'premium', 4*10**12)
+    r.run()
+    wallet = billing.read('fardad')
+    assert wallet['wallet']['cash'] == '-17.500000'
+    assert {t['panel_id']:t['amount'] for t in wallet['transactions']} == {'fardad':'12.500000','premium':'5.000000'}
+    r.run()
+    assert len(billing.read('fardad')['transactions']) == 2
+    apply(billing, 'credit', '20', 'payment-1')
+    apply(billing, 'bonus_credit', '2', 'bonus-001')
+    set_total(billing, 'premium', 6*10**12)
+    r.run()
+    wallet = billing.read('fardad')['wallet']
+    assert wallet['cash'] == '2.000000' and wallet['bonus'] == '0.000000'
+
+
+def test_reconciliation_concurrency_rounding_reset_and_rollback(billing, monkeypatch):
+    from o3_controller.customer_reconciliation import CustomerReconciliation
+    r = CustomerReconciliation(billing.store);r.initialize()
+    set_total(billing, 'premium', 800_001)
+    with ThreadPoolExecutor(max_workers=4) as pool:list(pool.map(lambda _:r.run(),range(4)))
+    assert billing.read('fardad')['wallet']['cash'] == '-0.000001'
+    set_total(billing, 'premium', 1_599_999);r.run()
+    assert len(billing.read('fardad')['transactions']) == 1
+    set_total(billing, 'premium', 1_600_000);r.run()
+    assert billing.read('fardad')['wallet']['cash'] == '-0.000002'
+    set_total(billing, 'premium', 0)
+    with pytest.raises(RuntimeError,match='decreased'):r.run()
+    set_total(billing, 'premium', 10**12)
+    original = r.balances.adjust
+    def crash(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError('crash after debit before checkpoint')
+    monkeypatch.setattr(r.balances,'adjust',crash)
+    with pytest.raises(RuntimeError,match='crash'):r.run()
+    assert billing.read('fardad')['wallet']['cash'] == '-0.000002'
+    monkeypatch.setattr(r.balances,'adjust',original)
+    r.run()
+    assert billing.read('fardad')['wallet']['cash'] == '-1.250000'
