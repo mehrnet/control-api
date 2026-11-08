@@ -50,6 +50,7 @@ def test_compiler_preserves_existing_workloads():
     compile_state(state, config, '172.31.0.249')
     assert state['containers'][0] == before['containers'][0]
     assert len(state['containers']) == 2
+    assert all(m['mode'] in (0o600, 0o644) for m in state['materials'])
     route = state['routes'][0]
     assert route['public_port'] == 8080 and route['destination_port'] == 8080
     assert route['scope'] == 'management'

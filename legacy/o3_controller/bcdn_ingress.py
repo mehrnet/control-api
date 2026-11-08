@@ -98,7 +98,7 @@ def compile_state(state: dict, config: dict, ipv4: str) -> None:
         'health_tcp_port': 8080, 'health_timeout_seconds': 60,
         'pull': 'if-not-present', 'recreate': True,
     })
-    for name, content, mode in [('nginx.conf', text, 0o644), ('start.sh', BOOTSTRAP, 0o755)]:
+    for name, content, mode in [('nginx.conf', text, 0o644), ('start.sh', BOOTSTRAP, 0o644)]:
         state['materials'].append({'container': NAME, 'path': name,
                                    'content_base64': base64.b64encode(content.encode()).decode(),
                                    'mode': mode})
