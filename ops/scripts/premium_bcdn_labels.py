@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Restore Premium's Persian CDN labels; preserve every non-CDN host."""
+"""Apply Premium's operator-provided CDN and tunnel display labels only."""
 import copy
 import json
 from pathlib import Path
@@ -9,12 +9,17 @@ from o3_controller.config import load_settings
 from o3_controller.store import Store
 
 LABELS = {
-    'finland': ('🇫🇮 فنلاند', ['شفق قطبی 🌌', 'گوزن شمالی 🦌', 'دریاچه 🏞️', 'برف ❄️']),
-    'switzerland': ('🇨🇭 سوئیس', ['شکلات 🍫', 'کوه آلپ 🏔️', 'پنیر 🧀', 'ساعت ⌚']),
-    'germany': ('🇩🇪 آلمان', ['پیتزای خانگی 🍕', 'برلین 🐻', 'قلعه 🏰', 'قطار 🚄']),
-    'netherlands': ('🇳🇱 هلند', ['آمستردام 🌷', 'آسیاب بادی 🌬️', 'دوچرخه 🚲', 'آفتابگردان 🌻']),
-    'france': ('🇫🇷 فرانسه', ['پاریس 🗼', 'کروسان 🥐', 'نان باگت 🥖', 'هنر 🎨']),
-    'united_states': ('🇺🇸 آمریکا', ['عقاب 🦅', 'نیویورک 🗽', 'هالیوود 🎬', 'فضانورد 🚀']),
+    'finland': ('🇫🇮 فنلاند', ['پاستیل خرسی 🧸', 'شکلات داغ 🍫', 'براونی صبحگاهی ☀️', 'برف ❄️']),
+    'switzerland': ('🇨🇭 سوئیس', ['وال‌استریت 💼', 'کوه آلپ 🏔', 'چیزکیک نیویورکی 🍰', 'قهوه دبل ☕️']),
+    'germany': ('🇩🇪 آلمان', ['جناب خان 🎩', 'پیتزای پپرونی 🍕', 'مرغ سوخاری ترد 🍗', 'پاستای آلفردو 🍝']),
+    'netherlands': ('🇳🇱 هلند', ['منهتن 🗽', 'بورلی هیلز 🌴', 'وافل پاریسی 🧇', 'آلوچه جنگلی 🍃']),
+    'france': ('🇫🇷 فرانسه', ['کروسان اشرافی 🥐', 'تیرامیسوی خانگی ☕️', 'تارت توت‌فرنگی 🍓', 'ماکارانی فرانسوی 🌈']),
+    'united_states': ('🇺🇸 آمریکا', ['منهتن 🗽', 'بورلی هیلز 🌴', 'وال‌استریت 💼', 'چیزکیک نیویورکی 🍰']),
+}
+TUNNELS = {
+    'TR Tunnel': ['🇹🇷🇮🇷 ترکیه | باقلوای پسته‌ای 🥮', '🇹🇷🇮🇷 ترکیه | مسقطی شیرازی 🍮'],
+    'DE Tunnel': ['🇩🇪🇮🇷 آلمان | برگر نیمه‌شب 🌙', '🇩🇪🇮🇷 آلمان | چیزبرگر دودی 🍔'],
+    'NL Tunnel': ['🇳🇱🇮🇷 هلند | لواشک هفت‌رنگ 🍭', '🇳🇱🇮🇷 هلند | لواشک آلبالویی 🍒'],
 }
 
 
@@ -38,7 +43,17 @@ def main():
                 host['remark'] = labels[host['address']]
                 changed += 1
     assert changed == 24
-    backup = Path('/app/data/premium-bcdn-labels-before-20261108.json')
+    for tag, names in TUNNELS.items():
+        assert len(after[tag]) == len(names) == 2
+        for host, name in zip(after[tag], names):
+            host['remark'] = name
+            changed += 1
+    sanitized = copy.deepcopy(after)
+    for tag, hosts in sanitized.items():
+        for index, host in enumerate(hosts):
+            host['remark'] = before[tag][index].get('remark')
+    assert sanitized == before, 'refusing any non-label change'
+    backup = Path('/app/data/premium-all-host-labels-before-20261108.json')
     if not backup.exists():
         backup.write_text(json.dumps(before, ensure_ascii=False))
         backup.chmod(0o600)
@@ -46,15 +61,15 @@ def main():
     actual = client.get('/api/hosts')
     assert actual == after
     assert all(actual[tag] == hosts for tag, hosts in before.items()
-               if tag not in ('bcdn-direct', 'bcdn-nl', 'bcdn-fr', 'bcdn-us'))
+               if tag not in ('bcdn-direct', 'bcdn-nl', 'bcdn-fr', 'bcdn-us', *TUNNELS))
     for region in LABELS:
         for variant in state[region]['panels']['premium']['variants']:
             variant['remark'] = labels[variant['address']]
     store.save_controller_setting('bcdn_public_hosts', state)
     store.record_audit_event(actor_id='root', actor_role='root', action='panel.bcdn.labels.restore',
-        resource_type='panel', resource_id='premium', reason='Restore unique Persian names and emojis',
-        details={'updated_hosts': changed, 'non_cdn_hosts_unchanged': True})
-    print(json.dumps({'updated_hosts': changed, 'non_cdn_hosts_unchanged': True}))
+        resource_type='panel', resource_id='premium', reason='Apply operator-provided labels to 24 CDN and six tunnel hosts',
+        details={'updated_hosts': changed, 'only_labels_changed': True})
+    print(json.dumps({'updated_hosts': changed, 'only_labels_changed': True}))
 
 
 if __name__ == '__main__':
