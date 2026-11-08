@@ -102,7 +102,7 @@ def compile_state(state: dict, config: dict, ipv4: str) -> None:
         state['materials'].append({'container': NAME, 'path': name,
                                    'content_base64': base64.b64encode(content.encode()).decode(),
                                    'mode': mode})
-    state['routes'].append({'public_port': 8080, 'destination_ip': ipv4, 'destination_port': 8080,
+    state['routes'].append({'public_port': 18080, 'destination_ip': ipv4, 'destination_port': 8080,
                             'protocol': 'tcp', 'mode': 'local', 'panel_id': 'o3-ingress', 'scope': 'management',
                             'inbound_id': 'bcdn-http-ingress'})
     state['retire_containers'] = [n for n in state.get('retire_containers', []) if n != NAME]

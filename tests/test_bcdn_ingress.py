@@ -52,7 +52,7 @@ def test_compiler_preserves_existing_workloads():
     assert len(state['containers']) == 2
     assert all(m['mode'] in (0o600, 0o644) for m in state['materials'])
     route = state['routes'][0]
-    assert route['public_port'] == 8080 and route['destination_port'] == 8080
+    assert route['public_port'] == 18080 and route['destination_port'] == 8080
     assert route['scope'] == 'management'
     text = base64.b64decode(state['materials'][0]['content_base64']).decode()
     assert '172.31.0.4:48002' in text
