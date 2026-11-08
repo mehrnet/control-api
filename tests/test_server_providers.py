@@ -1082,3 +1082,18 @@ def test_o3_node_match_is_omitted_for_ambiguous_provider_addresses(tmp_path):
 
     resources = registry.resources(provider["id"], "servers")["resources"]
     assert all("o3_node" not in server for server in resources)
+
+
+def test_provisioning_claim_rechecks_freshness_after_competing_refresh(tmp_path):
+    registry = ServerProviderRegistry(Store(tmp_path / 'fresh-claim.sqlite3'), {'hostkey': FakeAdapter})
+    provider = registry.create({'name': 'Cloud', 'type': 'hostkey', 'api_token': 'secret'})
+    resource = 'provisioning.resource.presets'
+    assert registry._claim_resource_refresh(provider['id'], resource, only_if_stale=True)
+    with registry.store.connect() as db:
+        db.execute('''UPDATE server_provider_resource_cache SET expires_at=?,refreshing_until=NULL
+            WHERE provider_id=? AND resource_type=?''',
+            ((datetime.now(timezone.utc)+timedelta(seconds=60)).isoformat(),provider['id'],resource))
+    # A caller whose stale read preceded publication must not claim another load.
+    assert not registry._claim_resource_refresh(provider['id'], resource, only_if_stale=True)
+    # Explicit metrics refreshes retain their forced-refresh behavior.
+    assert registry._claim_resource_refresh(provider['id'], resource)
