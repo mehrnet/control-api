@@ -27,7 +27,7 @@ def validate_path(path: str) -> None:
 
 
 def render(routes: list[dict]) -> str:
-    lines = ['worker_processes auto;', 'pid /tmp/nginx.pid;',
+    lines = ['worker_processes auto;', 'worker_rlimit_nofile 65536;', 'pid /tmp/nginx.pid;',
              'error_log /dev/stderr warn;',
              'events { worker_connections 8192; }', 'http {',
              '  access_log off;', '  server_tokens off;',
