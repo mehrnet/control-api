@@ -195,3 +195,39 @@ def test_pre_metering_history_is_charged_once_and_overlap_rejected(billing):
     with billing.store.connect() as db:
         db.execute("UPDATE panel_traffic_history SET cutoff_ms=? WHERE panel_id='premium'",(start+1,))
     with pytest.raises(RuntimeError,match='overlaps'):r.run()
+
+
+def test_dated_opening_balance_preserves_charges_and_reallocates_bonus(billing):
+    import runpy
+    from pathlib import Path
+    from o3_controller.customer_reconciliation import CustomerReconciliation
+    importer=runpy.run_path(str(Path(__file__).parents[1]/'ops/scripts/import_customer_opening_balance.py'))['import_opening']
+    billing.save_customer('fardad','Fardad',['premium'])
+    cutoff=int(time.time()*1000)//300000*300000-86400000
+    billing.store.ingest_traffic('edge',payload('a',0,0),cutoff-600000)
+    billing.store.ingest_traffic('edge',payload('a',0,10),cutoff-570000)
+    billing.store.ingest_traffic('edge',payload('a',0,20),cutoff+30000)
+    with billing.store.connect() as db:
+        db.execute('UPDATE traffic_meter_5m SET tx_bytes=CASE WHEN bucket_ms<? THEN ? ELSE ? END', (cutoff,10**12,18_200_000_000_000))
+    set_total(billing,'premium',19_200_000_000_000)
+    r=CustomerReconciliation(billing.store);r.initialize();r.run()
+    args=dict(account_id='fardad',panel_id='premium',cutoff_ms=cutoff,
+              settled_tb='33.1',cash='33.5',bonus='3.35')
+    preview=importer(billing.store,**args)
+    assert preview['resulting_cash']=='14.100000'
+    before=len(billing.read('fardad')['transactions'])
+    assert before==1
+    result=importer(billing.store,**args,apply=True)
+    assert result['status']=='applied'
+    wallet=billing.read('fardad')
+    assert wallet['wallet']['cash']=='14.100000'
+    assert wallet['wallet']['bonus']=='0.000000'
+    assert wallet['panel_charges'][0]['charged']=='24.000000'
+    assert wallet['panel_charges'][0]['bonus_consumed']=='3.350000'
+    count=len(wallet['transactions'])
+    assert importer(billing.store,**args,apply=True)['status']=='already_imported'
+    r.run()
+    assert len(billing.read('fardad')['transactions'])==count
+    set_total(billing,'premium',20_200_000_000_000)
+    r.run()
+    assert billing.read('fardad')['wallet']['cash']=='12.850000'
