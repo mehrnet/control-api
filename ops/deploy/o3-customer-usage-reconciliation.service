@@ -1,0 +1,7 @@
+[Unit]
+Description=Reconcile recorded O3 panel usage into customer wallets
+After=docker.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/o3-controller/reconcile-customer-usage.py
+TimeoutStartSec=120

@@ -69,3 +69,26 @@ customer pricing are configured.
 Responses have `Cache-Control: no-store, private`. Non-root cross-customer
 requests and every non-root adjustment are rejected. Authentication uses the
 existing bearer/session middleware. No new credentials are created.
+
+## Recorded-usage reconciliation
+
+The `customer-usage-reconciliation` worker runs each minute from a host systemd
+timer against the active deployment container. Each panel's canonical cumulative
+RX+TX bytes is charged independently at USD 1.25 / 1,000,000,000,000 bytes.
+The first run includes all retained `panel_traffic_totals` history, without
+resetting traffic counters. Future runs charge only the difference from the
+panel's previous cumulative monetary checkpoint. Multiplication uses integers;
+sub-microdollar remainder carries forward through cumulative calculation.
+
+Wallet, ledger, and panel checkpoint writes share one database transaction.
+Concurrent cycles serialize with PostgreSQL advisory/row locks or SQLite's
+immediate writer lock. Retry keys include the panel and old/new cumulative
+monetary checkpoints. Decreasing source counters and charged-panel ownership
+changes are rejected instead of creating automatic refunds or transferring debt.
+The worker never changes VPN client quotas, credentials, containers, or services.
+
+These are provisional recorded-usage charges: incomplete CDN metering remains
+visible, and hourly panel-counter snapshots are never summed into these totals.
+A later validated gap recovery can increase canonical totals once, which this
+reconciler then bills once. Never replace canonical lifetime totals with raw
+panel counters whose time windows overlap.
