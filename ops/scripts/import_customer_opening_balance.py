@@ -25,12 +25,14 @@ def import_opening(store, *, account_id, panel_id, cutoff_ms, settled_tb,
     existing = store.controller_setting(marker)
     if existing:
         return {'status': 'already_imported', 'import': existing}
-    if {p['panel_id'] for p in balances.panels(account_id)} != {panel_id}:
-        raise ValueError('this importer requires one panel per customer')
+    panel_ids = {p['panel_id'] for p in balances.panels(account_id)}
+    if panel_id not in panel_ids:
+        raise ValueError('panel does not belong to this customer')
     with store.connect() as db:
         if store.is_postgres:
             db.execute("SELECT pg_advisory_xact_lock(hashtext('customer-billing-profiles'))")
-            db.execute('SELECT pg_advisory_xact_lock(hashtext(?))', ('customer-usage:' + panel_id,))
+            for pid in sorted(panel_ids):
+                db.execute('SELECT pg_advisory_xact_lock(hashtext(?))', ('customer-usage:' + pid,))
         else:
             db.execute('BEGIN IMMEDIATE')
         # Check durable import identity again after writer admission.
@@ -56,10 +58,18 @@ def import_opening(store, *, account_id, panel_id, cutoff_ms, settled_tb,
             raise ValueError('post-cutoff usage exceeds charged lifetime usage')
         post_units = post_bytes * 1_250_000 // 10**12
         pre_units = int(checkpoint['charged_units']) - post_units
+        other_panel_charges = {}
+        for pid in sorted(panel_ids - {panel_id}):
+            other = db.execute('SELECT * FROM customer_usage_checkpoints WHERE panel_id=?', (pid,)).fetchone()
+            if not other or other['account_id'] != account_id or int(other['last_sample_ms']) >= cutoff_ms:
+                raise ValueError('additional panels with post-cutoff usage require chronological bonus allocation')
+            pre_units += int(other['charged_units'])
+            other_panel_charges[pid] = money(int(other['charged_units']))
         correction = pre_units - paid_units
         consumed_bonus = min(bonus_units, post_units)
         effective = datetime.fromtimestamp(cutoff_ms / 1000, timezone.utc).isoformat()
-        report = {'account_id': account_id, 'panel_id': panel_id,
+        report = {'account_id': account_id, 'panel_id': panel_id, 'panel_ids': sorted(panel_ids),
+                  'other_panels_pre_cutoff_charges': other_panel_charges,
                   'effective_at': effective, 'settled_tb': settled_tb,
                   'settlement_credit': money(paid_units), 'opening_cash': money(cash_units),
                   'opening_bonus': money(bonus_units), 'pre_cutoff_recorded_charges': money(pre_units),

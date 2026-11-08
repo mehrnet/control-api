@@ -231,3 +231,24 @@ def test_dated_opening_balance_preserves_charges_and_reallocates_bonus(billing):
     set_total(billing,'premium',20_200_000_000_000)
     r.run()
     assert billing.read('fardad')['wallet']['cash']=='12.850000'
+
+
+def test_opening_balance_includes_inactive_sibling_panel_history(billing):
+    import runpy
+    from pathlib import Path
+    from o3_controller.customer_reconciliation import CustomerReconciliation
+    importer=runpy.run_path(str(Path(__file__).parents[1]/'ops/scripts/import_customer_opening_balance.py'))['import_opening']
+    cutoff=int(time.time()*1000)//300000*300000-86400000
+    billing.store.ingest_traffic('edge',payload('a',0,0),cutoff-600000)
+    billing.store.ingest_traffic('edge',payload('a',0,10),cutoff-570000)
+    set_total(billing,'premium',10**12)
+    set_total(billing,'fardad',2*10**12)
+    with billing.store.connect() as db:
+        db.execute("UPDATE panel_traffic_totals SET last_seen_ms=? WHERE panel_id='fardad'",(cutoff-1,))
+    r=CustomerReconciliation(billing.store);r.initialize();r.run()
+    result=importer(billing.store,account_id='fardad',panel_id='premium',cutoff_ms=cutoff,
+                   settled_tb='37',cash='100',bonus='20',apply=True)
+    assert result['pre_cutoff_recorded_charges']=='3.750000'
+    assert result['other_panels_pre_cutoff_charges']=={'fardad':'2.500000'}
+    assert billing.read('fardad')['wallet']['cash']=='100.000000'
+    assert billing.read('fardad')['wallet']['bonus']=='20.000000'
