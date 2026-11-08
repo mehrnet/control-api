@@ -61,7 +61,8 @@ return routes via their managed Docker addresses. A 30-second timer refreshes
 these after container replacement; selecting these outbounds before refresh
 fails instead of silently using direct egress. This is operational scaffolding;
 it still needs integration with agent container lifecycle and desired state.
-No panel template has been changed to select these source addresses yet.
+Country-specific panel templates now select these addresses; existing direct
+inbounds retain their original routing.
 
 Stopping the service removes interfaces, aliases, return routes and its firewall
 table. Source/mark policy rules and an unreachable fallback remain intentionally,
@@ -92,25 +93,27 @@ every US/FR link. Short canary download measurements: US 98 Mbps single-flow and
 187 Mbps across four flows; FR 289 Mbps single-flow and 421 Mbps across four flows.
 These are burst tests, not sustained capacity guarantees. Services are persistent,
 rollout rollback timers were cancelled after verification, and test listeners removed.
-The `/p/.../us|fr|nl` dispatcher and country-specific panel inbounds are a later
-step and have not been deployed by this rollout.
+Country ingress and public subscription hosts are deployed as described below.
 
-## Private country paths staged, 2026-11-08
+## Country paths, 2026-11-08
 
 The controller now accepts `/p/<opaque-panel-id>/us/`, `/fr/` and `/nl/`.
 Each maps to a separate panel-owned `bcdn-us`, `bcdn-fr` or `bcdn-nl` listener
 and a source-bound IPv4 freedom outbound. The existing direct prefix is retained.
-No country DNS records, public subscription hosts or version bumps were published.
+Public country hosts were subsequently published as documented below; automatic
+subscription-version updates remain paused.
 
 | Panel | Opaque ID | US / FR / NL private listener ports |
 |---|---|---|
+| AEX | u2qvbj | 48101 / 48201 / 48301 |
+| Premium | yh5ihd | 48105 / 48205 / 48305 |
 | Netping | l03swy | 48104 / 48204 / 48304 |
 | Fardad | f74q3c | 48102 / 48202 / 48302 |
 | N9NE | ga8yqh | 48103 / 48203 / 48303 |
 | Sanly | kqt1kt | 48106 / 48206 / 48306 |
 | Kovira | ztxjb0 | 48108 / 48208 / 48308 |
 
-All 90 authenticated path checks passed: five panels × three countries × six
+Initial private validation passed 90 path checks: five panels × three countries × six
 physical servers. Detailed private results and pre-change backups are retained
 on the controller under `data/bcdn-country-rollout-20261108/`; the durable
 `bcdn_country_rollout` setting and audit events describe readiness.
@@ -150,3 +153,8 @@ Cloudflare and exported subscriptions were read back: 24 unique shared A records
 and 168 matching customer CNAME/host configurations across seven panels. Private
 backups and verification records are under controller data directory
 `bcdn-country-publication-20261108/`.
+
+All 126 country path checks were verified across seven panels and six physical
+servers. The first pass had 125 successes and one AEX/NL timeout on the Swiss
+6lmz server; that exact path passed its targeted recheck. Initial and retry
+results are retained separately. Temporary validation users were removed.
