@@ -7,13 +7,16 @@ import re
 KEY = 'bcdn_ingress'
 NAME = 'o3-bcdn-ingress'
 TAG = 'bcdn-direct'
+COUNTRIES = {'us': 1, 'fr': 2, 'nl': 3}
 
 
 def inbound(port: int, path: str) -> dict:
     validate_path(path)
     if not 1024 <= port <= 65535:
         raise ValueError('invalid inbound port')
-    return {'tag': TAG, 'listen': '0.0.0.0', 'port': port, 'protocol': 'vless',
+    country = path.rstrip('/').split('/')[-1]
+    tag = 'bcdn-' + country if country in COUNTRIES else TAG
+    return {'tag': tag, 'listen': '0.0.0.0', 'port': port, 'protocol': 'vless',
             'settings': {'clients': [], 'decryption': 'none'},
             'streamSettings': {'network': 'xhttp', 'security': 'none',
                                'xhttpSettings': {'path': path, 'mode': 'packet-up',
@@ -22,8 +25,19 @@ def inbound(port: int, path: str) -> dict:
 
 
 def validate_path(path: str) -> None:
-    if not re.fullmatch(r'/p/[a-z0-9]{4,32}/', path):
+    if not re.fullmatch(r'/p/[a-z0-9]{4,32}/(?:(?:us|fr|nl)/)?', path):
         raise ValueError('ingress path must contain an opaque panel ID')
+
+
+def country_route(route: dict, country: str) -> dict:
+    """Derive an isolated listener without changing the existing direct route."""
+    if country not in COUNTRIES or not re.fullmatch(r'/p/[a-z0-9]{4,32}/', route['path']):
+        raise ValueError('country route requires a direct panel path')
+    port = int(route['port']) + 100 * COUNTRIES[country]
+    result = {**route, 'path': route['path'] + country + '/', 'port': port,
+              'country': country, 'tag': 'bcdn-' + country}
+    inbound(port, result['path'])
+    return result
 
 
 def render(routes: list[dict]) -> str:
@@ -109,7 +123,8 @@ def compile_state(state: dict, config: dict, ipv4: str) -> None:
 
 
 def is_ingress_inbound(value: dict) -> bool:
-    if value.get('tag') != TAG and value.get('remark') != TAG:
+    tags = {TAG, *('bcdn-' + country for country in COUNTRIES)}
+    if value.get('tag') not in tags and value.get('remark') not in tags:
         return False
     stream = value.get('streamSettings') or {}
     if isinstance(stream, str):

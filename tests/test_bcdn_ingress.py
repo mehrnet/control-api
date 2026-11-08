@@ -67,3 +67,39 @@ def test_native_ingress_inbound_recognized_without_subscription_host():
     assert is_ingress_inbound(row)
     assert not is_ingress_inbound({**row, 'remark': 'other'})
     assert not is_ingress_inbound({**row, 'protocol': 'vmess'})
+
+
+def test_country_paths_are_distinct_and_preserve_direct_listener():
+    from o3_controller.bcdn_ingress import country_route
+    direct = {'path': '/p/abcd12/', 'port': 48004, 'ipv4': '172.31.0.13'}
+    rows = [country_route(direct, country) for country in ['us', 'fr', 'nl']]
+    assert [r['port'] for r in rows] == [48104, 48204, 48304]
+    text = render([direct, *rows])
+    for row in rows:
+        assert 'location ^~ ' + row['path'] in text
+        assert is_ingress_inbound(inbound(row['port'], row['path']))
+    assert 'location ^~ /p/abcd12/' in text
+    for path in ['/p/abcd12/xx/', '/p/abcd12/us/fr/', '/p/abcd12/../']:
+        with pytest.raises(ValueError):
+            inbound(48104, path)
+
+
+def test_country_core_preserves_api_security_and_is_idempotent():
+    from o3_controller.bcdn_country import configure
+    core = {'inbounds': [inbound(48004, '/p/abcd12/')],
+            'outbounds': [{'tag': 'direct', 'protocol': 'freedom'},
+                          {'tag': 'blocked', 'protocol': 'blackhole'}],
+            'routing': {'rules': [
+                {'inboundTag': ['API_INBOUND'], 'outboundTag': 'API'},
+                {'ip': ['geoip:private'], 'outboundTag': 'blocked'},
+                {'network': 'tcp,udp', 'outboundTag': 'blocked'}]}}
+    before = copy.deepcopy(core)
+    route = {'path': '/p/abcd12/', 'port': 48004}
+    result = configure(core, route, 4)
+    assert core == before and configure(result, route, 4) == result
+    assert result['routing']['rules'][:2] == core['routing']['rules'][:2]
+    assert result['routing']['rules'][-1] == core['routing']['rules'][-1]
+    assert [o['sendThrough'] for o in result['outbounds'][2:]] == ['10.204.1.4', '10.204.2.4', '10.204.3.4']
+    result['outbounds'][-1]['sendThrough'] = '0.0.0.0'
+    with pytest.raises(ValueError):
+        configure(result, route, 4)
