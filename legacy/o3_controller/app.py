@@ -82,6 +82,7 @@ from .host_management_workflow import HostManagementWorkflow
 from .job_runner import execute_claimed_job
 from .operation_api import job_filters, operation_filters
 from .public_api import public_health, public_panels, public_plans
+from .customer_balance_api import register_customer_balance_api
 from .admin_read_models import build_intent_divergence
 from .drill_monitor import monitor_recovery_drills
 from .admin_system import build_admin_system
@@ -540,6 +541,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if path in {
             "/app/api/v1/account", "/app/api/v1/overview", "/app/api/v1/panels",
             "/app/api/v1/routing", "/app/api/v1/traffic/live",
+            "/app/api/v1/billing", "/app/api/v1/billing/usage",
         }:
             return
         if path == "/app/api/v1/flow-modules" or path.startswith("/app/api/v1/flows"):
@@ -3609,6 +3611,10 @@ exec sudo "$tmp"
         if principal.get("role") != "root":
             raise HTTPException(status_code=403, detail="root account required")
         return principal
+
+    register_customer_balance_api(
+        app, prefix, store, require_account_session, require_root_session, settings.account_id,
+    )
 
     def flow_connections(principal: dict[str, Any]) -> list[dict[str, Any]]:
         """Project only resources the principal can bind into a flow.

@@ -1,0 +1,71 @@
+# Customer balances in the current controller
+
+Billing customers are distinct from VPN subscribers and from login credentials.
+One customer owns one or more panels; each panel has exactly one billing owner.
+A customer can optionally link an existing scoped MehrControl login. Its grants
+must cover every linked panel. AEX can therefore share one wallet across AEX and
+Aedark-tun; Fardad can share one across Fardad and Premium.
+
+Root manages customers and their balances from Account. Scoped users can read
+only their linked wallet, ledger, and panel usage. They cannot change money.
+
+## Accounting
+
+The wallet starts at zero in USD. All values use signed integer millionths;
+HTTP money values are decimal strings with six decimal places. No floating-point
+money calculations occur. There are no assumed opening balances or prices.
+
+Every adjustment has a required reason, actor, timestamp, and client-generated
+idempotency key. Retrying the same key and payload returns the existing entry;
+changing the payload with the same key is rejected. PostgreSQL row locks and
+SQLite immediate transactions serialize updates. Ledger insertion and wallet
+updates commit together.
+
+- `credit`: manual cash top-up.
+- `debit`: manual cash removal/correction; cash may become negative.
+- `bonus_credit`: add promotional credit.
+- `bonus_debit`: remove available promotional credit; bonus cannot be negative.
+- `charge`: consume bonus first, then cash, including negative cash if needed.
+
+Cash below zero means `in-debt`; otherwise status is `green`. This status does
+not suspend servers, subscriptions, or panel clients. No payment gateway,
+automatic deposit bonus, bonus expiry, automatic charging, or inferred traffic
+price is enabled by this patch. Manual charges can optionally name one of the
+customer's panels. Do not mix currencies within a wallet.
+
+The wallet ledger is the accounting audit trail. Corrections are new entries;
+existing entries are not edited or deleted. The API returns the latest 100
+transactions and explicitly identifies that limit.
+
+## Usage evidence
+
+Hour/day/week/30-day-month charts aggregate the existing `traffic_meter_5m`
+edge-accounted deltas only, with 5-minute/hour/6-hour display buckets. They do not
+sum raw data and rollups together and never add overlapping panel-node counter
+snapshots. Per-panel lifetime totals use `panel_traffic_totals` and expose their
+last sample timestamps. There is no new polling of external panels on dashboard
+requests.
+
+Coverage is explicitly incomplete: the current CDN listeners are not all
+represented by these edge meters, the hourly panel-counter audit is not a
+billing reconciliation, and that audit's Kovira `/api/nodes` request fails.
+These graphs are recorded usage, not proof of total billable CDN consumption.
+Automatic usage charging remains disabled until authoritative metering and
+customer pricing are configured.
+
+## API
+
+- `GET /app/api/v1/billing`: own wallet and recent ledger.
+- `GET /app/api/v1/billing?account_id=...`: root inspection of a customer.
+- `GET /app/api/v1/admin/billing`: root customer/wallet overview.
+- `POST /app/api/v1/admin/billing/customers`: root customer assignment.
+  Body: `account_id`, `name`, `panel_ids`, optional `login_account_id`.
+- `POST /app/api/v1/admin/billing/{account_id}/adjustments`: root adjustment.
+  Body: `kind`, positive decimal-string `amount`, `reason`, `idempotency_key`,
+  optional `panel_id`.
+- `GET /app/api/v1/billing/usage?range=hour|day|week|month`: scoped usage.
+  Root may select `account_id`; `panel_id` must belong to that customer.
+
+Responses have `Cache-Control: no-store, private`. Non-root cross-customer
+requests and every non-root adjustment are rejected. Authentication uses the
+existing bearer/session middleware. No new credentials are created.
