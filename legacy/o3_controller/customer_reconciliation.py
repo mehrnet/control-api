@@ -15,13 +15,6 @@ class CustomerReconciliation:
 
     def initialize(self):
         self.balances.initialize()
-        with self.store.connect() as db:
-            db.executescript('''CREATE TABLE IF NOT EXISTS customer_usage_checkpoints (
-                panel_id TEXT PRIMARY KEY, account_id TEXT NOT NULL,
-                charged_bytes BIGINT NOT NULL DEFAULT 0,
-                charged_units BIGINT NOT NULL DEFAULT 0,
-                last_sample_ms BIGINT, reconciled_at TEXT NOT NULL
-            );''')
 
     def run(self):
         started = time.monotonic()
