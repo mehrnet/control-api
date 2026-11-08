@@ -269,7 +269,7 @@ class CustomerBalances:
                     FROM traffic_meter_5m WHERE edge_accounted=1 AND bucket_ms>=? AND bucket_ms<=?
                     AND panel_id IN (''' + placeholders + ''') GROUP BY 1 ORDER BY 1''',
                     (step, step, start, end, *ids)).fetchall()
-                totals = {r['panel_id']: dict(r) for r in db.execute(
+                totals = {r['panel_id']: {**dict(r), 'rx_bytes': int(r['rx_bytes']), 'tx_bytes': int(r['tx_bytes'])} for r in db.execute(
                     '''SELECT t.panel_id,t.rx_bytes+coalesce(h.rx,0) AS rx_bytes,
                         t.tx_bytes+coalesce(h.tx,0) AS tx_bytes,t.last_seen_ms
                         FROM panel_traffic_totals t LEFT JOIN (
