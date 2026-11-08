@@ -60,7 +60,7 @@ def render(routes: list[dict]) -> str:
 
 BOOTSTRAP = '''#!/bin/sh
 set -eu
-conf=/etc/o3-ingress/nginx.conf
+conf=/var/lib/o3-node/nginx.conf
 nginx -t -c "$conf"
 nginx -c "$conf"
 previous=$(sha256sum "$conf")
@@ -93,8 +93,8 @@ def compile_state(state: dict, config: dict, ipv4: str) -> None:
     text = render(routes)
     state['containers'].append({
         'name': NAME, 'panel_id': 'o3-ingress', 'image': image, 'ipv4': ipv4,
-        'mounts': [{'source': f'/var/lib/o3/{NAME}', 'target': '/etc/o3-ingress'}],
-        'entrypoint': '/bin/sh', 'command': ['/etc/o3-ingress/start.sh'],
+        'mounts': [{'source': f'/var/lib/o3/{NAME}', 'target': '/var/lib/o3-node'}],
+        'entrypoint': '/bin/sh', 'command': ['/var/lib/o3-node/start.sh'],
         'health_tcp_port': 8080, 'health_timeout_seconds': 60,
         'pull': 'if-not-present', 'recreate': True,
     })
