@@ -252,3 +252,23 @@ def test_opening_balance_includes_inactive_sibling_panel_history(billing):
     assert result['other_panels_pre_cutoff_charges']=={'fardad':'2.500000'}
     assert billing.read('fardad')['wallet']['cash']=='100.000000'
     assert billing.read('fardad')['wallet']['bonus']=='20.000000'
+
+
+def test_wallet_panel_rows_are_billed_checkpoints_not_live_usage(billing):
+    from o3_controller.customer_reconciliation import CustomerReconciliation
+    runner=CustomerReconciliation(billing.store);runner.initialize()
+    set_total(billing,'premium',10**12)
+    initial=billing.read('fardad')['wallet']
+    assert all(p['billed_bytes'] is None for p in initial['panels'])
+    runner.run()
+    before=billing.read('fardad')['wallet']
+    panel=next(p for p in before['panels'] if p['panel_id']=='premium')
+    assert panel['billed_bytes']==10**12 and panel['charged']=='1.250000'
+    assert panel['reconciled_at']
+    set_total(billing,'premium',2*10**12)
+    # New telemetry cannot change the Account card before billing commits.
+    assert billing.read('fardad')['wallet']==before
+    runner.run()
+    after=billing.read('fardad')['wallet']
+    assert after['cash']=='-2.500000'
+    assert next(p for p in after['panels'] if p['panel_id']=='premium')['billed_bytes']==2*10**12

@@ -102,3 +102,16 @@ an opening-baseline correction. Preserve all recorded lifetime charges when
 importing payments. `correct_customer_opening_import.py` appends an idempotent
 reversal of a mistaken baseline credit/debit; it never deletes usage, payments,
 bonus allocations, or the original import evidence.
+
+## Account-card snapshot consistency
+
+Account cards use `wallet.panels[].billed_bytes`, `charged`, and `reconciled_at`
+from `customer_usage_checkpoints`. The wallet balance and all panel checkpoints
+are read in one SQL statement (one PostgreSQL MVCC snapshot). Fresh telemetry
+cannot advance a card's usage before the corresponding charge commits. Panels
+without a checkpoint display "Not reconciled yet", never an invented zero.
+
+The root customer list and `GET /billing?summary=true` avoid ledger-history and
+charge aggregation. One response supplies the whole card; there is no per-card
+live usage polling. The UI refreshes this compiled snapshot every minute.
+Panel overview/monitoring pages retain their independent live measurements.

@@ -55,6 +55,12 @@ class CustomerBalances:
                 CREATE TABLE IF NOT EXISTS customer_billing_panels (
                     account_id TEXT NOT NULL, panel_id TEXT PRIMARY KEY
                 );
+                CREATE TABLE IF NOT EXISTS customer_usage_checkpoints (
+                    panel_id TEXT PRIMARY KEY, account_id TEXT NOT NULL,
+                    charged_bytes BIGINT NOT NULL DEFAULT 0,
+                    charged_units BIGINT NOT NULL DEFAULT 0,
+                    last_sample_ms BIGINT, reconciled_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS customer_wallets (
                     account_id TEXT PRIMARY KEY, currency TEXT NOT NULL DEFAULT 'USD',
                     cash_units BIGINT NOT NULL DEFAULT 0,
@@ -88,7 +94,7 @@ class CustomerBalances:
     def customers(self) -> list[dict]:
         with self.store.connect() as db:
             rows = db.execute('SELECT * FROM customer_billing_profiles ORDER BY name,account_id').fetchall()
-        return [{**dict(r), 'wallet': self.read(r['account_id'])['wallet']} for r in rows]
+        return [{**dict(r), 'wallet': self.read(r['account_id'], include_history=False)['wallet']} for r in rows]
 
     def save_customer(self, account_id: str, name: str, panel_ids: list[str], login_id: str | None = None) -> dict:
         import re
@@ -141,13 +147,13 @@ class CustomerBalances:
                               (account_id,)).fetchall()
         return [dict(r) for r in rows]
 
-    def _wallet(self, account_id: str, row, *, root: bool = False) -> dict:
+    def _wallet(self, account_id: str, row, *, root: bool = False, panels=None) -> dict:
         row = dict(row) if row else {}
         cash, bonus = int(row.get('cash_units', 0)), int(row.get('bonus_units', 0))
         return {'account_id': account_id, 'currency': row.get('currency', 'USD'),
                 'cash': money(cash), 'bonus': money(bonus), 'available': money(cash + bonus),
                 'status': 'in-debt' if cash < 0 else 'green',
-                'panels': self.panels(account_id, root=root), 'metering_complete': False,
+                'panels': self.panels(account_id, root=root) if panels is None else panels, 'metering_complete': False,
                 'updated_at': row.get('updated_at')}
 
     @staticmethod
@@ -160,20 +166,35 @@ class CustomerBalances:
         value['amount'] = money(int(value.pop('amount_units')))
         return value
 
-    def read(self, account_id: str, *, root: bool = False) -> dict:
+    def read(self, account_id: str, *, root: bool = False, include_history: bool = True) -> dict:
+        # One SQL statement is one PostgreSQL MVCC snapshot: never combine
+        # a newer usage checkpoint with an older wallet balance (or vice versa).
         with self.store.connect() as db:
-            row = db.execute('SELECT * FROM customer_wallets WHERE account_id=?', (account_id,)).fetchone()
+            snapshot = [dict(r) for r in db.execute("""SELECT w.currency,w.cash_units,w.bonus_units,w.updated_at,
+                p.panel_id,p.name,c.charged_bytes,c.charged_units,c.last_sample_ms,c.reconciled_at
+                FROM (SELECT ? AS account_id) owner
+                LEFT JOIN customer_wallets w ON w.account_id=owner.account_id
+                LEFT JOIN customer_billing_panels m ON m.account_id=owner.account_id
+                LEFT JOIN panel_registry p ON p.panel_id=m.panel_id
+                LEFT JOIN customer_usage_checkpoints c ON c.panel_id=p.panel_id AND c.account_id=owner.account_id
+                ORDER BY p.panel_id""", (account_id,))]
+            row = snapshot[0] if snapshot and snapshot[0]['cash_units'] is not None else None
+            billed_panels = [{'panel_id': r['panel_id'], 'name': r['name'],
+                'billed_bytes': int(r['charged_bytes']) if r['charged_bytes'] is not None else None,
+                'charged': money(int(r['charged_units'])) if r['charged_units'] is not None else None,
+                'last_sample_ms': r['last_sample_ms'], 'reconciled_at': r['reconciled_at']}
+                for r in snapshot if r['panel_id'] is not None]
             history = db.execute('''SELECT * FROM customer_balance_ledger
-                WHERE account_id=? ORDER BY created_at DESC,id DESC LIMIT 100''', (account_id,)).fetchall()
+                WHERE account_id=? ORDER BY created_at DESC,id DESC LIMIT 100''', (account_id,)).fetchall() if include_history else []
         with self.store.connect() as db:
             charges = [dict(r) for r in db.execute('''SELECT panel_id,sum(amount_units) AS units,
                 sum(-cash_delta) AS cash_units,sum(-bonus_delta) AS bonus_units
                 FROM customer_balance_ledger WHERE account_id=? AND kind='charge'
-                GROUP BY panel_id''', (account_id,))]
+                GROUP BY panel_id''', (account_id,))] if include_history else []
         return {'panel_charges': [{'panel_id': r['panel_id'], 'charged': money(int(r['units'])),
                                   'cash_consumed': money(int(r['cash_units'])),
                                   'bonus_consumed': money(int(r['bonus_units']))} for r in charges],
-                'wallet': self._wallet(account_id, row, root=root),
+                'wallet': self._wallet(account_id, row, root=root, panels=billed_panels),
                 'transactions': [self.transaction(r) for r in history],
                 'transaction_limit': 100,
                 'automatic_charging_enabled': bool(self.store.controller_setting('customer_usage_billing', {}).get('enabled')),

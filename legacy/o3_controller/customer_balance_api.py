@@ -27,10 +27,10 @@ def register_customer_balance_api(app, prefix, store, require_account, require_r
         return JSONResponse(value, headers={'Cache-Control': 'no-store, private'})
 
     @app.get(prefix + '/api/v1/billing')
-    def billing(request: Request, account_id: str | None = None):
+    def billing(request: Request, account_id: str | None = None, summary: bool = False):
         principal = require_account(request)
         target = selected(principal, account_id)
-        return response(balances.read(target, root=target == root_id))
+        return response(balances.read(target, root=target == root_id, include_history=not summary))
 
     @app.get(prefix + '/api/v1/billing/usage')
     def usage(request: Request, range: str = 'day', account_id: str | None = None,
