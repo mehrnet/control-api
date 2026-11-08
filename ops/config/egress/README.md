@@ -115,9 +115,10 @@ physical servers. Detailed private results and pre-change backups are retained
 on the controller under `data/bcdn-country-rollout-20261108/`; the durable
 `bcdn_country_rollout` setting and audit events describe readiness.
 
-AEX and Premium are pending scoped Marzban update support. The stock core-update
-endpoint interrupted an established Netping-only test stream. Premium also has
-connected non-O3 nodes, which must remain untouched. Neither core was modified.
+AEX and Premium were subsequently enabled after the operator explicitly accepted
+automatic Xray restarts/disconnects following core updates. Existing inbound, node
+address and node settings were preserved; only the country definitions were added.
+All seven panels now publish four variants for each of six locations (24 per panel).
 
 Apply nginx changes with `reconcile_zone(..., register_nodes=False,
 material_containers=('o3-bcdn-ingress',))`, under the server maintenance lease.
@@ -126,3 +127,26 @@ specifications, public routes, registration files and plan ownership. Merely
 editing/reloading nginx is insufficient: agent convergence restores its desired
 material. A full rebuild may contain unrelated inventory changes and must not be
 used as an ingress-only deployment shortcut.
+
+## Published MCI top-24 allocation
+
+The first 24 unique addresses in `~/Code/bunnycdn/IPS.MCI.txt` back exactly 24
+shared, unproxied A records. The existing DE/FI/CH assignments already belonged
+to this set and were retained. New per-panel addresses remain four-character
+hexadecimal CNAMEs. Each panel exports 24 distinct addresses; NL/FR/US use their
+dedicated country paths and distribute entry origins across the six physical
+servers. Existing automatic subscription-version updates remain paused.
+
+| Shared records | IPv4 addresses in variant order (1–4) |
+|---|---|
+| de1–de4.bcdn.w4r.app | 79.127.216.66, 144.76.236.44, 88.198.57.50, 185.131.64.122 |
+| fi1–fi4.bcdn.w4r.app | 138.199.36.10, 138.199.36.11, 144.76.65.213, 178.63.2.112 |
+| ch1–ch4.bcdn.w4r.app | 5.9.99.73, 185.229.190.147, 78.46.69.199, 207.211.214.145 |
+| nl1–nl4.bcdn.w4r.app | 78.46.92.118, 185.131.64.123, 185.131.64.125, 84.17.46.49 |
+| fr1–fr4.bcdn.w4r.app | 172.255.253.140, 79.127.165.49, 88.99.95.221, 84.17.59.119 |
+| us1–us4.bcdn.w4r.app | 79.127.204.113, 185.152.64.17, 79.127.237.104, 143.244.38.134 |
+
+Cloudflare and exported subscriptions were read back: 24 unique shared A records
+and 168 matching customer CNAME/host configurations across seven panels. Private
+backups and verification records are under controller data directory
+`bcdn-country-publication-20261108/`.
