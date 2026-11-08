@@ -28,9 +28,9 @@ updates commit together.
 - `charge`: consume bonus first, then cash, including negative cash if needed.
 
 Cash below zero means `in-debt`; otherwise status is `green`. This status does
-not suspend servers, subscriptions, or panel clients. No payment gateway,
-automatic deposit bonus, bonus expiry, automatic charging, or inferred traffic
-price is enabled by this patch. Manual charges can optionally name one of the
+not suspend servers, subscriptions, or panel clients. No payment gateway, automatic deposit bonus, or bonus expiry is enabled.
+The recorded-usage reconciliation policy below enables the operator-authorized
+USD 1.25/TB rate; missing usage is never inferred. Manual charges can optionally name one of the
 customer's panels. Do not mix currencies within a wallet.
 
 The wallet ledger is the accounting audit trail. Corrections are new entries;
@@ -50,8 +50,9 @@ Coverage is explicitly incomplete: the current CDN listeners are not all
 represented by these edge meters, the hourly panel-counter audit is not a
 billing reconciliation, and that audit's Kovira `/api/nodes` request fails.
 These graphs are recorded usage, not proof of total billable CDN consumption.
-Automatic usage charging remains disabled until authoritative metering and
-customer pricing are configured.
+Automatic usage charges apply only to retained canonical edge totals and
+audited nonoverlapping pre-metering history. Coverage warnings remain visible
+until authoritative CDN metering is complete.
 
 ## API
 

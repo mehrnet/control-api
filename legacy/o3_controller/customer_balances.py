@@ -270,8 +270,12 @@ class CustomerBalances:
                     AND panel_id IN (''' + placeholders + ''') GROUP BY 1 ORDER BY 1''',
                     (step, step, start, end, *ids)).fetchall()
                 totals = {r['panel_id']: dict(r) for r in db.execute(
-                    'SELECT panel_id,rx_bytes,tx_bytes,last_seen_ms FROM panel_traffic_totals '
-                    'WHERE panel_id IN (' + placeholders + ')', ids)}
+                    '''SELECT t.panel_id,t.rx_bytes+coalesce(h.rx,0) AS rx_bytes,
+                        t.tx_bytes+coalesce(h.tx,0) AS tx_bytes,t.last_seen_ms
+                        FROM panel_traffic_totals t LEFT JOIN (
+                            SELECT panel_id,sum(rx_bytes) AS rx,sum(tx_bytes) AS tx
+                            FROM panel_traffic_history GROUP BY panel_id
+                        ) h ON h.panel_id=t.panel_id WHERE t.panel_id IN (''' + placeholders + ')', ids)}
         charges = {r['panel_id']: r for r in self.read(account_id, root=root)['panel_charges']}
         series = [{k: int(r[k] or 0) for k in ('at_ms', 'rx_bytes', 'tx_bytes')} for r in points]
         return {'range': view, 'start_ms': start, 'end_ms': end, 'bucket_ms': step,
