@@ -2171,7 +2171,8 @@ class ServerProviderRegistry:
             )}},
         }
 
-    def _claim_resource_refresh(self, provider_id: str, resource_type: str) -> bool:
+    def _claim_resource_refresh(self, provider_id: str, resource_type: str,
+                                *, only_if_stale: bool = False) -> bool:
         now = datetime.now(timezone.utc)
         now_text = now.isoformat()
         lease = (now + timedelta(seconds=self.PROVISIONING_REFRESH_LEASE_SECONDS)).isoformat()
@@ -2183,8 +2184,9 @@ class ServerProviderRegistry:
             cursor = db.execute("""UPDATE server_provider_resource_cache
                 SET refreshing_until=?,last_attempt_at=?
                 WHERE provider_id=? AND resource_type=?
-                  AND (refreshing_until IS NULL OR refreshing_until<=?)""",
-                (lease, now_text, provider_id, resource_type, now_text))
+                  AND (refreshing_until IS NULL OR refreshing_until<=?)
+                  AND (?=0 OR expires_at IS NULL OR expires_at<=?)""",
+                (lease, now_text, provider_id, resource_type, now_text, int(only_if_stale), now_text))
             return cursor.rowcount == 1
 
     def _demand_cached(self, provider_id: str, resource_type: str,
@@ -2215,7 +2217,7 @@ class ServerProviderRegistry:
                     and (datetime.now(timezone.utc) - attempted).total_seconds()
                     < self.PROVISIONING_FAILURE_COOLDOWN_SECONDS):
                 raise ServerProviderError(str(current["last_error"]))
-            if self._claim_resource_refresh(provider_id, resource_type):
+            if self._claim_resource_refresh(provider_id, resource_type, only_if_stale=True):
                 break
             if time.monotonic() >= deadline:
                 raise ServerProviderError("Provider catalog refresh is still in progress")

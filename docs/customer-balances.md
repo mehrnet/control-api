@@ -93,3 +93,12 @@ visible, and hourly panel-counter snapshots are never summed into these totals.
 A later validated gap recovery can increase canonical totals once, which this
 reconciler then bills once. Never replace canonical lifetime totals with raw
 panel counters whose time windows overlap.
+
+## Payments versus dated opening snapshots
+
+A paid traffic settlement plus later cash/bonus top-ups does not waive usage
+before the top-up date. Only an explicitly confirmed opening balance authorizes
+an opening-baseline correction. Preserve all recorded lifetime charges when
+importing payments. `correct_customer_opening_import.py` appends an idempotent
+reversal of a mistaken baseline credit/debit; it never deletes usage, payments,
+bonus allocations, or the original import evidence.
