@@ -94,3 +94,35 @@ These are burst tests, not sustained capacity guarantees. Services are persisten
 rollout rollback timers were cancelled after verification, and test listeners removed.
 The `/p/.../us|fr|nl` dispatcher and country-specific panel inbounds are a later
 step and have not been deployed by this rollout.
+
+## Private country paths staged, 2026-11-08
+
+The controller now accepts `/p/<opaque-panel-id>/us/`, `/fr/` and `/nl/`.
+Each maps to a separate panel-owned `bcdn-us`, `bcdn-fr` or `bcdn-nl` listener
+and a source-bound IPv4 freedom outbound. The existing direct prefix is retained.
+No country DNS records, public subscription hosts or version bumps were published.
+
+| Panel | Opaque ID | US / FR / NL private listener ports |
+|---|---|---|
+| Netping | l03swy | 48104 / 48204 / 48304 |
+| Fardad | f74q3c | 48102 / 48202 / 48302 |
+| N9NE | ga8yqh | 48103 / 48203 / 48303 |
+| Sanly | kqt1kt | 48106 / 48206 / 48306 |
+| Kovira | ztxjb0 | 48108 / 48208 / 48308 |
+
+All 90 authenticated path checks passed: five panels × three countries × six
+physical servers. Detailed private results and pre-change backups are retained
+on the controller under `data/bcdn-country-rollout-20261108/`; the durable
+`bcdn_country_rollout` setting and audit events describe readiness.
+
+AEX and Premium are pending scoped Marzban update support. The stock core-update
+endpoint interrupted an established Netping-only test stream. Premium also has
+connected non-O3 nodes, which must remain untouched. Neither core was modified.
+
+Apply nginx changes with `reconcile_zone(..., register_nodes=False,
+material_containers=('o3-bcdn-ingress',))`, under the server maintenance lease.
+This updates acknowledged desired material while preserving existing container
+specifications, public routes, registration files and plan ownership. Merely
+editing/reloading nginx is insufficient: agent convergence restores its desired
+material. A full rebuild may contain unrelated inventory changes and must not be
+used as an ingress-only deployment shortcut.
