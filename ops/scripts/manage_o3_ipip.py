@@ -7,6 +7,7 @@ import fcntl
 import ipaddress
 import json
 import re
+import shutil
 from pathlib import Path
 import subprocess
 
@@ -53,6 +54,30 @@ def load(path: Path) -> dict:
 def iptables(chain: str, *rule: str) -> None:
     if run('iptables', '-w', '-C', chain, *rule, check=False).returncode:
         run('iptables', '-w', '-A', chain, *rule)
+
+
+def forward_chain() -> str:
+    return 'DOCKER-USER' if run('iptables', '-w', '-S', 'DOCKER-USER', check=False).returncode == 0 else 'FORWARD'
+
+
+def forwarding(config: dict) -> None:
+    if not shutil.which('iptables'):
+        if config['role'] != 'exit':
+            raise ValueError('Docker physical hosts require iptables')
+        # Minimal exit hosts use nftables directly and have no Docker DROP chain.
+        return
+    run('iptables', '-w', '-N', CHAIN, check=False)
+    parent = forward_chain()
+    if run('iptables', '-w', '-C', parent, '-j', CHAIN, check=False).returncode:
+        run('iptables', '-w', '-I', parent, '1', '-j', CHAIN)
+    for t in config['tunnels']:
+        if config['role'] == 'exit':
+            iptables(CHAIN, '-i', t['name'], '-s', t['remote_inner'], '-o', config['external_interface'], '-j', 'ACCEPT')
+        else:
+            iptables(CHAIN, '-o', t['name'], '-m', 'mark', '--mark', str(t['mark']), '-j', 'ACCEPT')
+            iptables(CHAIN, '-o', t['name'], '-s', f'10.204.{t["table"] - 4100}.0/24', '-j', 'ACCEPT')
+        iptables(CHAIN, '-i' if config['role'] == 'physical' else '-o', t['name'],
+            '-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED', '-j', 'ACCEPT')
 
 
 def ensure_rule(priority: int, *rule: str) -> None:
@@ -130,17 +155,7 @@ def up(config: dict) -> None:
             ensure_rule(19000 + t['table'], 'fwmark', mark + '/0xffffffff', 'lookup', table)
             ensure_rule(20000 + t['table'], 'from', f'10.204.{t["table"] - 4100}.0/24', 'lookup', table)
     # Docker may have a DROP forwarding policy. Add only narrowly scoped permissions.
-    run('iptables', '-w', '-N', CHAIN, check=False)
-    if run('iptables', '-w', '-C', 'DOCKER-USER', '-j', CHAIN, check=False).returncode:
-        run('iptables', '-w', '-I', 'DOCKER-USER', '1', '-j', CHAIN)
-    for t in config['tunnels']:
-        if config['role'] == 'exit':
-            iptables(CHAIN, '-i', t['name'], '-s', t['remote_inner'], '-o', config['external_interface'], '-j', 'ACCEPT')
-        else:
-            iptables(CHAIN, '-o', t['name'], '-m', 'mark', '--mark', str(t['mark']), '-j', 'ACCEPT')
-            iptables(CHAIN, '-o', t['name'], '-s', f'10.204.{t["table"] - 4100}.0/24', '-j', 'ACCEPT')
-        iptables(CHAIN, '-i' if config['role'] == 'physical' else '-o', t['name'],
-            '-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED', '-j', 'ACCEPT')
+    forwarding(config)
     nftables(config)
     sources(config)
     print(json.dumps({'role': config['role'], 'interfaces': [t['name'] for t in config['tunnels']]}))
@@ -182,9 +197,11 @@ def down(config: dict) -> None:
     # Physical policy rules and the unreachable default stay: selected traffic must
     # fail closed when this service stops, rather than escape through the main route.
     run('nft', 'delete', 'table', 'ip', TABLE, check=False)
-    run('iptables', '-w', '-D', 'DOCKER-USER', '-j', CHAIN, check=False)
-    run('iptables', '-w', '-F', CHAIN, check=False)
-    run('iptables', '-w', '-X', CHAIN, check=False)
+    if shutil.which('iptables'):
+        for parent in ('DOCKER-USER', 'FORWARD'):
+            run('iptables', '-w', '-D', parent, '-j', CHAIN, check=False)
+        run('iptables', '-w', '-F', CHAIN, check=False)
+        run('iptables', '-w', '-X', CHAIN, check=False)
 
 
 if __name__ == '__main__':

@@ -79,6 +79,18 @@ burst measurements, not sustained capacity guarantees. The Swiss FOU paths
 measured 184 and 300 Mbps in the same short download test. A stop/start canary
 confirmed selected traffic fails closed and the main default route stays unchanged.
 
-US 136.148.77.191 and FR 88.218.196.245 remain unconfigured pending SSH access.
+US 136.148.77.191 and FR 88.218.196.245 are configured as minimal kernel-only
+exit hosts. They do not need Docker, Xray or iptables installed. Geolocation checks
+returned US and FR respectively. All six physical servers have `o3-us`, `o3-fr`
+and `o3-nl`; use source ranges 10.204.1.x, 10.204.2.x and 10.204.3.x respectively,
+with the same container index from the table above. Physical configurations contain
+all three tunnels together; never overwrite them with a single-country document.
+
+All 96 new container/country checks passed (8 containers × 6 servers × 2 countries),
+including HTTPS public exit identity and UDP DNS; full-size MTU probes passed on
+every US/FR link. Short canary download measurements: US 98 Mbps single-flow and
+187 Mbps across four flows; FR 289 Mbps single-flow and 421 Mbps across four flows.
+These are burst tests, not sustained capacity guarantees. Services are persistent,
+rollout rollback timers were cancelled after verification, and test listeners removed.
 The `/p/.../us|fr|nl` dispatcher and country-specific panel inbounds are a later
 step and have not been deployed by this rollout.
