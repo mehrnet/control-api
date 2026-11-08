@@ -1,0 +1,7 @@
+[Unit]
+Description=Refresh O3 container outbound source addresses
+After=docker.service o3-egress.service
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/systemctl is-active --quiet o3-egress.service
+ExecStart=/usr/bin/python3 /usr/local/lib/o3-egress/manage_o3_ipip.py sources

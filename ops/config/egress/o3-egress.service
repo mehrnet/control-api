@@ -1,0 +1,12 @@
+[Unit]
+Description=O3 opt-in IPIP outbound routes
+Wants=network-online.target
+After=network-online.target docker.service nftables.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/local/lib/o3-egress/manage_o3_ipip.py up
+ExecStop=/usr/bin/python3 /usr/local/lib/o3-egress/manage_o3_ipip.py down
+ExecStopPost=/usr/bin/python3 /usr/local/lib/o3-egress/manage_o3_ipip.py down
+[Install]
+WantedBy=multi-user.target

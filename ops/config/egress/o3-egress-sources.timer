@@ -1,0 +1,8 @@
+[Unit]
+Description=Restore O3 outbound source addresses after container replacement
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=30s
+Unit=o3-egress-sources.service
+[Install]
+WantedBy=timers.target
