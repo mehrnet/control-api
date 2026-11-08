@@ -24,7 +24,7 @@ from typing import Any
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
-from o3_controller.bcdn_ingress import TAG as BCDN_TAG, is_ingress_inbound
+from o3_controller.bcdn_ingress import TAG as BCDN_TAG, COUNTRIES as BCDN_COUNTRIES, is_ingress_inbound
 from o3_controller.tool_store import open_controller_store
 
 
@@ -1131,7 +1131,7 @@ exec /app/DockerEntrypoint.sh
             return profile_targets[selected["id"]]
 
         for inbound in inbound_rows:
-            if inbound["tag"] == BCDN_TAG:
+            if inbound["tag"] in {BCDN_TAG, *('bcdn-' + country for country in BCDN_COUNTRIES)}:
                 continue  # Do not publish ten formula ports for the HTTP-only listener.
             inbound_number = inbound["inbound_number"]
             if not 0 <= inbound_number <= 99:
