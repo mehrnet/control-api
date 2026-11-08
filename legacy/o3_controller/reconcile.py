@@ -784,20 +784,26 @@ def _apply_agent_state(zone: dict[str, Any], desired: dict[str, Any],
 def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
                    force_node_refresh: bool = False,
                    register_nodes: bool = True,
-                   force: bool = False, operation_id: str | None = None) -> dict[str, Any]:
+                   force: bool = False, operation_id: str | None = None,
+                   material_containers: tuple[str, ...] | None = None) -> dict[str, Any]:
     zone = store.zone_connection(zone_id)
     if zone is None:
         raise KeyError("zone not found")
+    if material_containers is not None and (register_nodes or zone['role'] != 'physical'):
+        raise ValueError('material-only updates require a physical server and no registrations')
     ensure_native_membership = getattr(
         store, "ensure_native_xui_zone_membership", lambda _zone_id: [],
     )
     native_panels_added = (
-        ensure_native_membership(zone_id) if zone["role"] == "physical" else []
+        ensure_native_membership(zone_id) if zone["role"] == "physical" and material_containers is None else []
     )
     tools = Path(os.getenv("O3_AGENT_TOOLS", "/app/agent_tools"))
     state_dir = settings.database_path.parent / "desired" / zone_id
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     desired_path = state_dir / "desired.json"
+    previous_bytes = desired_path.read_bytes() if material_containers is not None else None
+    registrations_path = state_dir / 'registrations.json'
+    prior_registrations = registrations_path.read_bytes() if material_containers is not None else None
 
     # Preserve the exact outgoing route payload before a builder replaces it.
     # This also keeps a failed candidate build/reconcile operator-inspectable.
@@ -815,8 +821,19 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
     else:
         raise RuntimeError(f"unsupported zone role {zone['role']!r}")
 
-    _run(command)
-    desired = json.loads(desired_path.read_text())
+    try:
+        _run(command)
+        desired = json.loads(desired_path.read_text())
+        if material_containers is not None:
+            from .material_patch import restrict
+            desired = restrict(json.loads(previous_bytes), desired, material_containers)
+    except Exception:
+        if previous_bytes is not None:
+            desired_path.write_bytes(previous_bytes)
+        raise
+    finally:
+        if prior_registrations is not None:
+            registrations_path.write_bytes(prior_registrations)
     desired_hash = desired_state_fingerprint(desired)
     registration_hash = registration_fingerprint(
         str(zone["role"]), state_dir / "registrations.json"
@@ -915,7 +932,7 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
                 )
             )
         registration_action = "updated"
-    if zone["role"] == "physical":
+    if zone["role"] == "physical" and material_containers is None:
         store.release_container_allocations(
             zone_id, [str(name) for name in desired.get("retire_containers") or []]
         )
@@ -948,7 +965,7 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
             operation_id=operation_id,
         )
 
-    plan_id = store.latest_route_plan_id()
+    plan_id = (desired.get('plan_id') if material_containers is not None else store.latest_route_plan_id())
     if plan_id is not None:
         archive_config = getattr(store, "save_route_plan_config_snapshot", None)
         if archive_config is not None:
@@ -959,11 +976,11 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
             zone_id, plan_id, acknowledged_generation,
             desired_hash=desired_hash, agent_hash=acknowledged_hash or None,
             registration_hash=(registration_hash if register_nodes else None),
-            source_scan_id=store.latest_inventory_scan_id(),
+            source_scan_id=(None if material_containers is not None else store.latest_inventory_scan_id()),
             verified=True,
         )
 
-    if zone['role'] == 'physical' and not verified_unchanged:
+    if zone['role'] == 'physical' and not verified_unchanged and material_containers is None:
         from .relay_dependencies import dependent_relays
         for relay_id in dependent_relays(store, [zone_id]):
             store.enqueue_reconciliation(f'zone:{relay_id}', 'zone.reconcile',

@@ -438,3 +438,65 @@ def test_idle_relay_zero_listener_count_can_converge(monkeypatch):
     monkeypatch.setattr(reconcile.time,'sleep',lambda _:None)
     assert reconcile._wait_for_agent_convergence({'zone_id':'relay'},42,7,timeout=1)==status
     assert len(calls)==2
+
+
+def test_material_only_reconcile_preserves_routes_registrations_and_plan(tmp_path, monkeypatch):
+    import copy
+    previous = {'version': 1, 'node_id': 'sv1', 'role': 'physical', 'generation': 1,
+                'plan_id': 7, 'containers': [{'name': 'ingress'}, {'name': 'customer'}],
+                'routes': [{'public_port': 18080}], 'retire_containers': [],
+                'materials': [{'container': 'ingress', 'path': 'nginx.conf', 'content_base64': 'b2xk'},
+                              {'container': 'customer', 'path': 'key', 'content_base64': 'a2VlcA=='}]}
+    candidate = copy.deepcopy(previous)
+    candidate['plan_id'] = 99
+    candidate['routes'] = []
+    candidate['containers'][1]['image'] = 'unrelated'
+    candidate['materials'][0]['content_base64'] = 'bmV3'
+    state_dir = tmp_path / 'desired' / 'sv1'
+    state_dir.mkdir(parents=True)
+    (state_dir / 'desired.json').write_text(json.dumps(previous))
+    (state_dir / 'registrations.json').write_text('[]')
+    applied = []
+
+    class Store:
+        def zone_connection(self, _):
+            return {'zone_id': 'sv1', 'role': 'physical', 'node_number': 1,
+                    'address': '192.0.2.1'}
+
+        def archive_rendered_route_config(self, *_):
+            pass
+
+        def ensure_native_xui_zone_membership(self, _):
+            raise AssertionError('unrelated membership mutation')
+
+        def zone_reconciliation_state(self, _):
+            return {'generation': 1, 'plan_id': 7}
+
+        def mark_zone_plan_current(self, zone_id, plan_id, generation, **kwargs):
+            assert plan_id == 7 and generation > 1
+            assert kwargs['source_scan_id'] is None
+            assert kwargs['registration_hash'] is None
+
+    def build(_):
+        (state_dir / 'desired.json').write_text(json.dumps(candidate))
+        (state_dir / 'registrations.json').write_text('[{"unrelated":true}]')
+
+    def apply(_, desired, __):
+        applied.append(copy.deepcopy(desired))
+        return {'status': 'applied-after-busy'}, {'generation': desired['generation']}
+
+    monkeypatch.setattr(reconcile, '_run', build)
+    monkeypatch.setattr(reconcile, '_agent_request', lambda *a, **k: {
+        'generation': 1, 'capabilities': ['route-plan-revision-v1']})
+    monkeypatch.setattr(reconcile, '_apply_agent_state', apply)
+    monkeypatch.setattr(reconcile, '_wait_for_agent_convergence', lambda _, generation, plan: {
+        'generation': generation, 'state_hash': 'verified'})
+    settings = SimpleNamespace(database_path=tmp_path / 'o3.sqlite3')
+    result = reconcile.reconcile_zone(settings, Store(), 'sv1', register_nodes=False,
+                                      material_containers=('ingress',))
+    assert applied[0]['containers'] == previous['containers']
+    assert applied[0]['routes'] == previous['routes']
+    assert applied[0]['plan_id'] == 7
+    assert applied[0]['materials'][0]['content_base64'] == 'bmV3'
+    assert (state_dir / 'registrations.json').read_text() == '[]'
+    assert result['registration_action'] == 'skipped'
