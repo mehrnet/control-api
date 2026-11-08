@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+from o3_controller.bcdn_ingress import is_ingress_inbound
 from o3_controller.worker_sniffing import protected_sniffing, ensure_owned_inbound
 
 import argparse
@@ -144,7 +145,7 @@ def ensure_xui_node_inbounds(master: XUISession, remote_id: str) -> dict[str, An
         item for item in inbounds
         if item.get("nodeId") in (None, 0)
         and bool(item.get("enable"))
-        and int(item.get("id") or 0) in routable_inbound_ids
+        and (int(item.get("id") or 0) in routable_inbound_ids or is_ingress_inbound(item))
         and int(item.get("port") or 0) not in XUI_WORKER_RESERVED_PORTS
     ]
     existing = {
