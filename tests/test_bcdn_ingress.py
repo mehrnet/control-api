@@ -103,3 +103,13 @@ def test_country_core_preserves_api_security_and_is_idempotent():
     result['outbounds'][-1]['sendThrough'] = '0.0.0.0'
     with pytest.raises(ValueError):
         configure(result, route, 4)
+
+
+def test_native_country_identity_survives_blank_subscription_remark():
+    row = inbound(48108, '/p/ztxjb0/us/')
+    row.update(tag='n96-in-48108-tcp', remark='')
+    assert is_ingress_inbound(row)
+    assert not is_ingress_inbound({**row, 'port': 48208})
+    changed = copy.deepcopy(row)
+    changed['streamSettings']['xhttpSettings']['path'] = '/p/ztxjb0/fr/'
+    assert not is_ingress_inbound(changed)

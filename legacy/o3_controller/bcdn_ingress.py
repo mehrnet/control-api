@@ -124,10 +124,20 @@ def compile_state(state: dict, config: dict, ipv4: str) -> None:
 
 def is_ingress_inbound(value: dict) -> bool:
     tags = {TAG, *('bcdn-' + country for country in COUNTRIES)}
-    if value.get('tag') not in tags and value.get('remark') not in tags:
-        return False
     stream = value.get('streamSettings') or {}
     if isinstance(stream, str):
         stream = json.loads(stream)
+    if value.get('tag') not in tags and value.get('remark') not in tags:
+        # Native 3x-ui normalizes tags; subscription naming can leave remarks blank.
+        match = re.fullmatch(r'(?:n[1-9][0-9]*-)?in-(48[0-3][0-9]{2})-tcp', str(value.get('tag', '')))
+        path = (stream.get('xhttpSettings') or {}).get('path', '')
+        try:
+            validate_path(path)
+            country = path.rstrip('/').split('/')[-1]
+            port = int(value.get('port') or 0)
+            if not match or port != int(match[1]) or port // 100 != 480 + COUNTRIES.get(country, 0):
+                return False
+        except (TypeError, ValueError):
+            return False
     return (value.get('protocol') == 'vless' and stream.get('network') == 'xhttp'
             and stream.get('security', 'none') == 'none')
