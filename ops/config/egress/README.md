@@ -189,3 +189,26 @@ namespace checks, not authenticated UK Xray inbound tests: the latter are not ye
 published. Verified preparation/audit evidence is retained under controller data
 `bcdn-uk-preparation-20261109/status.json`. Services are enabled persistently and
 all seven rollout timers were cancelled after checks.
+
+
+## UK publication update, 2026-11-09
+
+The later operator instruction supersedes the prepared after-US ordering: UK
+inbounds and four UK hosts are inserted immediately **before FR**. Private UK
+listeners use 48401/2/3/4/5/6/8, with source-bound UK outbounds on all six servers.
+Bunny SNI/origins are reused; no new Bunny zone is required. Shared UK DNS:
+
+| Record | Ranked, previously unused MCI IPv4 |
+|---|---|
+| uk1.bcdn.w4r.app | 79.127.165.50 |
+| uk2.bcdn.w4r.app | 79.127.165.51 |
+| uk3.bcdn.w4r.app | 185.24.11.19 |
+| uk4.bcdn.w4r.app | 79.127.165.47 |
+
+Customer aliases remain four-character hexadecimal CNAMEs. Sanly's own zone
+reached Cloudflare's record quota (81045); its UK aliases use the root-managed
+`bcdn.w4r.app` zone instead, retaining every existing customer DNS record. The
+publication metadata records this provider override explicitly. All other panels
+retain their existing customer domains. Existing labels and transport settings
+are compared with private pre-publication snapshots. Rollout scripts and the
+authenticated-path publication gate live in `ops/integrations/uk_country/`.
