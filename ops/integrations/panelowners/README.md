@@ -111,3 +111,28 @@ back from cloud polling; preserve pending updates during migration.
 The existing async webhook dispatcher permits concurrent users with bounded
 worker pools, per-user serialization and durable update-ID deduplication.
 `polling.py` is retained as an explicit rollback option, not an active service.
+
+## Unified message navigation and expiry
+
+`messages.py` maintains one editable dashboard per private chat. `/start`,
+`/panels`, account buttons, refresh, help and admin responses use the same reply
+path. `/start` no longer sends an extra welcome message. The My Panels button
+renders the chooser even for a single account; account pages expose consistent
+refresh/back controls. Repeated debt and equivalent-credit lines are removed.
+
+Message IDs and original Telegram send timestamps are persisted in the existing
+SQLite database (`dashboard_messages`). Before ten minutes, navigation edits the
+latest message; edits never extend its original lifetime. At ten minutes the
+message qualifies for deletion. A 30-second cleanup task deletes expired tracked
+messages; the next interaction creates a replacement if needed. If a command
+replaces an already-expired message, the new reply is sent successfully before
+the expired one is removed. Clicking an older message adopts its actual original
+send time and uses the newer dashboard if present. Only bot messages tracked or
+adopted by this dispatcher are deleted, never user messages or arbitrary chat
+history. Unmodified-message errors are treated as successful edits. Unexpected
+Telegram errors do not silently create duplicate replies.
+
+Install messages.py alongside dashboard.py; webhook.py owns cleanup task lifetime.
+Per-user webhook serialization and existing permissions are preserved. Twelve
+tests cover tenant isolation, rounding, command/button reuse, exact 600-second
+expiry boundary, retained send timestamps and old-button behavior.

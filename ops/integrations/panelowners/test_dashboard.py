@@ -32,7 +32,6 @@ class DashboardTests(unittest.TestCase):
 
     def test_full_scope_shows_debt_and_unknown_live_not_zero(self):
         value = dashboard.render(customer(), {'one', 'two'}, False, int(time.time()*1000))
-        self.assertIn('$10.25', value)
         self.assertIn('$-10.25', value)
         self.assertIn('داده تازه موجود نیست', value)
         self.assertIn('نامشخص', value)
@@ -71,8 +70,8 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
         fake = SimpleNamespace(integer=int, upsert_user=lambda *a: None, user_record=user_record,
                                assigned_panels=assigned, offload=offload,
                                send_message=AsyncMock(), edit_message=AsyncMock())
-        with patch.object(dashboard, 'bot', fake), patch.object(dashboard, 'read_snapshot', return_value={'customers': [customer()]}):
+        with patch.object(dashboard, 'bot', fake), patch.object(dashboard, 'messages', SimpleNamespace(reply=AsyncMock())) as messages, patch.object(dashboard, 'read_snapshot', return_value={'customers': [customer()]}):
             await dashboard.update({'callback_query': {'from': {'id': 12}, 'data': 'account:a',
                 'message': {'message_id': 1, 'chat': {'id': 12, 'type': 'private'}}}})
         fake.edit_message.assert_not_called()
-        self.assertNotIn('-10.25', str(fake.send_message.call_args))
+        self.assertNotIn('-10.25', str(messages.reply.call_args))
