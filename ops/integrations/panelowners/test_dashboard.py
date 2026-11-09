@@ -85,7 +85,7 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         reply=AsyncMock()
         event={'callback_query':{'from':{'id':12},'data':action,
             'message':{'message_id':1,'date':100,'chat':{'id':12,'type':'private'}}}}
-        with patch.object(dashboard,'bot',fake), patch.object(dashboard,'messages',SimpleNamespace(reply=reply)), patch.object(dashboard,'read_snapshot',return_value={'customers':[customer()],'generated_ms':int(time.time()*1000)}):
+        with patch.object(dashboard,'bot',fake), patch.object(dashboard,'messages',SimpleNamespace(reply=reply,schedule_summary=lambda *args:None)), patch.object(dashboard,'read_snapshot',return_value={'customers':[customer()],'generated_ms':int(time.time()*1000)}):
             await dashboard.update(event)
         return reply.call_args
 

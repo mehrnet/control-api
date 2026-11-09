@@ -10,7 +10,10 @@ bot = dashboard.bot
 
 async def run():
     initialize(bot)
-    return await bot.async_main()
+    try:
+        return await bot.async_main()
+    finally:
+        await dashboard.messages.close()
 
 
 if __name__ == '__main__':

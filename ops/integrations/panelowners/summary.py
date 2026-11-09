@@ -22,20 +22,31 @@ def render(panel, generated_ms):
     return png
 
 
-def send(bot, chat_id, panel, generated_ms):
-    png = render(panel, generated_ms)
+def _upload(bot, method, fields, png):
     boundary = 'o3-' + uuid.uuid4().hex
     body = bytearray()
-    fields = {'chat_id': str(chat_id), 'caption': panel['name'] + ' · 7-day usage summary'}
-    for key,value in fields.items():
+    for key, value in fields.items():
         body.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode())
     body.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="panel-summary.png"\r\nContent-Type: image/png\r\n\r\n'.encode())
     body.extend(png)
     body.extend(f'\r\n--{boundary}--\r\n'.encode())
-    request = urllib.request.Request(bot.API_URL+'sendPhoto', data=bytes(body),
-        headers={'Content-Type':'multipart/form-data; boundary='+boundary})
-    with urllib.request.urlopen(request,timeout=20) as response:
+    request = urllib.request.Request(bot.API_URL + method, data=bytes(body),
+        headers={'Content-Type': 'multipart/form-data; boundary=' + boundary})
+    with urllib.request.urlopen(request, timeout=20) as response:
         value = json.load(response)
     if not value.get('ok'):
         raise RuntimeError('Telegram image delivery failed')
     return value['result']
+
+
+def send(bot, chat_id, panel, generated_ms):
+    return _upload(bot, 'sendPhoto', {'chat_id': str(chat_id),
+        'caption': panel['name'] + ' · 7-day usage summary'}, render(panel, generated_ms))
+
+
+def replace_media(bot, receipt, png):
+    return _upload(bot, 'editMessageMedia', {
+        'chat_id': str(receipt['chat_id']), 'message_id': str(receipt['message_id']),
+        'media': json.dumps({'type': 'photo', 'media': 'attach://photo',
+                             'caption': receipt['caption']}, ensure_ascii=False),
+        'reply_markup': json.dumps(receipt['markup'], ensure_ascii=False)}, png)

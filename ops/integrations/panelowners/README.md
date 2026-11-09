@@ -211,3 +211,33 @@ The dormant HTML template was removed from active source.
 See `ops/tools/panel-summary-renderer/README.md` for pinned dependencies, service,
 contract, tests, deployment and measured no-cache performance. Production median
 HTTP data-to-PNG was 103.88 ms (p95 132.92 ms) over 101 changing-input renders.
+
+## Photo + caption navigation
+
+Navigation now uses the operator-provided Telegram photos, not text messages:
+`MAIN_PHOTO` for home/help/admin responses, `PANEL_PHOTO` for the immediate panel
+view. Captions and the existing two-column inline keyboards remain attached.
+Text commands still send a fresh `sendPhoto` response. Inline requests reuse the
+current message with `editMessageMedia` before ten minutes, or send a replacement
+and remove expired tracked messages after that age. Pre-migration text messages
+are converted when supported; an unsupported edit falls back to a photo without
+deleting a younger old message. Caption length is bounded to Telegram's UTF-16
+limit; present production home/detail captions fit without truncation.
+
+Opening or refreshing an authorized panel completes the placeholder transition
+**before** scheduling image work. The existing native renderer draws fresh panel
+statistics off-thread. A second `editMessageMedia` uploads only the generated
+photo while preserving the exact caption and inline keyboard (included unchanged
+in InputMediaPhoto because Telegram otherwise may clear them). No extra message
+or separate caption edit is sent for this background replacement. The explicit
+image-export button remains available for a standalone image.
+
+`dashboard_view_state` persists a unique revision for each navigation result.
+Delayed image work takes a per-chat edit lock, rechecks its revision and current
+panel permissions, and discards stale results. Thus a slow panel render cannot
+replace a newer home view, another selected panel or a newer `/start` message.
+Queued work coalesces to the latest pending panel per chat. Render errors leave
+the usable placeholder/caption/buttons in place. Background tasks are drained
+on shutdown. The photo IDs were verified with the local Bot API getFile before
+rollout. Thirty-one tests include media preservation, independent panel access,
+rapid-navigation races, revoked permissions and command/inline age semantics.
