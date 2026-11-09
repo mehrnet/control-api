@@ -54,7 +54,7 @@ def optimize(config: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     for level, policy in levels.items():
         if not isinstance(policy, dict):
             continue
-        desired = {"handshake": 10, "connIdle": 180, "uplinkOnly": 2, "downlinkOnly": 5}
+        desired = {"handshake": 10, "connIdle": 1800, "uplinkOnly": 2, "downlinkOnly": 5}
         for key, value in desired.items():
             current = policy.get(key)
             if current is None or (isinstance(current, (int, float)) and current > value):
