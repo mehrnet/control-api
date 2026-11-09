@@ -27,13 +27,13 @@ class DashboardTests(unittest.TestCase):
         value = dashboard.home([customer()], {'one'}, False)
         self.assertNotIn('-10.25', value)
         self.assertNotIn('Secret', value)
-        self.assertIn('1.00 TB', value)
+        self.assertIn('1.00 ترابایت', value)
 
     def test_full_scope_shows_debt_and_unknown_live_not_zero(self):
         value = dashboard.home([customer()], {'one', 'two'}, False)
-        self.assertIn('$-10.25', value)
+        self.assertIn('-10.25 دلار', value)
         panel_value = dashboard.detail(customer()['wallet']['panels'][0], int(time.time()*1000))
-        self.assertIn('داده تازه موجود نیست', panel_value)
+        self.assertIn('📥 نامشخص', panel_value)
         self.assertIn('نامشخص', value)
 
     def test_customer_filter(self):
@@ -93,21 +93,21 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         args=await self.dispatch('panel:one',['one','two'])
         self.assertIn('One',args.args[1])
         self.assertNotIn('Secret',args.args[1])
-        self.assertNotIn('$-10.25',args.args[1])
+        self.assertNotIn('-10.25 دلار',args.args[1])
         self.assertEqual(args.args[2][0][0][1],'image:one')
         self.assertEqual(args.args[2][1][0][1],'panel:one')
 
     async def test_forged_panel_callback_denied(self):
         args=await self.dispatch('panel:two',['one'])
         self.assertNotIn('Secret',args.args[1])
-        self.assertNotIn('$-10.25',args.args[1])
+        self.assertNotIn('-10.25 دلار',args.args[1])
 
     async def test_home_button_has_two_independent_panel_buttons(self):
         args=await self.dispatch('home',['one','two'])
-        self.assertIn('$-10.25',args.args[1])
+        self.assertIn('-10.25 دلار',args.args[1])
         self.assertEqual(args.args[2][0],[('One','panel:one'),('Secret','panel:two')])
 
     async def test_forged_image_callback_denied_before_render(self):
         args=await self.dispatch('image:two',['one'])
         self.assertNotIn('Secret',args.args[1])
-        self.assertNotIn('$-10.25',args.args[1])
+        self.assertNotIn('-10.25 دلار',args.args[1])

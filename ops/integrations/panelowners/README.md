@@ -268,3 +268,19 @@ refresh before same-image suppression applies. Commands still send new photos;
 the ten-minute replacement rule remains inline-only. Thirty-three tests cover
 same-image suppression, separate concurrent requests, preserved captions,
 navigation ordering, failed renders, revoked permissions and message lifetime.
+
+## Compact Persian captions
+
+Panel captions now follow the operator format: ticket/name, one usage/cost line,
+then received/sent speed on separate lines (`📥`/`📤`, decimal Mbit/s). Usage is
+paired with its reconciled billed cost, avoiding live-byte/billed-dollar mismatch.
+Stale live samples display `نامشخص`, never zero. No rate or repeated billing
+metadata is shown in panel captions; generated PNG content is unchanged.
+
+The home caption uses one compact block per customer: `👤` name, `🌐` summed
+reconciled panel bytes/cost, and `💰` cash balance. Negative cash has only the
+`(⚠️ بدهکار)` suffix. Positive/zero balances have no separate status badge.
+The operator's three-line billing/rate/navigation footer is included once.
+Partial permissions still hide shared balances; incomplete checkpoints prevent
+inventing a zero total. Two-column panel buttons and media behavior are unchanged.
+All production captions were checked against Telegram's UTF-16 photo-caption limit.

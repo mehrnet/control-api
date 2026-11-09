@@ -25,47 +25,46 @@ def billed_cost(panel):
     return '$' + number(panel['charged']) if panel.get('charged') is not None else 'هنوز تطبیق نشده'
 
 
+def usage_line(byte_count, cost):
+    quota = 'نامشخص' if byte_count is None else number(Decimal(byte_count) / 10**12) + ' ترابایت'
+    amount = 'نامشخص' if cost is None else number(cost) + ' دلار'
+    return f'{quota} ({amount})'
+
+
 def home(customers, allowed, owner=False):
-    lines = ['حساب من' if not owner else 'حساب ها و پنل ها', '']
+    lines = []
     for customer in customers:
         wallet = customer['wallet']
         panels = [p for p in wallet['panels'] if owner or p['panel_id'] in allowed]
         if not panels:
             continue
-        lines.append(customer['name'])
-        if owner or len(panels) == len(wallet['panels']):
-            cash, bonus = Decimal(wallet['cash']), Decimal(wallet['bonus'])
-            state = '🔴 بدهکار' if cash < 0 else '🟢 دارای اعتبار' if cash + bonus > 0 else '⚪ تسویه شده'
-            lines += [state, f'موجودی نقدی: ${number(cash)} · هدیه: ${number(bonus)}']
+        lines.append('👤 ' + customer['name'])
+        if all(p.get('billed_bytes') is not None and p.get('charged') is not None for p in panels):
+            total = sum(int(p['billed_bytes']) for p in panels)
+            cost = sum((Decimal(p['charged']) for p in panels), Decimal(0))
+            lines.append('🌐 مصرف کل: ' + usage_line(total, cost))
         else:
-            lines.append('موجودی مشترک حساب فقط با دسترسی به همه پنل های آن نمایش داده می شود.')
-        for panel in panels:
-            lines.append(f'{panel["name"]}: {tb(panel.get("billed_bytes"))} — {billed_cost(panel)}')
-        if len(panels) > 1:
-            if all(p.get('billed_bytes') is not None and p.get('charged') is not None for p in panels):
-                total = sum(int(p['billed_bytes']) for p in panels)
-                cost = sum((Decimal(p['charged']) for p in panels), Decimal(0))
-                lines.append(f'مجموع صورتحساب: {tb(total)} — ${number(cost)}')
-            else:
-                lines.append('مجموع صورتحساب: منتظر تکمیل تطبیق همه پنل ها')
+            lines.append('🌐 مصرف کل: نامشخص (منتظر تکمیل تطبیق همه پنل ها)')
+        if owner or len(panels) == len(wallet['panels']):
+            cash = Decimal(wallet['cash'])
+            suffix = ' (⚠️ بدهکار)' if cash < 0 else ''
+            lines.append(f'💰 موجودی: {number(cash)} دلار{suffix}')
+        else:
+            lines.append('💰 موجودی مشترک: دسترسی به همه پنل های حساب لازم است.')
         lines.append('')
     lines += ['مصرف و هزینه بالا از آخرین صورتحساب تطبیق شده است.',
-              'برای آمار مستقل هر پنل، نام آن را انتخاب کنید.']
+              'نرخ فعلی بابت هر ترابایت برابر 1.25$ میباشد.',
+              'برای مشاهده آمار هر پنل، روی نام آن کلیک کنید.']
     return '\n'.join(lines)
 
 
 def detail(panel, generated_ms):
-    lines = [f'📊 {panel["name"]}', '',
-             f'مصرف کل ثبت شده: {tb(panel.get("total_bytes"))}',
-             f'مصرف صورتحساب: {tb(panel.get("billed_bytes"))}',
-             f'هزینه این پنل: {billed_cost(panel)}', '', 'سرعت زنده']
+    lines = [f'🎟 {panel["name"]}', '',
+             '📊 مصرف: ' + usage_line(panel.get('billed_bytes'), panel.get('charged')), '']
     live = panel.get('live')
     if live and 0 <= generated_ms - live['sample_ms'] < 90_000:
-        lines += [f'↓ دریافت: {number(live["rx"] * 8 / 1e6)} Mbps',
-                  f'↑ ارسال: {number(live["tx"] * 8 / 1e6)} Mbps']
+        lines += [f'📥 {number(live["rx"] * 8 / 1e6)} Mbit/s',
+                  f'📤 {number(live["tx"] * 8 / 1e6)} Mbit/s']
     else:
-        lines.append('داده تازه موجود نیست')
-    lines += ['', 'آخرین تطبیق: ' + str(panel.get('reconciled_at') or 'نامشخص'),
-              'نرخ: $1.25 / TB · واحد TB ده دهی',
-              'پوشش اندازه گیری کامل نیست؛ مصرف نامشخص تخمین زده نمی شود.']
+        lines += ['📥 نامشخص', '📤 نامشخص']
     return '\n'.join(lines)
