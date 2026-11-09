@@ -43,7 +43,7 @@ def load(path: Path) -> dict:
             raise ValueError('invalid tunnel MTU')
         if tunnel.get('encap_port', 18403) != 18403:
             raise ValueError('invalid reserved encapsulation port')
-        if config['role'] == 'physical' and (not 4101 <= tunnel['table'] <= 4103
+        if config['role'] == 'physical' and (not 4101 <= tunnel['table'] <= 4104
                 or tunnel['mark'] != 0x3e0000 + tunnel['table'] - 4100):
             raise ValueError('invalid reserved routing table/mark')
     if config['role'] == 'exit' and not re.fullmatch(r'[a-zA-Z0-9_.-]{1,15}', config['external_interface']):

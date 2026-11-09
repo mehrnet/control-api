@@ -158,3 +158,34 @@ All 126 country path checks were verified across seven panels and six physical
 servers. The first pass had 125 successes and one AEX/NL timeout on the Swiss
 6lmz server; that exact path passed its targeted recheck. Initial and retry
 results are retained separately. Temporary validation users were removed.
+
+## UK outbound preparation, 2026-11-09
+
+UK exit `45.43.75.127` uses kernel FOU/IPIP on UDP 18403, restricted to the
+six configured physical peers. It has no Docker or Xray requirement. Table 4104,
+mark `0x3e0004`, tunnel range `10.203.4.0/24`, and container source addresses
+`10.204.4.1`–`10.204.4.8` are reserved for UK, using the same container indices
+as NL/FR/US. MTU is 1472. Existing tunnel subnets and main routes are retained.
+
+`ops/scripts/prepare_uk_egress.py --apply` records a preparation manifest in
+`bcdn_uk_preparation`; this does not enable customer traffic. It stages
+`bcdn-uk`, `/p/<opaque-panel-id>/uk/`, private listeners 48401/2/3/4/5/6/8,
+and four host variants per panel, with UK immediately **after US** for both
+inbound and host ordering. No names, hosts, DNS records or subscription versions
+are changed by preparation. UK path/compiler support, panel-owned Xray listeners,
+authenticated path checks, and four new unique CDN IPs still precede publication.
+
+On rollout, the installer backs up `/etc/o3-egress/ipip.json` as
+`ipip.before-uk.json`. An additive `up` under the server maintenance lease avoids
+stopping the existing country tunnels or restarting containers. Ten-minute
+`o3-uk-rollback.timer` units are cancelled only after TCP exit identity, UDP DNS,
+MTU and existing-country continuity checks. The UK exit's rollback stops only
+its new egress service. Retain the on-host backups for manual rollback.
+
+Verification completed: all 48 managed container namespaces passed HTTPS public
+exit checks (`45.43.75.127`) and UDP DNS through UK. All six full-MTU tunnel
+checks and 18 existing US/FR/NL tunnel continuity probes passed. These are network
+namespace checks, not authenticated UK Xray inbound tests: the latter are not yet
+published. Verified preparation/audit evidence is retained under controller data
+`bcdn-uk-preparation-20261109/status.json`. Services are enabled persistently and
+all seven rollout timers were cancelled after checks.
