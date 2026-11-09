@@ -12,7 +12,16 @@ from pathlib import Path
 
 spec = importlib.util.spec_from_file_location('transport', '/usr/local/libexec/panel_telegram_bot.py')
 bot = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bot)
+# The retired transport eagerly loads panel database credentials at import.
+# Compile its definitions without that obsolete database-inspection initializer.
+# This keeps Telegram/state helpers compatible without granting DB access.
+import ast
+source = Path(spec.origin).read_text()
+tree = ast.parse(source, filename=spec.origin)
+tree.body = [node for node in tree.body if not (
+    isinstance(node, ast.Assign) and any(isinstance(t, ast.Name)
+    and t.id == 'PANEL_DATABASE_CONFIGS' for t in node.targets))]
+exec(compile(tree, spec.origin, 'exec'), bot.__dict__)
 SNAPSHOT = Path('/var/lib/panel-telegram-bot/owner-stats.json')
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve the active API slot; push read-only data over restricted SSH."""
+"""Resolve the active API slot; write read-only data locally."""
 import json
 import subprocess
 from pathlib import Path
@@ -11,9 +11,20 @@ if slot not in ('blue', 'green'):
 source = Path('/opt/o3-controller/panelowners/export.py').read_bytes()
 result = subprocess.run(['docker', 'exec', '-i', 'o3-web-' + slot, 'python', '-'],
                         input=source, capture_output=True, check=True, timeout=40)
-# Validate before touching the receiver. Keep the last good snapshot on failure.
-json.loads(result.stdout)
-subprocess.run(['ssh', '-i', '/root/.ssh/panelowners-stats', '-o', 'BatchMode=yes',
-                '-o', 'UserKnownHostsFile=/root/.ssh/panelowners-known-host',
-                '-o', 'ConnectTimeout=10', 'root@195.234.126.201'],
-               input=result.stdout, check=True, timeout=20)
+# Atomically retain the last good snapshot on the same host as the bot.
+import os
+import tempfile
+value = json.loads(result.stdout)
+if not isinstance(value.get('customers'), list):
+    raise ValueError('invalid customer snapshot')
+path = Path('/var/lib/panel-telegram-bot/owner-stats.json')
+fd, temporary = tempfile.mkstemp(dir=path.parent)
+try:
+    with os.fdopen(fd, 'wb') as output:
+        output.write(result.stdout)
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, path)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)

@@ -10,7 +10,7 @@ from unittest.mock import patch
 path = Path(__file__).with_name('dashboard.py')
 spec = importlib.util.spec_from_file_location('dashboard', path)
 dashboard = importlib.util.module_from_spec(spec)
-with patch('importlib.util.spec_from_file_location', return_value=SimpleNamespace(loader=SimpleNamespace(exec_module=lambda module: None))), patch('importlib.util.module_from_spec', return_value=SimpleNamespace()):
+with patch('importlib.util.spec_from_file_location', return_value=SimpleNamespace(origin='unused-transport', loader=SimpleNamespace(exec_module=lambda module: None))), patch('importlib.util.module_from_spec', return_value=SimpleNamespace()), patch.object(Path, 'read_text', return_value=''):
     spec.loader.exec_module(dashboard)
 
 

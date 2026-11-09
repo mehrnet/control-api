@@ -62,3 +62,31 @@ remove its restricted public key from the master's authorized_keys.
 Check timer/service state, snapshot age, and Telegram getWebhookInfo. No broadcast
 is sent by deployment. Tests: `python3 -m unittest discover -s
 ops/integrations/panelowners -p 'test_*.py'` (seven authorization/format tests).
+
+## Controller-hosted deployment (supersedes shared-master instructions)
+
+Since 2026-11-09 the active bot runs on the O³ controller host (85.17.146.101),
+under `panelowners-bot.service`. It uses public Telegram HTTPS long polling via
+`polling.py`; no webhook, forwarded port, shared-master process or local Bot API
+container is required. The old shared-master service is disabled, and its Bot API
+container is stopped with restart disabled. The old files/database remain for
+rollback only. Do not start both bot services at once.
+
+Install polling.py as `/usr/local/libexec/panelowners_polling.py`, dashboard.py
+as `/usr/local/libexec/dashboard.py`, and retain the legacy transport helper at
+`/usr/local/libexec/panel_telegram_bot.py`. Dashboard import explicitly removes
+the retired eager panel-database initializer: the bot has no panel DB passwords.
+Its only environment file is `/etc/panelowners-bot.env` (0600), containing the bot
+token and owner/admin IDs. No OpenWrt/Telegram proxy is inherited.
+
+`publish.py` now writes the validated snapshot atomically to local
+`/var/lib/panel-telegram-bot/owner-stats.json`, still every 30 seconds. No SSH
+publisher key or receiver authorization is required. The SQLite permissions/state
+DB is migrated using SQLite backup after stopping the source process. Telegram's
+old webhook is removed without dropping queued updates, then the old local API
+is logged out before public API polling starts. Poll offsets are persisted only
+after successful dispatch. Existing five client scopes and root access survive.
+
+Rollback: stop the controller bot first, restore the old publisher if required,
+and explicitly reconfigure Telegram delivery before enabling the old service.
+The old bot is deliberately not enabled automatically by rollback of API images.

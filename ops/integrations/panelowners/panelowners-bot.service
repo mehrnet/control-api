@@ -1,0 +1,19 @@
+[Unit]
+Description=PanelOwners customer usage and billing bot
+Wants=network-online.target panelowners-stats.timer
+After=network-online.target docker.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/panelowners-bot.env
+Environment=PANEL_BOT_API_BASE=https://api.telegram.org
+ExecStartPre=/usr/bin/python3 /opt/o3-controller/panelowners/publish.py
+ExecStart=/usr/bin/python3 /usr/local/libexec/panelowners_polling.py
+UMask=0077
+Restart=always
+RestartSec=5
+TimeoutStopSec=45
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
