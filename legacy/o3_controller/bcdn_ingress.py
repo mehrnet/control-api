@@ -7,7 +7,7 @@ import re
 KEY = 'bcdn_ingress'
 NAME = 'o3-bcdn-ingress'
 TAG = 'bcdn-direct'
-COUNTRIES = {'us': 1, 'fr': 2, 'nl': 3}
+COUNTRIES = {'us': 1, 'fr': 2, 'nl': 3, 'uk': 4}
 
 
 def inbound(port: int, path: str) -> dict:
@@ -25,7 +25,7 @@ def inbound(port: int, path: str) -> dict:
 
 
 def validate_path(path: str) -> None:
-    if not re.fullmatch(r'/p/[a-z0-9]{4,32}/(?:(?:us|fr|nl)/)?', path):
+    if not re.fullmatch(r'/p/[a-z0-9]{4,32}/(?:(?:us|fr|nl|uk)/)?', path):
         raise ValueError('ingress path must contain an opaque panel ID')
 
 
@@ -129,7 +129,7 @@ def is_ingress_inbound(value: dict) -> bool:
         stream = json.loads(stream)
     if value.get('tag') not in tags and value.get('remark') not in tags:
         # Native 3x-ui normalizes tags; subscription naming can leave remarks blank.
-        match = re.fullmatch(r'(?:n[1-9][0-9]*-)?in-(48[0-3][0-9]{2})-tcp', str(value.get('tag', '')))
+        match = re.fullmatch(r'(?:n[1-9][0-9]*-)?in-(48[0-9]{3})-tcp', str(value.get('tag', '')))
         path = (stream.get('xhttpSettings') or {}).get('path', '')
         try:
             validate_path(path)
