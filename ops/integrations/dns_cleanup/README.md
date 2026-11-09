@@ -41,3 +41,25 @@ Sanly UK: `3835.noirex.ir`, `b630.noirex.ir`, `08e4.noirex.ir`,
 are retired after subscription validation. All four shared uk1–uk4 CDN A records
 are retained. Backups allow explicit restoration of deleted historical aliases,
 but old subscriptions using retired fallbacks are intentionally no longer valid.
+
+## Expanded all-domain sweep
+
+`full_plan.py` extends coverage to all **nine panels**, including Aedark tunnel
+and Sanly Iramyusho, and all **72 DNS zones** visible through their existing
+provider connections. It protects panel/core configuration, managed DNS snapshots,
+current routing/publication settings, panel endpoints, agent/server metadata and
+cross-zone CNAME/MX/NS dependencies. Exact prior O3 record identities provide
+ownership evidence. Active and disabled-but-still-configured host names are
+retained; disabling a subscription host does not authorize breaking its endpoint.
+
+`full_apply.py` requires a fresh plan, revalidates all panel host configuration
+and DNS dependencies across every zone before deletion, and checks remaining
+records' name/type/value/TTL/proxy state afterwards. Before-images, the retained
+record reasons and results live under controller-private directory
+`o3-dns-full-sweep-20261109/`. No customer host or inbound is changed.
+
+The expanded pass found seven additional unused shared CNAME aliases:
+route1, route2, route3, route4, route6, route8 and route9 under o3.w4r.app.
+The remaining route5/route7 aliases still have DNS or live configuration
+dependencies and are retained. This supersedes the earlier blanket exclusion
+of shared route aliases with a stricter all-zone dependency check.
