@@ -1,0 +1,23 @@
+{
+  "name": "panel-summary-renderer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node server.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test render.test.ts",
+    "benchmark": "node benchmark.ts"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "1.1.0",
+    "@napi-rs/canvas-linux-x64-gnu": "1.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.0",
+    "typescript": "5.9.3"
+  }
+}

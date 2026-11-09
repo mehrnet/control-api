@@ -197,3 +197,17 @@ Update the host exporter and refresh `panelowners-stats.service` before enabling
 the button. Runtime requires the existing API image's Playwright/Chromium; no
 full API redeployment is needed. Twenty-six tests cover image scope, escaping,
 unknown data, multipart photo delivery, navigation and expiry.
+
+## Native TypeScript renderer (supersedes HTML/Chromium path)
+
+Image generation now calls a persistent controller-local TypeScript service at
+`127.0.0.1:48902/render`. `summary.py` submits only the authorized panel's current
+export data and validates the PNG signature/dimensions. It explicitly bypasses
+inherited HTTP proxies and has a five-second request timeout. There is **no image
+cache**: each export draws/encodes a fresh PNG with native Skia. The Python bot,
+local Telegram Bot API, export schema and ownership checks remain unchanged.
+The dormant HTML template was removed from active source.
+
+See `ops/tools/panel-summary-renderer/README.md` for pinned dependencies, service,
+contract, tests, deployment and measured no-cache performance. Production median
+HTTP data-to-PNG was 103.88 ms (p95 132.92 ms) over 101 changing-input renders.
