@@ -241,3 +241,30 @@ the usable placeholder/caption/buttons in place. Background tasks are drained
 on shutdown. The photo IDs were verified with the local Bot API getFile before
 rollout. Thirty-one tests include media preservation, independent panel access,
 rapid-navigation races, revoked permissions and command/inline age semantics.
+
+## Separate caption/media requests; no panel placeholder
+
+The operator removed the panel-loading photo. The main-menu photo remains the
+initial image for new photo responses. On inline navigation, persistent
+`photo_key` state distinguishes the main-menu image from a generated panel image.
+When the main-menu image is already shown, only `editMessageCaption` is called;
+no media edit/re-upload is requested. Returning from a panel sends separate
+caption/button and main-image edits concurrently, then remembers the displayed
+main image after success.
+
+Opening/refreshing a panel preserves the existing image while immediately
+starting `editMessageCaption`. Fresh native rendering and `editMessageMedia`
+upload execute concurrently with that caption request, without waiting for its
+network response. The media request repeats the same caption and keyboard,
+so either completion order is safe. No placeholder photo is sent. A per-chat
+lock spans both requests, preventing a later navigation from overtaking an
+in-flight edit; the former background render queue is removed. Current
+permissions are checked again before delivering the panel image. A render
+failure leaves the existing image with the newly requested caption/buttons.
+
+The SQLite migration adds `photo_key` without replacing permissions or history.
+Old pre-migration views have unknown media identity and may require one media
+refresh before same-image suppression applies. Commands still send new photos;
+the ten-minute replacement rule remains inline-only. Thirty-three tests cover
+same-image suppression, separate concurrent requests, preserved captions,
+navigation ordering, failed renders, revoked permissions and message lifetime.

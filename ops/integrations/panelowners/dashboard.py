@@ -22,7 +22,7 @@ tree.body = [node for node in tree.body if not (
     and t.id == 'PANEL_DATABASE_CONFIGS' for t in node.targets))]
 exec(compile(tree, spec.origin, 'exec'), bot.__dict__)
 from views import number, tb, home, detail, panel_rows, visible_panels
-from messages import Messages, MAIN_PHOTO, PANEL_PHOTO
+from messages import Messages
 messages = Messages(bot)
 
 SNAPSHOT = Path('/var/lib/panel-telegram-bot/owner-stats.json')
@@ -49,8 +49,8 @@ async def update(update):
     # Financial details must never be posted to group chats, even by an owner.
     if not uid or cid != uid or chat.get('type') != 'private':
         return
-    async def reply(text, rows=None, photo=MAIN_PHOTO):
-        return await messages.reply(cid, text, rows, message if callback else None, photo=photo)
+    async def reply(text, rows=None, panel=None):
+        return await messages.reply(cid, text, rows, message if callback else None, panel=panel, generated_ms=data['generated_ms'] if panel else None)
 
     await bot.offload(bot.upsert_user, uid, sender.get('username', ''), sender.get('first_name', ''))
     record = await bot.offload(bot.user_record, uid)
@@ -114,10 +114,9 @@ async def update(update):
                     await reply('ساخت تصویر کامل نشد. دوباره تلاش کنید.', [
                         [('تلاش دوباره', 'image:' + panel_id), ('بازگشت به پنل', 'panel:' + panel_id)]])
                 return
-            receipt = await reply(detail(selected, data['generated_ms']), [
+            await reply(detail(selected, data['generated_ms']), [
                 [('🖼 تصویر خلاصه', 'image:' + panel_id)],
-                [('🔄 به روزرسانی', 'panel:' + panel_id), ('حساب من', 'home')]], photo=PANEL_PHOTO)
-            messages.schedule_summary(receipt, selected, data['generated_ms'])
+                [('🔄 به روزرسانی', 'panel:' + panel_id), ('حساب من', 'home')]], panel=selected)
             return
         if action == 'help':
             await reply('نام پنل را برای مصرف و سرعت آن انتخاب کنید.\nموجودی نقدی و هدیه بین پنل های حساب مشترک است.',

@@ -31,7 +31,7 @@ class MessageLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with patch('messages.time.time',return_value=1000):
             await self.messages.reply(1,'menu',callback_message={'message_id':11,'date':500})
             await self.messages.reply(1,'detail',callback_message={'message_id':11,'date':500})
-        self.assertEqual([c[0] for c in self.calls],['editMessageMedia','editMessageMedia'])
+        self.assertEqual([c[0] for c in self.calls],['editMessageCaption','editMessageMedia','editMessageCaption'])
         self.assertEqual(self.messages.latest(1)['created_at'],500)
 
     async def test_old_message_replaced_then_deleted_at_ten_minutes(self):
@@ -50,7 +50,7 @@ class MessageLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_callback_adopts_original_timestamp(self):
         with patch('messages.time.time',return_value=1000):
             await self.messages.reply(1,'menu',callback_message={'message_id':11,'date':501})
-        self.assertEqual(self.calls[0][0],'editMessageMedia')
+        self.assertEqual(self.calls[0][0],'editMessageCaption')
         self.assertEqual(self.messages.latest(1)['created_at'],501)
 
     async def test_old_button_does_not_replace_newer_dashboard(self):
@@ -72,53 +72,77 @@ class MessageLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await self.messages.reply(1,'start')
         self.assertEqual([c[0] for c in self.calls],['sendPhoto'])
 
-    async def test_photo_navigation_preserves_caption_and_keyboard(self):
-        import json
-        from messages import MAIN_PHOTO, PANEL_PHOTO
+    async def test_same_home_photo_only_edits_caption(self):
+        from messages import MAIN_PHOTO
+        self.messages.remember(1,11,900)
+        self.messages.save_view(1,11,'old',{},MAIN_PHOTO)
         with patch('messages.time.time',return_value=1000):
-            await self.messages.reply(1,'home',[[('Panel','panel:one')]])
-            await self.messages.reply(1,'panel detail',[[('Back','home')]],
-                callback_message={'message_id':22,'date':1000},photo=PANEL_PHOTO)
-        self.assertEqual(self.calls[0][0],'sendPhoto')
-        self.assertEqual(self.calls[0][1]['photo'],MAIN_PHOTO)
-        self.assertEqual(self.calls[0][1]['caption'],'home')
-        media=json.loads(self.calls[1][1]['media'])
-        self.assertEqual(media,{'type':'photo','media':PANEL_PHOTO,'caption':'panel detail'})
-        self.assertIn('Back',self.calls[1][1]['reply_markup'])
+            await self.messages.reply(1,'home',callback_message={'message_id':11,'date':900})
+        self.assertEqual([c[0] for c in self.calls],['editMessageCaption'])
 
-    async def test_late_render_cannot_overwrite_new_view(self):
-        from unittest.mock import Mock
-        self.bot.user_record=lambda uid:{'role':'user'}
-        self.bot.assigned_panels=lambda uid:['one']
-        receipt=self.messages.save_view(1,11,'panel caption',{})
-        def render(*args):
-            self.messages.save_view(1,11,'home caption',{})
-            return b'PNG'
-        edit=Mock()
-        with patch('summary.render',side_effect=render),patch('summary.replace_media',edit):
-            self.messages.schedule_summary(receipt,{'panel_id':'one'},1000)
-            await self.messages.tasks[1]
-        edit.assert_not_called()
+    async def test_panel_caption_and_media_run_concurrently_without_placeholder(self):
+        import asyncio
+        from messages import MAIN_PHOTO
+        self.messages.remember(1,11,900)
+        self.messages.save_view(1,11,'home',{},MAIN_PHOTO)
+        caption_started=asyncio.Event();media_started=asyncio.Event()
+        async def call(method,values):
+            self.assertEqual(method,'editMessageCaption')
+            caption_started.set()
+            await asyncio.wait_for(media_started.wait(),1)
+        async def media(receipt,panel,generated_ms):
+            await asyncio.wait_for(caption_started.wait(),1)
+            media_started.set()
+            self.assertEqual(receipt['caption'],'panel caption')
+            return 'panel:one'
+        with patch('messages.time.time',return_value=1000),patch.object(self.messages,'_call',side_effect=call),patch.object(self.messages,'_panel_media',side_effect=media):
+            await self.messages.reply(1,'panel caption',callback_message={'message_id':11,'date':900},panel={'panel_id':'one'},generated_ms=1000)
+        self.assertEqual(self.messages.view(1)['photo_key'],'panel:one')
+        self.assertEqual(self.calls,[])
 
-    async def test_background_image_keeps_exact_caption_and_message_id(self):
-        from unittest.mock import Mock
-        self.bot.user_record=lambda uid:{'role':'user'}
-        self.bot.assigned_panels=lambda uid:['one']
-        receipt=self.messages.save_view(1,11,'panel caption',{'inline_keyboard':[['same buttons']]})
-        edit=Mock()
-        with patch('summary.render',return_value=b'PNG'),patch('summary.replace_media',edit):
-            self.messages.schedule_summary(receipt,{'panel_id':'one'},1000)
-            await self.messages.tasks[1]
-        self.assertEqual(edit.call_args.args[1],receipt)
-        self.assertEqual(edit.call_args.args[2],b'PNG')
+    async def test_home_from_panel_updates_media_and_caption_in_separate_requests(self):
+        self.messages.remember(1,11,900)
+        self.messages.save_view(1,11,'panel',{},'panel:one')
+        with patch('messages.time.time',return_value=1000):
+            await self.messages.reply(1,'home',callback_message={'message_id':11,'date':900})
+        self.assertEqual([c[0] for c in self.calls],['editMessageCaption','editMessageMedia'])
+        self.calls.clear()
+        with patch('messages.time.time',return_value=1001):
+            await self.messages.reply(1,'home again',callback_message={'message_id':11,'date':900})
+        self.assertEqual([c[0] for c in self.calls],['editMessageCaption'])
 
-    async def test_revoked_panel_cannot_receive_delayed_image(self):
+    async def test_no_newer_navigation_can_overtake_media_in_flight(self):
+        import asyncio
+        from messages import MAIN_PHOTO
+        self.messages.remember(1,11,900);self.messages.save_view(1,11,'home',{},MAIN_PHOTO)
+        entered=asyncio.Event();release=asyncio.Event()
+        async def media(*args):
+            entered.set();await release.wait();return 'panel:one'
+        with patch('messages.time.time',return_value=1000),patch.object(self.messages,'_panel_media',side_effect=media):
+            first=asyncio.create_task(self.messages.reply(1,'panel',callback_message={'message_id':11,'date':900},panel={'panel_id':'one'},generated_ms=1000))
+            await entered.wait()
+            second=asyncio.create_task(self.messages.reply(1,'home',callback_message={'message_id':11,'date':900}))
+            await asyncio.sleep(0)
+            self.assertFalse(second.done())
+            release.set();await asyncio.gather(first,second)
+        self.assertEqual(self.messages.view(1)['caption'],'home')
+
+    async def test_failed_render_leaves_current_photo_and_caption_usable(self):
+        from messages import MAIN_PHOTO
+        self.bot.log=lambda text:None
+        self.messages.remember(1,11,900);self.messages.save_view(1,11,'home',{},MAIN_PHOTO)
+        with patch('messages.time.time',return_value=1000),patch('summary.render',side_effect=ValueError('failed')):
+            await self.messages.reply(1,'panel caption',callback_message={'message_id':11,'date':900},panel={'panel_id':'one'},generated_ms=1000)
+        self.assertEqual([c[0] for c in self.calls],['editMessageCaption'])
+        self.assertEqual(self.messages.view(1)['photo_key'],MAIN_PHOTO)
+
+    async def test_revoked_permission_blocks_image_delivery(self):
         from unittest.mock import Mock
         self.bot.user_record=lambda uid:{'role':'user'}
         self.bot.assigned_panels=lambda uid:[]
-        receipt=self.messages.save_view(1,11,'panel caption',{})
+        self.bot.log=lambda text:None
+        receipt=self.messages.save_view(1,11,'panel',{})
         edit=Mock()
         with patch('summary.render',return_value=b'PNG'),patch('summary.replace_media',edit):
-            self.messages.schedule_summary(receipt,{'panel_id':'one'},1000)
-            await self.messages.tasks[1]
-        edit.assert_not_called()
+            result=await self.messages._panel_media(receipt,{'panel_id':'one'},1000)
+        self.assertIsNone(result);edit.assert_not_called()
