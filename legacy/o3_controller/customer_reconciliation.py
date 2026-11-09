@@ -3,9 +3,9 @@ import time
 from datetime import datetime, timezone
 
 from .customer_balances import CustomerBalances, money
+from . import customer_tariffs
 
 TB = 10**12
-RATE_UNITS = 1_250_000
 
 
 class CustomerReconciliation:
@@ -15,6 +15,8 @@ class CustomerReconciliation:
 
     def initialize(self):
         self.balances.initialize()
+        with self.store.connect() as db:
+            customer_tariffs.initialize(db)
 
     def run(self):
         started = time.monotonic()
@@ -23,6 +25,8 @@ class CustomerReconciliation:
             return {'status': 'disabled', 'panels': []}
         if policy.get('rate_per_tb') != '1.25' or policy.get('bytes_per_tb') != TB:
             raise RuntimeError('unsupported billing rate; explicit rate migration required')
+        change = policy.get('scheduled_change')
+        cutoff = int(datetime.fromisoformat(change['effective_at']).timestamp()*1000) if change else 2**62
         report = []
         with self.store.connect() as db:
             panels = [dict(r) for r in db.execute('''SELECT p.panel_id,p.account_id
@@ -44,7 +48,10 @@ class CustomerReconciliation:
                 old = db.execute('SELECT * FROM customer_usage_checkpoints WHERE panel_id=?', (pid,)).fetchone()
                 if old and old['account_id'] != account:
                     raise RuntimeError('charged panel ownership changed; explicit financial migration required')
-                total = db.execute('SELECT rx_bytes,tx_bytes,first_seen_ms,last_seen_ms FROM panel_traffic_totals WHERE panel_id=?', (pid,)).fetchone()
+                total = db.execute('''SELECT rx_bytes,tx_bytes,first_seen_ms,last_seen_ms,
+                    (SELECT COALESCE(SUM(m.rx_bytes+m.tx_bytes),0) FROM traffic_meter_5m m
+                     WHERE m.panel_id=? AND m.edge_accounted=1 AND m.bucket_ms>=?) AS post_tariff_bytes
+                    FROM panel_traffic_totals WHERE panel_id=?''', (pid, cutoff, pid)).fetchone()
                 if total is None:
                     report.append({'panel_id': pid, 'status': 'no_recorded_usage'})
                     continue
@@ -59,14 +66,14 @@ class CustomerReconciliation:
                 previous_units = int(old['charged_units']) if old else 0
                 if observed < previous_bytes:
                     raise RuntimeError('canonical usage decreased for ' + pid + '; refusing automatic credit/reset')
-                target_units = observed * RATE_UNITS // TB
+                target_units, rate = customer_tariffs.target(db, pid, observed, policy, post_bytes=total['post_tariff_bytes'])
                 delta = target_units - previous_units
                 if delta < 0:
                     raise RuntimeError('billing rate/checkpoint mismatch')
                 if delta:
                     self.balances.adjust(account, {
                         'kind': 'charge', 'amount': money(delta), 'panel_id': pid,
-                        'reason': 'Recorded O3 ingress usage at $1.25 per decimal TB; '
+                        'reason': f'Recorded O3 ingress usage; current tariff ${rate} per decimal TB; '
                                   + ('historical consumption' if old is None else 'incremental consumption'),
                         'idempotency_key': f'usage-v1:{pid}:{previous_units}:{target_units}',
                     }, 'usage-reconciliation', connection=db)
@@ -78,7 +85,8 @@ class CustomerReconciliation:
                     (pid, account, observed, target_units, total['last_seen_ms'], now))
                 report.append({'panel_id': pid, 'account_id': account, 'charged_bytes': observed,
                                'charged': money(delta), 'status': 'charged' if delta else 'current'})
-        result = {'panels': report, 'rate_per_tb': '1.25', 'bytes_per_tb': TB,
+        result = {'panels': report, 'rate_per_tb': (change['rate_per_tb'] if change and datetime.now(timezone.utc) >= datetime.fromisoformat(change['effective_at']) else policy['rate_per_tb']),
+                  'scheduled_change': change, 'bytes_per_tb': TB,
                   'source': 'panel_traffic_totals+nonoverlapping_history', 'metering_complete': False}
         self.store.record_worker_health('customer-usage-reconciliation', success=True,
             duration_ms=round((time.monotonic()-started)*1000), details=result)

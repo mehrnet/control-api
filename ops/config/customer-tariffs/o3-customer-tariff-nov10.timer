@@ -1,0 +1,10 @@
+[Unit]
+Description=One-time O3 tariff boundary at Tehran midnight November 10 2026
+[Timer]
+OnCalendar=2026-11-09 20:30:00 UTC
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=true
+Unit=o3-customer-usage-reconciliation.service
+[Install]
+WantedBy=timers.target
