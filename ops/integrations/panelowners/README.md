@@ -284,3 +284,7 @@ The operator's three-line billing/rate/navigation footer is included once.
 Partial permissions still hide shared balances; incomplete checkpoints prevent
 inventing a zero total. Two-column panel buttons and media behavior are unchanged.
 All production captions were checked against Telegram's UTF-16 photo-caption limit.
+
+Customer-facing speed direction: download (`📥`/`DL`) is server **TX**;
+upload (`📤`/`UP`) is server **RX**. Raw export counter names remain unchanged.
+Both the caption and native PNG use this mapping.

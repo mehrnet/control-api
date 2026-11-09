@@ -63,8 +63,8 @@ def detail(panel, generated_ms):
              '📊 مصرف: ' + usage_line(panel.get('billed_bytes'), panel.get('charged')), '']
     live = panel.get('live')
     if live and 0 <= generated_ms - live['sample_ms'] < 90_000:
-        lines += [f'📥 {number(live["rx"] * 8 / 1e6)} Mbit/s',
-                  f'📤 {number(live["tx"] * 8 / 1e6)} Mbit/s']
+        lines += [f'📥 {number(live["tx"] * 8 / 1e6)} Mbit/s',
+                  f'📤 {number(live["rx"] * 8 / 1e6)} Mbit/s']
     else:
         lines += ['📥 نامشخص', '📤 نامشخص']
     return '\n'.join(lines)

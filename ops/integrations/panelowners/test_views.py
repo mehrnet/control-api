@@ -26,7 +26,7 @@ class PanelViewTests(unittest.TestCase):
         panel=account()['wallet']['panels'][1]
         panel['live']={'sample_ms':100000,'rx':3175000,'tx':263750}
         text=detail(panel,100001)
-        self.assertEqual(text,'🎟 Premium\n\n📊 مصرف: 2.00 ترابایت (2.50 دلار)\n\n📥 25.40 Mbit/s\n📤 2.11 Mbit/s')
+        self.assertEqual(text,'🎟 Premium\n\n📊 مصرف: 2.00 ترابایت (2.50 دلار)\n\n📥 2.11 Mbit/s\n📤 25.40 Mbit/s')
         self.assertNotIn('نرخ',text)
         self.assertNotIn('Fardad',text)
 

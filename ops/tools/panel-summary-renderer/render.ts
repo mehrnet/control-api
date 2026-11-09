@@ -99,8 +99,8 @@ export function render(input: Input): Buffer {
   line(39, 548, 921, 548);
   const fresh = p.live && now >= p.live.sample_ms && now - p.live.sample_ms < 90000;
   text('LIVE', 39, 582, 18, colors.muted);
-  text('↓ RX ' + (fresh ? decimal.format(p.live!.rx * 8 / 1e6) + ' Mbps' : 'Unavailable'), 91, 582, 20, colors.indigo, 'left', 220);
-  text('↑ TX ' + (fresh ? decimal.format(p.live!.tx * 8 / 1e6) + ' Mbps' : 'Unavailable'), 306, 582, 20, colors.pink, 'left', 220);
+  text('↓ DL ' + (fresh ? decimal.format(p.live!.tx * 8 / 1e6) + ' Mbps' : 'Unavailable'), 91, 582, 20, colors.indigo, 'left', 220);
+  text('↑ UP ' + (fresh ? decimal.format(p.live!.rx * 8 / 1e6) + ' Mbps' : 'Unavailable'), 306, 582, 20, colors.pink, 'left', 220);
   const date = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Tehran', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now);
   text('Updated ' + date + ' Tehran', 921, 582, 18, colors.muted, 'right', 380);
   return canvas.toBuffer('image/png');
