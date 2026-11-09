@@ -1,0 +1,8 @@
+[Unit]
+Description=Collect CDN usage every thirty seconds
+[Timer]
+OnBootSec=30
+OnUnitInactiveSec=30
+AccuracySec=1
+[Install]
+WantedBy=timers.target

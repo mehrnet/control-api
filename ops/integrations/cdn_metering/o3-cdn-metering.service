@@ -1,0 +1,7 @@
+[Unit]
+Description=O3 CDN receiver traffic accounting
+After=docker.service network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/o3-controller/cdn-metering/publish.py
+TimeoutStartSec=110
