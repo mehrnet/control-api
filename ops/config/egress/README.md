@@ -212,3 +212,9 @@ publication metadata records this provider override explicitly. All other panels
 retain their existing customer domains. Existing labels and transport settings
 are compared with private pre-publication snapshots. Rollout scripts and the
 authenticated-path publication gate live in `ops/integrations/uk_country/`.
+
+The later DNS cleanup on 2026-11-09 supersedes the Sanly quota fallback above:
+42 unreferenced historical O3 aliases were removed from noirex.ir, freeing room
+for Sanly UK CNAMEs `3835`, `b630`, `08e4`, `292b` under that customer domain.
+The temporary root-zone aliases were retired after subscription verification.
+See `ops/integrations/dns_cleanup/` for backed-up deletion and restoration steps.
