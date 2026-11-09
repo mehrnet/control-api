@@ -72,8 +72,8 @@ def test_native_ingress_inbound_recognized_without_subscription_host():
 def test_country_paths_are_distinct_and_preserve_direct_listener():
     from o3_controller.bcdn_ingress import country_route
     direct = {'path': '/p/abcd12/', 'port': 48004, 'ipv4': '172.31.0.13'}
-    rows = [country_route(direct, country) for country in ['us', 'fr', 'nl']]
-    assert [r['port'] for r in rows] == [48104, 48204, 48304]
+    rows = [country_route(direct, country) for country in ['us', 'fr', 'nl', 'uk']]
+    assert [r['port'] for r in rows] == [48104, 48204, 48304, 48404]
     text = render([direct, *rows])
     for row in rows:
         assert 'location ^~ ' + row['path'] in text
@@ -99,7 +99,7 @@ def test_country_core_preserves_api_security_and_is_idempotent():
     assert core == before and configure(result, route, 4) == result
     assert result['routing']['rules'][:2] == core['routing']['rules'][:2]
     assert result['routing']['rules'][-1] == core['routing']['rules'][-1]
-    assert [o['sendThrough'] for o in result['outbounds'][2:]] == ['10.204.1.4', '10.204.2.4', '10.204.3.4']
+    assert [o['sendThrough'] for o in result['outbounds'][2:]] == ['10.204.1.4', '10.204.2.4', '10.204.3.4', '10.204.4.4']
     result['outbounds'][-1]['sendThrough'] = '0.0.0.0'
     with pytest.raises(ValueError):
         configure(result, route, 4)
@@ -113,3 +113,10 @@ def test_native_country_identity_survives_blank_subscription_remark():
     changed = copy.deepcopy(row)
     changed['streamSettings']['xhttpSettings']['path'] = '/p/ztxjb0/fr/'
     assert not is_ingress_inbound(changed)
+
+
+def test_native_uk_country_identity_and_port():
+    row = inbound(48408, '/p/ztxjb0/uk/')
+    row.update(tag='n96-in-48408-tcp', remark='')
+    assert is_ingress_inbound(row)
+    assert not is_ingress_inbound({**row, 'port': 48208})
