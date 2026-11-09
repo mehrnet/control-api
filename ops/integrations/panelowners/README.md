@@ -155,3 +155,15 @@ Old account buttons return the authorized homepage. Refresh stays on the current
 panel; Home returns to the shared account summary. Message expiry/reuse remains
 unchanged. Twenty tests cover permissions, independent panel navigation,
 two-column rows, missing checkpoints and message lifetime.
+
+## Command versus inline behavior clarification
+
+The operator clarified that the ten-minute rule applies **only to inline button
+requests**. Text commands, including `/start`, always send a new response even
+when a recent dashboard exists. They do not edit/delete the earlier response.
+Inline callbacks still edit the latest dashboard when its original send time is
+under ten minutes; otherwise they send a replacement and remove expired tracked
+bot messages. There is no autonomous deletion timer: old messages are eligible
+for deletion only during inline navigation. This supersedes the earlier global
+reuse/automatic-expiry behavior. Twenty-two tests include fresh-command replies
+and preservation of older responses on command requests.

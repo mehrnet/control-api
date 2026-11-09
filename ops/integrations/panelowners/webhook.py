@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Bot API webhook ingress/egress with persistent dashboard expiry."""
+"""Local Bot API webhook ingress/egress with inline-only message replacement."""
 import asyncio
 import json
 import dashboard
@@ -10,12 +10,7 @@ bot = dashboard.bot
 
 async def run():
     initialize(bot)
-    expiry = asyncio.create_task(dashboard.messages.timer())
-    try:
-        return await bot.async_main()
-    finally:
-        expiry.cancel()
-        await asyncio.gather(expiry, return_exceptions=True)
+    return await bot.async_main()
 
 
 if __name__ == '__main__':

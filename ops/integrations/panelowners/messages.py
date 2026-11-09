@@ -1,5 +1,4 @@
-"""One persistent editable dashboard per private chat; expiry uses original age."""
-import asyncio
+"""Text commands send new replies; inline navigation reuses messages for ten minutes."""
 import json
 import time
 import urllib.error
@@ -45,7 +44,7 @@ class Messages:
 
     async def reply(self, chat_id, text, rows=None, callback_message=None):
         now = int(time.time())
-        current = await self.bot.offload(self.latest, chat_id)
+        current = None
         if callback_message and callback_message.get('date'):
             # Adopt pre-migration messages too, retaining the real Telegram age.
             await self.bot.offload(self.remember, chat_id, callback_message['message_id'], int(callback_message['date']))
@@ -72,7 +71,8 @@ class Messages:
             'disable_web_page_preview': 'true'}, timeout=15)
         await self.bot.offload(self.remember, chat_id, int(result['message_id']), int(result.get('date') or now))
         # Only messages whose original send time has passed ten minutes qualify.
-        await self.expire(chat_id)
+        if callback_message:
+            await self.expire(chat_id)
 
     async def expire(self, chat_id=None):
         now = int(time.time())
@@ -94,10 +94,3 @@ class Messages:
                 continue
             await self.bot.offload(self.forget, row['chat_id'], row['message_id'])
 
-    async def timer(self):
-        while True:
-            try:
-                await self.expire()
-            except Exception as exc:
-                self.bot.log('Dashboard expiry deferred: ' + type(exc).__name__)
-            await asyncio.sleep(30)

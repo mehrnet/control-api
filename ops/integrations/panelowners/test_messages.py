@@ -26,18 +26,18 @@ class MessageLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.db.close()
 
-    async def test_commands_reuse_new_message_without_resetting_its_age(self):
+    async def test_inline_buttons_reuse_message_without_resetting_its_age(self):
         self.messages.remember(1,11,500)
         with patch('messages.time.time',return_value=1000):
-            await self.messages.reply(1,'menu')
-            await self.messages.reply(1,'detail')
+            await self.messages.reply(1,'menu',callback_message={'message_id':11,'date':500})
+            await self.messages.reply(1,'detail',callback_message={'message_id':11,'date':500})
         self.assertEqual([c[0] for c in self.calls],['editMessageText','editMessageText'])
         self.assertEqual(self.messages.latest(1)['created_at'],500)
 
     async def test_old_message_replaced_then_deleted_at_ten_minutes(self):
         self.messages.remember(1,11,400)
         with patch('messages.time.time',return_value=1000):
-            await self.messages.reply(1,'menu')
+            await self.messages.reply(1,'menu',callback_message={'message_id':11,'date':400})
         self.assertEqual([c[0] for c in self.calls],['sendMessage','deleteMessage'])
         self.assertEqual(self.calls[1][1]['message_id'],11)
 
@@ -58,3 +58,16 @@ class MessageLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with patch('messages.time.time',return_value=1000):
             await self.messages.reply(1,'menu',callback_message={'message_id':11,'date':500})
         self.assertEqual(self.calls[0][1]['message_id'],'20')
+
+    async def test_text_command_always_sends_new_reply(self):
+        self.messages.remember(1,11,900)
+        with patch('messages.time.time',return_value=1000):
+            await self.messages.reply(1,'start')
+        self.assertEqual([c[0] for c in self.calls],['sendMessage'])
+        self.assertEqual(self.messages.latest(1)['message_id'],22)
+
+    async def test_text_command_does_not_delete_older_message(self):
+        self.messages.remember(1,11,100)
+        with patch('messages.time.time',return_value=1000):
+            await self.messages.reply(1,'start')
+        self.assertEqual([c[0] for c in self.calls],['sendMessage'])
