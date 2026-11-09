@@ -24,13 +24,13 @@ def main(names):
             xray.append(process)
             if '/proc/self/fd/3' in line:
                 core=json.loads(Path(f'/proc/{process}/fd/3').read_text())
-                runtime_policies.append({k:v.get('connIdle') for k,v in core.get('policy',{}).get('levels',{}).items()})
+                runtime_policies.append(report(core, runtime=True))
         output = subprocess.check_output(['nsenter', '-t', str(pid), '-n', 'ss', '-lntH'], text=True)
         ports = sorted({int(line.split()[3].rsplit(':', 1)[1]) for line in output.splitlines()})
         entry = {'running': bool(info['State']['Running']), 'xray_pids': xray, 'ports': ports, 'runtime_policies': runtime_policies}
         if name.endswith('-xui'):
             raw = subprocess.check_output(['docker', 'exec', name, 'cat', '/app/bin/config.json'], text=True)
             core = json.loads(raw)
-            entry['policy'] = {k: v.get('connIdle') for k,v in core.get('policy', {}).get('levels', {}).items()}
+            entry['policy'] = report(core, runtime=True)
         result[name] = entry
     print(json.dumps(result))

@@ -17,8 +17,8 @@ from o3_controller.config import load_settings
 
 
 SOCKOPT = {
-    "tcpKeepAliveIdle": 60,
-    "tcpUserTimeout": 60000,
+    "tcpKeepAliveIdle": 90,
+    "tcpUserTimeout": 180000,
     "tcpNoDelay": True,
 }
 
@@ -54,7 +54,7 @@ def optimize(config: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     for level, policy in levels.items():
         if not isinstance(policy, dict):
             continue
-        desired = {"handshake": 10, "connIdle": 1800, "uplinkOnly": 2, "downlinkOnly": 5}
+        desired = {"handshake": 30, "connIdle": 3600, "uplinkOnly": 2, "downlinkOnly": 5}
         for key, value in desired.items():
             current = policy.get(key)
             if current is None or (isinstance(current, (int, float)) and current > value):

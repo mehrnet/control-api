@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Persist 1800-second idle policy and apply once to existing O3 registrations."""
+"""Persist the O3 resilience profile and apply once to existing O3 registrations."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -21,11 +21,11 @@ from o3_controller.client import panel_client
 from o3_controller.config import load_settings
 from o3_controller.maintenance_lease import server_maintenance
 from o3_controller.store import Store
-from policy import updated, values, SECONDS
+from policy import updated, values, report, SECONDS, PROFILE, SOCKOPT, HANDSHAKE, H_KEEP_ALIVE
 
 config = load_settings()
 store = Store(config.database_path, database_url=config.database_url, initialize_schema=False)
-root = config.database_path.parent / 'o3-idle-policy-1800-20261109'
+root = config.database_path.parent / PROFILE
 root.mkdir(mode=0o700, exist_ok=True)
 journal_path = root / 'journal.json'
 journal = json.loads(journal_path.read_text()) if journal_path.exists() else {}
@@ -69,7 +69,7 @@ with store.connect() as db:
     registrations = [dict(r) for r in db.execute('SELECT * FROM o3_panel_node_registrations')
                      if r['zone_id'] in {z['zone_id'] for z in zones} and r['panel_id'] in enabled_panels]
 by_zone = {z['zone_id']: sorted({r['container_name'] for r in registrations if r['zone_id']==z['zone_id']}) for z in zones}
-probe_source = (Path(__file__).parent / 'probe.py').read_text()
+probe_source = (Path(__file__).parent / 'policy.py').read_text() + '\n' + (Path(__file__).parent / 'probe.py').read_text()
 required_ports = {}
 for zid,names in by_zone.items():
     desired=json.loads((config.database_path.parent/'desired'/zid/'desired.json').read_text())
@@ -108,9 +108,9 @@ def stable(names, before, *, require_restart=True):
                 if require_restart:
                     good &= set(current['xray_pids']) != set(previous['xray_pids'])
                 for policy in current.get('runtime_policies',[]):
-                    good &= bool(policy) and all(v==SECONDS for v in policy.values())
+                    good &= not policy['errors']
                 if name.endswith('-xui'):
-                    good &= bool(current.get('policy')) and all(v==SECONDS for v in current['policy'].values())
+                    good &= not current['policy']['errors']
         consecutive = consecutive + 1 if good else 0
         if consecutive >= 3: return latest
         time.sleep(1)
@@ -118,9 +118,21 @@ def stable(names, before, *, require_restart=True):
     raise RuntimeError('new process and listener stability gate failed')
 
 
+def native_read(p):
+    # Preserve the panel client's authentication and retry contract.
+    from http.client import IncompleteRead
+    from o3_controller.client import PanelError
+    try:return p._post_read('/panel/api/xray/', {})
+    except PanelError as error:
+        cause=error.__cause__
+        if not isinstance(cause,IncompleteRead):raise
+        doc=json.loads(cause.partial)  # Reject truncated JSON despite broken framing.
+        return p._unwrap(doc,'read native Xray template')
+
+
 def native_update(p, label):
     p.authenticate()
-    doc = p._post_read('/panel/api/xray/', {})
+    doc = native_read(p)
     if isinstance(doc, str): doc=json.loads(doc)
     core = doc['xraySetting']; core=json.loads(core) if isinstance(core,str) else core
     backup(label+'-before', doc)
@@ -136,7 +148,7 @@ def native_update(p, label):
                 answer=json.load(response)
             if not answer.get('success'): raise RuntimeError('native template update rejected')
         request_once('template:'+label, mutate)
-    actual=p._post_read('/panel/api/xray/', {})
+    actual=native_read(p)
     if isinstance(actual,str):actual=json.loads(actual)
     actual=actual['xraySetting'];actual=json.loads(actual) if isinstance(actual,str) else actual
     if actual != new:raise RuntimeError(label+': persisted template verification failed')
@@ -194,6 +206,11 @@ def main():
             else:
                 native_update(p,'kovira-master')
                 for zid in by_zone:
+                    transport_source=(Path(__file__).parent/'policy.py').read_text()+'\n'+(Path(__file__).parent/'native_streams.py').read_text()
+                    transport_reply=bedrock.execute(store.zone_connection(zid),
+                        {'argv':['python3','-c',transport_source,'worker'],'timeout_seconds':45})
+                    if transport_reply['exit_code']:
+                        raise RuntimeError('native worker transport staging failed: '+base64.b64decode(transport_reply['stderr_base64']).decode()[-400:])
                     rows=json.loads((config.database_path.parent/'desired'/zid/'registrations.json').read_text())
                     registration=next(r for r in rows if r['panel_id']=='kovira')
                     w=registration['worker'];pc=store.panel_config(pid)
@@ -201,16 +218,16 @@ def main():
                         username=w['username'],password=w['password'],api_token='',timeout_seconds=90))
                     native_update(worker,'kovira-'+zid)
                     state=probe(zid,['o3-p8-kovira-xui'])['o3-p8-kovira-xui']
-                    applied=(state.get('policy') and all(v==SECONDS for v in state['policy'].values())
+                    applied=(state.get('policy') and not state['policy']['errors']
                              and state['xray_pids']!=baseline[zid]['o3-p8-kovira-xui']['xray_pids'])
                     if not applied:
                         request_once('restart:kovira:'+zid, lambda:worker._post('/panel/api/server/restartXrayService',{}))
                 stable(names,before)
-            journal['verified:'+pid]={'at':datetime.now(timezone.utc).isoformat(),'connIdle':SECONDS}
+            journal['verified:'+pid]={'at':datetime.now(timezone.utc).isoformat(),'connIdle':SECONDS,'handshake':HANDSHAKE,'sockopt':SOCKOPT,'hKeepAlivePeriod':H_KEEP_ALIVE}
             save('journal',journal)
-            store.record_audit_event(actor_id='root',actor_role='root',action='panel.idle-policy.apply',
-                resource_type='panel',resource_id=pid,reason='Operator requested connIdle=1800 for all O3-managed cores; restarts authorized',
-                details={'connIdle':SECONDS,'containers':names,'stable_servers':len(zones)})
+            store.record_audit_event(actor_id='root',actor_role='root',action='panel.resilience-policy.apply',
+                resource_type='panel',resource_id=pid,reason='Operator requested 3600s idle, 30s handshake, 90s TCP keepalive, 180000ms TCP user timeout and 25s client H2 keepalive; restarts authorized',
+                details={'connIdle':SECONDS,'handshake':HANDSHAKE,'sockopt':SOCKOPT,'hKeepAlivePeriod':H_KEEP_ALIVE,'containers':names,'stable_servers':len(zones)})
             print(json.dumps({'panel':pid,'connIdle':SECONDS,'verified_workers':len(names)*len(zones)}),flush=True)
         final=snapshot();save('verified-runtime',final)
         checked={r['container_name'] for r in registrations if r['panel_id'] in panels}
