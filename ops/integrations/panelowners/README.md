@@ -136,3 +136,22 @@ Install messages.py alongside dashboard.py; webhook.py owns cleanup task lifetim
 Per-user webhook serialization and existing permissions are preserved. Twelve
 tests cover tenant isolation, rounding, command/button reuse, exact 600-second
 expiry boundary, retained send timestamps and old-button behavior.
+
+## Account home versus panel details
+
+`views.py` now separates the shared-wallet homepage from panel-specific detail
+pages. `/start`, `/balance`, `/stats`, `/panels`, and the Home button show wallet
+cash/bonus and debt/credit status plus each visible panel's **reconciled** bytes
+and charge. Multi-panel totals are shown only when every visible panel has a
+billing checkpoint; missing data is not treated as zero. Partial-scope users
+cannot see the shared balance or sibling panels.
+
+Each panel has its own `panel:<immutable-panel-id>` callback. Panel buttons are
+packed two per inline keyboard row, with a single final button for odd counts.
+Opening a panel shows only that panel's total recorded traffic, billed usage,
+cost, latest reconciliation and live RX/TX; account balances are never repeated
+or presented as panel credit. Customer IDs are not selectable panel identities.
+Old account buttons return the authorized homepage. Refresh stays on the current
+panel; Home returns to the shared account summary. Message expiry/reuse remains
+unchanged. Twenty tests cover permissions, independent panel navigation,
+two-column rows, missing checkpoints and message lifetime.
