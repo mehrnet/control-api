@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MehrControl · Panel summary</title>
+<style>
+$font_css
+:root { color-scheme: dark; --bg: #10141f; --line: #2b3042; --text: #f4f4fc; --muted: #acb1c5; --indigo: #9290ff; --pink: #e080bc; }
+* { box-sizing: border-box; }
+html, body { margin: 0; background: #0b0e16; color: var(--text); font-family: Vazirmatn, sans-serif; }
+.monitor { width: 960px; height: 620px; padding: 30px 38px 24px; overflow: hidden; background: radial-gradient(ellipse at 100% 0, #24213b 0, transparent 48%), var(--bg); border: 1px solid var(--line); display: flex; flex-direction: column; }
+header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.brand { font-size: 20px; font-weight: 750; letter-spacing: -.6px; }
+.brand span { color: var(--indigo); }
+.eyebrow { font-size: 18px; color: var(--muted); letter-spacing: .5px; text-transform: uppercase; }
+h1 { font-size: 34px; line-height: 1.4; margin: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; }
+.overview { display: grid; grid-template-columns: 1.2fr 1fr; gap: 32px; margin-top: 12px; margin-bottom: 17px; align-items: center; }
+.label { color: var(--muted); font-size: 20px; }
+.usage { margin-top: 0; font-size: 56px; line-height: 1.3; font-weight: 650; letter-spacing: -1.8px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.billing { border-left: 1px solid var(--line); padding-left: 28px; display: grid; gap: 13px; }
+.metric { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; }
+.metric strong { font-size: 22px; font-weight: 550; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.history { border-top: 1px solid var(--line); padding-top: 17px; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.chart-heading { display: flex; align-items: baseline; justify-content: space-between; }
+h2 { margin: 0; font-size: 18px; font-weight: 550; }
+.chart-heading span { font-size: 18px; color: var(--muted); }
+.chart, .bars { display: flex; align-items: stretch; gap: 12px; height: 165px; flex-shrink: 0; margin-top: 13px; }
+.chart > *, .bars > * { flex: 1; min-width: 0; }
+.bar-group, .bar-item, .day, .column { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 6px; height: 100%; }
+.bar-label, .value, .bar-value { font-size: 20px; color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bar-track, .bar-wrap { height: 104px; flex: 0 0 104px; width: 100%; display: flex; align-items: flex-end; border-bottom: 1px solid #44465b; }
+.bar { width: 100%; min-height: 3px; border-radius: 4px 4px 0 0; background: linear-gradient(0deg, #625ac9, #a29aff); }
+.bar-group:last-child .bar, .bar-item:last-child .bar, .day:last-child .bar { background: linear-gradient(0deg, #9a4f8a, #dc8ac4); }
+.date, .bar-date, .day-label { color: var(--muted); font-size: 18px; white-space: nowrap; }
+.missing .bar-track, .unknown .bar-track { align-items: center; justify-content: center; }
+.no-data-marker { color: var(--muted); font-size: 28px; line-height: 1; font-weight: 400; }
+.missing .value, .unknown .value, .missing .bar-value, .unknown .bar-value { color: var(--muted); }
+.coverage:empty { display: none; }
+.coverage { margin: 10px 0 0; line-height: 1.4; color: var(--muted); font-size: 18px; }
+footer { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 15px; display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+.live { display: flex; align-items: center; gap: 14px; white-space: nowrap; font-size: 20px; font-variant-numeric: tabular-nums; }
+.live-label { color: var(--muted); font-size: 18px; }
+.rx { color: var(--indigo); } .tx { color: var(--pink); }
+.updated { font-size: 18px; line-height: 1.4; color: var(--muted); text-align: right; }
+</style>
+</head>
+<body>
+<main class="monitor" aria-label="Panel usage summary">
+<header><div class="brand">Mehr<span>Control</span></div><div class="eyebrow">Panel summary</div></header>
+<h1 dir="auto">$panel_name</h1>
+<section class="overview" aria-label="Usage and billing">
+<div><div class="label">Total usage · TB</div><div class="usage">$total_usage</div></div>
+<div class="billing">
+<div class="metric"><span class="label">Billed cost</span><strong>$billed_cost</strong></div>
+<div class="metric"><span class="label">Billed quota</span><strong>$billed_usage</strong></div>
+</div>
+</section>
+<section class="history" aria-label="Seven day usage chart">
+<div class="chart-heading"><h2>Daily usage</h2><span>7 days</span></div>
+<div class="chart">$bars</div>
+<p class="coverage">$coverage_notes</p>
+</section>
+<footer>
+<div class="live"><span class="live-label">LIVE</span><span><span class="rx">↓ RX</span> $rx</span><span><span class="tx">↑ TX</span> $tx</span></div>
+<div class="updated">Updated <time>$updated</time></div>
+</footer>
+</main>
+</body>
+</html>

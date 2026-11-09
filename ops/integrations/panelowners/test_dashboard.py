@@ -94,7 +94,8 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('One',args.args[1])
         self.assertNotIn('Secret',args.args[1])
         self.assertNotIn('$-10.25',args.args[1])
-        self.assertEqual(args.args[2][0][0][1],'panel:one')
+        self.assertEqual(args.args[2][0][0][1],'image:one')
+        self.assertEqual(args.args[2][1][0][1],'panel:one')
 
     async def test_forged_panel_callback_denied(self):
         args=await self.dispatch('panel:two',['one'])
@@ -105,3 +106,8 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         args=await self.dispatch('home',['one','two'])
         self.assertIn('$-10.25',args.args[1])
         self.assertEqual(args.args[2][0],[('One','panel:one'),('Secret','panel:two')])
+
+    async def test_forged_image_callback_denied_before_render(self):
+        args=await self.dispatch('image:two',['one'])
+        self.assertNotIn('Secret',args.args[1])
+        self.assertNotIn('$-10.25',args.args[1])

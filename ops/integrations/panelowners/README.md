@@ -167,3 +167,33 @@ bot messages. There is no autonomous deletion timer: old messages are eligible
 for deletion only during inline navigation. This supersedes the earlier global
 reuse/automatic-expiry behavior. Twenty-two tests include fresh-command replies
 and preservation of older responses on command requests.
+
+## Per-panel summary PNG export
+
+Each authorized panel detail page includes `🖼 تصویر خلاصه` (`image:<panel-id>`).
+The callback applies exactly the same panel ownership filter as the detail view
+before loading the renderer. It sends a separate photo through the configured
+**local** Bot API `sendPhoto`; the navigation message stays usable. Shared cash,
+bonus and sibling-panel data are never included in the PNG.
+
+`export.py` now supplies seven calendar days in Asia/Tehran from canonical
+`traffic_meter_5m` rows with `edge_accounted=1`, grouped once per panel/time bucket
+and then by day. Missing buckets are not invented: missing days show No data,
+coverage gaps/current day are partial. Live rates still require fresh samples.
+This read-only export never invokes billing reconciliation or modifies counters.
+
+`summary.py` binds escaped panel data to `summary.html`, embeds the existing
+Vazirmatn font, and calls the existing monitoring Chromium screenshot function
+inside the active API slot. Output is 960×620 with total recorded TB, reconciled
+TB/cost, seven daily bars in decimal GB and live RX/TX. Network requests are
+blocked by the existing renderer. Expensive render calls share a lock, have a
+35-second subprocess budget and a bounded 32-image private cache. An export
+failure gives a retry button; it does not send stale or another panel's data.
+
+Install summary.py and summary.html alongside dashboard.py at
+`/usr/local/libexec/`. Copy the already-versioned `control/fonts/Vazirmatn.woff2`
+to `/opt/o3-controller/panelowners/Vazirmatn.woff2` (no new font dependency).
+Update the host exporter and refresh `panelowners-stats.service` before enabling
+the button. Runtime requires the existing API image's Playwright/Chromium; no
+full API redeployment is needed. Twenty-six tests cover image scope, escaping,
+unknown data, multipart photo delivery, navigation and expiry.

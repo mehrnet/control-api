@@ -3,6 +3,8 @@
 import json
 import time
 from decimal import Decimal
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from o3_controller.config import load_settings
 from o3_controller.store import Store
@@ -11,6 +13,21 @@ from o3_controller.customer_balances import CustomerBalances, money
 
 def snapshot(store):
     now = int(time.time() * 1000)
+    # Calendar days in the operator's reporting timezone, not rolling UTC bins.
+    timezone = ZoneInfo('Asia/Tehran')
+    today = datetime.fromtimestamp(now / 1000, timezone).replace(hour=0, minute=0, second=0, microsecond=0)
+    start = today - timedelta(days=6)
+    daily = {}
+    with store.connect() as db:
+        rows = db.execute('''SELECT panel_id,bucket_ms,sum(rx_bytes+tx_bytes) AS bytes
+            FROM traffic_meter_5m WHERE edge_accounted=1 AND bucket_ms>=? AND bucket_ms<=?
+            GROUP BY panel_id,bucket_ms ORDER BY bucket_ms''', (int(start.timestamp()*1000), now))
+        for row in rows:
+            day = datetime.fromtimestamp(int(row['bucket_ms']) / 1000, timezone).date().isoformat()
+            key = (row['panel_id'], day)
+            value = daily.setdefault(key, {'bytes': 0, 'buckets': 0})
+            value['bytes'] += int(row['bytes'] or 0)
+            value['buckets'] += 1
     service = CustomerBalances(store)
     live = {}
     for sample in store.live_traffic(now)['samples']:
@@ -40,7 +57,15 @@ def snapshot(store):
             for row in history:
                 if row['panel_id'] == pid and total and int(row['cutoff_ms']) <= int(total['first_seen_ms']):
                     observed += int(row['rx_bytes']) + int(row['tx_bytes'])
-            panel.update(total_bytes=observed, live=live.get(pid))
+            days = []
+            for index in range(7):
+                day = start + timedelta(days=index)
+                measured = daily.get((pid, day.date().isoformat()))
+                days.append({'date': day.date().isoformat(), 'label': day.strftime('%d %b'),
+                    'bytes': measured['bytes'] if measured else None,
+                    'buckets': measured['buckets'] if measured else 0,
+                    'partial': day.date() == today.date() or not measured or measured['buckets'] < 288})
+            panel.update(total_bytes=observed, live=live.get(pid), daily=days, reporting_timezone='Asia/Tehran')
         customers.append({'id': account, 'name': customer['name'], 'wallet': wallet,
                           'recorded_cash_credits': money(int(credits['cash'])),
                           'recorded_bonus_credits': money(int(credits['bonus']))})
