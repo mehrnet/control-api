@@ -2,13 +2,18 @@
 Description=PanelOwners customer usage and billing bot
 Wants=network-online.target panelowners-stats.timer
 After=network-online.target docker.service
+Requires=docker.service
 
 [Service]
 Type=simple
 EnvironmentFile=/etc/panelowners-bot.env
-Environment=PANEL_BOT_API_BASE=https://api.telegram.org
+Environment=PANEL_BOT_API_BASE=http://127.0.0.1:48801
+Environment=PANEL_BOT_WEBHOOK_HOST=127.0.0.1
+Environment=PANEL_BOT_WEBHOOK_PORT=48901
+Environment=PANEL_BOT_WEBHOOK_PUBLIC_URL=http://127.0.0.1:48901/telegram/webhook
+ExecStartPre=/usr/bin/docker compose -f /opt/panelowners-telegram-api/compose.yml up -d
 ExecStartPre=/usr/bin/python3 /opt/o3-controller/panelowners/publish.py
-ExecStart=/usr/bin/python3 /usr/local/libexec/panelowners_polling.py
+ExecStart=/usr/bin/python3 /usr/local/libexec/panelowners_webhook.py
 UMask=0077
 Restart=always
 RestartSec=5

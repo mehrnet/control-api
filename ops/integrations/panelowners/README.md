@@ -90,3 +90,24 @@ after successful dispatch. Existing five client scopes and root access survive.
 Rollback: stop the controller bot first, restore the old publisher if required,
 and explicitly reconfigure Telegram delivery before enabling the old service.
 The old bot is deliberately not enabled automatically by rollback of API images.
+
+## Local Bot API delivery (supersedes public polling)
+
+The controller now runs the pinned `compose.yml` image as
+`panelowners-telegram-api`. Copy it to `/opt/panelowners-telegram-api/compose.yml`
+and provision its separate `api.env` privately (Telegram app ID/hash, local mode,
+loopback 48801 listener). Its persistent state lives at
+`/var/lib/panelowners-telegram-api`. Never commit that environment file.
+
+`panelowners-bot.service` now runs `webhook.py` as
+`/usr/local/libexec/panelowners_webhook.py`. Both outgoing API calls and webhook
+registration use `http://127.0.0.1:48801`; updates arrive at
+`http://127.0.0.1:48901/telegram/webhook` with a secret validated by the existing
+webhook transport. No public HTTP port is required. Add a random
+`PANEL_BOT_WEBHOOK_SECRET` to the bot's private environment. Start the local API
+before the bot. Public Telegram API `logOut` is required when moving the session
+back from cloud polling; preserve pending updates during migration.
+
+The existing async webhook dispatcher permits concurrent users with bounded
+worker pools, per-user serialization and durable update-ID deduplication.
+`polling.py` is retained as an explicit rollback option, not an active service.
