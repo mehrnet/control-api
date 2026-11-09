@@ -170,11 +170,10 @@ and preservation of older responses on command requests.
 
 ## Per-panel summary PNG export
 
-Each authorized panel detail page includes `🖼 تصویر خلاصه` (`image:<panel-id>`).
-The callback applies exactly the same panel ownership filter as the detail view
-before loading the renderer. It sends a separate photo through the configured
-**local** Bot API `sendPhoto`; the navigation message stays usable. Shared cash,
-bonus and sibling-panel data are never included in the PNG.
+Panel detail navigation automatically renders its summary image. There is no
+separate summary-image button. Old `image:<panel-id>` buttons route through the
+same authorized panel navigation, so previously sent keyboards remain safe.
+Shared cash, bonus and sibling-panel data are never included in the PNG.
 
 `export.py` now supplies seven calendar days in Asia/Tehran from canonical
 `traffic_meter_5m` rows with `edge_accounted=1`, grouped once per panel/time bucket
@@ -229,8 +228,8 @@ Opening or refreshing an authorized panel completes the placeholder transition
 statistics off-thread. A second `editMessageMedia` uploads only the generated
 photo while preserving the exact caption and inline keyboard (included unchanged
 in InputMediaPhoto because Telegram otherwise may clear them). No extra message
-or separate caption edit is sent for this background replacement. The explicit
-image-export button remains available for a standalone image.
+or separate caption edit is sent for this background replacement. The separate image-export button has been removed; old image callbacks open
+the same panel detail view.
 
 `dashboard_view_state` persists a unique revision for each navigation result.
 Delayed image work takes a per-chat edit lock, rechecks its revision and current

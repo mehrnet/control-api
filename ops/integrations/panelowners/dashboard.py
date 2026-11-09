@@ -105,17 +105,7 @@ async def update(update):
             if selected is None:
                 await reply('این پنل به شما اختصاص داده نشده است.', [[('حساب من', 'home')]])
                 return
-            if action.startswith('image:'):
-                from summary import send
-                try:
-                    await bot.offload(send, bot, cid, selected, data['generated_ms'])
-                except Exception as exc:
-                    bot.log('Panel summary export failed: ' + type(exc).__name__)
-                    await reply('ساخت تصویر کامل نشد. دوباره تلاش کنید.', [
-                        [('تلاش دوباره', 'image:' + panel_id), ('بازگشت به پنل', 'panel:' + panel_id)]])
-                return
             await reply(detail(selected, data['generated_ms']), [
-                [('🖼 تصویر خلاصه', 'image:' + panel_id)],
                 [('🔄 به روزرسانی', 'panel:' + panel_id), ('حساب من', 'home')]], panel=selected)
             return
         if action == 'help':
