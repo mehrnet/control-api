@@ -1,0 +1,64 @@
+# PanelOwners customer dashboard
+
+Read-only O³ usage and wallet reporting for @PanelOwnersBot. Production runs on
+195.234.126.201 under `panel-telegram-bot.service`. No panel restarts, mutations,
+subscriber lookup or financial adjustments are exposed by the new dispatcher.
+
+## Data and authorization
+
+`export.py` executes inside the active controller web container. `publish.py`
+resolves the blue/green slot each time and pushes a bounded JSON snapshot every
+30 seconds. An SSH key restricted to `receive.py` cannot run arbitrary commands,
+forward ports or open a shell. Host verification uses a pinned known-host file.
+The receiver atomically replaces a mode-0600 snapshot. No root API bearer token,
+panel password or bot token is copied into this repository.
+
+`dashboard.py` reuses the existing deployed `panel_telegram_bot.py` webhook,
+deduplication, sender locks and SQLite assignment transport. It replaces the
+update dispatcher before startup; the old lookup handlers are unreachable.
+This is an explicit dependency on that deployed transport, not a standalone bot.
+
+Only private Telegram chats receive financial data. Existing `panel_assignments`
+remain authoritative. Customers are discovered from controller billing profiles;
+there is no hard-coded customer mapping. Seeing one panel does not grant access
+to sibling panels or their shared wallet. Wallet access requires all assigned
+customer panels (or the configured bot owner). No new customer users are granted
+automatically. The bot owner receives all billing panels during existing seeding.
+
+`/start`, `/stats`, `/balance`, `/panels`, `/help` expose the dashboard. The owner
+also has `/assign TELEGRAM_ID PANEL_ID`, `/unassign TELEGRAM_ID PANEL_ID`, and
+`/assignments`. Help lists available panel IDs. Old reply keyboards are removed
+on `/start`; new navigation uses inline buttons.
+
+## Accounting semantics
+
+- Total recorded traffic is canonical RX+TX plus nonoverlapping retained imports.
+- Billed bytes/cost and balances come from reconciled wallet checkpoints.
+- Live RX/TX uses only fresh `edge_accounted` samples, avoiding relay duplication.
+- Missing/stale speed is unknown, never an invented zero. Snapshots older than
+  three minutes are refused. Rates use decimal Mbps; quota uses decimal TB.
+- Net recorded cash credits include manual/historical corrections and reversals;
+  they are explicitly **not receipts or verified deposits**. Negative debt and
+  remaining bonus are displayed separately. Equivalent traffic uses $1.25/TB.
+- Metering coverage is incomplete and the UI says so. Unknown consumption is
+  never estimated or charged by this integration. No reconciliation is triggered.
+
+## Deployment and rollback
+
+Controller: install export.py/publish.py at `/opt/o3-controller/panelowners/`,
+service/timer at `/etc/systemd/system/`, and enable `panelowners-stats.timer`.
+Provision `/root/.ssh/panelowners-stats` and pinned
+`/root/.ssh/panelowners-known-host`. On the master, install receive.py as
+`/usr/local/libexec/panelowners_receive.py`; authorize the publisher public key
+with `restrict,command="/usr/bin/python3 /usr/local/libexec/panelowners_receive.py"`.
+Install dashboard.py as `/usr/local/libexec/panelowners_dashboard.py` and the
+service drop-in dashboard.conf. Existing environment files retain secrets.
+
+Rollback: remove only the dashboard.conf drop-in, daemon-reload and restart
+panel-telegram-bot. Its original transport/source and assignment database remain
+in place. Disable `panelowners-stats.timer` if the snapshot integration is retired;
+remove its restricted public key from the master's authorized_keys.
+
+Check timer/service state, snapshot age, and Telegram getWebhookInfo. No broadcast
+is sent by deployment. Tests: `python3 -m unittest discover -s
+ops/integrations/panelowners -p 'test_*.py'` (seven authorization/format tests).

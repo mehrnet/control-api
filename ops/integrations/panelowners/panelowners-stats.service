@@ -1,0 +1,9 @@
+[Unit]
+Description=Publish read-only PanelOwners usage and billing snapshot
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/o3-controller/panelowners/publish.py
+TimeoutStartSec=70
+UMask=0077
