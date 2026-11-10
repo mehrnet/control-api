@@ -28,6 +28,17 @@ class ReceiverTests(unittest.TestCase):
         self.assertNotIn('flush', rules)
         self.assertNotIn('drop', rules)
 
+    def test_named_pool_preserves_meter_identity_and_counters(self):
+        old = meters([self.route], self.addresses, self.config)
+        named = ('upstream o3_worker { server 172.31.0.16:48408; keepalive 16; } '
+                 'location ^~ /p/ztxjb0/uk/ { proxy_pass http://o3_worker; }')
+        self.assertEqual(meters([self.route], self.addresses, named), old)
+        for invalid in (named.replace(':48408;', ':48308;'),
+                        named.replace('keepalive 16;', 'server 172.31.0.17:48408;'),
+                        named + 'upstream o3_worker { server 172.31.0.16:48408; }'):
+            with self.assertRaisesRegex(ValueError, 'differs'):
+                meters([self.route], self.addresses, invalid)
+
     def test_new_receiver_has_independent_baseline(self):
         first = meters([self.route], self.addresses, self.config)[0]
         second = meters([self.route], {'worker': '172.31.0.17'},

@@ -233,6 +233,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         traffic_max_bytes_per_second=settings.traffic_max_bytes_per_second,
         traffic_max_packets_per_second=settings.traffic_max_packets_per_second,
         database_url=settings.database_url,
+        initialize_schema=os.getenv("O3_INITIALIZE_SCHEMA", "1").strip().lower() not in {"0", "false", "no"},
     )
     flow_blob_spool = FileBlobSpool(
         Path(os.getenv(

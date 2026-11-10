@@ -35,7 +35,14 @@ def meters(routes, addresses, config):
             raise ValueError('duplicate receiver would double count')
         seen.add((address, port))
         block = re.search(r'location\s+\^~\s+' + re.escape(path) + r'\s*\{([^}]+)\}', config)
-        if not block or f'proxy_pass http://{address}:{port};' not in block[1]:
+        target = re.search(r'proxy_pass\s+http://([^;\s]+)\s*;', block[1]) if block else None
+        endpoint = f'{address}:{port}'
+        mapped = target[1] if target else None
+        if mapped and re.fullmatch(r'[a-zA-Z0-9_]+', mapped):
+            groups = re.findall(r'upstream\s+' + re.escape(mapped) + r'\s*\{([^}]+)\}', config)
+            servers = re.findall(r'\bserver\s+([^;\s]+)\s*;', groups[0]) if len(groups) == 1 else []
+            mapped = servers[0] if len(servers) == 1 else None
+        if mapped != endpoint:
             raise ValueError('running nginx map differs from metering definition')
         identity = hashlib.sha256(f'{panel}|{path}|{address}|{port}'.encode()).hexdigest()[:20]
         result.append({'meter_id': 'cdn-' + identity, 'panel_id': panel,

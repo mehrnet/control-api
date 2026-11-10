@@ -28,3 +28,15 @@ Do not increase request-body/send timeouts without evidence: current proxy
 read/send values are 3,600s, while nginx-facing body/send defaults remain 60s.
 
 Tests: python3 -m pytest -q tests/test_bcdn_ingress.py tests/test_material_patch.py
+
+The CDN receiver validates named upstreams as well as literal targets, requiring
+exactly one upstream server matching the expected private IP/port. Meter IDs and
+kernel counters are unchanged by this presentation change.
+
+For an image-only patch with an already-initialized, identical database schema,
+`O3_INITIALIZE_SCHEMA=0` prevents replicas from rerunning Store startup DDL and
+route-config archiving. The default remains initialization enabled; this option
+must not be used for a fresh database or a schema-changing release. The nginx
+patch image is derived from the existing aa0307c runtime and replaces only the
+nginx compiler plus this opt-in application startup switch. Standard blue/green
+readiness, backup and replica/worker promotion checks still apply.
