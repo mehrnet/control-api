@@ -34,3 +34,8 @@ Netping config addresses now use raw de1.bcdn.w4r.app / fi1.bcdn.w4r.app
 and equivalent central records. direct_addresses.py updates only config hosts
 and controller CDN metadata. The dashboard and subscription prefix remain
 https://panel.1c3.ir; no dashboard alias on bcdn.w4r.app is required.
+
+Netping now exports literal CDN IPv4 addresses (operator request). raw_ips.py
+reads the current central A records and preserves SNI, HTTP Host, paths and
+transport settings. Central DNS names remain in each variant's target metadata.
+Raw IP exports will not follow subsequent central DNS rotations automatically.
