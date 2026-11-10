@@ -53,3 +53,16 @@ percent-decode without form-decoding, leaving invalid JSON. fix_extra_encoding.p
 uses compact JSON in both exporters and restarts only Netping. Verify extra by
 percent-decoding alone and parsing JSON, not only through parse_qs (which hides
 this interoperability issue by converting plus back to space).
+
+Eight explicit debug profiles are appended to the first Germany endpoint, holding
+IP/SNI/path constant. [NP:BASE] is the control; PLOW/PWIDE change padding,
+U256K changes chunk ceiling, KA15 changes HTTP/2 PING interval, MUX1/MUX4 change
+XMUX concurrency, and REUSE32 changes HTTP-request reuse limit. Shared Netping
+inbounds accept padding 1-1000. Broader server range also changes server response
+padding and is not a throughput optimization by itself.
+
+profile_exporter.py patches URI and JSON exports to apply the explicit label
+profile. profile_hosts.py publishes the hosts after the exporter is loaded.
+Compact JSON encoding remains mandatory. Existing 28 hosts are preserved.
+These are experimental profiles, not recommended production defaults. Test
+sustained transfers, idle recovery and request overhead before selecting one.
