@@ -66,3 +66,8 @@ profile. profile_hosts.py publishes the hosts after the exporter is loaded.
 Compact JSON encoding remains mandatory. Existing 28 hosts are preserved.
 These are experimental profiles, not recommended production defaults. Test
 sustained transfers, idle recovery and request overhead before selecting one.
+
+After a shared ranked DNS refresh, run refresh_raw_ips.py in the controller to
+update Netping's literal-IP addresses and displayed IP labels. It also updates
+all eight debug clones using the same baseline endpoint and retains profile
+parameters, SNI, HTTP Host and paths. It backs up hosts and CDN metadata first.
