@@ -19,3 +19,7 @@ Other panels and remote legacy machines are outside scope.
 Baseline labels describe the inspected Marzyar client export, including POST as
 the default upload method. Recheck exports after upgrades. Refresh IP labels
 when rotating the shared CDN address pool.
+
+The Netping Caddy block must redirect /dashboard to /dashboard/ before proxying.
+Granian otherwise emits an HTTP redirect behind TLS termination. The script
+fix_dashboard_redirect.py validates and reloads Caddy on the shared master.
