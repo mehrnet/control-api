@@ -29,3 +29,8 @@ from the local network while controller-origin checks succeeded. Only the panel
 record is proxied; transport aliases remain DNS-only. proxy_dashboard.py preserves
 the original record before enabling the proxy. Controller checks through the
 Cloudflare edge returned 200; local network reachability still needs confirmation.
+
+Netping config addresses now use raw de1.bcdn.w4r.app / fi1.bcdn.w4r.app
+and equivalent central records. direct_addresses.py updates only config hosts
+and controller CDN metadata. The dashboard and subscription prefix remain
+https://panel.1c3.ir; no dashboard alias on bcdn.w4r.app is required.
