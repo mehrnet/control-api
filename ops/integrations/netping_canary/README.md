@@ -1,0 +1,21 @@
+# Netping transport canary
+
+Netping is the isolated O³ test panel at https://panel.1c3.ir.
+
+Run run.py prepare to create replacement subdomain DNS records. Configure Caddy
+and the persistent subscription URL prefix before run.py publish. Publication
+updates host labels, CDN metadata, DNS record identities and the registry.
+Unrelated services and mail on 1c3.ir are preserved.
+
+reset.py requires an explicit destructive reset request. It backs up Netping,
+deletes all users, removes legacy VMess inbounds, SOCKS outbounds and stale node
+registrations, and retains the managed CDN infrastructure. It clears the deleted
+monitoring subscription. No users are automatically recreated.
+
+Run inside the active controller container. Private backups are mode 0600 in the
+controller data directory; never commit credentials or subscription links.
+Other panels and remote legacy machines are outside scope.
+
+Baseline labels describe the inspected Marzyar client export, including POST as
+the default upload method. Recheck exports after upgrades. Refresh IP labels
+when rotating the shared CDN address pool.
