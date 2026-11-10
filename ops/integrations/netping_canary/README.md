@@ -46,3 +46,10 @@ Netping's port range, path and egress source identities remain local. The script
 also aligns CDN SNI/HTTP Host pairs with AEX while preserving raw IPv4 addresses
 and debug labels. Legacy AEX inbounds and credentialed SOCKS outbounds are excluded.
 Applying a core configuration restarts Netping cores; use only with authorization.
+
+Netping's bind-mounted Marzyar share-link exporter used spaced json.dumps(extra)
+followed by urlencode, producing plus characters for spaces. Some client importers
+percent-decode without form-decoding, leaving invalid JSON. fix_extra_encoding.py
+uses compact JSON in both exporters and restarts only Netping. Verify extra by
+percent-decoding alone and parsing JSON, not only through parse_qs (which hides
+this interoperability issue by converting plus back to space).
