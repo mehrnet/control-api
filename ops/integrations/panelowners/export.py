@@ -69,7 +69,13 @@ def snapshot(store):
         customers.append({'id': account, 'name': customer['name'], 'wallet': wallet,
                           'recorded_cash_credits': money(int(credits['cash'])),
                           'recorded_bonus_credits': money(int(credits['bonus']))})
-    return {'generated_ms': now, 'customers': customers, 'metering_complete': False}
+    policy = store.controller_setting('customer_usage_billing', {})
+    rate = policy.get('rate_per_tb')
+    change = policy.get('scheduled_change')
+    if change and now >= int(datetime.fromisoformat(change['effective_at']).timestamp()*1000):
+        rate = change['rate_per_tb']
+    return {'generated_ms': now, 'customers': customers, 'metering_complete': False,
+            'billing_rate_per_tb': rate}
 
 
 if __name__ == '__main__':

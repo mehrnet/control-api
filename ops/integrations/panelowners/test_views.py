@@ -10,11 +10,11 @@ def account():
 
 class PanelViewTests(unittest.TestCase):
     def test_home_uses_billed_totals_and_exact_debt_suffix(self):
-        text=home([account()],{'fardad','premium'})
+        text=home([account()],{'fardad','premium'},rate_per_tb='1.75')
         self.assertTrue(text.startswith('👤 Fardad\n🌐 مصرف کل: 3.00 ترابایت (3.75 دلار)\n💰 موجودی: -2.50 دلار (⚠️ بدهکار)\n'))
         self.assertNotIn('🔴',text)
         self.assertNotIn('🟢',text)
-        self.assertIn('نرخ فعلی بابت هر ترابایت برابر 1.25$ میباشد.',text)
+        self.assertIn('نرخ فعلی بابت هر ترابایت برابر 1.75$ میباشد.',text)
 
     def test_buttons_target_panel_ids_in_two_columns(self):
         rows=panel_rows([account()],{'fardad','premium'})

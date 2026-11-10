@@ -31,7 +31,7 @@ def usage_line(byte_count, cost):
     return f'{quota} ({amount})'
 
 
-def home(customers, allowed, owner=False):
+def home(customers, allowed, owner=False, rate_per_tb=None):
     lines = []
     for customer in customers:
         wallet = customer['wallet']
@@ -53,7 +53,8 @@ def home(customers, allowed, owner=False):
             lines.append('💰 موجودی مشترک: دسترسی به همه پنل های حساب لازم است.')
         lines.append('')
     lines += ['مصرف و هزینه بالا از آخرین صورتحساب تطبیق شده است.',
-              'نرخ فعلی بابت هر ترابایت برابر 1.25$ میباشد.',
+              (f'نرخ فعلی بابت هر ترابایت برابر {number(rate_per_tb)}$ میباشد.'
+               if rate_per_tb is not None else 'نرخ فعلی در دسترس نیست.'),
               'برای مشاهده آمار هر پنل، روی نام آن کلیک کنید.']
     return '\n'.join(lines)
 

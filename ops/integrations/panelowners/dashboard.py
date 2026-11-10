@@ -116,7 +116,7 @@ async def update(update):
         # a panel or trust an account ID supplied by an older message.
     rows = panel_rows(customers, allowed, owner)
     rows.append([('🔄 به روزرسانی', 'home'), ('راهنما', 'help')])
-    await reply(home(customers, allowed, owner), rows)
+    await reply(home(customers, allowed, owner, data.get('billing_rate_per_tb')), rows)
 
 
 if __name__ == '__main__':
