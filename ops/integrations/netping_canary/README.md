@@ -39,3 +39,10 @@ Netping now exports literal CDN IPv4 addresses (operator request). raw_ips.py
 reads the current central A records and preserves SNI, HTTP Host, paths and
 transport settings. Central DNS names remain in each variant's target metadata.
 Raw IP exports will not follow subsequent central DNS rotations automatically.
+
+clone_aex.py applies AEX's current managed CDN baseline to Netping: five XHTTP
+inbounds, six relevant outbounds, policy, logging and relevant routing rules.
+Netping's port range, path and egress source identities remain local. The script
+also aligns CDN SNI/HTTP Host pairs with AEX while preserving raw IPv4 addresses
+and debug labels. Legacy AEX inbounds and credentialed SOCKS outbounds are excluded.
+Applying a core configuration restarts Netping cores; use only with authorization.
