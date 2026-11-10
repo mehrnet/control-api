@@ -23,3 +23,9 @@ when rotating the shared CDN address pool.
 The Netping Caddy block must redirect /dashboard to /dashboard/ before proxying.
 Granian otherwise emits an HTTP redirect behind TLS termination. The script
 fix_dashboard_redirect.py validates and reloads Caddy on the shared master.
+
+panel.1c3.ir is Cloudflare-proxied because direct dashboard connections stalled
+from the local network while controller-origin checks succeeded. Only the panel
+record is proxied; transport aliases remain DNS-only. proxy_dashboard.py preserves
+the original record before enabling the proxy. Controller checks through the
+Cloudflare edge returned 200; local network reachability still needs confirmation.
