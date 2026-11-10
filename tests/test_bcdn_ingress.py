@@ -20,7 +20,12 @@ def test_requested_transport_defaults():
 def test_static_streaming_routes_preserve_uri_and_do_not_retry_sessions():
     config = render([{'path': '/p/f74q3c/', 'ipv4': '172.31.0.4', 'port': 48002}])
     assert 'location ^~ /p/f74q3c/' in config
-    assert 'proxy_pass http://172.31.0.4:48002;' in config
+    assert 'upstream o3_172_31_0_4_48002 {' in config
+    assert 'server 172.31.0.4:48002;' in config
+    assert 'proxy_pass http://o3_172_31_0_4_48002;' in config
+    for directive in ['keepalive 16;', 'keepalive_requests 1000;', 'keepalive_timeout 60s;']:
+        assert directive in config
+    assert config.index('upstream ') < config.index('  server {')
     for directive in ['proxy_buffering off', 'proxy_request_buffering off',
                       'proxy_cache off', 'proxy_next_upstream off']:
         assert directive in config
