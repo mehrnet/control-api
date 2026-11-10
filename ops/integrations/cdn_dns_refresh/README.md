@@ -31,3 +31,10 @@ retained and 13 changed. This supersedes the historic top-24 allocation in
 `ops/config/egress/README.md`.
 
 Validation: `python3 -m unittest discover -s ops/integrations/cdn_dns_refresh`.
+
+The operator-selected November 10 six-IP pool uses six addresses across the 28
+central records. `six_ip_pool.py` applies that pool and updates Netping's raw-IP
+hosts by stable short record name, not old IP (which is shared by multiple slots).
+It verifies all 224 exported debug links and saves private before/plan evidence.
+The ranked unique allocation command is a separate operation and will replace
+this pool if deliberately applied.
