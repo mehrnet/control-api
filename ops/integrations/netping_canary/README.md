@@ -71,3 +71,8 @@ After a shared ranked DNS refresh, run refresh_raw_ips.py in the controller to
 update Netping's literal-IP addresses and displayed IP labels. It also updates
 all eight debug clones using the same baseline endpoint and retains profile
 parameters, SNI, HTTP Host and paths. It backs up hosts and CDN metadata first.
+
+Host labels now use FLAG IP:443 | CODE. Exporters recognize the trailing short
+code as well as historic [NP:CODE] markers. BASE is shared across identical
+baseline templates; PLOW, PWIDE, U256K, KA15, MUX1, MUX4 and REUSE32 distinguish
+parameter changes. The redundant debug BASE copy was removed (35 hosts total).
