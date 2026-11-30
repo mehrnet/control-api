@@ -55,6 +55,20 @@ def checked_tags(tags):
 def project_user(row, source, username, platform, config, enrollment=None, get_group=None):
     if row["username"] != username:
         raise ValueError("unexpected panel user")
+    if enrollment is None and config.get("bulk_all_users") and platform == "marzyar":
+        proxy = (row.get("proxies") or {}).get("vless")
+        if proxy:
+            identity = (config.get("marzyar_identities") or {}).get(username)
+            if (not isinstance(identity, dict) or type(identity.get("db_user_id")) is not int
+                    or identity["db_user_id"] <= 0
+                    or uuid.UUID(proxy["id"]) != uuid.UUID(identity.get("uuid", ""))):
+                raise ValueError("missing or mismatched Marzyar database identity")
+            if row.get("id") is not None and row["id"] != identity["db_user_id"]:
+                raise ValueError("Marzyar API and database identities disagree")
+            row = {**row, "id": identity["db_user_id"]}
+        elif row.get("id") is None:
+            # Users without VLESS are never eligible and do not require a pin.
+            return []
     if enrollment is not None:
         if type(enrollment["db_user_id"]) is not int or enrollment["db_user_id"] <= 0:
             raise ValueError("invalid enrolled database ID")

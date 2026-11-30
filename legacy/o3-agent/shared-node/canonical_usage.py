@@ -8,6 +8,10 @@ from o3_controller.store import Store
 
 ZONE = "node-f12aa9dd"
 EPOCH = "shared-o3-fleet-xray-user-counters-v1"
+# The DE4 pilot remains live while the fleet is introduced. Its importer uses
+# ZONE in the shared receipt tables; give this source a distinct namespace so
+# its per-panel cutovers and minute receipts cannot collide with the pilot.
+LEDGER_ZONE = "shared-o3-fleet-v1"
 
 
 def check_exclusive(db, cutover, listeners):
@@ -59,9 +63,9 @@ def import_usage(store, starts, rows):
             if not owner or panel in policy.get("paused_panel_ids", []):
                 raise ValueError("shared panel has no active Ozone billing owner")
             db.execute("INSERT INTO shared_o3_cutovers VALUES (?,?,?) ON CONFLICT DO NOTHING",
-                       (ZONE, panel, start * 1000))
+                       (LEDGER_ZONE, panel, start * 1000))
             fence = db.execute("SELECT start_ms FROM shared_o3_cutovers WHERE zone_id=? AND panel_id=?",
-                               (ZONE, panel)).fetchone()
+                               (LEDGER_ZONE, panel)).fetchone()
             if fence["start_ms"] != start * 1000:
                 raise ValueError("cutover is immutable")
         for row in rows:
@@ -76,7 +80,7 @@ def apply_minute(store, db, start, row):
             or min(up, down) < 0 or not (up or down)):
         raise ValueError("invalid shared usage minute")
     previous = db.execute("SELECT up,down FROM shared_o3_minutes WHERE zone_id=? AND panel_id=? AND minute=?",
-                          (ZONE, panel, minute)).fetchone()
+                          (LEDGER_ZONE, panel, minute)).fetchone()
     if previous:
         if (previous["up"], previous["down"]) != (up, down):
             raise ValueError("imported usage differs from receipt")
@@ -99,7 +103,7 @@ def apply_minute(store, db, start, row):
     counter["backend_to_client_bytes"] = (state["tx_bytes"] if state else 0) + down
     if store.ingest_traffic(ZONE, payload, sample_ms, db) != 1:
         raise ValueError("canonical meter rejected shared receipt")
-    db.execute("INSERT INTO shared_o3_minutes VALUES (?,?,?,?,?)", (ZONE, panel, minute, up, down))
+    db.execute("INSERT INTO shared_o3_minutes VALUES (?,?,?,?,?)", (LEDGER_ZONE, panel, minute, up, down))
     return 1
 
 
