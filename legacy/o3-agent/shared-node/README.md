@@ -42,8 +42,9 @@ missing configuration.
 
 For a staged rollout, set `rollout_node_ids` to the nodes currently cleared for
 the shared listeners and `rollout_panel_ids` to the panels currently cleared
-for enrollment. `subscription_user_allowlist` can further restrict a panel's
-rendered subscription entries to named canary users during validation.
+for enrollment. `rollout_user_allowlist` can further restrict both user
+enrollment and rendered subscription entries to one named canary user per
+panel during validation.
 Complete core templates are still required for every active physical node, so
 inventory drift remains fail-closed; only the selected nodes receive the shared
 container and only the selected panels receive snapshots, stats scopes, and
