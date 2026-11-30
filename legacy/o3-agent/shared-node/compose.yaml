@@ -1,0 +1,24 @@
+services:
+  shared-o3:
+    build: .
+    init: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp:mode=1777]
+    ports:
+      - "${O3_BIND_IP:-127.0.0.1}:${O3_HTTP_PORT:-80}:8080/tcp"
+      - "${O3_BIND_IP:-127.0.0.1}:${O3_REALITY_PORT:-443}:8443/tcp"
+      - "127.0.0.1:${O3_MANAGEMENT_PORT:-62050}:62050/tcp"
+    volumes:
+      - "${O3_NODE_CONFIG:?set O3_NODE_CONFIG}:/etc/o3-shared:ro"
+      - state:/var/lib/o3-shared
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:62050/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  state:

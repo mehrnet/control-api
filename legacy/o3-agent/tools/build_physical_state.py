@@ -1183,7 +1183,29 @@ exec /app/DockerEntrypoint.sh
                     "edge_accounted": is_edge(panel_id, inbound_number, public_port),
                 })
 
-    material_specs = []
+    shared_node_spec = None
+    from shared_node_state import compile_shared_node
+    shared_credentials = output.parent / "shared-node-credentials"
+    shared_credentials.mkdir(parents=True, exist_ok=True, mode=0o700)
+    shared_credentials.chmod(0o700)
+    shared_material_specs = []
+    shared_state = {
+        "node_id": args.node_id,
+        "inventory_scan_id": scan_id,
+        "containers": [],
+        "retire_containers": [],
+    }
+    try:
+        shared_node_spec = compile_shared_node(
+            db, shared_state, shared_material_specs, shared_credentials, output,
+            lambda name, preferred: allocated_ip(name, preferred),
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise SystemExit(f"shared O3 node configuration invalid: {error}") from error
+    if shared_node_spec:
+        containers.extend(shared_state["containers"])
+
+    material_specs = list(shared_material_specs)
     for container_dir in sorted(path for path in materials.iterdir() if path.is_dir()):
         for material in sorted(path for path in container_dir.rglob("*") if path.is_file()):
             material_specs.append({
@@ -1224,6 +1246,8 @@ exec /app/DockerEntrypoint.sh
         "materials": material_specs,
         "routes": routes,
     }
+    if shared_node_spec:
+        state["shared_node"] = shared_node_spec
     from o3_controller.bcdn_ingress import KEY as BCDN_KEY, NAME as BCDN_NAME, compile_state
     ingress_row = db.execute('SELECT value_json FROM controller_settings WHERE setting_key=?',
                              (BCDN_KEY,)).fetchone()
@@ -1242,6 +1266,7 @@ exec /app/DockerEntrypoint.sh
             60000 <= route["public_port"] <= 62999 for route in routes
         ),
         "registrations": len(registrations), "materials": len(material_specs),
+        "shared_node": bool(shared_node_spec),
     }
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     db.commit()

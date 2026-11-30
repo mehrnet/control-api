@@ -6,9 +6,65 @@ func baseState() DesiredState {
 	return DesiredState{Version: 1, Generation: 1, NodeID: "sv1", Role: "physical", Network: NetworkSpec{Name: "o3-data", Subnet: "172.30.0.0/24"}, Containers: []ContainerSpec{{Name: "o3-panel-1", PanelID: "panel-1", Image: "example/node:v1", IPv4: "172.30.0.2"}}, Routes: []RouteSpec{{PublicPort: 30101, Protocol: "both", DestinationIP: "172.30.0.2", DestinationPort: 101, Mode: "local"}}}
 }
 
+func sharedState() DesiredState {
+	s := baseState()
+	s.Containers = []ContainerSpec{{
+		Name: "o3-shared-node", PanelID: "shared-o3", Image: "example/shared@sha256:abc",
+		IPv4: "172.30.0.249", PublishedPorts: []PublishedPortSpec{
+			{HostIP: "127.0.0.1", HostPort: 62050, ContainerPort: 62050, Protocol: "tcp"},
+			{HostIP: "0.0.0.0", HostPort: 443, ContainerPort: 8443, Protocol: "tcp"},
+			{HostIP: "0.0.0.0", HostPort: 8118, ContainerPort: 18118, Protocol: "tcp"},
+			{HostIP: "0.0.0.0", HostPort: 8118, ContainerPort: 18118, Protocol: "udp"},
+		},
+	}}
+	s.SharedNode = &SharedNodeSpec{
+		Container: "o3-shared-node", ManagementHostPort: 62050,
+		ManagementContainerPort: 62050, BillingMode: "xray-user-counters-v1",
+		Inbounds: []SharedInboundSpec{
+			{ID: "reality-443", Tag: "o3-reality-443", Protocol: "vless", Transports: []string{"tcp"}, HostPort: 443, ContainerPort: 8443},
+			{ID: "ss-8118", Tag: "o3-ss-8118", Protocol: "shadowsocks", Transports: []string{"tcp", "udp"}, HostPort: 8118, ContainerPort: 18118},
+		},
+		Panels: []SharedPanelScope{{PanelID: "panel-1", Inbounds: []string{"reality-443", "ss-8118"}}},
+	}
+	return s
+}
+
 func TestValidatePhysical(t *testing.T) {
 	if err := baseState().Validate("sv1", "physical"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestValidateSharedNodePublishedListeners(t *testing.T) {
+	if err := sharedState().Validate("sv1", "physical"); err != nil {
+		t.Fatalf("valid shared-node state rejected: %v", err)
+	}
+}
+
+func TestSharedNodeManagementMustBindLoopback(t *testing.T) {
+	s := sharedState()
+	s.Containers[0].PublishedPorts[0].HostIP = "0.0.0.0"
+	if err := s.Validate("sv1", "physical"); err == nil {
+		t.Fatal("expected non-loopback management bind rejection")
+	}
+}
+
+func TestSharedNodeRejectsUndeclaredPublishedPort(t *testing.T) {
+	s := sharedState()
+	s.Containers[0].PublishedPorts = append(s.Containers[0].PublishedPorts,
+		PublishedPortSpec{HostIP: "0.0.0.0", HostPort: 9443, ContainerPort: 9443, Protocol: "tcp"})
+	if err := s.Validate("sv1", "physical"); err == nil {
+		t.Fatal("expected undeclared published port rejection")
+	}
+}
+
+func TestSharedNodeRejectsOverlapWithO3Route(t *testing.T) {
+	s := sharedState()
+	s.Routes[0].PublicPort = 30101
+	s.Containers[0].PublishedPorts[1].HostPort = 30101
+	s.SharedNode.Inbounds[0].HostPort = 30101
+	if err := s.Validate("sv1", "physical"); err == nil {
+		t.Fatal("expected shared listener and O3 route overlap rejection")
 	}
 }
 

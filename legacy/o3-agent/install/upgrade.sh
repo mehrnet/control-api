@@ -144,8 +144,8 @@ candidate="$tmp/o3-agent"
 curl -fsSL --retry 3 --connect-timeout 10 "$O3_AGENT_URL" -o "$candidate"
 printf '%s  %s\n' "$O3_AGENT_SHA256" "$candidate" | sha256sum -c - >/dev/null
 chmod 0755 "$candidate"
-candidate_version=$($candidate --version)
-[ -n "$candidate_version" ] || { echo "candidate binary did not report a version" >&2; exit 5; }
+# The pinned SHA-256 is the release identity check; do not execute the
+# candidate just to query its version before replacing the running agent.
 
 install -d -m 0700 /var/lib/o3-agent/bin
 previous=/var/lib/o3-agent/bin/o3-agent.previous

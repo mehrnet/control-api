@@ -462,7 +462,116 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/update", s.auth(s.update))
 	mux.HandleFunc("POST /v1/plan", s.authMutation(s.plan))
 	mux.HandleFunc("PUT /v1/state", s.authMutation(s.apply))
-	return s.allowController(http.MaxBytesHandler(mux, 4<<20))
+	mux.HandleFunc("GET /v1/shared-node/stats", s.auth(s.sharedNodeProxy))
+	mux.HandleFunc("GET /v1/shared-node/panels/{panel}/usage", s.auth(s.sharedNodeProxy))
+	mux.HandleFunc("PUT /v1/shared-node/panels/{panel}/users", s.authMutation(s.sharedNodeProxy))
+	return s.allowController(http.MaxBytesHandler(mux, 16<<20))
+}
+
+// sharedNodeProxy exposes only the panel-scoped snapshot/usage and aggregate
+// stats endpoints through the already authenticated O3 agent connection. The
+// shared container's management listener remains unpublished outside Docker.
+func (s *Service) sharedNodeProxy(w http.ResponseWriter, r *http.Request) {
+	applied, err := s.store.Applied()
+	if err != nil || applied.SharedNode == nil {
+		writeError(w, http.StatusNotFound, "shared node is not enabled")
+		return
+	}
+	var sharedContainer *model.ContainerSpec
+	for i := range applied.Containers {
+		if applied.Containers[i].Name == applied.SharedNode.Container {
+			sharedContainer = &applied.Containers[i]
+			break
+		}
+	}
+	if sharedContainer == nil {
+		writeError(w, http.StatusServiceUnavailable, "shared node container is missing")
+		return
+	}
+	sharedAuth := strings.TrimSpace(r.Header.Get("X-O3-Shared-Authorization"))
+	if !strings.HasPrefix(sharedAuth, "Bearer ") || len(strings.TrimSpace(strings.TrimPrefix(sharedAuth, "Bearer "))) < 32 {
+		writeError(w, http.StatusUnauthorized, "shared node authorization is required")
+		return
+	}
+	var localPath string
+	if r.URL.Path == "/v1/shared-node/stats" && r.Method == http.MethodGet {
+		localPath = "/v1/node/stats"
+	} else {
+		panelID := r.PathValue("panel")
+		allowed := false
+		for _, panel := range applied.SharedNode.Panels {
+			if panel.PanelID == panelID {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			writeError(w, http.StatusNotFound, "panel is outside this node's shared scope")
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			localPath = "/v1/panels/" + url.PathEscape(panelID) + "/usage"
+		case http.MethodPut:
+			localPath = "/v1/panels/" + url.PathEscape(panelID) + "/users"
+		default:
+			writeError(w, http.StatusMethodNotAllowed, "unsupported shared node operation")
+			return
+		}
+	}
+	port := applied.SharedNode.ManagementContainerPort
+	if port == 0 {
+		writeError(w, http.StatusServiceUnavailable, "shared node management port is invalid")
+		return
+	}
+	target := "http://" + net.JoinHostPort(sharedContainer.IPv4, strconv.Itoa(int(port))) + localPath
+	var body io.Reader
+	if r.Body != nil {
+		body = r.Body
+	}
+	request, err := http.NewRequestWithContext(r.Context(), r.Method, target, body)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "shared node request could not be created")
+		return
+	}
+	request.Header.Set("Authorization", sharedAuth)
+	request.Header.Set("Accept", "application/json")
+	if contentType := r.Header.Get("Content-Type"); contentType != "" {
+		request.Header.Set("Content-Type", contentType)
+	}
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout: 5 * time.Second, KeepAlive: 30 * time.Second,
+		}).DialContext,
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   90 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "shared node is unavailable")
+		return
+	}
+	defer response.Body.Close()
+	payload, err := io.ReadAll(io.LimitReader(response.Body, (16<<20)+1))
+	if err != nil || len(payload) > 16<<20 {
+		writeError(w, http.StatusBadGateway, "shared node response exceeded the size limit")
+		return
+	}
+	if contentType := response.Header.Get("Content-Type"); contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(response.StatusCode)
+	_, _ = w.Write(payload)
 }
 
 func (s *Service) authMutation(next http.HandlerFunc) http.HandlerFunc {
@@ -1269,7 +1378,15 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 	shuttingDown := s.shuttingDown
 	s.statusMu.RUnlock()
 	optimizer := s.optimizer.Snapshot()
-	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "kernel_boot_id": s.identity.KernelBootID, "incarnation": s.incarnationSnapshot(), "management_port": managementPort(s.cfg.Listen), "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "plan_id": applied.PlanID, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "network_optimizer": optimizer, "network_optimizer_state": optimizer.State, "network_optimizer_critical_ready": optimizer.CriticalReady, "network_profile_revision": optimizer.ProfileRevision, "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "route-plan-revision-v1", "data-plane-listener-health-v1", "complete-data-plane-verification-v1", "bounded-data-plane-repair-v2", "autonomous-data-plane-repair-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "xray-private-socket-source-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1", "durable-access-spool-v2", "adaptive-access-spool-v1", "agent-port-discovery-v1", "self-update-v1", "dynamic-net-profile-v1", "incarnation-id-v1", "exclusive-incarnation-lease-v1"}}
+	sharedNode := map[string]any{"enabled": false}
+	if spec := applied.SharedNode; spec != nil {
+		sharedNode = map[string]any{
+			"enabled": true, "container": spec.Container,
+			"billing_mode": spec.BillingMode, "inbounds": len(spec.Inbounds),
+			"panels": len(spec.Panels),
+		}
+	}
+	response := map[string]any{"node_id": s.cfg.NodeID, "role": role, "version": s.cfg.Version, "instance_id": s.identity.InstanceID, "machine_id_hash": s.identity.MachineIDHash, "boot_id": s.identity.BootID, "kernel_boot_id": s.identity.KernelBootID, "incarnation": s.incarnationSnapshot(), "management_port": managementPort(s.cfg.Listen), "apply_enabled": s.cfg.ApplyEnabled, "uptime_seconds": int(time.Since(s.started).Seconds()), "generation": applied.Generation, "plan_id": applied.PlanID, "pending_generation": pendingGeneration, "reconciling": reconciling, "shutting_down": shuttingDown, "state_hash": applied.Hash, "applied_at": applied.AppliedAt, "routes": len(applied.Routes), "containers": len(applied.Containers), "container_stagger_ms": s.cfg.ContainerStagger.Milliseconds(), "nftables": nftAvailable, "metering": s.nft.MeterTableExists(), "edge_accounting": s.nft.EdgeTableExists(), "meter_error": meterError, "heartbeat_error": heartbeatError, "last_heartbeat_at": lastHeartbeatAt, "docker": dockerAvailable, "last_error": lastError, "access_logs": s.access.Snapshot(), "network_optimizer": optimizer, "network_optimizer_state": optimizer.State, "network_optimizer_critical_ready": optimizer.CriticalReady, "network_profile_revision": optimizer.ProfileRevision, "shared_node": sharedNode, "go": runtime.Version(), "capabilities": []string{"runtime-aware-noop-v1", "route-plan-revision-v1", "data-plane-listener-health-v1", "complete-data-plane-verification-v1", "bounded-data-plane-repair-v2", "autonomous-data-plane-repair-v1", "compact-snapshot-v1", "graceful-reconcile-drain-v1", "autonomous-repair-v1", "receiver-metering-v1", "xray-access-stream-v1", "xray-private-socket-source-v1", "edge-attempt-stream-v1", "edge-tuple-stream-v2", "sampled-nat-map-v1", "deterministic-hop-sample-v1", "bounded-container-logs-v1", "durable-access-spool-v2", "adaptive-access-spool-v1", "agent-port-discovery-v1", "self-update-v1", "dynamic-net-profile-v1", "incarnation-id-v1", "exclusive-incarnation-lease-v1", "shared-node-managed-v1", "shared-node-panel-scope-v1", "shared-node-xray-user-counters-v1"}}
 	update := s.updateSnapshot()
 	response["update_pending"] = update.Pending
 	response["update_error"] = update.Error
