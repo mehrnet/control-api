@@ -68,6 +68,16 @@ def test_chacha_uses_one_per_user_password(monkeypatch):
     assert ":" not in settings["password"]
 
 
+def test_pilot_user_retains_legacy_shadowsocks_password(monkeypatch):
+    listener = {
+        "id": "node/de/ss-8118", "tag": "o3-ss-8118", "protocol": "shadowsocks",
+        "method": "chacha20-ietf-poly1305", "address": "192.0.2.10", "port": 8118,
+        "legacy_user_keys": {"eb91cf88-2304-4ec2-b9d9-62620f16581d": "legacy-password"},
+    }
+    (_, _, _, settings), _ = render_shared_ss(monkeypatch, listener)
+    assert settings["password"] == "legacy-password"
+
+
 def test_shadowsocks_2022_keeps_server_and_user_key_separate(monkeypatch):
     listener = {
         "id": "node/de/ss-8118", "tag": "o3-ss-8118", "protocol": "shadowsocks",

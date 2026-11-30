@@ -117,6 +117,18 @@ def _user_key(tag: str, user_uuid: str) -> str:
     return base64.b64encode(hashlib.sha256(material).digest()).decode("ascii")
 
 
+def _listener_user_key(listener: dict, user_uuid: str) -> str:
+    overrides = listener.get("legacy_user_keys") or {}
+    if not isinstance(overrides, dict):
+        raise ValueError("invalid shared Shadowsocks legacy key map")
+    password = overrides.get(user_uuid)
+    if password is not None:
+        if not isinstance(password, str) or not password:
+            raise ValueError("invalid shared Shadowsocks legacy key")
+        return password
+    return _user_key(str(listener["tag"]), user_uuid)
+
+
 def _prefixed_remark(prefix: str, remark: str) -> str:
     return remark if remark.startswith(prefix) else prefix + remark
 
@@ -215,7 +227,7 @@ def _add_listeners(conf, listeners: list[dict], user_uuid: str) -> None:
             _add_vless_listener(conf, listener, remark, inbound, user_uuid)
         elif protocol == "shadowsocks":
             method = str(listener["method"])
-            user_password = _user_key(str(listener["tag"]), user_uuid)
+            user_password = _listener_user_key(listener, user_uuid)
             inbound = _shadowsocks_inbound(listener)
             conf.add(
                 remark,
