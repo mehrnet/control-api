@@ -397,6 +397,13 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
                 "host_ip": bind_ip, "host_port": int(declaration["host_port"]),
                 "container_port": int(declaration["container_port"]), "protocol": transport,
             })
+    # The agent hashes container specs before Docker creates them, then sorts
+    # specs before persisting applied state. Keep the published-port order
+    # canonical here so a newly created shared container has the same hash on
+    # its first post-apply plan.
+    bindings.sort(key=lambda item: (
+        item["host_ip"], item["host_port"], item["container_port"], item["protocol"],
+    ))
 
     core = json.loads(json.dumps(node_configs[state["node_id"]]["core"]))
     core["inbounds"] = [
