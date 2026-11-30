@@ -8,10 +8,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
+from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 
 from state import atomic_json, normalize
 from ssh_tunnel import prepare as prepare_ssh_tunnel, validate as validate_ssh_tunnel
+from controller_meter import fetch as fetch_stats
 
 ROOT = Path("/opt/o3-shared-pilot")
 CONFIG_ROOT = Path(os.environ.get("O3_SHARED_NODE_CONFIG_DIR", str(ROOT / "config")))
@@ -88,6 +90,25 @@ def snapshot_payload(snapshot):
     }
 
 
+def remote_revision(panel, targets):
+    """Read all enrolled nodes before recovering a lost or stale revision."""
+    revisions = []
+    for target in targets:
+        scopes = target.get("panels")
+        if isinstance(scopes, dict) and panel not in scopes:
+            continue
+        with prepare_ssh_tunnel(target, STATE_DIR):
+            stats = fetch_stats(target.get("stats_url") or target["url"], target["node_id"],
+                                target.get("stats_token_file"), target.get("agent_token_file"))
+        panel_stats = stats.get("panels", {}).get(panel)
+        if not isinstance(panel_stats, dict) or type(panel_stats.get("revision")) is not int:
+            raise ValueError("shared-node panel revision unavailable")
+        revisions.append(panel_stats["revision"])
+    if not revisions:
+        raise ValueError("shared-node panel has no eligible targets")
+    return max(revisions)
+
+
 def sync(panel, settings, users, state, targets):
     previous = state.get(panel)
     tags = set(settings["inbounds"])
@@ -122,8 +143,22 @@ def sync(panel, settings, users, state, targets):
         applied = result.get("applied", status == 200)
         return target["node_id"], result, status, bool(applied)
 
-    with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
-        results = list(pool.map(update, targets))
+    try:
+        with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+            results = list(pool.map(update, targets))
+    except HTTPError as error:
+        if error.code != 409:
+            raise
+        # Another controller or a restored ledger may have a later revision.
+        # Read every scoped node before retrying, and persist the new revision
+        # before sending so retries cannot reuse it with a different payload.
+        snapshot = {**snapshot, "revision": max(
+            snapshot["revision"], time.time_ns() // 1000, remote_revision(panel, targets)
+        ) + 1}
+        state[panel] = snapshot
+        atomic_json(DESIRED, state)
+        with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+            results = list(pool.map(update, targets))
     failed = []
     eligible = 0
     for node, result, status, applied in results:
