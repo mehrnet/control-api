@@ -1,11 +1,16 @@
 # PasarGuard shared O3 subscription adapter
 
-This image layer adds agent-managed shared Reality/XHTTP and Shadowsocks 2022
-endpoints to PasarGuard 5.2.1 and 5.4.1 subscriptions. It keeps PasarGuard's
+This image layer adds agent-managed shared HTTP-camouflage VLESS/TCP on port 80,
+Reality/XHTTP on port 443, and Shadowsocks endpoints to PasarGuard 5.2.1 and
+5.4.1 subscriptions. It keeps PasarGuard's
 host and permission rendering in place, then adds only listeners whose
 `source_tags` intersect the user's effective `inbounds` list.
 
-For VLESS/XHTTP share links, the adapter preserves the Reality SNI and carries
+For VLESS/TCP share links, the adapter preserves the configured VLESS
+encryption value, HTTP header camouflage, and request path. Xray JSON carries
+the same VLESS encryption value in its outbound. Other exporters omit this
+custom-encryption TCP listener rather than emitting a broken profile. For
+VLESS/XHTTP share links, the adapter preserves the Reality SNI and carries
 `scMaxConcurrentPosts` through the link renderer even though that pinned
 PasarGuard model does not define a field for it. V2Ray JSON keeps the same
 value from the shared listener manifest.

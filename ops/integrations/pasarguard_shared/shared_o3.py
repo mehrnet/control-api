@@ -110,7 +110,30 @@ def _prefixed_remark(prefix: str, remark: str) -> str:
     return remark if remark.startswith(prefix) else prefix + remark
 
 
-def _reality_inbound(listener: dict) -> SubscriptionInboundData:
+def _vless_inbound(listener: dict) -> SubscriptionInboundData:
+    network = listener.get("network", "xhttp")
+    if network == "tcp":
+        return SubscriptionInboundData(
+            remark=str(listener.get("remark") or listener["id"]),
+            inbound_tag=str(listener["tag"]),
+            protocol="vless",
+            address=str(listener["address"]),
+            port=int(listener["port"]),
+            network="tcp",
+            tls_config=TLSConfig(tls="none"),
+            transport_config=TCPTransportConfig(
+                path=str(listener["path"]),
+                header_type=str(listener.get("header_type") or "http"),
+                request={
+                    "version": "1.1",
+                    "method": "GET",
+                    "path": [str(listener["path"])],
+                },
+            ),
+            encryption=str(listener["encryption"]),
+        )
+    if network != "xhttp":
+        raise ValueError("unsupported shared VLESS network")
     extra = listener.get("extra") or {}
     transport = XHTTPTransportConfig(
         path=listener["path"],
@@ -142,7 +165,7 @@ def _reality_inbound(listener: dict) -> SubscriptionInboundData:
             alpn_list=[part for part in alpn.split(",") if part],
         ),
         transport_config=transport,
-        encryption="none",
+        encryption=str(listener.get("encryption") or "none"),
     )
 
 
@@ -170,10 +193,14 @@ def _shadowsocks_inbound(listener: dict) -> SubscriptionInboundData:
 def _add_listeners(conf, listeners: list[dict], user_uuid: str) -> None:
     for listener in listeners:
         protocol = listener.get("protocol")
-        prefix = "🌐 " if protocol == "vless" else "👻 "
+        network = listener.get("network", "xhttp")
+        default_prefix = "🌐 " if protocol == "vless" and network == "xhttp" else (
+            "👻 " if protocol == "shadowsocks" else ""
+        )
+        prefix = str(listener.get("prefix", default_prefix))
         remark = _prefixed_remark(prefix, str(listener.get("remark") or listener["id"]))
         if protocol == "vless":
-            inbound = _reality_inbound(listener)
+            inbound = _vless_inbound(listener)
             _add_vless_listener(conf, listener, remark, inbound, user_uuid)
         elif protocol == "shadowsocks":
             method = str(listener["method"])
@@ -187,6 +214,17 @@ def _add_listeners(conf, listeners: list[dict], user_uuid: str) -> None:
             )
         else:
             raise ValueError("unsupported O3 shared listener protocol")
+
+
+def _listeners_for_exporter(conf, listeners: list[dict]) -> list[dict]:
+    """Do not emit custom VLESS/TCP encryption to formats that cannot encode it."""
+    if conf.__class__.__name__ in {"StandardLinks", "XrayConfiguration"}:
+        return listeners
+    return [
+        listener for listener in listeners
+        if not (listener.get("protocol") == "vless"
+                and listener.get("network", "xhttp") == "tcp")
+    ]
 
 
 def _add_vless_listener(conf, listener: dict, remark: str, inbound, user_uuid: str) -> None:
@@ -231,7 +269,7 @@ def install_shared_render_hook(conf, user) -> None:
 
     def render_with_shared():
         if not state["rendered"]:
-            _add_listeners(conf, listeners, user_uuid)
+            _add_listeners(conf, _listeners_for_exporter(conf, listeners), user_uuid)
             state["rendered"] = True
         return original_render()
 

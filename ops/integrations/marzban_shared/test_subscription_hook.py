@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 
 ROOT = Path(__file__).resolve().parent
@@ -48,6 +49,29 @@ class V2rayShareLink(FakeConfig):
         self.entries.append(f"panel://{address}#{remark}")
 
 
+class V2rayJsonConfig(FakeConfig):
+    def __init__(self):
+        super().__init__()
+        self.config = []
+
+    def add(self, remark, address, inbound, settings):
+        super().add(remark=remark, address=address, inbound=inbound, settings=settings)
+        if not inbound:
+            outbound = None
+        elif inbound["protocol"] == "vless":
+            outbound = {
+                "protocol": "vless",
+                "settings": {"vnext": [{
+                    "address": address,
+                    "port": inbound["port"],
+                    "users": [{"id": settings["id"], "encryption": "none"}],
+                }]},
+            }
+        else:
+            outbound = {"protocol": "shadowsocks", "settings": settings}
+        self.config.append({"outbounds": [outbound] if outbound else []})
+
+
 def install_test_hook(module, monkeypatch, policy_path):
     monkeypatch.setenv("O3_SHARED_SUBSCRIPTION_CONFIG", str(policy_path))
     namespace = {}
@@ -61,7 +85,7 @@ def install_test_hook(module, monkeypatch, policy_path):
         return namespace["process_inbounds_and_tags"](inbounds, proxies, {}, conf, reverse)
 
     def generate_subscription(user, config_format="clash", as_base64=False, reverse=False):
-        conf = FakeConfig()
+        conf = V2rayJsonConfig()
         return namespace["process_inbounds_and_tags"](user.inbounds, user.proxies, {}, conf, reverse)
 
     namespace.update({
@@ -77,6 +101,13 @@ def install_test_hook(module, monkeypatch, policy_path):
 def policy_file(tmp_path):
     path = tmp_path / "panel.json"
     path.write_text(json.dumps({"listeners": [
+        {
+            "id": "de4/tcp-http-80", "tag": "shared-vless-http", "protocol": "vless",
+            "network": "tcp", "security": "none", "encryption": "mlkem-test-key",
+            "header_type": "http", "address": "192.0.2.44", "port": 80,
+            "path": "/api/v1/stream", "prefix": "", "source_tags": ["panel-vless-tag"],
+            "remark": "DE4 · tcp-http-80",
+        },
         {
             "id": "de4/reality-443", "tag": "shared-vless", "protocol": "vless",
             "address": "192.0.2.44", "port": 443, "source_tags": ["panel-vless-tag"],
@@ -99,14 +130,19 @@ def test_render_hook_adds_only_permission_matching_shared_entries(tmp_path, monk
     result = namespace["generate_subscription"](User())
 
     assert [entry["remark"] for entry in result] == [
-        "existing", "🌐 DE4", "👻 DE4",
+        "existing", "DE4 · tcp-http-80", "🌐 DE4", "👻 DE4",
     ]
-    reality = result[1]["inbound"]
+    tcp = result[1]["inbound"]
+    assert tcp["network"] == "tcp"
+    assert tcp["tls"] == "none"
+    assert tcp["encryption"] == "mlkem-test-key"
+    assert tcp["header_type"] == "http"
+    reality = result[2]["inbound"]
     assert reality["network"] == "xhttp"
     assert reality["tls"] == "reality"
     assert reality["scMaxConcurrentPosts"] == 100
-    assert result[2]["settings"]["method"] == "chacha20-ietf-poly1305"
-    assert ":" not in result[2]["settings"]["password"]
+    assert result[3]["settings"]["method"] == "chacha20-ietf-poly1305"
+    assert ":" not in result[3]["settings"]["password"]
 
 
 def test_expired_user_does_not_receive_shared_entries(tmp_path, monkeypatch):
@@ -132,7 +168,57 @@ def test_v2ray_link_render_includes_shared_links_once(tmp_path, monkeypatch):
     finally:
         module._CURRENT_SUBSCRIPTION.reset(token)
 
-    assert len(links) == 3
+    assert len(links) == 4
     assert links[1].startswith("vless://")
-    assert "scMaxConcurrentPosts" in links[1]
-    assert links[2].startswith("ss://")
+    tcp_params = parse_qs(urlsplit(links[1]).query)
+    assert tcp_params["encryption"] == ["mlkem-test-key"]
+    assert tcp_params["security"] == ["none"]
+    assert tcp_params["type"] == ["tcp"]
+    assert tcp_params["headerType"] == ["http"]
+    assert "scMaxConcurrentPosts" in links[2]
+    assert links[3].startswith("ss://")
+
+
+def test_v2ray_json_uses_shared_vless_decryption_value(tmp_path, monkeypatch):
+    module = load_hook()
+    policy_path = policy_file(tmp_path)
+    monkeypatch.setenv("O3_SHARED_SUBSCRIPTION_CONFIG", str(policy_path))
+
+    class V2rayJsonConfig:
+        def __init__(self):
+            self.config = []
+
+        def add(self, remark, address, inbound, settings):
+            if inbound["protocol"] == "vless":
+                outbound = {
+                    "protocol": "vless",
+                    "settings": {"vnext": [{
+                        "address": address,
+                        "port": inbound["port"],
+                        "users": [{"id": settings["id"], "encryption": "none"}],
+                    }]},
+                }
+            else:
+                outbound = {"protocol": "shadowsocks", "settings": settings}
+            self.config.append({"outbounds": [outbound]})
+
+    config = V2rayJsonConfig()
+    module._append_shared_to_config(
+        config, "eb91cf88-2304-4ec2-b9d9-62620f16581d", {"panel-vless-tag"},
+    )
+
+    outbound = config.config[0]["outbounds"][0]
+    assert outbound["settings"]["vnext"][0]["users"][0]["encryption"] == "mlkem-test-key"
+
+
+def test_non_xray_marzban_exporters_receive_only_shadowsocks(tmp_path, monkeypatch):
+    module = load_hook()
+    monkeypatch.setenv("O3_SHARED_SUBSCRIPTION_CONFIG", str(policy_file(tmp_path)))
+    config = FakeConfig()
+
+    module._append_shared_to_config(
+        config, "eb91cf88-2304-4ec2-b9d9-62620f16581d", {"panel-vless-tag"},
+    )
+
+    assert len(config.entries) == 1
+    assert config.entries[0]["inbound"]["protocol"] == "shadowsocks"

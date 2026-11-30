@@ -85,25 +85,31 @@ def eligible_listeners(policy: dict, selected_source_tags: set[str]) -> list[dic
 
 
 def _vless_link(listener: dict, user_uuid: str) -> str:
-    params = {
-        "encryption": "none",
-        "security": "reality",
-        "type": "xhttp",
-        "sni": listener["sni"],
-        "fp": listener.get("fingerprint", "chrome"),
-        "pbk": listener["public_key"],
-        "sid": listener["short_id"],
-        "path": listener["path"],
-        "mode": listener.get("mode", "auto"),
-    }
-    if listener.get("alpn"):
-        params["alpn"] = listener["alpn"]
-    if listener.get("host"):
-        params["host"] = listener["host"]
-    extra = listener.get("extra")
-    if extra:
-        params["extra"] = json.dumps(extra, separators=(",", ":"), ensure_ascii=False)
-    remark = quote(_with_prefix("🌐 ", str(listener.get("remark") or listener["id"])), safe="")
+    network = listener.get("network", "xhttp")
+    if network == "tcp":
+        params = {
+            "encryption": listener["encryption"], "security": "none",
+            "type": "tcp", "headerType": listener.get("header_type", "http"),
+            "path": listener["path"],
+        }
+    elif network == "xhttp":
+        params = {
+            "encryption": "none", "security": "reality", "type": "xhttp",
+            "sni": listener["sni"], "fp": listener.get("fingerprint", "chrome"),
+            "pbk": listener["public_key"], "sid": listener["short_id"],
+            "path": listener["path"], "mode": listener.get("mode", "auto"),
+        }
+        if listener.get("alpn"):
+            params["alpn"] = listener["alpn"]
+        if listener.get("host"):
+            params["host"] = listener["host"]
+        extra = listener.get("extra")
+        if extra:
+            params["extra"] = json.dumps(extra, separators=(",", ":"), ensure_ascii=False)
+    else:
+        raise ValueError("unsupported shared VLESS network")
+    prefix = listener.get("prefix", "🌐 " if network == "xhttp" else "")
+    remark = quote(_with_prefix(str(prefix), str(listener.get("remark") or listener["id"])), safe="")
     return (f"vless://{user_uuid}@{_endpoint_host(listener['address'])}:{int(listener['port'])}?"
             f"{urlencode(params)}#{remark}")
 
@@ -163,24 +169,7 @@ def shared_json_configs(user_uuid: str | None, selected_source_tags: set[str]) -
     for listener in listeners:
         protocol = listener.get("protocol")
         if protocol == "vless":
-            inbound = {
-                "protocol": "vless", "port": int(listener["port"]),
-                "network": "xhttp", "tls": "reality", "header_type": "none",
-                "fragment_setting": "", "noise_setting": "", "path": listener["path"],
-                "sni": listener["sni"], "host": listener.get("host", ""),
-                "fp": listener.get("fingerprint", "chrome"),
-                "pbk": listener["public_key"], "sid": listener["short_id"],
-                "spx": listener.get("spider_x", ""),
-                "alpn": listener.get("alpn", ""), "mode": listener.get("mode", "auto"),
-                "scMaxEachPostBytes": (listener.get("extra") or {}).get("scMaxEachPostBytes", 1000000),
-                "scMaxConcurrentPosts": (listener.get("extra") or {}).get("scMaxConcurrentPosts", 100),
-                "scMinPostsIntervalMs": (listener.get("extra") or {}).get("scMinPostsIntervalMs", 30),
-                "xPaddingBytes": (listener.get("extra") or {}).get("xPaddingBytes", "50-250"),
-                "xmux": (listener.get("extra") or {}).get("xmux", {}),
-                "noGRPCHeader": (listener.get("extra") or {}).get("noGRPCHeader", False),
-                "keepAlivePeriod": (listener.get("extra") or {}).get("keepAlivePeriod", 0),
-                "mux_enable": False, "random_user_agent": False,
-            }
+            inbound = _shared_vless_inbound(listener)
             settings = {"id": user_uuid, "flow": ""}
         elif protocol == "shadowsocks":
             inbound = {
@@ -198,7 +187,10 @@ def shared_json_configs(user_uuid: str | None, selected_source_tags: set[str]) -
             settings = {"password": password, "method": method}
         else:
             continue
+        before = len(config.config)
         config.add(str(listener.get("remark") or listener["id"]), listener["address"], inbound, settings)
+        if listener.get("protocol") == "vless" and listener.get("network") == "tcp":
+            _set_v2ray_json_encryption(config, before, listener, user_uuid)
     return config.config
 
 
@@ -278,9 +270,21 @@ def _current_user_context(user) -> tuple[str, set[str]] | None:
     return user_uuid, source_tags
 
 
-def _shared_vless_config(listener: dict, user_uuid: str) -> tuple[str, str, dict, dict]:
+def _shared_vless_inbound(listener: dict) -> dict:
+    network = listener.get("network", "xhttp")
+    if network == "tcp":
+        return {
+            "protocol": "vless", "port": int(listener["port"]),
+            "network": "tcp", "tls": "none", "header_type": listener.get("header_type", "http"),
+            "fragment_setting": "", "noise_setting": "", "path": listener["path"],
+            "sni": "", "host": "", "fp": "", "pbk": "", "sid": "", "spx": "",
+            "alpn": "", "encryption": listener["encryption"], "mux_enable": False,
+            "random_user_agent": False,
+        }
+    if network != "xhttp":
+        raise ValueError("unsupported shared VLESS network")
     extra = listener.get("extra") or {}
-    inbound = {
+    return {
         "protocol": "vless", "port": int(listener["port"]), "network": "xhttp",
         "tls": "reality", "header_type": "none", "fragment_setting": "",
         "noise_setting": "", "path": str(listener["path"]),
@@ -293,14 +297,42 @@ def _shared_vless_config(listener: dict, user_uuid: str) -> tuple[str, str, dict
         "scMaxConcurrentPosts": extra.get("scMaxConcurrentPosts", 100),
         "scMinPostsIntervalMs": extra.get("scMinPostsIntervalMs", "30"),
         "xPaddingBytes": extra.get("xPaddingBytes", "50-250"),
+        "encryption": "none",
         "noGRPCHeader": extra.get("noGRPCHeader", False),
         "xmux": extra.get("xmux") or {}, "mode": str(listener.get("mode") or "auto"),
         "keepAlivePeriod": extra.get("keepAlivePeriod", 0),
     }
+
+
+def _shared_vless_config(listener: dict, user_uuid: str) -> tuple[str, str, dict, dict]:
+    inbound = _shared_vless_inbound(listener)
+    network = listener.get("network", "xhttp")
+    prefix = listener.get("prefix", "🌐 " if network == "xhttp" else "")
     return (
-        _with_prefix("🌐 ", str(listener.get("remark") or listener["id"])),
+        _with_prefix(str(prefix), str(listener.get("remark") or listener["id"])),
         str(listener["address"]), inbound, {"id": user_uuid, "flow": ""},
     )
+
+
+def _set_v2ray_json_encryption(conf, start: int, listener: dict, user_uuid: str) -> None:
+    if conf.__class__.__name__ != "V2rayJsonConfig":
+        return
+    found = False
+    for document in conf.config[start:]:
+        for outbound in document.get("outbounds", []):
+            if outbound.get("protocol") != "vless":
+                continue
+            settings = outbound.get("settings") or {}
+            for server in settings.get("vnext", []):
+                if (server.get("address") != listener["address"]
+                        or int(server.get("port", 0)) != int(listener["port"])):
+                    continue
+                for user in server.get("users", []):
+                    if user.get("id") == user_uuid:
+                        user["encryption"] = listener["encryption"]
+                        found = True
+    if not found:
+        raise ValueError("Marzban JSON exporter did not expose the shared VLESS/TCP outbound")
 
 
 def _shared_shadowsocks_config(listener: dict, user_uuid: str) -> tuple[str, str, dict, dict]:
@@ -330,13 +362,21 @@ def _append_shared_to_config(conf, user_uuid: str, source_tags: set[str]) -> Non
         return
     for listener in eligible_listeners(policy, source_tags):
         protocol = listener.get("protocol")
+        # XHTTP and raw-TCP VLESS settings are not portable to Marzban's
+        # Clash/sing-box/Outline renderers. Those formats still receive SS;
+        # VLESS shared listeners are emitted by the link and Xray JSON paths.
+        if protocol == "vless" and conf.__class__.__name__ != "V2rayJsonConfig":
+            continue
         if protocol == "vless":
             values = _shared_vless_config(listener, user_uuid)
         elif protocol == "shadowsocks":
             values = _shared_shadowsocks_config(listener, user_uuid)
         else:
             raise ValueError("unsupported O3 shared subscription protocol")
+        before = len(getattr(conf, "config", []))
         conf.add(remark=values[0], address=values[1], inbound=values[2], settings=values[3])
+        if protocol == "vless" and listener.get("network") == "tcp":
+            _set_v2ray_json_encryption(conf, before, listener, user_uuid)
 
 
 def install_shared_render_hook(namespace: dict) -> None:

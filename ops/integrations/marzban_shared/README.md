@@ -22,9 +22,11 @@ at `/var/lib/marzban/o3_shared_public.json`. Mount that manifest read-only in
 each panel container. Never reuse another panel's manifest: it contains only
 that panel's scoped endpoints and permission tags.
 
-The V2Ray link and V2Ray JSON exporters support Reality/XHTTP and Shadowsocks.
-Clash, sing-box, and Outline receive the shared Shadowsocks listener; their
-current Marzban renderers omit XHTTP because they do not support that transport.
+The V2Ray link and V2Ray JSON exporters support the shared VLESS listeners,
+including the port-80 HTTP-camouflage listener with its configured VLESS
+encryption value, plus Shadowsocks. Clash, sing-box, and Outline receive the
+shared Shadowsocks listener; their current Marzban renderers omit shared VLESS
+listeners because they cannot preserve these transport and encryption settings.
 The panel's own subscription cache is not used by this Marzban version; the
 shared policy is read at render time.
 
