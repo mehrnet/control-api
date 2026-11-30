@@ -418,12 +418,24 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
            WHERE enabled=1 AND deleted=0 AND o3_enabled=1 AND coalesce(panel_type,'managed')<>'xui'
            ORDER BY panel_id"""
     ).fetchall()
+    active_panel_ids = {str(row["panel_id"]) for row in panel_rows}
+    rollout_panel_ids = config.get("rollout_panel_ids")
+    if rollout_panel_ids is None:
+        rollout_panel_ids = sorted(active_panel_ids)
+    if (not isinstance(rollout_panel_ids, list) or not rollout_panel_ids
+            or any(not isinstance(panel_id, str) for panel_id in rollout_panel_ids)
+            or len(rollout_panel_ids) != len(set(rollout_panel_ids))
+            or not set(rollout_panel_ids) <= active_panel_ids):
+        raise ValueError("rollout_panel_ids must be a non-empty unique subset of active O3 panels")
+    rollout_panel_ids = set(rollout_panel_ids)
     panel_seed = _durable_seed(credentials / "shared-node-panel-token-seed")
     stats_seed = _durable_seed(credentials / "shared-node-stats-token-seed")
     all_panels_json = {}
     panel_node_scopes = config.get("panel_nodes") or {}
     for panel_row in panel_rows:
         panel_id = str(panel_row["panel_id"])
+        if panel_id not in rollout_panel_ids:
+            continue
         source_tags = _active_inbounds(db, panel_id, scan_id)
         scope = panel_scopes.get(panel_id, config.get("default_panel_inbounds"))
         if scope is None:
