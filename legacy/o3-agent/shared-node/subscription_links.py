@@ -13,7 +13,7 @@ from urllib.parse import quote, urlencode, unquote, urlsplit
 
 
 DEFAULT_CONFIG = "/code/app/subscription/o3_shared_public.json"
-_CURRENT_SUBSCRIPTION: ContextVar[tuple[str, set[str]] | None] = ContextVar(
+_CURRENT_SUBSCRIPTION: ContextVar[tuple[str, str, set[str]] | None] = ContextVar(
     "o3_shared_subscription", default=None,
 )
 
@@ -26,6 +26,17 @@ def load_policy(path: str | None = None) -> dict | None:
     if not isinstance(policy, dict):
         raise ValueError("shared O3 subscription policy must be an object")
     return policy
+
+
+def _user_allowed(policy: dict, username: str | None) -> bool:
+    allowlist = policy.get("user_allowlist")
+    if allowlist is None:
+        return True
+    if (not isinstance(allowlist, list)
+            or any(not isinstance(name, str) or not name for name in allowlist)
+            or len(allowlist) != len(set(allowlist))):
+        raise ValueError("invalid shared O3 subscription username allowlist")
+    return bool(username) and username in allowlist
 
 
 def user_identity(user) -> tuple[str | None, set[str]]:
@@ -139,6 +150,8 @@ def shared_links(lines, username, user_uuid=None, selected_source_tags=None):
         enrollment = policy["users"].get(username)
         if enrollment:
             return render_canary_links(lines, policy, enrollment)
+    if not _user_allowed(policy, username):
+        return lines
     if not user_uuid or not selected_source_tags:
         return lines
     selected = {tag for tag in selected_source_tags if isinstance(tag, str)}
@@ -155,10 +168,11 @@ def shared_links(lines, username, user_uuid=None, selected_source_tags=None):
     return result
 
 
-def shared_json_configs(user_uuid: str | None, selected_source_tags: set[str]) -> list[dict]:
+def shared_json_configs(user_uuid: str | None, selected_source_tags: set[str],
+                        username: str | None = None) -> list[dict]:
     """Build V2Ray JSON configs with the same parameters as the share links."""
     policy = load_policy()
-    if policy is None or not user_uuid:
+    if policy is None or not user_uuid or not _user_allowed(policy, username):
         return []
     listeners = eligible_listeners(policy, selected_source_tags)
     if not listeners:
@@ -257,7 +271,7 @@ def _subscription_is_active(extra_data: dict) -> bool:
     return True
 
 
-def _current_user_context(user) -> tuple[str, set[str]] | None:
+def _current_user_context(user) -> tuple[str, str, set[str]] | None:
     extra_data = user.model_dump() if hasattr(user, "model_dump") else getattr(user, "__dict__", {})
     if not isinstance(extra_data, dict) or not _subscription_is_active(extra_data):
         return None
@@ -267,7 +281,7 @@ def _current_user_context(user) -> tuple[str, set[str]] | None:
     )
     if not user_uuid or not source_tags:
         return None
-    return user_uuid, source_tags
+    return str(extra_data.get("username") or getattr(user, "username", "")), user_uuid, source_tags
 
 
 def _shared_vless_inbound(listener: dict) -> dict:
@@ -356,9 +370,10 @@ def _shared_shadowsocks_config(listener: dict, user_uuid: str) -> tuple[str, str
     )
 
 
-def _append_shared_to_config(conf, user_uuid: str, source_tags: set[str]) -> None:
+def _append_shared_to_config(conf, username: str, user_uuid: str,
+                             source_tags: set[str]) -> None:
     policy = load_policy()
-    if policy is None:
+    if policy is None or not _user_allowed(policy, username):
         return
     for listener in eligible_listeners(policy, source_tags):
         protocol = listener.get("protocol")
@@ -399,7 +414,7 @@ def install_shared_render_hook(namespace: dict) -> None:
             nonlocal rendered
             context = _CURRENT_SUBSCRIPTION.get()
             if not rendered and context:
-                _append_shared_to_config(conf, context[0], context[1])
+                _append_shared_to_config(conf, context[0], context[1], context[2])
                 rendered = True
             return original_render(*args, **kwargs)
 

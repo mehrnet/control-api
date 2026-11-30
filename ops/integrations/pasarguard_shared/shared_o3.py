@@ -44,6 +44,17 @@ def _load_policy() -> dict | None:
     return value
 
 
+def _user_allowed(policy: dict, username: str | None) -> bool:
+    allowlist = policy.get("user_allowlist")
+    if allowlist is None:
+        return True
+    if (not isinstance(allowlist, list)
+            or any(not isinstance(name, str) or not name for name in allowlist)
+            or len(allowlist) != len(set(allowlist))):
+        raise ValueError("invalid O3 shared subscription username allowlist")
+    return bool(username) and username in allowlist
+
+
 def _user_identity(user) -> tuple[str | None, set[str]]:
     proxy_settings = getattr(user, "proxy_settings", None) or {}
     if hasattr(proxy_settings, "model_dump"):
@@ -258,7 +269,7 @@ def install_shared_render_hook(conf, user) -> None:
     if not user_uuid or not source_tags:
         return
     policy = _load_policy()
-    if policy is None:
+    if policy is None or not _user_allowed(policy, getattr(user, "username", None)):
         return
     listeners = _eligible_listeners(policy, source_tags)
     if not listeners:

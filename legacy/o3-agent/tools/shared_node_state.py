@@ -428,6 +428,15 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
             or not set(rollout_panel_ids) <= active_panel_ids):
         raise ValueError("rollout_panel_ids must be a non-empty unique subset of active O3 panels")
     rollout_panel_ids = set(rollout_panel_ids)
+    subscription_user_allowlist = config.get("subscription_user_allowlist", {})
+    if (not isinstance(subscription_user_allowlist, dict)
+            or not set(subscription_user_allowlist) <= rollout_panel_ids):
+        raise ValueError("subscription_user_allowlist must map rollout O3 panel IDs to usernames")
+    for panel_id, usernames in subscription_user_allowlist.items():
+        if (not isinstance(usernames, list)
+                or any(not isinstance(name, str) or not name for name in usernames)
+                or len(usernames) != len(set(usernames))):
+            raise ValueError(f"invalid shared subscription username allowlist for {panel_id}")
     panel_seed = _durable_seed(credentials / "shared-node-panel-token-seed")
     stats_seed = _durable_seed(credentials / "shared-node-stats-token-seed")
     all_panels_json = {}
@@ -640,8 +649,10 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
                     fleet_by_id[node_id], node_config, declaration, source_tags,
                     ss_server_keys.get(inbound_id),
                 ))
+        manifest = {"panel_id": panel_id, "listeners": listeners}
+        if panel_id in subscription_user_allowlist:
+            manifest["user_allowlist"] = subscription_user_allowlist[panel_id]
         _private(subscription_dir / f"{panel_id}.json", (
-            json.dumps({"panel_id": panel_id, "listeners": listeners},
-                       ensure_ascii=False, separators=(",", ":")) + "\n"
+            json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n"
         ).encode())
     return state["shared_node"]
