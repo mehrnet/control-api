@@ -185,13 +185,24 @@ class Core:
         response = self.api("statsquery", "-pattern", pattern, decode=True)
         totals = {}
         for stat in response.get("stat", []):
-            name = stat["name"]
-            if not name.startswith(prefix):
+            if not isinstance(stat, dict):
+                continue
+            name = stat.get("name")
+            if not isinstance(name, str) or not name.startswith(prefix):
                 continue
             identity, separator, direction = name[len(prefix):].partition(">>>traffic>>>")
             owner, divider, user_id = identity.partition(":")
             if separator and divider and direction in ("uplink", "downlink"):
-                totals.setdefault(owner, {}).setdefault(user_id, {})[direction] = int(stat["value"])
+                value = stat.get("value")
+                if isinstance(value, bool):
+                    continue
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if value < 0:
+                    continue
+                totals.setdefault(owner, {}).setdefault(user_id, {})[direction] = value
         return totals
 
     def counters(self, panel):
