@@ -63,6 +63,17 @@ jobs:
           echo "shared-node image digest: ${{ steps.shared-node.outputs.digest }}"
           echo "## Shared O3 candidate images" >> "$GITHUB_STEP_SUMMARY"
           echo "Shared node: \`${{ steps.shared-node.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Export image for controller deployment
+        run: |
+          image='ghcr.io/mehrnet/o3-shared-node:${{ github.sha }}'
+          docker pull "$image"
+          docker save "$image" | gzip -1 > "$RUNNER_TEMP/o3-shared-node.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: o3-shared-node-${{ github.sha }}
+          path: ${{ runner.temp }}/o3-shared-node.tar.gz
+          compression-level: 0
+          retention-days: 1
 
   publish-controller-candidate:
     needs: verify
@@ -117,3 +128,14 @@ jobs:
           echo "controller image digest: ${{ steps.controller.outputs.digest }}"
           echo "## Shared O3 controller candidate" >> "$GITHUB_STEP_SUMMARY"
           echo "Controller: \`${{ steps.controller.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Export image for controller deployment
+        run: |
+          image='ghcr.io/mehrnet/control-api:shared-candidate-${{ github.sha }}'
+          docker pull "$image"
+          docker save "$image" | gzip -1 > "$RUNNER_TEMP/o3-controller.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: o3-controller-${{ github.sha }}
+          path: ${{ runner.temp }}/o3-controller.tar.gz
+          compression-level: 0
+          retention-days: 1
