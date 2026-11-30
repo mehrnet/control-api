@@ -101,13 +101,64 @@ def test_shadowsocks_2022_requires_a_server_key(monkeypatch):
 
 def test_reality_export_keeps_scalar_sni(monkeypatch):
     module = load_adapter(monkeypatch)
-    inbound = module._reality_inbound({
+    inbound = module._vless_inbound({
         "id": "de4/reality-443", "tag": "shared-vless", "protocol": "vless",
         "address": "192.0.2.10", "port": 443, "sni": "graphs.4cdn.de",
         "public_key": "A" * 43, "short_id": "6ba85179e30d4fc2", "path": "/api/v2/metrics",
     })
 
     assert inbound.tls_config.sni == "graphs.4cdn.de"
+
+
+def test_vless_tcp_export_preserves_custom_decryption_and_http_camouflage(monkeypatch):
+    module = load_adapter(monkeypatch)
+
+    class Config:
+        def __init__(self):
+            self.entries = []
+
+        def add(self, *args):
+            self.entries.append(args)
+
+    config = Config()
+    listener = {
+        "id": "de4/tcp-http-80", "tag": "shared-vless-http", "protocol": "vless",
+        "network": "tcp", "security": "none", "encryption": "mlkem-test-key",
+        "header_type": "http", "address": "192.0.2.10", "port": 80,
+        "path": "/api/v1/stream", "prefix": "", "remark": "DE4 · tcp-http-80",
+    }
+    module._add_listeners(config, [listener], "eb91cf88-2304-4ec2-b9d9-62620f16581d")
+
+    remark, address, inbound, settings = config.entries[0]
+    assert remark == "DE4 · tcp-http-80"
+    assert address == "192.0.2.10"
+    assert inbound.network == "tcp"
+    assert inbound.tls_config.tls == "none"
+    assert inbound.transport_config.header_type == "http"
+    assert inbound.transport_config.request["path"] == ["/api/v1/stream"]
+    assert inbound.transport_config.path == "/api/v1/stream"
+    assert inbound.encryption == "mlkem-test-key"
+    assert settings["id"] == "eb91cf88-2304-4ec2-b9d9-62620f16581d"
+
+
+def test_custom_tcp_vless_is_filtered_from_non_xray_exporters(monkeypatch):
+    module = load_adapter(monkeypatch)
+    tcp_listener = {
+        "id": "de4/tcp-http-80", "tag": "shared-vless-http", "protocol": "vless",
+        "network": "tcp", "encryption": "mlkem-test-key", "header_type": "http",
+        "address": "192.0.2.10", "port": 80, "path": "/api/v1/stream",
+    }
+    ss_listener = {
+        "id": "de4/ss-8118", "tag": "shared-ss", "protocol": "shadowsocks",
+        "method": "chacha20-ietf-poly1305", "address": "192.0.2.10", "port": 8118,
+    }
+
+    class ClashConfiguration:
+        pass
+
+    assert module._listeners_for_exporter(
+        ClashConfiguration(), [tcp_listener, ss_listener],
+    ) == [ss_listener]
 
 
 def test_reality_link_preserves_requested_concurrent_posts(monkeypatch):

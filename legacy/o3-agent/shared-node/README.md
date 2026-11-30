@@ -21,10 +21,14 @@ Fleet mode is opt-in through the controller setting `shared_o3_node`. Start
 from `fleet.example.json`, replace the image with the pushed image's immutable
 digest, and add one `node_configs` entry for every active physical O3 node ID.
 Each node entry contains that node's private Reality material and complete Xray
-core template. `inbounds` is the shared listener catalog. It accepts VLESS over
-TCP and Shadowsocks over TCP/UDP; each listener declares its public host port,
-container port, protocol, and transport binding. A listener's Xray tag and
-container port must match its node template. Static clients are rejected.
+core template. `inbounds` is the shared listener catalog. It supports VLESS/TCP
+with HTTP camouflage (normally public port 80), VLESS/Reality/XHTTP (normally
+443), and Shadowsocks over TCP/UDP (normally 8118). Each listener declares its
+public host port, container port, protocol, and transport binding. A listener's
+Xray tag and container port must match its node template. Static clients are
+rejected. For VLESS/TCP, the node template's VLESS decryption value and HTTP
+request path are copied into standard link and Xray JSON subscriptions; other
+exporters omit that listener if they cannot represent the custom encryption.
 
 `panel_scopes` limits which shared listeners a panel can use. If omitted, the
 `default_panel_inbounds` list applies. `source_tag_patterns` maps each shared

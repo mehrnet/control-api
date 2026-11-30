@@ -204,12 +204,13 @@ def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
                             source_tags: list[str], server_key: str | None = None) -> dict:
     address = _node_public_address(node, node_config)
     label = node_config.get("subscription_label") or node.get("name") or node["node_id"]
-    prefix = "👻 " if declaration["protocol"] == "shadowsocks" else "🌐 "
+    prefix = "👻 " if declaration["protocol"] == "shadowsocks" else ""
     listener = {
         "id": f"{node['node_id']}/{declaration['id']}",
         "tag": declaration["tag"], "protocol": declaration["protocol"],
         "address": address, "port": declaration["host_port"],
         "source_tags": source_tags,
+        "prefix": prefix,
         "remark": f"{prefix}{label} · {declaration['id']}",
     }
     if declaration["protocol"] == "shadowsocks":
@@ -227,6 +228,26 @@ def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
     inbound = next(item for item in node_config["core"]["inbounds"]
                    if item.get("tag") == declaration["tag"])
     stream = inbound.get("streamSettings") or {}
+    settings = inbound.get("settings") or {}
+    network = str(stream.get("network") or "")
+    security = str(stream.get("security") or "none")
+    if security == "none" and network in {"raw", "tcp"}:
+        transport = stream.get("rawSettings") or stream.get("tcpSettings") or {}
+        header = transport.get("header") or {}
+        request = header.get("request") or {}
+        paths = request.get("path") or []
+        decryption = settings.get("decryption")
+        if (header.get("type") != "http" or not isinstance(paths, list) or not paths
+                or not isinstance(paths[0], str) or not paths[0].startswith("/")
+                or not isinstance(decryption, str) or not decryption
+                or decryption == "none" or decryption.startswith("REPLACE_WITH_")):
+            raise ValueError(f"shared VLESS/TCP camouflage parameters are incomplete for {listener['id']}")
+        listener.update({
+            "network": "tcp", "security": "none", "header_type": "http",
+            "encryption": decryption, "path": paths[0],
+        })
+        return listener
+
     reality = stream.get("realitySettings") or {}
     transport = stream.get("xhttpSettings") or stream.get("splithttpSettings") or {}
     server_names = reality.get("serverNames") or []
@@ -245,6 +266,7 @@ def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
     }
     extra = {key: value for key, value in transport.items() if key in extra_keys}
     listener.update({
+        "network": "xhttp", "security": "reality", "encryption": "none",
         "sni": sni, "fingerprint": str(node_config.get("client_fingerprint") or "chrome"),
         "public_key": public_key, "short_id": short_id,
         "path": transport["path"], "mode": str(transport.get("mode") or "auto"),
@@ -257,6 +279,8 @@ def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
         listener["spider_x"] = reality["spiderX"]
     if extra:
         listener["extra"] = extra
+    listener["prefix"] = "🌐 "
+    listener["remark"] = f"🌐 {label} · {declaration['id']}"
     return listener
 
 

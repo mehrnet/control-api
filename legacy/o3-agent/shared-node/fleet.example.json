@@ -4,8 +4,9 @@
   "bind_ip": "0.0.0.0",
   "management_host_port": 62050,
   "management_container_port": 62050,
-  "default_panel_inbounds": ["reality-443", "ss-8118"],
+  "default_panel_inbounds": ["tcp-http-80", "reality-443", "ss-8118"],
   "source_tag_patterns": {
+    "tcp-http-80": ["*"],
     "reality-443": ["*"],
     "ss-8118": ["*"]
   },
@@ -13,6 +14,14 @@
   "panel_source_tag_patterns": {},
   "panel_nodes": {},
   "inbounds": [
+    {
+      "id": "tcp-http-80",
+      "tag": "o3-tcp-80",
+      "protocol": "vless",
+      "host_port": 80,
+      "container_port": 8080,
+      "transports": ["tcp"]
+    },
     {
       "id": "reality-443",
       "tag": "o3-reality-443",
@@ -39,6 +48,18 @@
       "core": {
         "log": {"loglevel": "warning"},
         "inbounds": [
+          {
+            "tag": "o3-tcp-80",
+            "listen": "0.0.0.0",
+            "port": 8080,
+            "protocol": "vless",
+            "settings": {"decryption": "REPLACE_WITH_VLESS_DECRYPTION", "clients": []},
+            "streamSettings": {
+              "network": "raw",
+              "security": "none",
+              "rawSettings": {"header": {"type": "http", "request": {"path": ["/api/v1/stream"]}}}
+            }
+          },
           {
             "tag": "o3-reality-443",
             "listen": "0.0.0.0",
