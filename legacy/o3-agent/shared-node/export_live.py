@@ -3,6 +3,7 @@
 import json
 import sys
 import uuid
+from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.error import HTTPError
@@ -190,7 +191,11 @@ def main():
     store = Store(settings.database_path, database_url=settings.database_url, initialize_schema=False)
     def read(target, config):
         try:
-            client = panel_client(store.panel_config(config["source"]))
+            panel = store.panel_config(config["source"])
+            # Large panel pages can exceed the controller's interactive API
+            # timeout under CPU contention. This job runs asynchronously and
+            # must not submit a partial snapshot on a timeout.
+            client = panel_client(replace(panel, timeout_seconds=max(60.0, panel.timeout_seconds)))
             users = []
             if not config.get("bulk_all_users"):
                 username = config.get("username")
