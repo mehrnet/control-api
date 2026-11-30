@@ -1,0 +1,43 @@
+"""Fleet identities must resolve only within their owning panel."""
+
+import unittest
+from time import time_ns
+
+from sqlalchemy import BigInteger, Column, MetaData, String, Table, create_engine, select
+from sqlalchemy.orm import Session
+
+from panel_quota import SCALE, apply, metadata
+
+
+class FleetQuotaTests(unittest.TestCase):
+    def test_panel_identity_is_idempotent_and_wrong_panel_rejected(self):
+        engine = create_engine("sqlite://")
+        schema = MetaData()
+        users = Table("users", schema, Column("id", BigInteger, primary_key=True),
+                      Column("username", String), Column("note", String),
+                      Column("admin_id", BigInteger), Column("used_traffic", BigInteger))
+        admins = Table("admins", schema, Column("id", BigInteger, primary_key=True),
+                       Column("usage", BigInteger))
+        schema.create_all(engine)
+        metadata.create_all(engine)
+        with engine.begin() as conn:
+            conn.execute(users.insert().values(id=42, username="alice", used_traffic=0))
+        now = time_ns() // 1_000_000
+        row = {"id": "a" * 64, "user_id": "api-panel-42", "observed_at_ms": now,
+               "interval_start_ms": now - 1, "bytes": 7}
+        config = {"source": "panel", "allow_panel_identities": True,
+                  "coefficient_millionths": SCALE, "admin_usage": "usage"}
+        with Session(engine) as db, db.begin():
+            self.assertEqual(apply(db, [row], config, users, admins)["applied_bytes"], 7)
+        with Session(engine) as db, db.begin():
+            self.assertEqual(apply(db, [row], config, users, admins)["applied_bytes"], 0)
+            self.assertEqual(db.scalar(select(users.c.used_traffic)), 7)
+        row["id"] = "b" * 64
+        row["user_id"] = "api-other-42"
+        with Session(engine) as db, db.begin(), self.assertRaises(ValueError):
+            apply(db, [row], config, users, admins)
+        engine.dispose()
+
+
+if __name__ == "__main__":
+    unittest.main()

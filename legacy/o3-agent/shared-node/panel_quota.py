@@ -67,8 +67,19 @@ def validate(rows, identities):
 
 def apply(db, rows, config, users, admins, resets=None):
     pins = dict(config.get("enrolled_users", {}))
-    canary = config["identity"]
-    pins[canary] = {"db_user_id": config["db_user_id"], "username": USERNAME}
+    canary = config.get("identity")
+    if canary:
+        pins[canary] = {"db_user_id": config["db_user_id"], "username": USERNAME}
+    if config.get("allow_panel_identities"):
+        prefix = "api-" + config["source"] + "-"
+        for row in rows:
+            identity = row.get("user_id", "")
+            if not identity.startswith(prefix) or not identity[len(prefix):].isdigit():
+                raise ValueError("invalid panel database identity")
+            db_id = int(identity[len(prefix):])
+            if db_id <= 0:
+                raise ValueError("invalid panel database identity")
+            pins.setdefault(identity, {"db_user_id": db_id})
     if len({pin["db_user_id"] for pin in pins.values()}) != len(pins):
         raise ValueError("multiple identities mapped to one database user")
     coefficient = config["coefficient_millionths"]
@@ -83,9 +94,9 @@ def apply(db, rows, config, users, admins, resets=None):
     total = held = 0
     for identity in sorted(grouped, key=lambda key: pins[key]["db_user_id"]):
         pin = pins[identity]
-        query = select(users.c.id, users.c.admin_id).where(
-            users.c.id == pin["db_user_id"], users.c.username == pin["username"],
-        )
+        query = select(users.c.id, users.c.admin_id).where(users.c.id == pin["db_user_id"])
+        if "username" in pin:
+            query = query.where(users.c.username == pin["username"])
         if identity == canary:
             query = query.where(users.c.note == NOTE)
         user = db.execute(query.with_for_update()).one_or_none()
