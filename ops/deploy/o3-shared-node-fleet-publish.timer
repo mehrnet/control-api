@@ -1,0 +1,11 @@
+[Unit]
+Description=Publish finalized O3 shared-node usage every 15 seconds
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=15s
+AccuracySec=2s
+Unit=o3-shared-node-fleet-publish.service
+
+[Install]
+WantedBy=timers.target

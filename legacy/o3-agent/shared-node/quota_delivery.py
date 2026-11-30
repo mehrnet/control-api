@@ -11,6 +11,8 @@ from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+STATE_DIR = Path(os.environ.get("O3_SHARED_NODE_STATE_DIR", str(ROOT)))
+CONFIG_ROOT = Path(os.environ.get("O3_SHARED_NODE_CONFIG_DIR", str(ROOT / "config")))
 
 
 def deliver(db, panel):
@@ -26,7 +28,8 @@ def deliver(db, panel):
     command = [
         "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
         "-o", "ConnectTimeout=5", "-o", "IdentitiesOnly=yes",
-        "-i", str(ROOT / "quota-ssh-key"), os.environ["O3_QUOTA_HOST"], panel,
+        "-i", os.environ.get("O3_QUOTA_SSH_KEY", str(STATE_DIR / "quota-ssh-key")),
+        os.environ["O3_QUOTA_HOST"], panel,
     ]
     result = subprocess.run(command, input=json.dumps(rows), text=True, capture_output=True,
                             timeout=25, check=True)
@@ -44,10 +47,12 @@ def deliver(db, panel):
 
 def main():
     os.umask(0o077)
-    enabled = json.loads((ROOT / "quota-enabled.json").read_text())
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    STATE_DIR.chmod(0o700)
+    enabled = json.loads((CONFIG_ROOT / "quota-enabled.json").read_text())
     def send(panel):
         try:
-            with closing(sqlite3.connect(ROOT / "shadow-usage.db", timeout=10)) as db:
+            with closing(sqlite3.connect(STATE_DIR / "shadow-usage.db", timeout=10)) as db:
                 db.row_factory = sqlite3.Row
                 deliver(db, panel)
             return True
@@ -55,7 +60,7 @@ def main():
             print(f"{panel}: quota delivery failed ({type(exc).__name__})", flush=True)
             return False
 
-    with (ROOT / "quota-delivery.lock").open("a") as lock:
+    with (STATE_DIR / "quota-delivery.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with ThreadPoolExecutor(max_workers=3) as pool:
             return int(not all(list(pool.map(send, enabled))))

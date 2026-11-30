@@ -14,7 +14,8 @@ from state import atomic_json, normalize
 
 ROOT = Path("/opt/o3-shared-pilot")
 CONFIG_ROOT = Path(os.environ.get("O3_SHARED_NODE_CONFIG_DIR", str(ROOT / "config")))
-DESIRED = ROOT / "bridge-snapshots.json"
+STATE_DIR = Path(os.environ.get("O3_SHARED_NODE_STATE_DIR", str(ROOT)))
+DESIRED = STATE_DIR / "bridge-snapshots.json"
 DIRECT = build_opener(ProxyHandler({}))
 
 
@@ -128,6 +129,8 @@ def sync(panel, settings, users, state, targets):
 
 def main():
     os.umask(0o077)
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    STATE_DIR.chmod(0o700)
     if len(sys.argv) != 1:
         raise SystemExit("usage: bridge.py < snapshots.json")
     snapshots = json.load(sys.stdin)
@@ -135,7 +138,7 @@ def main():
         raise ValueError("expected a map of pilot panel snapshots")
     settings = json.loads((CONFIG_ROOT / "panels.json").read_text())
     targets = node_targets()
-    with (ROOT / "bridge.lock").open("a") as lock:
+    with (STATE_DIR / "bridge.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = json.loads(DESIRED.read_text()) if DESIRED.exists() else {}
         failed = False
