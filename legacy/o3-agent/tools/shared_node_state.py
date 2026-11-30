@@ -429,15 +429,15 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
             or not set(rollout_panel_ids) <= active_panel_ids):
         raise ValueError("rollout_panel_ids must be a non-empty unique subset of active O3 panels")
     rollout_panel_ids = set(rollout_panel_ids)
-    subscription_user_allowlist = config.get("subscription_user_allowlist", {})
-    if (not isinstance(subscription_user_allowlist, dict)
-            or not set(subscription_user_allowlist) <= rollout_panel_ids):
-        raise ValueError("subscription_user_allowlist must map rollout O3 panel IDs to usernames")
-    for panel_id, usernames in subscription_user_allowlist.items():
-        if (not isinstance(usernames, list)
+    rollout_user_allowlist = config.get("rollout_user_allowlist", {})
+    if (not isinstance(rollout_user_allowlist, dict)
+            or not set(rollout_user_allowlist) <= rollout_panel_ids):
+        raise ValueError("rollout_user_allowlist must map rollout O3 panel IDs to usernames")
+    for panel_id, usernames in rollout_user_allowlist.items():
+        if (not isinstance(usernames, list) or len(usernames) != 1
                 or any(not isinstance(name, str) or not name for name in usernames)
                 or len(usernames) != len(set(usernames))):
-            raise ValueError(f"invalid shared subscription username allowlist for {panel_id}")
+            raise ValueError(f"canary rollout needs one valid username for {panel_id}")
     panel_seed = _durable_seed(credentials / "shared-node-panel-token-seed")
     stats_seed = _durable_seed(credentials / "shared-node-stats-token-seed")
     all_panels_json = {}
@@ -484,6 +484,7 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
             "core_config_id" in json.loads(node[0]) for node in panel_nodes
         )
         token = _token(panel_seed, "panel:" + panel_id)
+        allowed_usernames = rollout_user_allowlist.get(panel_id)
         all_panels_json[panel_id] = {
             "token": token,
             "inbounds": sorted(tag_map),
@@ -491,10 +492,12 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
             "source_tags": tag_map,
             "source": panel_id,
             "platform": "pasarguard" if is_pasarguard else "marzyar",
-            "bulk_enrollment_reads": True,
-            "bulk_all_users": True,
+            "bulk_enrollment_reads": allowed_usernames is None,
+            "bulk_all_users": allowed_usernames is None,
             "nodes": sorted(explicit_node_scope),
         }
+        if allowed_usernames is not None:
+            all_panels_json[panel_id]["username"] = allowed_usernames[0]
 
     if not set(panel_node_scopes) <= set(all_panels_json):
         raise ValueError("panel_nodes contains a panel outside the active O3 inventory")
@@ -651,8 +654,8 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
                     ss_server_keys.get(inbound_id),
                 ))
         manifest = {"panel_id": panel_id, "listeners": listeners}
-        if panel_id in subscription_user_allowlist:
-            manifest["user_allowlist"] = subscription_user_allowlist[panel_id]
+        if panel_id in rollout_user_allowlist:
+            manifest["user_allowlist"] = rollout_user_allowlist[panel_id]
         _private(subscription_dir / f"{panel_id}.json", (
             json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n"
         ).encode())
