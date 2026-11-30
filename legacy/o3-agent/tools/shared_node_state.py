@@ -13,6 +13,7 @@ import secrets
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 
 SETTING = "shared_o3_node"
@@ -621,9 +622,18 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
     fleet_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     fleet_dir.chmod(0o700)
     node_targets = []
-    for node in fleet:
+    tunnel_ports = {}
+    for node in sorted(fleet, key=lambda item: item["node_id"]):
         node_id = node["node_id"]
         token = node["agent_token"]
+        endpoint = urlsplit(node["url"])
+        if (endpoint.scheme != "http" or not endpoint.hostname or endpoint.port is None
+                or endpoint.path not in ("", "/") or endpoint.query or endpoint.fragment):
+            raise ValueError(f"shared-node agent endpoint is invalid for {node_id}")
+        local_port = 45000 + int(hashlib.sha256(node_id.encode()).hexdigest()[:8], 16) % 10000
+        if local_port in tunnel_ports:
+            raise ValueError(f"shared-node SSH forward port collision: {node_id} and {tunnel_ports[local_port]}")
+        tunnel_ports[local_port] = node_id
         suffix = hashlib.sha256(node_id.encode()).hexdigest()[:12]
         safe_node = re.sub(r"[^a-zA-Z0-9_.-]", "_", node_id)
         token_name = f"agent-token-{safe_node}-{suffix}"
@@ -632,10 +642,15 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
         _private(fleet_dir / stats_name, _token(stats_seed, "node:" + node_id).encode())
         node_target = {
             "node_id": node_id,
-            "url": node["url"] + "/v1/shared-node",
-            "stats_url": node["url"] + "/v1/shared-node/stats",
+            "url": f"http://127.0.0.1:{local_port}/v1/shared-node",
+            "stats_url": f"http://127.0.0.1:{local_port}/v1/shared-node/stats",
             "agent_token_file": token_name,
             "stats_token_file": stats_name,
+            "ssh_tunnel": {
+                "host": node["address"], "user": "root", "port": 22,
+                "local_port": local_port, "remote_host": "127.0.0.1",
+                "remote_port": endpoint.port,
+            },
         }
         node_target["panels"] = {
             panel: value["inbounds"]

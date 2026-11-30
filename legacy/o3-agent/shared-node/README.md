@@ -64,9 +64,16 @@ to the container and requires both the agent bearer token and a node-specific
 shared token.
 
 The same state build refreshes `shared-node-fleet/node-targets.json` and
-`panels.json`. Run `run_bridge.sh` on the controller on its normal short sync
-interval to refresh complete user snapshots. Per-node target scopes prevent a
-panel's users from being copied onto nodes outside `panel_nodes`.
+`panels.json`. Fleet targets use loopback HTTP URLs behind OpenSSH control
+tunnels to each node's agent API; they never send panel or agent bearer tokens
+over public HTTP. The controller must have a management identity and pinned
+SSH host keys for every enrolled node. Configure the identity with
+`O3_SHARED_NODE_SSH_IDENTITY_FILE` and host keys with
+`O3_SHARED_NODE_SSH_KNOWN_HOSTS`; strict host-key checking stays enabled. The
+control connection is reused and exits after 45 seconds without a sync. Run
+`run_bridge.sh` on the controller on its normal short sync interval to refresh
+complete user snapshots. Per-node target scopes prevent a panel's users from
+being copied onto nodes outside `panel_nodes`.
 `controller_meter.py poll` reads every node target concurrently, keys
 cumulative counters by node/panel/user/core epoch, and combines node deltas
 before creating idempotent minute receipts. `controller_meter.py settle` seals

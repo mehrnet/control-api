@@ -15,6 +15,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 import controller_settlement
 from state import atomic_json
+from ssh_tunnel import prepare as prepare_ssh_tunnel, validate as validate_ssh_tunnel
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_ROOT = Path(os.environ.get("O3_SHARED_NODE_CONFIG_DIR", str(ROOT / "config")))
@@ -254,6 +255,7 @@ def load_targets(args):
             raise ValueError("invalid or duplicate shared-node target")
         if parsed.scheme == "http" and parsed.hostname not in {"127.0.0.1", "::1", "localhost"}:
             raise ValueError("non-loopback shared-node stats targets require HTTPS")
+        validate_ssh_tunnel(target)
         token_path = target.get("stats_token_file")
         if token_path is not None:
             _secret_file(token_path, "node stats token")
@@ -277,10 +279,11 @@ def load_targets(args):
 
 def poll_targets(db, targets, quota_panels):
     def read(target):
-        payload = fetch(
-            target.get("stats_url") or target["url"], target["node_id"],
-            target.get("stats_token_file"), target.get("agent_token_file"),
-        )
+        with prepare_ssh_tunnel(target, STATE_DIR):
+            payload = fetch(
+                target.get("stats_url") or target["url"], target["node_id"],
+                target.get("stats_token_file"), target.get("agent_token_file"),
+            )
         expected_panels = target.get("panels")
         if isinstance(expected_panels, dict) and set(payload.get("panels") or {}) != set(expected_panels):
             raise ValueError("shared node panel scope differs from generated target")

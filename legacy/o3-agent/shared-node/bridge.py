@@ -11,6 +11,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from urllib.parse import quote, urlsplit
 
 from state import atomic_json, normalize
+from ssh_tunnel import prepare as prepare_ssh_tunnel, validate as validate_ssh_tunnel
 
 ROOT = Path("/opt/o3-shared-pilot")
 CONFIG_ROOT = Path(os.environ.get("O3_SHARED_NODE_CONFIG_DIR", str(ROOT / "config")))
@@ -36,6 +37,7 @@ def node_targets():
             raise ValueError("invalid or duplicate shared-node target")
         if parsed.scheme == "http" and parsed.hostname not in {"127.0.0.1", "::1", "localhost"}:
             raise ValueError("non-loopback shared-node targets require HTTPS")
+        validate_ssh_tunnel(node)
         if node.get("agent_token_file") is not None:
             token_file = (CONFIG_ROOT / str(node["agent_token_file"])).resolve()
             if CONFIG_ROOT.resolve() not in token_file.parents:
@@ -70,8 +72,9 @@ def request(target, panel, token, resource, payload=None):
         data=None if payload is None else json.dumps(payload).encode(),
         method="GET" if payload is None else "PUT",
     )
-    with DIRECT.open(req, timeout=90) as response:
-        return response.status, json.load(response)
+    with prepare_ssh_tunnel(target, STATE_DIR):
+        with DIRECT.open(req, timeout=90) as response:
+            return response.status, json.load(response)
 
 
 def sync(panel, settings, users, state, targets):
