@@ -121,6 +121,14 @@ in a running panel: the correct per-panel manifest must be mounted read-only
 in that panel's subscription container and the matching image rolled out.
 Generating a manifest alone does not activate the exporter hook.
 
+For the deployed panel master, `publish_manifests.py` periodically sends the
+seven generated manifests over a dedicated SSH key restricted to
+`receive_manifests.py`. The receiver validates the panel set and listener
+shape, then updates each panel's own mounted file. Its allowlist and fixed
+paths must be extended when adding another panel; its key must never be granted
+an interactive shell. Panel-specific endpoint hostnames and labels can be set
+in each node's `panel_public_addresses` and `panel_subscription_labels` maps.
+
 To add a future shared inbound, add its declaration and matching per-node
 Xray inbound template/credentials, then rebuild and review the affected node
 plans. Adding a panel with existing source inbounds needs no per-panel user

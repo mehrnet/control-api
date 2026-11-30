@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep shared O3 subscription manifests synchronized
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=60s
+Unit=o3-shared-node-fleet-manifests.service
+
+[Install]
+WantedBy=timers.target

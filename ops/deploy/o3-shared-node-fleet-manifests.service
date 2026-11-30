@@ -1,0 +1,15 @@
+[Unit]
+Description=Publish panel-scoped O3 shared subscription manifests
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+Environment=O3_MANIFEST_HOST=root@195.234.126.201
+Environment=O3_SHARED_NODE_CONFIG_DIR=/opt/o3-deploy/raw-retention-rollout/data/desired/shared-node-fleet
+Environment=O3_SHARED_NODE_STATE_DIR=/var/lib/o3-shared-node-fleet
+WorkingDirectory=/opt/o3-controller/shared-node-fleet/current
+ExecStart=/usr/bin/python3 /opt/o3-controller/shared-node-fleet/current/publish_manifests.py
+TimeoutStartSec=100
