@@ -197,6 +197,9 @@ def open_ledger():
             (panel, user_id, timestamp),
         )
     controller_settlement.initialize(db)
+    # Initialization updates quota_sequences when prior deliveries exist. End
+    # that transaction before collect_snapshot starts BEGIN IMMEDIATE.
+    db.commit()
     return db
 
 

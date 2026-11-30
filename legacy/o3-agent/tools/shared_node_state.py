@@ -238,14 +238,19 @@ def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
         request = header.get("request") or {}
         paths = request.get("path") or []
         decryption = settings.get("decryption")
+        encryption = node_config.get("client_encryption")
         if (header.get("type") != "http" or not isinstance(paths, list) or not paths
                 or not isinstance(paths[0], str) or not paths[0].startswith("/")
                 or not isinstance(decryption, str) or not decryption
-                or decryption == "none" or decryption.startswith("REPLACE_WITH_")):
+                or decryption == "none" or decryption.startswith("REPLACE_WITH_")
+                or not isinstance(encryption, str) or encryption == decryption
+                or len(encryption.split(".")) < 4
+                or encryption.split(".")[0:2] != decryption.split(".")[0:2]
+                or encryption.split(".")[2] not in {"0rtt", "1rtt"}):
             raise ValueError(f"shared VLESS/TCP camouflage parameters are incomplete for {listener['id']}")
         listener.update({
             "network": "tcp", "security": "none", "header_type": "http",
-            "encryption": decryption, "path": paths[0],
+            "encryption": encryption, "path": paths[0],
         })
         return listener
 

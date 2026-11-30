@@ -40,3 +40,15 @@ def test_patcher_fails_closed_when_source_drifted(tmp_path):
 
     with pytest.raises(SystemExit, match="unsupported PasarGuard"):
         patcher.patch(source)
+
+
+def test_hook_keeps_nested_renderer_indentation(tmp_path):
+    source = tmp_path / "share.py"
+    source.write_text("async def generate_subscription():\n"
+                      "    async def render():\n"
+                      "        config = await process_inbounds_and_tags(\n"
+                      "            user,\n        )\n"
+                      "        return config\n")
+    patcher.patch(source)
+    compile(source.read_text(), str(source), "exec")
+    assert "        install_shared_render_hook(conf, user)\n        config =" in source.read_text()
