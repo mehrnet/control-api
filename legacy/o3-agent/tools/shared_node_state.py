@@ -270,6 +270,7 @@ def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
         "sni": sni, "fingerprint": str(node_config.get("client_fingerprint") or "chrome"),
         "public_key": public_key, "short_id": short_id,
         "path": transport["path"], "mode": str(transport.get("mode") or "auto"),
+        "prefix": "🌐 ",
     })
     if transport.get("host"):
         listener["host"] = transport["host"]
