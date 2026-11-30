@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -418,6 +420,64 @@ func TestAgentManagementPortIsReported(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "agent-port-discovery-v1") {
 		t.Fatal("port discovery capability is missing")
+	}
+}
+
+func TestSharedNodeProxyBuffersChunkedUserSnapshots(t *testing.T) {
+	const payload = `{"revision":7,"users":[]}`
+	forwarded := false
+	shared := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forwarded = true
+		if r.ContentLength != int64(len(payload)) {
+			t.Errorf("forwarded Content-Length=%d, want %d", r.ContentLength, len(payload))
+		}
+		if len(r.TransferEncoding) != 0 {
+			t.Errorf("forwarded request retained transfer encoding: %v", r.TransferEncoding)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read forwarded payload: %v", err)
+		}
+		if string(body) != payload {
+			t.Errorf("forwarded payload=%q, want %q", body, payload)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"applied":true}`))
+	}))
+	defer shared.Close()
+	host, portText, err := net.SplitHostPort(strings.TrimPrefix(shared.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	store := Store{Dir: stateDir}
+	if err := store.SaveApplied(model.AppliedState{DesiredState: model.DesiredState{
+		Containers: []model.ContainerSpec{{Name: "o3-shared-node", IPv4: host}},
+		SharedNode: &model.SharedNodeSpec{
+			Container: "o3-shared-node", ManagementContainerPort: uint16(port),
+			Panels: []model.SharedPanelScope{{PanelID: "netping"}},
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Service{cfg: Config{NodeID: "de3", Token: "agent-token"}, store: store}
+	r := httptest.NewRequest(http.MethodPut, "/v1/shared-node/panels/netping/users", strings.NewReader(payload))
+	r.ContentLength = -1
+	r.TransferEncoding = []string{"chunked"}
+	r.Header.Set("Authorization", "Bearer agent-token")
+	r.Header.Set("X-O3-Shared-Authorization", "Bearer shared-node-token-12345678901234567890")
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("proxy status=%d body=%s", w.Code, w.Body.String())
+	}
+	if !forwarded {
+		t.Fatal("shared-node did not receive the snapshot")
 	}
 }
 

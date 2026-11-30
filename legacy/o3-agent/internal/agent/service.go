@@ -526,8 +526,16 @@ func (s *Service) sharedNodeProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	target := "http://" + net.JoinHostPort(sharedContainer.IPv4, strconv.Itoa(int(port))) + localPath
 	var body io.Reader
-	if r.Body != nil {
-		body = r.Body
+	if r.Method == http.MethodPut && r.Body != nil {
+		payload, err := io.ReadAll(io.LimitReader(r.Body, (16<<20)+1))
+		if err != nil || len(payload) > 16<<20 {
+			writeError(w, http.StatusRequestEntityTooLarge, "shared node request exceeded the size limit")
+			return
+		}
+		// The shared-node HTTP handler requires Content-Length. Buffering this
+		// bounded snapshot also prevents net/http from switching the internal
+		// request to chunked transfer encoding.
+		body = bytes.NewReader(payload)
 	}
 	request, err := http.NewRequestWithContext(r.Context(), r.Method, target, body)
 	if err != nil {
