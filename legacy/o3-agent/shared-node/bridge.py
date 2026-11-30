@@ -77,6 +77,17 @@ def request(target, panel, token, resource, payload=None):
             return response.status, json.load(response)
 
 
+def snapshot_payload(snapshot):
+    """Serialize the canonical user map to the shared-node API's list shape."""
+    return {
+        "revision": snapshot["revision"],
+        "users": [
+            {"user_id": user_id, "uuid": user["uuid"], "inbounds": user["inbounds"]}
+            for user_id, user in sorted(snapshot["users"].items())
+        ],
+    }
+
+
 def sync(panel, settings, users, state, targets):
     previous = state.get(panel)
     tags = set(settings["inbounds"])
@@ -104,9 +115,9 @@ def sync(panel, settings, users, state, targets):
             selected = sorted(set(user["inbounds"]).intersection(allowed))
             if selected:
                 scoped_users.append({**user, "inbounds": selected})
-        node_snapshot = normalize(
+        node_snapshot = snapshot_payload(normalize(
             {"revision": snapshot["revision"], "users": scoped_users}, allowed,
-        )
+        ))
         status, result = request(target, panel, settings["token"], "users", node_snapshot)
         applied = result.get("applied", status == 200)
         return target["node_id"], result, status, bool(applied)
