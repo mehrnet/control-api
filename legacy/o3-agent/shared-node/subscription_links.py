@@ -370,8 +370,8 @@ def _shared_shadowsocks_config(listener: dict, user_uuid: str) -> tuple[str, str
     )
 
 
-def _append_shared_to_config(conf, username: str, user_uuid: str,
-                             source_tags: set[str]) -> None:
+def _append_shared_to_config(conf, user_uuid: str, source_tags: set[str],
+                             username: str | None = None) -> None:
     policy = load_policy()
     if policy is None or not _user_allowed(policy, username):
         return
@@ -414,7 +414,7 @@ def install_shared_render_hook(namespace: dict) -> None:
             nonlocal rendered
             context = _CURRENT_SUBSCRIPTION.get()
             if not rendered and context:
-                _append_shared_to_config(conf, context[0], context[1], context[2])
+                _append_shared_to_config(conf, context[1], context[2], context[0])
                 rendered = True
             return original_render(*args, **kwargs)
 
