@@ -2,6 +2,8 @@ name: Publish shared O3 candidate images
 
 on:
   workflow_dispatch:
+  push:
+    branches: [codex/shared-o3-fleet]
 
 permissions:
   contents: read
