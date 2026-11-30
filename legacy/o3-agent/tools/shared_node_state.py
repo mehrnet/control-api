@@ -326,11 +326,37 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
     node_configs = config.get("node_configs")
     if not isinstance(node_configs, dict) or state["node_id"] not in node_configs:
         raise ValueError("shared O3 node template is missing for this physical node")
-    declarations, by_tag = _validate_listener_config(config, node_configs[state["node_id"]])
-    node_ids = {str(key) for key in node_configs}
-    fleet = _fleet_nodes(db, node_configs)
-    if {item["node_id"] for item in fleet} != node_ids:
+    configured_ids = {str(key) for key in node_configs}
+    active_fleet = _fleet_nodes(db, node_configs)
+    active_ids = {item["node_id"] for item in active_fleet}
+    if active_ids != configured_ids:
         raise ValueError("shared node configuration must exactly match the active physical O3 fleet")
+
+    rollout_node_ids = config.get("rollout_node_ids")
+    if rollout_node_ids is None:
+        rollout_node_ids = sorted(active_ids)
+    if (not isinstance(rollout_node_ids, list) or not rollout_node_ids
+            or any(not isinstance(node_id, str) for node_id in rollout_node_ids)
+            or len(rollout_node_ids) != len(set(rollout_node_ids))
+            or not set(rollout_node_ids) <= active_ids):
+        raise ValueError("rollout_node_ids must be a non-empty unique subset of the active O3 fleet")
+    rollout_node_ids = sorted(rollout_node_ids)
+
+    declarations = by_tag = None
+    for node in active_fleet:
+        node_declarations, node_tags = _validate_listener_config(
+            config, node_configs[node["node_id"]],
+        )
+        if declarations is None:
+            declarations, by_tag = node_declarations, node_tags
+        elif node_declarations != declarations or node_tags != by_tag:
+            raise ValueError("shared listener declarations differ between physical O3 nodes")
+
+    # Keep excluded nodes out of a staged rollout until their existing
+    # listeners and in-memory counters have been handed off.
+    if state["node_id"] not in rollout_node_ids:
+        return None
+    fleet = [node for node in active_fleet if node["node_id"] in rollout_node_ids]
 
     bind_ip = str(config.get("bind_ip") or "0.0.0.0")
     try:
@@ -422,10 +448,12 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
             continue
         explicit_node_scope = panel_node_scopes.get(panel_id)
         if explicit_node_scope is None:
-            explicit_node_scope = sorted(node_ids)
+            explicit_node_scope = sorted(rollout_node_ids)
         if (not isinstance(explicit_node_scope, list) or not explicit_node_scope
-                or not set(explicit_node_scope) <= node_ids):
-            raise ValueError(f"invalid physical node scope for panel {panel_id}")
+                or any(not isinstance(node_id, str) for node_id in explicit_node_scope)
+                or len(explicit_node_scope) != len(set(explicit_node_scope))
+                or not set(explicit_node_scope) <= set(rollout_node_ids)):
+            raise ValueError(f"invalid rollout node scope for panel {panel_id}")
         panel_nodes = db.execute(
             "SELECT payload FROM nodes WHERE scan_id=? AND panel_id=?",
             (scan_id, panel_id),

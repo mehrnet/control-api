@@ -40,6 +40,14 @@ registered physical O3 node is deliberately held out until its node-specific
 Reality/core template is added; a build fails closed while an active node is
 missing configuration.
 
+For a staged rollout, set `rollout_node_ids` to the nodes currently cleared for
+the shared listeners. Complete core templates are still required for every
+active physical node, so inventory drift remains fail-closed; only the selected
+nodes receive the shared container, stats targets, and subscription endpoints.
+Omitting `rollout_node_ids` selects the full active fleet. Add the legacy pilot
+node only after its existing listeners have drained and its final counters have
+been collected.
+
 For each physical node, `build_physical_state.py` writes the shared container,
 private materials, published-port bindings, and panel scopes into the normal
 O3 desired state. The agent's `/v1/plan` shows the change; applying the desired
