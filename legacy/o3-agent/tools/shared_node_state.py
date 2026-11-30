@@ -204,8 +204,14 @@ def _node_public_address(node: dict, node_config: dict) -> str:
 def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
                             source_tags: list[str], server_key: str | None = None,
                             panel_id: str | None = None) -> dict:
-    address = _node_public_address(node, node_config)
-    label = node_config.get("subscription_label") or node.get("name") or node["node_id"]
+    addresses = node_config.get("panel_public_addresses") or {}
+    labels = node_config.get("panel_subscription_labels") or {}
+    if not isinstance(addresses, dict) or not isinstance(labels, dict):
+        raise ValueError("shared-node panel addresses and labels must be objects")
+    address = _node_public_address(node, {
+        **node_config, "public_address": addresses.get(panel_id) or node_config.get("public_address"),
+    })
+    label = labels.get(panel_id) or node_config.get("subscription_label") or node.get("name") or node["node_id"]
     prefix = "👻 " if declaration["protocol"] == "shadowsocks" else ""
     listener = {
         "id": f"{node['node_id']}/{declaration['id']}",

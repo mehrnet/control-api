@@ -29,3 +29,19 @@ def test_legacy_credentials_are_scoped_to_the_panel():
     declaration = {"id": "ss", "tag": "ss", "protocol": "shadowsocks", "host_port": 8118}
     result = module._shared_public_listener(node, config, declaration, ["tag"], panel_id="one")
     assert result["legacy_user_keys"] == {"user-one": "secret-one"}
+
+
+def test_public_address_and_label_follow_panel_scope():
+    path = Path(__file__).parent.parent / "tools" / "shared_node_state.py"
+    spec = importlib.util.spec_from_file_location("shared_node_state_addresses", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    node = {"node_id": "de4", "address": "192.0.2.1"}
+    config = {"panel_public_addresses": {"one": "one.example.org"},
+              "panel_subscription_labels": {"one": "Germany 4"},
+              "ss_inbounds": [{"tag": "ss", "settings": {"method": "chacha20-ietf-poly1305"}}]}
+    declaration = {"id": "ss", "tag": "ss", "protocol": "shadowsocks", "host_port": 8118}
+    a = module._shared_public_listener(node, config, declaration, ["tag"], panel_id="one")
+    b = module._shared_public_listener(node, config, declaration, ["tag"], panel_id="two")
+    assert (a["address"], a["remark"]) == ("one.example.org", "👻 Germany 4 · ss")
+    assert b["address"] == "192.0.2.1"
