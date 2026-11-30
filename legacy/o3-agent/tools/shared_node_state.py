@@ -283,7 +283,11 @@ def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
         "scMaxEachPostBytes", "scMaxConcurrentPosts", "scMinPostsIntervalMs", "xPaddingBytes",
         "noGRPCHeader", "xmux", "keepAlivePeriod",
     }
-    extra = {key: value for key, value in transport.items() if key in extra_keys}
+    nested_extra = transport.get("extra") or {}
+    if not isinstance(nested_extra, dict):
+        raise ValueError(f"invalid XHTTP extras for {listener['id']}")
+    extra = {key: value for key, value in {**transport, **nested_extra}.items()
+             if key in extra_keys}
     listener.update({
         "network": "xhttp", "security": "reality", "encryption": "none",
         "sni": sni, "fingerprint": str(node_config.get("client_fingerprint") or "chrome"),
