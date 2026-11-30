@@ -2,6 +2,7 @@
 
 import fcntl
 import hashlib
+import json
 import os
 import socket
 import subprocess
@@ -11,10 +12,18 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-def _settings():
-    identity = Path(os.environ.get(
+def _settings(node_id):
+    config_root = Path(os.environ.get("O3_SHARED_NODE_CONFIG_DIR", "/opt/o3-shared-pilot/config"))
+    identity_map = config_root / "ssh-identities.json"
+    identities = json.loads(identity_map.read_text()) if identity_map.exists() else {}
+    if not isinstance(identities, dict):
+        raise ValueError("shared-node SSH identities must be a node-to-path map")
+    identity_name = identities.get(node_id, os.environ.get(
         "O3_SHARED_NODE_SSH_IDENTITY_FILE", "/root/.ssh/o3-new-project",
     ))
+    if not isinstance(identity_name, str) or not Path(identity_name).is_absolute():
+        raise ValueError("shared-node SSH identity path must be absolute")
+    identity = Path(identity_name)
     known_hosts = Path(os.environ.get(
         "O3_SHARED_NODE_SSH_KNOWN_HOSTS", "/root/.ssh/known_hosts",
     ))
@@ -53,7 +62,7 @@ def prepare(target, state_dir):
         yield
         return
 
-    identity, known_hosts = _settings()
+    identity, known_hosts = _settings(target["node_id"])
     control_dir = Path(state_dir) / "ssh-control"
     control_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     control_dir.chmod(0o700)

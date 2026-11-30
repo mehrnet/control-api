@@ -70,8 +70,11 @@ over public HTTP. The controller must have a management identity and pinned
 SSH host keys for every enrolled node. Configure the identity with
 `O3_SHARED_NODE_SSH_IDENTITY_FILE` and host keys with
 `O3_SHARED_NODE_SSH_KNOWN_HOSTS`; strict host-key checking stays enabled. The
-control connection is reused and exits after 45 seconds without a sync. Run
-`run_bridge.sh` on the controller on its normal short sync interval to refresh
+control connection is reused and exits after 45 seconds without a sync.
+The optional private `ssh-identities.json` in the fleet configuration directory
+maps node IDs to absolute identity-file paths for nodes that use a different
+SSH key. Nodes absent from the map use the configured default identity.
+Run `run_bridge.sh` on the controller on its normal short sync interval to refresh
 complete user snapshots. Per-node target scopes prevent a panel's users from
 being copied onto nodes outside `panel_nodes`.
 `controller_meter.py poll` reads every node target concurrently, keys
