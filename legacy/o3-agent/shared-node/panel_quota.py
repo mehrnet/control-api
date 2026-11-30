@@ -14,7 +14,7 @@ from sqlalchemy.exc import IntegrityError
 NOTE = "DE4 shared O3 pilot (synthetic)"
 USERNAME = "o3sharedpilot"
 SCALE = 1_000_000
-MAX_BATCH = 200
+MAX_BATCH = 1000
 
 metadata = MetaData()
 bulk_resets = Table(

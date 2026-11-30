@@ -18,7 +18,7 @@ CONFIG_ROOT = Path(os.environ.get("O3_SHARED_NODE_CONFIG_DIR", str(ROOT / "confi
 def deliver(db, panel):
     rows = [dict(row) for row in db.execute("""
         SELECT id,user_id,observed_at_ms,bytes,interval_start_ms FROM quota_outbox
-        WHERE panel=? AND delivered_at_ms IS NULL ORDER BY observed_at_ms,id LIMIT 200
+        WHERE panel=? AND delivered_at_ms IS NULL ORDER BY observed_at_ms,id LIMIT 1000
     """, (panel,))]
     if not rows:
         return
