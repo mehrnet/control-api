@@ -32,6 +32,11 @@ class FleetQuotaTests(unittest.TestCase):
         with Session(engine) as db, db.begin():
             self.assertEqual(apply(db, [row], config, users, admins)["applied_bytes"], 0)
             self.assertEqual(db.scalar(select(users.c.used_traffic)), 7)
+        older = {**row, "id": "c" * 64, "observed_at_ms": now - 2,
+                 "interval_start_ms": now - 3, "bytes": 5}
+        with Session(engine) as db, db.begin():
+            self.assertEqual(apply(db, [older], config, users, admins)["applied_bytes"], 5)
+            self.assertEqual(db.scalar(select(users.c.used_traffic)), 12)
         row["id"] = "b" * 64
         row["user_id"] = "api-other-42"
         with Session(engine) as db, db.begin(), self.assertRaises(ValueError):

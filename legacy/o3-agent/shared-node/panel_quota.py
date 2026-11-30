@@ -136,9 +136,10 @@ def apply_user(db, rows, identity, user, config, users, admins, resets):
             if known[row["id"]] != digest:
                 raise ValueError("receipt replay payload differs")
             continue
-        if row["observed_at_ms"] <= observed:
-            raise ValueError("out-of-order usage delivery")
-        observed = row["observed_at_ms"]
+        # Independent nodes can deliver their receipts in either order. Receipt
+        # IDs make replays idempotent; the reset interval check below decides
+        # whether a delayed delta belongs to the current quota period.
+        observed = max(observed, row["observed_at_ms"])
         start = row.get("interval_start_ms")
         if reset_at and (start is None or start < reset_at):
             db.execute(reset_review.insert().values(

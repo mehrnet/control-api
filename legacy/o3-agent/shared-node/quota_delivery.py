@@ -32,7 +32,7 @@ def deliver(db, panel):
         os.environ["O3_QUOTA_HOST"], panel,
     ]
     result = subprocess.run(command, input=json.dumps(rows), text=True, capture_output=True,
-                            timeout=25, check=True)
+                            timeout=110, check=True)
     response = json.loads(result.stdout)
     expected = [row["id"] for row in rows]
     if response["ids"] != expected:
@@ -62,7 +62,7 @@ def main():
 
     with (STATE_DIR / "quota-delivery.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=1) as pool:
             return int(not all(list(pool.map(send, enabled))))
 
 
