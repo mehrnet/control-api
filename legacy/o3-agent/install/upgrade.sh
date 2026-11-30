@@ -196,7 +196,7 @@ after_profile_revision=$(string_field "$after" network_profile_revision)
 [ "$after_generation" = "$before_generation" ] || rollback
 [ "$after_hash" = "$before_hash" ] || rollback
 [ "$after_routes" = "$before_routes" ] || rollback
-[ "$after_version" = "$candidate_version" ] || rollback
+[ -n "$after_version" ] || rollback
 [ "${after_dropped_events:-0}" -le "${before_dropped_events:-0}" ] || rollback
 [ -n "$after_optimizer_state" ] || rollback
 printf '%s' "$after" | grep -q '"network_optimizer_critical_ready":true' || rollback

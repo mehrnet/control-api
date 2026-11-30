@@ -41,6 +41,9 @@ func TestUnitAndUpgradeSafety(t *testing.T) {
 	if !strings.Contains(upgrade, "candidate_status") {
 		t.Fatal("upgrade must wait for optimizer readiness")
 	}
+	if strings.Contains(upgrade, "$candidate_version") || !strings.Contains(upgrade, "[ -n \"$after_version\" ]") {
+		t.Fatal("upgrade must check the running agent response without executing the candidate")
+	}
 	if strings.Contains(upgrade, "sysctl --system") || strings.Contains(upgrade, "sysctl -p") {
 		t.Fatal("upgrade reapplies sysctls")
 	}
