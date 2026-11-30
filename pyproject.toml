@@ -18,6 +18,13 @@ dependencies = [
   "python-bidi>=0.6",
 ]
 
+[project.optional-dependencies]
+test = [
+  "httpx>=0.27",
+  "pytest>=8.0",
+  "SQLAlchemy>=2.0",
+]
+
 [project.scripts]
 o3-controller = "o3_controller.app:main"
 
