@@ -64,6 +64,20 @@ def _user_key(tag: str, user_uuid: str) -> str:
     return base64.b64encode(hashlib.sha256(material).digest()).decode("ascii")
 
 
+def _listener_user_key(listener: dict, user_uuid: str) -> str:
+    # A migrated listener can retain its previous passwords while clients
+    # gradually replace the subscriptions issued by the pilot.
+    overrides = listener.get("legacy_user_keys") or {}
+    if not isinstance(overrides, dict):
+        raise ValueError("invalid shared Shadowsocks legacy key map")
+    password = overrides.get(user_uuid)
+    if password is not None:
+        if not isinstance(password, str) or not password:
+            raise ValueError("invalid shared Shadowsocks legacy key")
+        return password
+    return _user_key(str(listener["tag"]), user_uuid)
+
+
 def _endpoint_host(address: str) -> str:
     if ":" in address and not address.startswith("["):
         return f"[{address}]"
@@ -127,7 +141,7 @@ def _vless_link(listener: dict, user_uuid: str) -> str:
 
 def _shadowsocks_link(listener: dict, user_uuid: str) -> str:
     method = str(listener["method"])
-    user_key = _user_key(str(listener["tag"]), user_uuid)
+    user_key = _listener_user_key(listener, user_uuid)
     if method.startswith("2022-"):
         server_key = str(listener.get("server_key") or "")
         if not server_key:
@@ -195,7 +209,7 @@ def shared_json_configs(user_uuid: str | None, selected_source_tags: set[str],
                 "random_user_agent": False,
             }
             method = str(listener["method"])
-            password = _user_key(str(listener["tag"]), user_uuid)
+            password = _listener_user_key(listener, user_uuid)
             if method.startswith("2022-"):
                 password = f"{listener['server_key']}:{password}"
             settings = {"password": password, "method": method}
@@ -351,7 +365,7 @@ def _set_v2ray_json_encryption(conf, start: int, listener: dict, user_uuid: str)
 
 def _shared_shadowsocks_config(listener: dict, user_uuid: str) -> tuple[str, str, dict, dict]:
     method = str(listener["method"])
-    password = _user_key(str(listener["tag"]), user_uuid)
+    password = _listener_user_key(listener, user_uuid)
     if method.startswith("2022-"):
         server_key = str(listener.get("server_key") or "")
         if not server_key:

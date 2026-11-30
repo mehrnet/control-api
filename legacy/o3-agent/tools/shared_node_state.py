@@ -202,7 +202,8 @@ def _node_public_address(node: dict, node_config: dict) -> str:
 
 
 def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
-                            source_tags: list[str], server_key: str | None = None) -> dict:
+                            source_tags: list[str], server_key: str | None = None,
+                            panel_id: str | None = None) -> dict:
     address = _node_public_address(node, node_config)
     label = node_config.get("subscription_label") or node.get("name") or node["node_id"]
     prefix = "👻 " if declaration["protocol"] == "shadowsocks" else ""
@@ -220,6 +221,12 @@ def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
         settings = template.get("settings") or {}
         method = str(settings.get("method") or "")
         listener["method"] = method
+        legacy_keys = (node_config.get("legacy_ss_user_keys") or {}).get(panel_id, {})
+        if legacy_keys:
+            if not isinstance(legacy_keys, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) and v for k, v in legacy_keys.items()):
+                raise ValueError(f"invalid legacy Shadowsocks keys for {panel_id}")
+            listener["legacy_user_keys"] = legacy_keys
         if method.startswith("2022-"):
             listener["server_key"] = server_key or settings.get("password", "")
             if not listener["server_key"]:
@@ -679,6 +686,7 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
                 listeners.append(_shared_public_listener(
                     fleet_by_id[node_id], node_config, declaration, source_tags,
                     ss_server_keys.get(inbound_id),
+                    panel_id,
                 ))
         manifest = {"panel_id": panel_id, "listeners": listeners}
         if panel_id in rollout_user_allowlist:
