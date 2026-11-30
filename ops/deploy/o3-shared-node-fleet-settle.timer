@@ -1,0 +1,11 @@
+[Unit]
+Description=Settle O3 shared-node minutes once a minute
+
+[Timer]
+OnCalendar=*-*-* *:*:15 UTC
+AccuracySec=1s
+Persistent=true
+Unit=o3-shared-node-fleet-settle.service
+
+[Install]
+WantedBy=timers.target

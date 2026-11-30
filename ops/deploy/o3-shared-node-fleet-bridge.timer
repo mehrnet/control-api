@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh O3 shared-node panel users every 10 seconds
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=10s
+AccuracySec=1s
+Unit=o3-shared-node-fleet-bridge.service
+
+[Install]
+WantedBy=timers.target

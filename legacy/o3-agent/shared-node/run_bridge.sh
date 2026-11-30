@@ -3,7 +3,10 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
 config_dir="${O3_SHARED_NODE_CONFIG_DIR:-$PWD/config}"
-exec 9>bridge-cycle.lock
+state_dir="${O3_SHARED_NODE_STATE_DIR:-$PWD}"
+mkdir -p "$state_dir"
+chmod 0700 "$state_dir"
+exec 9>"$state_dir/bridge-cycle.lock"
 flock -x 9
 
 container=$(docker ps --format '{{.Names}}' | awk '/^o3-web-(green|blue)$/ { if (!name) name=$0 } END {print name}')
@@ -21,7 +24,8 @@ if [[ "$export_status" != 0 && "$export_status" != 2 ]]; then
 fi
 if [[ -f "$config_dir/node-targets.json" ]] && \
    grep -q '"agent_token_file"' "$config_dir/node-targets.json"; then
-    O3_SHARED_NODE_CONFIG_DIR="$config_dir" python3 bridge.py < "$payload"
+    O3_SHARED_NODE_CONFIG_DIR="$config_dir" \
+        O3_SHARED_NODE_STATE_DIR="$state_dir" python3 bridge.py < "$payload"
 else
     ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 \
         -i "$O3_PILOT_SSH_KEY" "$O3_PILOT_HOST" \

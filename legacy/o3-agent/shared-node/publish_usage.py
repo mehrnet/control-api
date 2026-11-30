@@ -11,6 +11,7 @@ from pathlib import Path
 from state import atomic_json
 
 ROOT = Path(__file__).resolve().parent
+STATE_DIR = Path(os.environ.get("O3_SHARED_NODE_STATE_DIR", str(ROOT)))
 ORIGINAL_PANELS = {"pilot-marzyar", "pilot-pasarguard"}
 
 
@@ -24,15 +25,17 @@ def read_cursors(path, starts):
 
 def main():
     os.umask(0o077)
-    checkpoint = ROOT / "billing-published.json"
-    with (ROOT / "billing-publish.lock").open("a") as lock:
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    STATE_DIR.chmod(0o700)
+    checkpoint = STATE_DIR / "billing-published.json"
+    with (STATE_DIR / "billing-publish.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        cutover = json.loads((ROOT / "billing-cutover.json").read_text())
+        cutover = json.loads((STATE_DIR / "billing-cutover.json").read_text())
         starts = cutover.get("starts")
         if starts is None:
             starts = {name: cutover["start"] for name in cutover.get("panels", ORIGINAL_PANELS)}
         cursors = read_cursors(checkpoint, starts)
-        with closing(sqlite3.connect(ROOT / "shadow-usage.db")) as db:
+        with closing(sqlite3.connect(STATE_DIR / "shadow-usage.db")) as db:
             db.row_factory = sqlite3.Row
             rows = [
                 dict(row) for panel, cursor in cursors.items() for row in db.execute("""

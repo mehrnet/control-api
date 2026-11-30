@@ -1,0 +1,15 @@
+[Unit]
+Description=Collect counters from the agent-managed O3 shared-node fleet
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/opt/o3-controller/data/shared-node-fleet/node-targets.json
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+Environment=O3_SHARED_NODE_CONFIG_DIR=/opt/o3-controller/data/shared-node-fleet
+Environment=O3_SHARED_NODE_STATE_DIR=/var/lib/o3-shared-node-fleet
+WorkingDirectory=/opt/o3-controller/shared-node-fleet/current
+ExecStart=/usr/bin/python3 /opt/o3-controller/shared-node-fleet/current/controller_meter.py poll
+TimeoutStartSec=30

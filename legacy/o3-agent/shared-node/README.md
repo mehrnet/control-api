@@ -68,8 +68,15 @@ cumulative counters by node/panel/user/core epoch, and combines node deltas
 before creating idempotent minute receipts. `controller_meter.py settle` seals
 closed minutes; `publish_usage.py` replays receipts into the canonical Ozone
 meter, where the existing wallet reconciler applies the panel's Ozone rate.
-Keep these three controller jobs enabled together; don't separately charge the
-shared ledger receipts.
+Keep the bridge, poll, settle, and publish jobs enabled together; don't
+separately charge the shared ledger receipts.
+
+`ops/deploy/install_o3_shared_node_fleet.sh` copies the versioned controller
+jobs from the running production image and installs their systemd units. It is
+install-only by default; use `--enable` only after the generated fleet targets
+and panel scopes are present. The collector ledger lives in
+`/var/lib/o3-shared-node-fleet`, separate from the legacy pilot ledger. The
+publish timer stays idle until a reviewed `billing-cutover.json` is installed.
 
 This runtime and billing path do not create panel subscription hosts. The
 state builder writes a private per-panel manifest under

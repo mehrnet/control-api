@@ -18,7 +18,8 @@ from state import atomic_json
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_ROOT = Path(os.environ.get("O3_SHARED_NODE_CONFIG_DIR", str(ROOT / "config")))
-DB = ROOT / "shadow-usage.db"
+STATE_DIR = Path(os.environ.get("O3_SHARED_NODE_STATE_DIR", str(ROOT)))
+DB = STATE_DIR / "shadow-usage.db"
 DEFAULT_DE4_URL = "http://127.0.0.1:46250/v1/node/stats"
 DIRECT = build_opener(ProxyHandler({}))
 
@@ -307,18 +308,20 @@ def poll_targets(db, targets, quota_panels):
             failed += 1
             print(f"{node}: sample collection failed ({type(error).__name__})", flush=True)
     if payloads:
-        atomic_json(ROOT / "last-stats.json", payloads)
+        atomic_json(STATE_DIR / "last-stats.json", payloads)
     return len(payloads), failed
 
 
 def main():
     os.umask(0o077)
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    STATE_DIR.chmod(0o700)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["poll", "settle"])
     parser.add_argument("--node", default="")
     parser.add_argument("--url", default="")
     args = parser.parse_args()
-    with (ROOT / "meter.lock").open("a") as lock:
+    with (STATE_DIR / "meter.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with closing(open_ledger()) as db:
             if args.mode == "poll":

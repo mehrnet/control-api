@@ -1,0 +1,14 @@
+[Unit]
+Description=Import settled O3 shared-node minutes into canonical Ozone usage
+ConditionPathExists=/opt/o3-controller/data/shared-node-fleet/node-targets.json
+ConditionPathExists=/var/lib/o3-shared-node-fleet/billing-cutover.json
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+Environment=O3_SHARED_NODE_CONFIG_DIR=/opt/o3-controller/data/shared-node-fleet
+Environment=O3_SHARED_NODE_STATE_DIR=/var/lib/o3-shared-node-fleet
+WorkingDirectory=/opt/o3-controller/shared-node-fleet/current
+ExecStart=/usr/bin/python3 /opt/o3-controller/shared-node-fleet/current/publish_usage.py
+TimeoutStartSec=90
