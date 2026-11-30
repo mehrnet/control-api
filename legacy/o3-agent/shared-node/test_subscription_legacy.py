@@ -43,5 +43,5 @@ def test_public_address_and_label_follow_panel_scope():
     declaration = {"id": "ss", "tag": "ss", "protocol": "shadowsocks", "host_port": 8118}
     a = module._shared_public_listener(node, config, declaration, ["tag"], panel_id="one")
     b = module._shared_public_listener(node, config, declaration, ["tag"], panel_id="two")
-    assert (a["address"], a["remark"]) == ("one.example.org", "👻 Germany 4 · ss")
+    assert (a["address"], a["remark"]) == ("one.example.org", "👻 Germany 4")
     assert b["address"] == "192.0.2.1"

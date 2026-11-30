@@ -219,7 +219,7 @@ def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
         "address": address, "port": declaration["host_port"],
         "source_tags": source_tags,
         "prefix": prefix,
-        "remark": f"{prefix}{label} · {declaration['id']}",
+        "remark": f"{prefix}{label}",
     }
     if declaration["protocol"] == "shadowsocks":
         template = next(item for item in node_config.get("ss_inbounds", [])
@@ -263,7 +263,7 @@ def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
             raise ValueError(f"shared VLESS/TCP camouflage parameters are incomplete for {listener['id']}")
         listener.update({
             "network": "tcp", "security": "none", "header_type": "http",
-            "encryption": encryption, "path": paths[0],
+            "encryption": encryption, "path": paths[0], "prefix": "🔒 ",
         })
         return listener
 
@@ -300,7 +300,7 @@ def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
     if extra:
         listener["extra"] = extra
     listener["prefix"] = "🌐 "
-    listener["remark"] = f"🌐 {label} · {declaration['id']}"
+    listener["remark"] = f"🌐 {label}"
     return listener
 
 
