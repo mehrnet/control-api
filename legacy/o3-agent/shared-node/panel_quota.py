@@ -109,7 +109,29 @@ def apply(db, rows, config, users, admins, resets=None):
 def apply_user(db, rows, identity, user, config, users, admins, resets):
     coefficient = config["coefficient_millionths"]
     if user is None:
-        raise ValueError("enrolled user is unavailable")
+        # A user can be deleted after traffic was observed. Preserve these
+        # receipts for review, instead of blocking every other user's quota.
+        known = dict(db.execute(select(receipts.c.id, receipts.c.digest).where(
+            receipts.c.id.in_([row["id"] for row in rows])
+        )).all())
+        entries = []
+        held = 0
+        for row in rows:
+            digest = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+            if row["id"] in known:
+                if known[row["id"]] != digest:
+                    raise ValueError("receipt replay payload differs")
+                continue
+            db.execute(reset_review.insert().values(
+                id=row["id"], identity=identity, reset_at_ms=0,
+                interval_start_ms=row.get("interval_start_ms"),
+                observed_at_ms=row["observed_at_ms"], bytes=row["bytes"],
+            ))
+            held += row["bytes"]
+            entries.append({"id": row["id"], "digest": digest})
+        if entries:
+            db.execute(receipts.insert(), entries)
+        return 0, held
     prior = db.execute(select(progress).where(progress.c.identity == identity)).mappings().one_or_none()
     carry = prior["carry"] if prior else 0
     observed = prior["observed_at_ms"] if prior else 0
