@@ -201,7 +201,7 @@ def test_reality_link_preserves_requested_concurrent_posts(monkeypatch):
         "public_key": "A" * 43, "short_id": "6ba85179e30d4fc2",
         "path": "/api/v2/metrics", "extra": {
             "scMaxEachPostBytes": "1000000", "scMaxConcurrentPosts": 100,
-            "scMinPostsIntervalMs": "30",
+            "scMinPostsIntervalMs": "30", "noGRPCHeader": False,
         },
     }
     config = LinkConfig()
@@ -212,5 +212,6 @@ def test_reality_link_preserves_requested_concurrent_posts(monkeypatch):
         "scMaxEachPostBytes": "1000000",
         "scMinPostsIntervalMs": "30",
         "scMaxConcurrentPosts": 100,
+        "noGRPCHeader": False,
     }
     assert config.transport_handlers["xhttp"] == original

@@ -255,15 +255,15 @@ def _add_vless_listener(conf, listener: dict, remark: str, inbound, user_uuid: s
     handlers = getattr(conf, "transport_handlers", None)
     network = inbound.network
     current = handlers.get(network) if isinstance(handlers, dict) else None
-    concurrent_posts = (listener.get("extra") or {}).get("scMaxConcurrentPosts")
-    if not callable(current) or concurrent_posts is None:
+    requested_extra = listener.get("extra") or {}
+    if not callable(current) or not requested_extra:
         conf.add(remark, str(listener["address"]), inbound, {"id": user_uuid, "flow": ""})
         return
 
     def preserve_extra(payload, protocol, transport, path):
         current(payload, protocol, transport, path)
         extra = json.loads(payload.get("extra") or "{}")
-        extra["scMaxConcurrentPosts"] = concurrent_posts
+        extra.update(requested_extra)
         payload["extra"] = json.dumps(extra, separators=(",", ":"))
 
     handlers[network] = preserve_extra
