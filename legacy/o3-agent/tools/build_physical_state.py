@@ -24,6 +24,9 @@ from typing import Any
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
+TOOLS_ROOT = Path(__file__).resolve().parent
+if str(TOOLS_ROOT) not in sys.path:
+    sys.path.insert(0, str(TOOLS_ROOT))
 from o3_controller.bcdn_ingress import TAG as BCDN_TAG, COUNTRIES as BCDN_COUNTRIES, is_ingress_inbound
 from o3_controller.tool_store import open_controller_store
 
