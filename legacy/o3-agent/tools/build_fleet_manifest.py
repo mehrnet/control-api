@@ -60,7 +60,7 @@ def main() -> None:
             "SELECT payload FROM nodes WHERE scan_id=? AND panel_id=?",
             (scan, panel_id),
         ).fetchall()
-        is_pasarguard = any(
+        is_pasarguard = panel["managed_core_ids"] is not None or any(
             "core_config_id" in json.loads(row[0]) for row in node_rows
         )
         if is_pasarguard:

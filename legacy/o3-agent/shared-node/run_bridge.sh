@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+config_dir="${O3_SHARED_NODE_CONFIG_DIR:-$PWD/config}"
+exec 9>bridge-cycle.lock
+flock -x 9
+
+container=$(docker ps --format '{{.Names}}' | awk '/^o3-web-(green|blue)$/ { if (!name) name=$0 } END {print name}')
+test -n "$container"
+payload=$(mktemp)
+trap 'rm -f "$payload"' EXIT
+export_status=0
+# Pass the enrollment map through stdin so large panels fit beyond argv limits.
+{
+    CONFIG_FILE="$config_dir/panels.json" python3 -c 'import os; from pathlib import Path; print("import sys\nsys.argv.insert(1, " + repr(Path(os.environ["CONFIG_FILE"]).read_text()) + ")")'
+    cat export_live.py
+} | docker exec -i "$container" python - "$@" > "$payload" || export_status=$?
+if [[ "$export_status" != 0 && "$export_status" != 2 ]]; then
+    printf '{}\n' > "$payload"
+fi
+if [[ -f "$config_dir/node-targets.json" ]] && \
+   grep -q '"agent_token_file"' "$config_dir/node-targets.json"; then
+    O3_SHARED_NODE_CONFIG_DIR="$config_dir" python3 bridge.py < "$payload"
+else
+    ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 \
+        -i "$O3_PILOT_SSH_KEY" "$O3_PILOT_HOST" \
+        'python3 /opt/o3-shared-pilot/source/bridge.py' < "$payload"
+fi
+exit "$export_status"

@@ -1,0 +1,58 @@
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [
+    {
+      "tag": "o3-80",
+      "listen": "0.0.0.0",
+      "port": 8080,
+      "protocol": "vless",
+      "settings": {"decryption": "REPLACE_WITH_VLESS_DECRYPTION", "clients": []},
+      "streamSettings": {
+        "network": "raw",
+        "security": "none",
+        "rawSettings": {"header": {"type": "http", "request": {"path": ["/api/v1/stream"]}}}
+      }
+    },
+    {
+      "tag": "o3-443",
+      "listen": "0.0.0.0",
+      "port": 8443,
+      "protocol": "vless",
+      "settings": {"decryption": "none", "clients": []},
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "reality",
+        "realitySettings": {
+          "target": "REPLACE_WITH_REALITY_TARGET:443",
+          "serverNames": ["REPLACE_WITH_REALITY_SERVER_NAME"],
+          "privateKey": "REPLACE_WITH_REALITY_PRIVATE_KEY",
+          "shortIds": ["REPLACE_WITH_REALITY_SHORT_ID"]
+        },
+        "xhttpSettings": {
+          "path": "/api/v2/metrics",
+          "mode": "auto",
+          "scMaxEachPostBytes": 1000000,
+          "scMinPostsIntervalMs": 30,
+          "xPaddingBytes": "100-1000",
+          "xmux": {
+            "maxConcurrency": "16-32",
+            "maxConnections": 0,
+            "cMaxReuseTimes": "64-128",
+            "hMaxReusableSecs": "1800-3000",
+            "hMaxRequestTimes": "800-900"
+          }
+        }
+      }
+    }
+  ],
+  "outbounds": [{"tag": "direct", "protocol": "freedom"}, {"tag": "blocked", "protocol": "blackhole"}],
+  "routing": {
+    "domainStrategy": "IPOnDemand",
+    "rules": [
+      {
+        "ip": ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "::/128", "::1/128", "fc00::/7", "fe80::/10"],
+        "outboundTag": "blocked"
+      }
+    ]
+  }
+}

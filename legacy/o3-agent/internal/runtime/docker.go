@@ -90,22 +90,28 @@ type dockerInspectObservation struct {
 }
 
 type dockerPlanObservation struct {
-	SpecHash      string `json:"spec_hash"`
-	Running       bool   `json:"running"`
-	Health        string `json:"health"`
-	Image         string `json:"image"`
-	IPv4          string `json:"ipv4"`
-	Network       string `json:"network"`
-	LogDriver     string `json:"log_driver"`
-	LogMaxSize    string `json:"log_max_size"`
-	LogMaxFile    string `json:"log_max_file"`
-	RestartPolicy string `json:"restart_policy"`
+	SpecHash      string                         `json:"spec_hash"`
+	Running       bool                           `json:"running"`
+	Health        string                         `json:"health"`
+	Image         string                         `json:"image"`
+	IPv4          string                         `json:"ipv4"`
+	Network       string                         `json:"network"`
+	LogDriver     string                         `json:"log_driver"`
+	LogMaxSize    string                         `json:"log_max_size"`
+	LogMaxFile    string                         `json:"log_max_file"`
+	RestartPolicy string                         `json:"restart_policy"`
+	PortBindings  map[string][]dockerPortBinding `json:"port_bindings"`
+}
+
+type dockerPortBinding struct {
+	HostIP   string `json:"HostIp"`
+	HostPort string `json:"HostPort"`
 }
 
 const inspectObservationFormat = `{"name":{{json .Name}},"state":{{json .State.Status}},"running":{{json .State.Running}},"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}},"restart_count":{{.RestartCount}},"restart_policy":{{json .HostConfig.RestartPolicy.Name}},"started_at":{{json .State.StartedAt}}}`
 
 func planInspectFormat(network string) string {
-	return fmt.Sprintf(`{"spec_hash":{{json (index .Config.Labels "o3.spec-hash")}},"running":{{json .State.Running}},"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}},"image":{{json .Config.Image}},"ipv4":{{json (index .NetworkSettings.Networks %q).IPAddress}},"network":%q,"log_driver":{{json .HostConfig.LogConfig.Type}},"log_max_size":{{json (index .HostConfig.LogConfig.Config "max-size")}},"log_max_file":{{json (index .HostConfig.LogConfig.Config "max-file")}},"restart_policy":{{json .HostConfig.RestartPolicy.Name}}}`, network, network)
+	return fmt.Sprintf(`{"spec_hash":{{json (index .Config.Labels "o3.spec-hash")}},"running":{{json .State.Running}},"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}},"image":{{json .Config.Image}},"ipv4":{{json (index .NetworkSettings.Networks %q).IPAddress}},"network":%q,"log_driver":{{json .HostConfig.LogConfig.Type}},"log_max_size":{{json (index .HostConfig.LogConfig.Config "max-size")}},"log_max_file":{{json (index .HostConfig.LogConfig.Config "max-file")}},"restart_policy":{{json .HostConfig.RestartPolicy.Name}},"port_bindings":{{json .HostConfig.PortBindings}}}`, network, network)
 }
 
 func boundedJSONLogs(actual dockerPlanObservation) bool {
@@ -496,7 +502,9 @@ func (d Docker) Plan(ctx context.Context, state model.DesiredState) ([]Action, e
 			actions = append(actions, Action{"inspect-container", spec.Name, "invalid runtime inspection"})
 			continue
 		}
-		if actual.SpecHash != hash || actual.Image != spec.Image || actual.IPv4 != spec.IPv4 || actual.Network != state.Network.Name || !boundedJSONLogs(actual) {
+		if actual.SpecHash != hash || actual.Image != spec.Image || actual.IPv4 != spec.IPv4 ||
+			actual.Network != state.Network.Name || !boundedJSONLogs(actual) ||
+			!matchesPublishedPorts(actual.PortBindings, spec.PublishedPorts) {
 			kind := "blocked-recreate"
 			if spec.Recreate {
 				kind = "replace-container"
@@ -668,7 +676,8 @@ func (d Docker) reconcileContainer(ctx context.Context, network string, spec mod
 		var actual dockerPlanObservation
 		if json.Unmarshal([]byte(strings.TrimSpace(string(out))), &actual) == nil &&
 			actual.SpecHash == hash && actual.Image == spec.Image &&
-			actual.IPv4 == spec.IPv4 && actual.Network == network && boundedJSONLogs(actual) {
+			actual.IPv4 == spec.IPv4 && actual.Network == network && boundedJSONLogs(actual) &&
+			matchesPublishedPorts(actual.PortBindings, spec.PublishedPorts) {
 			policyUpdated := false
 			if actual.RestartPolicy != "" && actual.RestartPolicy != "no" {
 				if _, err := command(ctx, "update", "--restart=no", spec.Name); err != nil {
@@ -772,6 +781,10 @@ func (d Docker) create(ctx context.Context, network string, spec model.Container
 		"--label", "o3.managed=true", "--label", "o3.panel-id=" + spec.PanelID, "--label", "o3.spec-hash=" + hash,
 		"--ulimit", "nofile=1048576:1048576", "--log-driver", "json-file",
 		"--log-opt", "max-size=10m", "--log-opt", "max-file=2"}
+	for _, port := range spec.PublishedPorts {
+		args = append(args, "--publish", fmt.Sprintf("%s:%d:%d/%s", port.HostIP,
+			port.HostPort, port.ContainerPort, port.Protocol))
+	}
 	keys := make([]string, 0, len(spec.Environment))
 	for k := range spec.Environment {
 		keys = append(keys, k)
@@ -794,6 +807,32 @@ func (d Docker) create(ctx context.Context, network string, spec model.Container
 	args = append(args, spec.Command...)
 	_, err := command(ctx, args...)
 	return err
+}
+
+func matchesPublishedPorts(actual map[string][]dockerPortBinding, wanted []model.PublishedPortSpec) bool {
+	expected := make(map[string]map[string]bool, len(wanted))
+	for _, binding := range wanted {
+		key := fmt.Sprintf("%d/%s", binding.ContainerPort, binding.Protocol)
+		if expected[key] == nil {
+			expected[key] = map[string]bool{}
+		}
+		expected[key][binding.HostIP+":"+strconv.Itoa(int(binding.HostPort))] = true
+	}
+	if len(actual) != len(expected) {
+		return false
+	}
+	for key, rows := range actual {
+		wantedRows, exists := expected[key]
+		if !exists || len(rows) != len(wantedRows) {
+			return false
+		}
+		for _, row := range rows {
+			if !wantedRows[row.HostIP+":"+row.HostPort] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (d Docker) waitHealthy(ctx context.Context, spec model.ContainerSpec) error {

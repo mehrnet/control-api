@@ -107,6 +107,29 @@ func TestBoundedJSONLogsRequiresExactRotationPolicy(t *testing.T) {
 	}
 }
 
+func TestMatchesPublishedPortsRequiresExactBindings(t *testing.T) {
+	wanted := []model.PublishedPortSpec{
+		{HostIP: "0.0.0.0", HostPort: 443, ContainerPort: 8443, Protocol: "tcp"},
+		{HostIP: "127.0.0.1", HostPort: 62050, ContainerPort: 62050, Protocol: "tcp"},
+	}
+	actual := map[string][]dockerPortBinding{
+		"8443/tcp":  {{HostIP: "0.0.0.0", HostPort: "443"}},
+		"62050/tcp": {{HostIP: "127.0.0.1", HostPort: "62050"}},
+	}
+	if !matchesPublishedPorts(actual, wanted) {
+		t.Fatal("exact Docker port bindings should match")
+	}
+	actual["8443/tcp"][0].HostIP = "127.0.0.1"
+	if matchesPublishedPorts(actual, wanted) {
+		t.Fatal("wrong bind address should not match")
+	}
+	actual["8443/tcp"][0].HostIP = "0.0.0.0"
+	actual["9443/tcp"] = []dockerPortBinding{{HostIP: "0.0.0.0", HostPort: "9443"}}
+	if matchesPublishedPorts(actual, wanted) {
+		t.Fatal("extra published container port should not match")
+	}
+}
+
 func TestLogPathsUsesOneInspectCall(t *testing.T) {
 	binDir := t.TempDir()
 	dockerPath := filepath.Join(binDir, "docker")

@@ -1,0 +1,117 @@
+name: Publish shared O3 candidate images
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shared-o3-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e . pytest
+      - run: pytest -q
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: legacy/o3-agent/go.mod
+          cache-dependency-path: legacy/o3-agent/go.mod
+      - name: Verify O3 agent packages
+        working-directory: legacy/o3-agent
+        run: go test ./...
+
+  publish-node-image:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        id: shared-node
+        with:
+          context: .
+          file: legacy/o3-agent/shared-node/Dockerfile
+          push: true
+          tags: ghcr.io/mehrnet/o3-shared-node:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/mehrnet/control-api
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=shared-node
+          cache-to: type=gha,mode=max,scope=shared-node
+      - name: Record immutable shared-node image digest
+        run: |
+          echo "shared-node image digest: ${{ steps.shared-node.outputs.digest }}"
+          echo "## Shared O3 candidate images" >> "$GITHUB_STEP_SUMMARY"
+          echo "Shared node: \`${{ steps.shared-node.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  publish-controller-candidate:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: legacy/o3-agent/go.mod
+          cache-dependency-path: legacy/o3-agent/go.mod
+      - name: Build immutable O3 agent binaries on the runner
+        env:
+          O3_GIT_DEPLOY_HOME: ${{ runner.temp }}/o3-deploy
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from ops.scripts.deploy_o3_from_git import prepare_agent_release
+          result = prepare_agent_release(Path.cwd(), os.environ["GITHUB_SHA"])
+          print("agent release artifact prepared", result["release"])
+          PY
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        id: controller
+        with:
+          context: .
+          file: Dockerfile.o3
+          target: runtime
+          push: true
+          tags: ghcr.io/mehrnet/control-api:shared-candidate-${{ github.sha }}
+          build-args: O3_GIT_REVISION=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/mehrnet/control-api
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=controller
+          cache-to: type=gha,mode=max,scope=controller
+      - name: Record immutable controller image digest
+        run: |
+          echo "controller image digest: ${{ steps.controller.outputs.digest }}"
+          echo "## Shared O3 controller candidate" >> "$GITHUB_STEP_SUMMARY"
+          echo "Controller: \`${{ steps.controller.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"

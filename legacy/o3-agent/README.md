@@ -133,3 +133,14 @@ API. Public Xray inbound IDs should use `01-99`. Both are ordinary explicit
 routes to the agent; this convention keeps controller-to-node API traffic and
 customer traffic in the same deterministic addressing scheme without Docker
 published ports.
+
+## Shared O3 Xray runtime
+
+Physical agents can manage one additional Xray process with panel-scoped VLESS
+and Shadowsocks listeners. The agent owns its container lifecycle and explicit
+TCP/UDP host bindings. Its management API remains loopback-only and is exposed
+to the controller only through the authenticated agent API. User snapshots and
+cumulative Xray counters are scoped by panel; the controller attributes usage
+to the panel and bills through the existing Ozone meter. The shared runtime
+does not settle balances or apply quota multipliers. See
+[shared-node/README.md](shared-node/README.md) for deployment and billing flow.

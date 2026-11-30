@@ -1,0 +1,109 @@
+{
+  "enabled": false,
+  "image": "ghcr.io/mehrnet/o3-shared-node:release@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "bind_ip": "0.0.0.0",
+  "management_host_port": 62050,
+  "management_container_port": 62050,
+  "default_panel_inbounds": ["reality-443", "ss-8118"],
+  "source_tag_patterns": {
+    "reality-443": ["*"],
+    "ss-8118": ["*"]
+  },
+  "panel_scopes": {},
+  "panel_source_tag_patterns": {},
+  "panel_nodes": {},
+  "inbounds": [
+    {
+      "id": "reality-443",
+      "tag": "o3-reality-443",
+      "protocol": "vless",
+      "host_port": 443,
+      "container_port": 8443,
+      "transports": ["tcp"]
+    },
+    {
+      "id": "ss-8118",
+      "tag": "o3-ss-8118",
+      "protocol": "shadowsocks",
+      "host_port": 8118,
+      "container_port": 18118,
+      "transports": ["tcp", "udp"]
+    }
+  ],
+  "node_configs": {
+    "REPLACE_WITH_EACH_ACTIVE_PHYSICAL_O3_NODE_ID": {
+      "public_address": "REPLACE_WITH_NODE_PUBLIC_IP_OR_HOST",
+      "subscription_label": "REPLACE_WITH_LOCATION_LABEL",
+      "reality_public_key": "REPLACE_WITH_XRAY_X25519_PUBLIC_KEY",
+      "client_fingerprint": "chrome",
+      "core": {
+        "log": {"loglevel": "warning"},
+        "inbounds": [
+          {
+            "tag": "o3-reality-443",
+            "listen": "0.0.0.0",
+            "port": 8443,
+            "protocol": "vless",
+            "settings": {"decryption": "none", "clients": []},
+            "streamSettings": {
+              "network": "xhttp",
+              "security": "reality",
+              "realitySettings": {
+                "target": "REPLACE_WITH_NODE_TARGET:443",
+                "serverNames": ["REPLACE_WITH_NODE_SNI"],
+                "privateKey": "REPLACE_WITH_NODE_PRIVATE_KEY",
+                "shortIds": ["REPLACE_WITH_NODE_SHORT_ID"]
+              },
+              "xhttpSettings": {
+                "path": "/api/v2/metrics",
+                "mode": "auto",
+                "scMaxEachPostBytes": 1000000,
+                "scMaxConcurrentPosts": 100,
+                "scMinPostsIntervalMs": 30,
+                "xPaddingBytes": "100-1000",
+                "xmux": {
+                  "maxConcurrency": "16-32",
+                  "maxConnections": 0,
+                  "cMaxReuseTimes": "64-128",
+                  "hMaxReusableSecs": "1800-3000",
+                  "hMaxRequestTimes": "800-900"
+                }
+              }
+            }
+          }
+        ],
+        "outbounds": [
+          {"tag": "direct", "protocol": "freedom"},
+          {"tag": "blocked", "protocol": "blackhole"}
+        ],
+        "routing": {
+          "domainStrategy": "IPOnDemand",
+          "rules": [
+            {
+              "ip": [
+                "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+                "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+                "::/128", "::1/128", "fc00::/7", "fe80::/10"
+              ],
+              "outboundTag": "blocked"
+            }
+          ]
+        }
+      },
+      "ss_inbounds": [
+        {
+          "tag": "o3-ss-8118",
+          "listen": "0.0.0.0",
+          "port": 18118,
+          "protocol": "shadowsocks",
+          "settings": {
+            "method": "chacha20-ietf-poly1305",
+            "clients": [],
+            "network": "tcp,udp",
+            "source_tag": "o3-reality-443"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -6,21 +6,56 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 
 	"github.com/mehrnet/o3-agent/internal/model"
 )
+
+var sharedConfigRevision = regexp.MustCompile(`^revisions/[a-f0-9]{20}$`)
 
 func materialRoots(state model.DesiredState) (map[string]string, error) {
 	roots := make(map[string]string, len(state.Containers))
 	for _, container := range state.Containers {
 		for _, mount := range container.Mounts {
+			clean := filepath.Clean(mount.Source)
+			containerRoot := "/var/lib/o3/" + container.Name
+			if mount.Target == "/etc/o3-shared" {
+				relative, err := filepath.Rel(containerRoot+"/config", clean)
+				if err != nil || !sharedConfigRevision.MatchString(filepath.ToSlash(relative)) || !mount.ReadOnly {
+					return nil, fmt.Errorf("container %s has unsupported shared config root %q", container.Name, mount.Source)
+				}
+				roots[container.Name] = containerRoot + "/config"
+				continue
+			}
+			if mount.Target == "/var/lib/o3-shared" {
+				relative, err := filepath.Rel(containerRoot, clean)
+				if err != nil || relative != "state" || mount.ReadOnly {
+					return nil, fmt.Errorf("container %s has unsupported shared state root %q", container.Name, mount.Source)
+				}
+				continue
+			}
 			if mount.Target == "/var/lib/pg-node" || mount.Target == "/var/lib/marzban-node" ||
 				mount.Target == "/var/lib/o3-node" || mount.Target == "/var/lib/o3-postgres" {
-				clean := filepath.Clean(mount.Source)
-				if clean != "/var/lib/o3/"+container.Name {
+				if clean != containerRoot {
 					return nil, fmt.Errorf("container %s has unsupported material root %q", container.Name, mount.Source)
 				}
 				roots[container.Name] = clean
+			}
+		}
+		if container.Name == "o3-shared-node" && roots[container.Name] == "" {
+			return nil, fmt.Errorf("container %s has no read-only shared config mount", container.Name)
+		}
+		if container.Name == "o3-shared-node" {
+			stateMountFound := false
+			for _, mount := range container.Mounts {
+				if mount.Target == "/var/lib/o3-shared" &&
+					filepath.Clean(mount.Source) == "/var/lib/o3/"+container.Name+"/state" &&
+					!mount.ReadOnly {
+					stateMountFound = true
+				}
+			}
+			if !stateMountFound {
+				return nil, fmt.Errorf("container %s has no writable shared state mount", container.Name)
 			}
 		}
 	}
