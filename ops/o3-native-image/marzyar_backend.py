@@ -1,0 +1,211 @@
+"""Panel-scoped native lifecycle and incremental user projection.
+
+The shared Node atomically stores both the projected users and their original
+panel inbound permissions. This preserves many-to-many mappings on retries and
+across process restarts. A native panel must exclusively own its snapshot.
+"""
+
+import threading
+import time
+import uuid
+from state import NAME
+
+
+class MarzyarBackend:
+    def __init__(self, node, panel_mappings, *, identity_prefixes=None, timeout=8, interval=0.05):
+        self.node = node
+        self.mappings = {}
+        self.timeout, self.interval = timeout, interval
+        self.locks = {panel: threading.Lock() for panel in panel_mappings}
+        self.pending_lock = threading.Lock()
+        self.pending = {panel: [] for panel in panel_mappings}
+        self.batch_running = set()
+        self.active = {panel: False for panel in panel_mappings}
+        self.prefixes = identity_prefixes or {}
+        if set(self.prefixes) - set(panel_mappings) or set(panel_mappings) - set(node.panels):
+            raise ValueError('unknown native panel')
+        for panel, mapping in panel_mappings.items():
+            if node.panels[panel].get('writer', 'bridge') != 'native':
+                raise ValueError('native adapter requires exclusive snapshot ownership')
+            normalized = {}
+            for source, targets in mapping.items():
+                targets = [targets] if isinstance(targets, str) else targets
+                if (not isinstance(source, str) or not source or len(source) > 256 or '\0' in source
+                        or not isinstance(targets, list) or not targets
+                        or len(targets) != len(set(targets))
+                        or not set(targets) <= node.allowed_tags(panel)):
+                    raise ValueError('invalid native inbound mapping')
+                normalized[source] = sorted(targets)
+            if not normalized:
+                raise ValueError('native inbound mapping must not be empty')
+            self.mappings[panel] = normalized
+            prefix = self.prefixes.get(panel, '')
+            if not isinstance(prefix, str) or (prefix and not NAME.fullmatch(prefix)):
+                raise ValueError('invalid native identity prefix')
+
+    def _identity(self, panel, user_id):
+        result = self.prefixes.get(panel, '') + user_id
+        if not NAME.fullmatch(result):
+            raise ValueError('invalid projected user identity')
+        return result
+
+    def _target_tags(self, panel, sources):
+        return sorted({target for source in sources for target in self.mappings[panel][source]})
+
+    def _replace(self, panel, users, sources, active):
+        with self.locks[panel]:
+            self._replace_locked(panel, users, sources, active)
+
+    def _replace_locked(self, panel, users, sources, active):
+        with self.node.lock:
+            revision = self.node.snapshots.get(panel, {}).get('revision', 0) + 1
+        payload = {'revision': revision, 'users': list(users.values())}
+        permissions = {key: sorted(value) for key, value in sources.items()}
+        deadline = time.monotonic() + self.timeout
+        while True:
+            result = self.node.replace(panel, payload, writer='native', native_sources=permissions)
+            if result['applied']:
+                self.active[panel] = active
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError('shared node did not apply native panel state')
+            time.sleep(self.interval)
+
+    def _current(self, panel):
+        with self.node.lock:
+            snapshot = self.node.snapshots.get(panel, {})
+            current = snapshot.get('users', {})
+            sources = snapshot.get('native_sources')
+            if sources is None or set(sources) != set(current):
+                raise RuntimeError('native permissions require a fresh panel snapshot')
+            return ({key: {'user_id': key, 'uuid': value['uuid'], 'inbounds': list(value['inbounds'])}
+                     for key, value in current.items()},
+                    {key: list(value) for key, value in sources.items()})
+
+    def alter_user(self, panel, inbound, email, credential=None):
+        if inbound not in self.mappings[panel]:
+            return
+        numeric_id, _, _ = email.partition('.')
+        if not numeric_id.isdecimal():
+            raise ValueError('Marzyar email has no numeric user ID')
+        user_id = self._identity(panel, numeric_id)
+        if credential is not None:
+            try:
+                credential = str(uuid.UUID(credential))
+            except (ValueError, TypeError, AttributeError):
+                raise ValueError('invalid VLESS UUID') from None
+        completed = threading.Event()
+        item = {'user_id': user_id, 'inbound': inbound, 'credential': credential,
+                'completed': completed, 'error': None}
+        with self.pending_lock:
+            if len(self.pending[panel]) >= 2048:
+                raise RuntimeError('native panel update queue is full')
+            self.pending[panel].append(item)
+            leader = panel not in self.batch_running
+            if leader:
+                self.batch_running.add(panel)
+        if leader:
+            self._drain(panel)
+        else:
+            completed.wait()
+        if item['error'] is not None:
+            raise item['error']
+
+    def _drain(self, panel):
+        while True:
+            # Collect a short burst to avoid one full Xray reconciliation for
+            # every inbound of every user. Each caller waits for confirmation.
+            time.sleep(0.02)
+            with self.pending_lock:
+                batch = self.pending[panel]
+                self.pending[panel] = []
+            try:
+                self._apply_batch(panel, batch)
+            except Exception as error:
+                for item in batch:
+                    item['error'] = error
+            finally:
+                for item in batch:
+                    item['completed'].set()
+            with self.pending_lock:
+                if not self.pending[panel]:
+                    self.batch_running.remove(panel)
+                    return
+
+    def _apply_batch(self, panel, batch):
+        with self.locks[panel]:
+            if not self.active[panel]:
+                raise RuntimeError('native panel has not started')
+            users, sources = self._current(panel)
+            changed = False
+            for item in batch:
+                user_id, inbound, credential = item['user_id'], item['inbound'], item['credential']
+                user = users.get(user_id)
+                tags = sources.get(user_id, [])
+                if credential is None:
+                    if inbound not in tags:
+                        continue
+                    tags.remove(inbound)
+                    if not tags:
+                        users.pop(user_id); sources.pop(user_id)
+                    else:
+                        user['inbounds'] = self._target_tags(panel, tags)
+                else:
+                    if user and user['uuid'].lower() != credential.lower():
+                        raise ValueError('conflicting user UUID')
+                    if inbound in tags:
+                        continue
+                    tags.append(inbound); sources[user_id] = tags
+                    users[user_id] = {'user_id': user_id, 'uuid': credential,
+                                      'inbounds': self._target_tags(panel, tags)}
+                changed = True
+            if changed:
+                self._replace_locked(panel, users, sources, True)
+
+    def start(self, panel, config):
+        mapping = self.mappings[panel]
+        entries = config.get('inbounds')
+        if not isinstance(entries, list):
+            raise ValueError('invalid panel inbounds')
+        inbounds = {}
+        for entry in entries:
+            tag = entry.get('tag') if isinstance(entry, dict) else None
+            if tag in mapping:
+                if tag in inbounds or entry.get('protocol') != 'vless':
+                    raise ValueError('invalid or duplicate mapped VLESS inbound')
+                inbounds[tag] = entry
+        if set(inbounds) != set(mapping):
+            raise ValueError('shared source inbound missing from panel configuration')
+        users, sources = {}, {}
+        for source, inbound in inbounds.items():
+            for client in inbound['settings']['clients']:
+                numeric_id, _, _ = client['email'].partition('.')
+                if not numeric_id.isdecimal():
+                    raise ValueError('Marzyar email has no numeric user ID')
+                user_id = self._identity(panel, numeric_id)
+                try:
+                    credential = str(uuid.UUID(client['id']))
+                except (ValueError, TypeError, AttributeError):
+                    raise ValueError('invalid VLESS UUID') from None
+                existing = users.get(user_id)
+                if existing and existing['uuid'] != credential:
+                    raise ValueError('conflicting user UUID')
+                tags = sources.setdefault(user_id, [])
+                if source not in tags:
+                    tags.append(source)
+                users[user_id] = {'user_id': user_id, 'uuid': credential,
+                                  'inbounds': self._target_tags(panel, tags)}
+        self._replace(panel, users, sources, True)
+
+    def stop(self, panel):
+        self._replace(panel, {}, {}, False)
+
+    def started(self, panel):
+        with self.node.lock:
+            snapshot = self.node.snapshots.get(panel)
+            return bool(self.active[panel] and snapshot is not None and self.node.applied and
+                        self.node.applied[0].get(panel) == snapshot and
+                        not self.node.applying and not self.node.reconcile_error)
+
+    def core_version(self):
+        return '26.10.21'

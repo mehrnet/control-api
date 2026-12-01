@@ -1,0 +1,89 @@
+"""Translate PasarGuard node snapshots and incremental users to shared state.
+
+This is a backend only: a separately authenticated PasarGuard transport and an
+exclusive writer cutover are required before it can serve production panels.
+"""
+
+import uuid
+from marzyar_backend import MarzyarBackend
+
+def system_stats_fields(service, stats):
+    result = {}
+    for field in service.BackendStatsResponse.DESCRIPTOR.fields:
+        key = ''.join(part.upper() if part == 'gc' else part.capitalize()
+                      for part in field.name.split('_'))
+        if key not in stats or type(stats[key]) is not int or stats[key] < 0:
+            raise RuntimeError('invalid shared Xray system statistics')
+        result[field.name] = stats[key]
+    return result
+
+
+class PasarGuardBackend(MarzyarBackend):
+    def backend_stats(self, panel):
+        if not self.started(panel):
+            raise RuntimeError('panel is not running')
+        # This is read-only and reflects the common Xray process. It never
+        # resets user counters used by the controller.
+        try:
+            return self.node.core.api('statssys', decode=True)
+        except Exception as error:
+            raise RuntimeError('shared Xray system statistics unavailable') from error
+
+    def _project(self, panel, user):
+        if not user.email.isdecimal():
+            raise ValueError('PasarGuard node email must be a numeric user ID')
+        user_id = self._identity(panel, user.email)
+        mapping = self.mappings[panel]
+        sources = sorted({tag for tag in user.inbounds if tag in mapping})
+        if not sources:
+            return user_id, None, []
+        vless = user.proxies.vless
+        if not vless.id or vless.flow:
+            raise ValueError('selected VLESS user requires a UUID and no flow')
+        try:
+            credential = str(uuid.UUID(vless.id))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError('invalid VLESS UUID') from None
+        return user_id, {'user_id': user_id, 'uuid': credential,
+                         'inbounds': self._target_tags(panel, sources)}, sources
+
+    def start_users(self, panel, config, users, excluded=()):
+        if not isinstance(config, dict) or not isinstance(config.get('inbounds'), list):
+            raise ValueError('invalid node config')
+        source_tags = {item.get('tag') for item in config['inbounds'] if isinstance(item, dict)}
+        if not set(self.mappings[panel]) <= source_tags or set(self.mappings[panel]) & set(excluded):
+            raise ValueError('shared inbound mapping is absent or excluded')
+        projected, permissions = {}, {}
+        for user in users:
+            user_id, value, sources = self._project(panel, user)
+            if user_id in projected:
+                raise ValueError('duplicate user in authoritative snapshot')
+            projected[user_id] = value
+            if value is not None:
+                permissions[user_id] = sources
+        self._replace(panel, {key: value for key, value in projected.items() if value is not None},
+                      permissions, True)
+
+    def sync_users(self, panel, incoming):
+        # PasarGuard uses SyncUsers for incremental updates as well as a full
+        # refresh. Omitted users must not be interpreted as deletions.
+        projected = {}
+        for user in incoming:
+            user_id, value, sources = self._project(panel, user)
+            if user_id in projected:
+                raise ValueError('duplicate user in update batch')
+            projected[user_id] = (value, sources)
+        with self.locks[panel]:
+            if not self.active[panel]:
+                raise RuntimeError('native panel has not started')
+            users, permissions = self._current(panel)
+            before, previous_permissions = dict(users), dict(permissions)
+            for key, (value, sources) in projected.items():
+                if value is None:
+                    users.pop(key, None)
+                    permissions.pop(key, None)
+                else:
+                    users[key] = value
+                    permissions[key] = sources
+            if users != before or permissions != previous_permissions:
+                self._replace_locked(panel, users, permissions, True)
