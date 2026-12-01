@@ -201,12 +201,15 @@ def _node_public_address(node: dict, node_config: dict) -> str:
     return address
 
 
-def _shared_listener_order(listener: dict) -> int:
+def _shared_listener_order(listener: dict, node_order: dict[str, int] | None = None) -> tuple[int, int]:
     if listener.get("protocol") == "shadowsocks":
-        return 1
-    if listener.get("network") == "tcp":
-        return 0
-    return 2
+        transport = 1
+    elif listener.get("network") == "tcp":
+        transport = 0
+    else:
+        transport = 2
+    node_id = str(listener.get("id") or "").partition("/")[0]
+    return transport, (node_order or {}).get(node_id, 2**31 - 1)
 
 
 def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
@@ -707,7 +710,11 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
                     panel_id,
                 ))
         # Keep each transport together in exported subscriptions.
-        listeners.sort(key=_shared_listener_order)
+        order = {node_id: node_configs[node_id].get("subscription_order", 2**31 - 1)
+                 for node_id in panel_config["nodes"]}
+        if any(type(value) is not int or value < 0 for value in order.values()):
+            raise ValueError("shared-node subscription_order must be a non-negative integer")
+        listeners.sort(key=lambda listener: _shared_listener_order(listener, order))
         manifest = {"panel_id": panel_id, "listeners": listeners}
         if panel_id in rollout_user_allowlist:
             manifest["user_allowlist"] = rollout_user_allowlist[panel_id]

@@ -56,3 +56,21 @@ def test_shared_listener_order_groups_transports():
                  {"protocol": "shadowsocks"},
                  {"protocol": "vless", "network": "tcp"}]
     assert sorted(listeners, key=module._shared_listener_order) == listeners[::-1]
+
+
+def test_shared_listener_order_sorts_location_within_each_transport():
+    path = Path(__file__).parent.parent / "tools" / "shared_node_state.py"
+    spec = importlib.util.spec_from_file_location("shared_node_state_location_order", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    nodes = {"de1": 0, "de2": 1, "fi1": 4, "ch1": 8}
+    listeners = [{"id": f"{node}/{tag}", "protocol": proto, "network": network}
+                 for node in ("ch1", "fi1", "de2", "de1")
+                 for tag, proto, network in (("reality", "vless", "xhttp"),
+                                             ("ss", "shadowsocks", "tcp"),
+                                             ("tcp", "vless", "tcp"))]
+    actual = sorted(listeners, key=lambda listener: module._shared_listener_order(listener, nodes))
+    assert [item["id"] for item in actual] == [
+        f"{node}/{tag}" for tag in ("tcp", "ss", "reality")
+        for node in ("de1", "de2", "fi1", "ch1")
+    ]
