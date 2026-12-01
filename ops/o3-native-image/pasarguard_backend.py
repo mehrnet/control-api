@@ -20,14 +20,9 @@ def system_stats_fields(service, stats):
 
 class PasarGuardBackend(MarzyarBackend):
     def backend_stats(self, panel):
-        if not self.started(panel):
-            raise RuntimeError('panel is not running')
         # This is read-only and reflects the common Xray process. It never
         # resets user counters used by the controller.
-        try:
-            return self.node.core.api('statssys', decode=True)
-        except Exception as error:
-            raise RuntimeError('shared Xray system statistics unavailable') from error
+        return self.core_stats(panel)
 
     def _project(self, panel, user):
         if not user.email.isdecimal():

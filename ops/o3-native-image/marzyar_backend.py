@@ -20,6 +20,9 @@ class MarzyarBackend:
         self.pending_lock = threading.Lock()
         self.pending = {panel: [] for panel in panel_mappings}
         self.batch_running = set()
+        self.stats_lock = threading.Lock()
+        self.stats_cached = None
+        self.stats_observed = 0.0
         self.active = {panel: False for panel in panel_mappings}
         self.prefixes = identity_prefixes or {}
         if set(self.prefixes) - set(panel_mappings) or set(panel_mappings) - set(node.panels):
@@ -209,3 +212,19 @@ class MarzyarBackend:
 
     def core_version(self):
         return '26.10.21'
+
+    def core_stats(self, panel):
+        if not self.started(panel):
+            raise RuntimeError('panel is not running')
+        with self.stats_lock:
+            now = time.monotonic()
+            if self.stats_cached is not None and now - self.stats_observed < 5:
+                return dict(self.stats_cached)
+            try:
+                value = self.node.core.api('statssys', decode=True)
+            except Exception as error:
+                raise RuntimeError('shared Xray system statistics unavailable') from error
+            if not isinstance(value, dict):
+                raise RuntimeError('invalid shared Xray system statistics')
+            self.stats_cached, self.stats_observed = value, now
+            return dict(value)

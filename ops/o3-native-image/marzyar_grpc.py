@@ -52,13 +52,13 @@ class Handler(command_pb2_grpc.HandlerServiceServicer):
 
 class ControllerQuotaStats(stats_grpc.StatsServiceServicer):
     """Prevent panel-native polling from charging controller-delivered quota twice."""
-    def __init__(self, identity):
-        self.identity = identity
+    def __init__(self, identity, backend):
+        self.identity, self.backend = identity, backend
 
     def _authenticate(self, context):
         try:
             pem = context.auth_context().get('x509_pem_cert', [b''])[0]
-            self.identity.identify(ssl.PEM_cert_to_DER_cert(pem.decode('ascii')))
+            return self.identity.identify(ssl.PEM_cert_to_DER_cert(pem.decode('ascii')))
         except (PermissionError, ValueError, UnicodeError):
             context.abort(grpc.StatusCode.UNAUTHENTICATED, 'unknown panel certificate')
 
@@ -71,8 +71,15 @@ class ControllerQuotaStats(stats_grpc.StatsServiceServicer):
         return stats_pb2.GetStatsResponse()
 
     def GetSysStats(self, request, context):
-        self._authenticate(context)
-        return stats_pb2.SysStatsResponse()
+        panel = self._authenticate(context)
+        try:
+            values = self.backend.core_stats(panel)
+            fields = stats_pb2.SysStatsResponse.DESCRIPTOR.fields_by_name
+            if any(type(values.get(name)) is not int or values[name] < 0 for name in fields):
+                raise ValueError('invalid Xray system statistics')
+            return stats_pb2.SysStatsResponse(**{name: values[name] for name in fields})
+        except (RuntimeError, ValueError, OSError):
+            context.abort(grpc.StatusCode.UNAVAILABLE, 'shared node state unavailable')
 
 
 def create_server(address, *, identity, backend, certificate, private_key, client_ca,
@@ -82,7 +89,7 @@ def create_server(address, *, identity, backend, certificate, private_key, clien
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=8),
                          options=[('grpc.max_receive_message_length', 16 * 1024 * 1024)])
     command_pb2_grpc.add_HandlerServiceServicer_to_server(Handler(identity, backend), server)
-    stats_grpc.add_StatsServiceServicer_to_server(ControllerQuotaStats(identity), server)
+    stats_grpc.add_StatsServiceServicer_to_server(ControllerQuotaStats(identity, backend), server)
     credentials = grpc.ssl_server_credentials([(private_key, certificate)], root_certificates=client_ca,
                                               require_client_auth=True)
     if not server.add_secure_port(address, credentials):
