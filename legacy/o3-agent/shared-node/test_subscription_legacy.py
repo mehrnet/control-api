@@ -1,6 +1,7 @@
 import base64
 import importlib.util
 from pathlib import Path
+import pytest
 
 import subscription_links as links
 
@@ -74,3 +75,15 @@ def test_shared_listener_order_sorts_location_within_each_transport():
         f"{node}/{tag}" for tag in ("tcp", "ss", "reality")
         for node in ("de1", "de2", "fi1", "ch1")
     ]
+
+
+def test_subscription_subset_does_not_change_eligible_nodes():
+    path = Path(__file__).parent.parent / "tools" / "shared_node_state.py"
+    spec = importlib.util.spec_from_file_location("shared_node_state_scope", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    eligible = ["de1", "de2", "fi1"]
+    assert module._subscription_nodes({"panel_subscription_nodes": {"p": ["de2", "fi1"]}}, "p", eligible) == ["de2", "fi1"]
+    assert eligible == ["de1", "de2", "fi1"]
+    with pytest.raises(ValueError):
+        module._subscription_nodes({"panel_subscription_nodes": {"p": ["outside"]}}, "p", eligible)

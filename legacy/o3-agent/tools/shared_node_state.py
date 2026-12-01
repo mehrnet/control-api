@@ -212,6 +212,18 @@ def _shared_listener_order(listener: dict, node_order: dict[str, int] | None = N
     return transport, (node_order or {}).get(node_id, 2**31 - 1)
 
 
+def _subscription_nodes(config: dict, panel_id: str, eligible_nodes: list[str]) -> list[str]:
+    scopes = config.get("panel_subscription_nodes") or {}
+    if not isinstance(scopes, dict):
+        raise ValueError("panel_subscription_nodes must be an object")
+    nodes = scopes.get(panel_id, eligible_nodes)
+    if (not isinstance(nodes, list) or not nodes
+            or any(not isinstance(node_id, str) for node_id in nodes)
+            or len(set(nodes)) != len(nodes) or not set(nodes) <= set(eligible_nodes)):
+        raise ValueError(f"invalid subscription node scope for panel {panel_id}")
+    return nodes
+
+
 def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
                             source_tags: list[str], server_key: str | None = None,
                             panel_id: str | None = None) -> dict:
@@ -699,7 +711,8 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
     subscription_dir.chmod(0o700)
     for panel_id, panel_config in all_panels_json.items():
         listeners = []
-        for node_id in panel_config["nodes"]:
+        subscription_nodes = _subscription_nodes(config, panel_id, panel_config["nodes"])
+        for node_id in subscription_nodes:
             node_config = node_configs[node_id]
             for inbound_id in panel_config["inbound_ids"]:
                 declaration = declarations[inbound_id]
@@ -710,8 +723,9 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
                     panel_id,
                 ))
         # Keep each transport together in exported subscriptions.
-        order = {node_id: node_configs[node_id].get("subscription_order", 2**31 - 1)
-                 for node_id in panel_config["nodes"]}
+        order = {node_id: (node_configs[node_id].get("panel_subscription_order") or {}).get(
+            panel_id, node_configs[node_id].get("subscription_order", 2**31 - 1))
+                 for node_id in subscription_nodes}
         if any(type(value) is not int or value < 0 for value in order.values()):
             raise ValueError("shared-node subscription_order must be a non-negative integer")
         listeners.sort(key=lambda listener: _shared_listener_order(listener, order))
