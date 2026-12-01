@@ -45,3 +45,14 @@ def test_public_address_and_label_follow_panel_scope():
     b = module._shared_public_listener(node, config, declaration, ["tag"], panel_id="two")
     assert (a["address"], a["remark"]) == ("one.example.org", "👻 Germany 4")
     assert b["address"] == "192.0.2.1"
+
+
+def test_shared_listener_order_groups_transports():
+    path = Path(__file__).parent.parent / "tools" / "shared_node_state.py"
+    spec = importlib.util.spec_from_file_location("shared_node_state_order", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    listeners = [{"protocol": "vless", "network": "xhttp"},
+                 {"protocol": "shadowsocks"},
+                 {"protocol": "vless", "network": "tcp"}]
+    assert sorted(listeners, key=module._shared_listener_order) == listeners[::-1]

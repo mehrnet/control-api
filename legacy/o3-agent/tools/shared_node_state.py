@@ -201,6 +201,14 @@ def _node_public_address(node: dict, node_config: dict) -> str:
     return address
 
 
+def _shared_listener_order(listener: dict) -> int:
+    if listener.get("protocol") == "shadowsocks":
+        return 1
+    if listener.get("network") == "tcp":
+        return 0
+    return 2
+
+
 def _shared_public_listener(node: dict, node_config: dict, declaration: dict,
                             source_tags: list[str], server_key: str | None = None,
                             panel_id: str | None = None) -> dict:
@@ -698,6 +706,8 @@ def compile_shared_node(db, state: dict, materials: list[dict], credentials: Pat
                     ss_server_keys.get(inbound_id),
                     panel_id,
                 ))
+        # Keep each transport together in exported subscriptions.
+        listeners.sort(key=_shared_listener_order)
         manifest = {"panel_id": panel_id, "listeners": listeners}
         if panel_id in rollout_user_allowlist:
             manifest["user_allowlist"] = rollout_user_allowlist[panel_id]
