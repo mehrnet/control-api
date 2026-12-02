@@ -44,6 +44,27 @@ class CanaryNode(server.Node):
             )
             grpc_server.start()
             self.grpc_server = grpc_server
+        self.isolated_servers = []
+        isolated = config.get('isolated_marzyar_endpoints') or {}
+        if not isinstance(isolated, dict) or not set(isolated) <= set(config['mappings']):
+            raise ValueError('invalid isolated Marzyar endpoints')
+        for panel, endpoint in isolated.items():
+            from marzyar_grpc import create_server as create_grpc_server
+            filename = endpoint['certificate_file']
+            if Path(filename).name != filename:
+                raise ValueError('invalid isolated certificate filename')
+            ca = config_dir / filename
+            http_server = create_server(('0.0.0.0', endpoint['http_port']), adapter=adapter,
+                                        certificate=str(config_dir / 'marz-server.crt'),
+                                        private_key=str(config_dir / 'marz-server.key'), client_ca=str(ca))
+            threading.Thread(target=http_server.serve_forever, daemon=True).start()
+            grpc_server = create_grpc_server(
+                f"0.0.0.0:{endpoint['grpc_port']}", identity=adapter.identity, backend=backend,
+                certificate=(config_dir / 'marz-server.crt').read_bytes(),
+                private_key=(config_dir / 'marz-server.key').read_bytes(),
+                client_ca=ca.read_bytes(), controller_quota_enabled=True)
+            grpc_server.start()
+            self.isolated_servers.extend((http_server, grpc_server))
         pasar_options = config.get('pasarguard')
         if pasar_options:
             from identity import APIKeyIdentity
