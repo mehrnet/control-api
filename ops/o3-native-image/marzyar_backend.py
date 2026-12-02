@@ -8,7 +8,11 @@ across process restarts. A native panel must exclusively own its snapshot.
 import threading
 import time
 import uuid
-from state import NAME
+from state import NAME, normalize
+
+
+class StaleSnapshot(RuntimeError):
+    """The node changed while an authoritative snapshot was being read."""
 
 
 class MarzyarBackend:
@@ -84,6 +88,43 @@ class MarzyarBackend:
             return ({key: {'user_id': key, 'uuid': value['uuid'], 'inbounds': list(value['inbounds'])}
                      for key, value in current.items()},
                     {key: list(value) for key, value in sources.items()})
+
+    def repair(self, panel, observed_revision, users, sources):
+        """Apply an authoritative projection only if no native event raced it.
+
+        The reader must obtain observed_revision before reading panel state and
+        retry on StaleSnapshot. The endpoint must be separately authenticated;
+        this method alone does not grant another writer access.
+        """
+        if type(observed_revision) is not int or observed_revision <= 0:
+            raise ValueError('invalid observed revision')
+        requested = normalize({'revision': observed_revision, 'users': users},
+                              self.node.allowed_tags(panel))['users']
+        if not isinstance(sources, dict) or set(sources) != set(requested):
+            raise ValueError('source permissions must match users')
+        normalized_sources = {}
+        for user_id, tags in sources.items():
+            prefix = self.prefixes.get(panel, '')
+            if not user_id.startswith(prefix) or not user_id[len(prefix):].isdecimal():
+                raise ValueError('user identity does not belong to this panel')
+            if (not isinstance(tags, list) or not tags
+                    or any(not isinstance(tag, str) or tag not in self.mappings[panel] for tag in tags)
+                    or len(tags) != len(set(tags))):
+                raise ValueError('invalid source permissions')
+            normalized_sources[user_id] = sorted(tags)
+            if requested[user_id]['inbounds'] != self._target_tags(panel, tags):
+                raise ValueError('source permissions do not match projected inbounds')
+        with self.locks[panel]:
+            if not self.active[panel]:
+                raise RuntimeError('native panel has not started')
+            with self.node.lock:
+                revision = self.node.snapshots.get(panel, {}).get('revision')
+            if revision != observed_revision:
+                raise StaleSnapshot('native panel changed during reconciliation')
+            current, current_sources = self._current(panel)
+            desired = {key: {'user_id': key, **value} for key, value in requested.items()}
+            if current != desired or current_sources != normalized_sources:
+                self._replace_locked(panel, desired, normalized_sources, True)
 
     def alter_user(self, panel, inbound, email, credential=None):
         if inbound not in self.mappings[panel]:
@@ -210,27 +251,4 @@ class MarzyarBackend:
         self._replace(panel, {}, {}, False)
 
     def started(self, panel):
-        with self.node.lock:
-            snapshot = self.node.snapshots.get(panel)
-            return bool(self.active[panel] and snapshot is not None and self.node.applied and
-                        self.node.applied[0].get(panel) == snapshot and
-                        not self.node.applying and not self.node.reconcile_error)
-
-    def core_version(self):
-        return '26.10.21'
-
-    def core_stats(self, panel):
-        if not self.started(panel):
-            raise RuntimeError('panel is not running')
-        with self.stats_lock:
-            now = time.monotonic()
-            if self.stats_cached is not None and now - self.stats_observed < 5:
-                return dict(self.stats_cached)
-            try:
-                value = self.node.core.api('statssys', decode=True)
-            except Exception as error:
-                raise RuntimeError('shared Xray system statistics unavailable') from error
-            if not isinstance(value, dict):
-                raise RuntimeError('invalid shared Xray system statistics')
-            self.stats_cached, self.stats_observed = value, now
-            return dict(value)
+        with self.n

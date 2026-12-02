@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, '/app')
 import server
 from identity import NativeIdentity
-from marzyar_backend import MarzyarBackend
+from marzyar_backend import MarzyarBackend, StaleSnapshot
 from marzyar_http import create_server
 from marzyar_rest import MarzyarREST
 
@@ -23,6 +23,7 @@ class CanaryNode(server.Node):
         config = json.loads((config_dir / 'native-canary.json').read_text())
         backend = MarzyarBackend(self, config['mappings'],
                                  identity_prefixes=config.get('identity_prefixes'))
+        self.native_backends = {panel: backend for panel in config['mappings']}
         adapter = MarzyarREST(NativeIdentity(config['certificates']), backend)
         native = create_server(('0.0.0.0', 62052), adapter=adapter,
                                certificate=str(config_dir / 'marz-server.crt'),
@@ -53,6 +54,9 @@ class CanaryNode(server.Node):
             spec.loader.exec_module(service)
             pasar_backend = PasarGuardBackend(self, pasar_options['mappings'],
                                              identity_prefixes=pasar_options.get('identity_prefixes'))
+            if set(self.native_backends) & set(pasar_options['mappings']):
+                raise ValueError('native panel has multiple adapter owners')
+            self.native_backends.update({panel: pasar_backend for panel in pasar_options['mappings']})
             pasar_adapter = PasarGuardREST(APIKeyIdentity(pasar_options['api_keys']),
                                            pasar_backend, service,
                                            controller_quota_enabled=pasar_options.get('controller_quota_enabled') is True)
@@ -71,6 +75,17 @@ class CanaryNode(server.Node):
                 )
                 pasar_grpc.start()
                 self.pasar_grpc = pasar_grpc
+
+    def repair_native(self, panel, payload):
+        if not isinstance(payload, dict) or set(payload) != {'revision', 'users', 'sources'}:
+            raise ValueError('invalid native repair payload')
+        backend = self.native_backends.get(panel)
+        if backend is None:
+            raise ValueError('native adapter is not configured for this panel')
+        try:
+            backend.repair(panel, payload['revision'], payload['users'], payload['sources'])
+        except StaleSnapshot as exc:
+            raise server.Conflict(str(exc)) from exc
 
 
 server.Node = CanaryNode

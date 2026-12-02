@@ -224,13 +224,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(413, {"error": "invalid request size"})
                 result = node.replace(panel, json.loads(self.rfile.read(size)))
                 return self.reply(200 if result["applied"] else 202, result)
+            if method == "PUT" and resource == "native-repair" and hasattr(node, "repair_native"):
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= MAX_BODY:
+                    return self.reply(413, {"error": "invalid request size"})
+                node.repair_native(panel, json.loads(self.rfile.read(size)))
+                return self.reply(200, {"reconciled": True})
             if method == "GET" and resource == "usage":
                 return self.reply(200, node.core.counters(panel))
         except Conflict as exc:
             return self.reply(409, {"error": str(exc)})
         except (UnicodeError, ValueError) as exc:
             return self.reply(400, {"error": str(exc)})
-        except (CoreError, OSError):
+        except (CoreError, OSError, RuntimeError):
             return self.reply(503, {"error": "node unavailable, retry the same revision"})
         return self.reply(404, {"error": "unknown endpoint"})
 
@@ -276,12 +282,4 @@ def serve(config_dir, state_dir):
         threading.Thread(target=monitor, args=(node, stopping), daemon=True).start()
         with server:
             while not stopping.is_set():
-                server.handle_request()
-    finally:
-        stopping.set()
-        node.core.process.terminate()
-        node.core.process.wait(timeout=10)
-
-
-if __name__ == "__main__":
-    main()
+           
