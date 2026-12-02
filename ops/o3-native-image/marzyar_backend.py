@@ -251,4 +251,27 @@ class MarzyarBackend:
         self._replace(panel, {}, {}, False)
 
     def started(self, panel):
-        with self.n
+        with self.node.lock:
+            snapshot = self.node.snapshots.get(panel)
+            return bool(self.active[panel] and snapshot is not None and self.node.applied and
+                        self.node.applied[0].get(panel) == snapshot and
+                        not self.node.applying and not self.node.reconcile_error)
+
+    def core_version(self):
+        return '26.10.21'
+
+    def core_stats(self, panel):
+        if not self.started(panel):
+            raise RuntimeError('panel is not running')
+        with self.stats_lock:
+            now = time.monotonic()
+            if self.stats_cached is not None and now - self.stats_observed < 5:
+                return dict(self.stats_cached)
+            try:
+                value = self.node.core.api('statssys', decode=True)
+            except Exception as error:
+                raise RuntimeError('shared Xray system statistics unavailable') from error
+            if not isinstance(value, dict):
+                raise RuntimeError('invalid shared Xray system statistics')
+            self.stats_cached, self.stats_observed = value, now
+            return dict(value)

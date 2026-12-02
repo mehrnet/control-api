@@ -282,4 +282,12 @@ def serve(config_dir, state_dir):
         threading.Thread(target=monitor, args=(node, stopping), daemon=True).start()
         with server:
             while not stopping.is_set():
-           
+                server.handle_request()
+    finally:
+        stopping.set()
+        node.core.process.terminate()
+        node.core.process.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    main()
