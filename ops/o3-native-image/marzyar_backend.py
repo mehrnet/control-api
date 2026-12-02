@@ -5,6 +5,8 @@ panel inbound permissions. This preserves many-to-many mappings on retries and
 across process restarts. A native panel must exclusively own its snapshot.
 """
 
+import hashlib
+import json
 import threading
 import time
 import uuid
@@ -16,7 +18,8 @@ class StaleSnapshot(RuntimeError):
 
 
 class MarzyarBackend:
-    def __init__(self, node, panel_mappings, *, identity_prefixes=None, timeout=8, interval=0.05):
+    def __init__(self, node, panel_mappings, *, identity_prefixes=None, timeout=8, interval=0.05,
+                 authoritative_ttl=None, clock=time.monotonic):
         self.node = node
         self.mappings = {}
         self.timeout, self.interval = timeout, interval
@@ -28,6 +31,14 @@ class MarzyarBackend:
         self.stats_cached = None
         self.stats_observed = 0.0
         self.active = {panel: False for panel in panel_mappings}
+        self.clock = clock
+        self.ttl = authoritative_ttl or {}
+        if (not isinstance(self.ttl, dict) or set(self.ttl) - set(panel_mappings) or
+                any(type(value) is not int or not 30 <= value <= 900 for value in self.ttl.values())):
+            raise ValueError('invalid native authoritative lease')
+        self.guard = {panel: {'boot': uuid.uuid4().hex, 'sequence': 0, 'lifecycle': 0,
+                              'observations': {}, 'mutations': {}, 'applied': 0,
+                              'deadline': 0.0, 'ack': None} for panel in self.ttl}
         self.prefixes = identity_prefixes or {}
         if set(self.prefixes) - set(panel_mappings) or set(panel_mappings) - set(node.panels):
             raise ValueError('unknown native panel')
@@ -58,6 +69,70 @@ class MarzyarBackend:
 
     def _target_tags(self, panel, sources):
         return sorted({target for source in sources for target in self.mappings[panel][source]})
+
+    def _next_guard_sequence(self, panel):
+        guard = self.guard[panel]
+        guard['sequence'] += 1
+        return guard['sequence']
+
+    def _guard_lifecycle(self, panel):
+        if panel in self.guard:
+            guard = self.guard[panel]
+            guard['lifecycle'] += 1
+            guard['observations'].clear()
+            guard['mutations'].clear()
+            guard['deadline'] = 0.0
+            self._next_guard_sequence(panel)
+
+    def observation(self, panel):
+        """Issue a short-lived source-read fence, without exposing user data."""
+        if panel not in self.guard:
+            return None
+        # Metering must stay available while an unrelated native operation is
+        # waiting for Xray. A busy panel can be observed on the next scan.
+        if not self.locks[panel].acquire(blocking=False):
+            return None
+        try:
+            if not self.active[panel]:
+                return None
+            guard, now = self.guard[panel], self.clock()
+            guard['observations'] = {key: value for key, value in guard['observations'].items()
+                                     if now - value <= self.ttl[panel]}
+            if len(guard['observations']) >= 2048:
+                guard['observations'].pop(next(iter(guard['observations'])))
+            sequence = self._next_guard_sequence(panel)
+            guard['observations'][sequence] = now
+            return {'boot': guard['boot'], 'lifecycle': guard['lifecycle'], 'sequence': sequence}
+        finally:
+            self.locks[panel].release()
+
+    def _invalidate(self, panel, user_ids, users, sources):
+        """Native deltas can revoke access, but cannot independently grant it."""
+        guard = self.guard[panel]
+        for user_id in user_ids:
+            guard['mutations'][user_id] = self._next_guard_sequence(panel)
+            users.pop(user_id, None)
+            sources.pop(user_id, None)
+
+    def _guarded_replace_locked(self, panel, users, sources, active):
+        try:
+            self._replace_locked(panel, users, sources, active)
+        except Exception:
+            # An unsuccessful revocation must not leave the data plane running
+            # indefinitely. The process supervisor restarts the isolated core.
+            process = getattr(getattr(self.node, 'core', None), 'process', None)
+            if process is not None and process.poll() is None:
+                process.terminate()
+            raise
+
+    def expire_leases(self):
+        """Fail closed when the panel source has not been read in time."""
+        for panel in self.guard:
+            with self.locks[panel]:
+                guard = self.guard[panel]
+                if guard['deadline'] and self.clock() >= guard['deadline']:
+                    self._guard_lifecycle(panel)
+                    self._guarded_replace_locked(panel, {}, {}, self.active[panel])
 
     def _replace(self, panel, users, sources, active):
         with self.locks[panel]:
@@ -96,9 +171,13 @@ class MarzyarBackend:
         retry on StaleSnapshot. The endpoint must be separately authenticated;
         this method alone does not grant another writer access.
         """
-        if type(observed_revision) is not int or observed_revision <= 0:
+        guarded = panel in self.guard
+        if not guarded and (type(observed_revision) is not int or observed_revision <= 0):
             raise ValueError('invalid observed revision')
-        requested = normalize({'revision': observed_revision, 'users': users},
+        if guarded and (not isinstance(observed_revision, dict) or
+                        set(observed_revision) != {'boot', 'lifecycle', 'sequence'}):
+            raise ValueError('invalid authoritative observation')
+        requested = normalize({'revision': 1 if guarded else observed_revision, 'users': users},
                               self.node.allowed_tags(panel))['users']
         if not isinstance(sources, dict) or set(sources) != set(requested):
             raise ValueError('source permissions must match users')
@@ -117,6 +196,9 @@ class MarzyarBackend:
         with self.locks[panel]:
             if not self.active[panel]:
                 raise RuntimeError('native panel has not started')
+            if guarded:
+                self._guarded_repair_locked(panel, observed_revision, requested, normalized_sources)
+                return
             with self.node.lock:
                 revision = self.node.snapshots.get(panel, {}).get('revision')
             if revision != observed_revision:
@@ -125,6 +207,50 @@ class MarzyarBackend:
             desired = {key: {'user_id': key, **value} for key, value in requested.items()}
             if current != desired or current_sources != normalized_sources:
                 self._replace_locked(panel, desired, normalized_sources, True)
+
+    def _guarded_repair_locked(self, panel, observation, requested, requested_sources):
+        guard = self.guard[panel]
+        sequence = observation['sequence']
+        if (observation['boot'] != guard['boot'] or
+                type(observation['lifecycle']) is not int or
+                observation['lifecycle'] != guard['lifecycle'] or
+                type(sequence) is not int or sequence <= 0):
+            raise StaleSnapshot('native panel lifecycle changed')
+        digest = hashlib.sha256(json.dumps(
+            {'users': requested, 'sources': requested_sources},
+            sort_keys=True, separators=(',', ':')).encode()).digest()
+        if sequence == guard['applied'] and guard['ack'] == digest:
+            return  # An uncertain response can be retried without extending the lease.
+        started = guard['observations'].get(sequence)
+        if (sequence <= guard['applied'] or started is None or
+                not 0 <= self.clock() - started < self.ttl[panel]):
+            raise StaleSnapshot('native panel observation expired or was superseded')
+        current, current_sources = self._current(panel)
+        desired = {key: {'user_id': key, **value} for key, value in requested.items()}
+        # A panel event after the source read was started revokes the affected
+        # identity and must not be overwritten by this older snapshot. Other
+        # identities can still converge while a busy panel is receiving events.
+        for user_id, event_sequence in guard['mutations'].items():
+            if event_sequence > sequence:
+                if user_id in current:
+                    desired[user_id] = current[user_id]
+                    requested_sources[user_id] = current_sources[user_id]
+                else:
+                    desired.pop(user_id, None)
+                    requested_sources.pop(user_id, None)
+        if current != desired or current_sources != requested_sources:
+            self._guarded_replace_locked(panel, desired, requested_sources, True)
+        if self.clock() >= started + self.ttl[panel]:
+            self._guard_lifecycle(panel)
+            self._guarded_replace_locked(panel, {}, {}, True)
+            raise StaleSnapshot('native panel observation expired while applying')
+        guard['applied'] = sequence
+        guard['ack'] = digest
+        guard['deadline'] = started + self.ttl[panel]
+        guard['observations'] = {key: value for key, value in guard['observations'].items()
+                                 if key > sequence}
+        guard['mutations'] = {key: value for key, value in guard['mutations'].items()
+                              if value > sequence}
 
     def alter_user(self, panel, inbound, email, credential=None):
         if inbound not in self.mappings[panel]:
@@ -181,6 +307,20 @@ class MarzyarBackend:
             if not self.active[panel]:
                 raise RuntimeError('native panel has not started')
             users, sources = self._current(panel)
+            if panel in self.guard:
+                before = set(users)
+                changed = set()
+                for item in batch:
+                    existing = users.get(item['user_id'])
+                    if (item['credential'] is not None and existing and
+                            existing['uuid'] == item['credential'] and
+                            item['inbound'] in sources[item['user_id']]):
+                        continue  # A duplicate add cannot create new access.
+                    changed.add(item['user_id'])
+                self._invalidate(panel, changed, users, sources)
+                if set(users) != before:
+                    self._guarded_replace_locked(panel, users, sources, True)
+                return
             changed = False
             for item in batch:
                 user_id, inbound, credential = item['user_id'], item['inbound'], item['credential']
@@ -245,10 +385,22 @@ class MarzyarBackend:
                     tags.append(source)
                 users[user_id] = {'user_id': user_id, 'uuid': credential,
                                   'inbounds': self._target_tags(panel, tags)}
-        self._replace_locked(panel, users, sources, True)
+        if panel in self.guard:
+            # A native snapshot can have been constructed before a concurrent
+            # panel database change. Only the authoritative reader grants access.
+            self._guard_lifecycle(panel)
+            users, sources = {}, {}
+            self._guarded_replace_locked(panel, users, sources, True)
+        else:
+            self._replace_locked(panel, users, sources, True)
 
     def stop(self, panel):
-        self._replace(panel, {}, {}, False)
+        with self.locks[panel]:
+            self._guard_lifecycle(panel)
+            if panel in self.guard:
+                self._guarded_replace_locked(panel, {}, {}, False)
+            else:
+                self._replace_locked(panel, {}, {}, False)
 
     def started(self, panel):
         with self.node.lock:

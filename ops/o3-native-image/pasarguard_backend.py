@@ -61,8 +61,13 @@ class PasarGuardBackend(MarzyarBackend):
             projected[user_id] = value
             if value is not None:
                 permissions[user_id] = sources
-        self._replace_locked(panel, {key: value for key, value in projected.items() if value is not None},
-                             permissions, True)
+        if panel in self.guard:
+            self._guard_lifecycle(panel)
+            projected, permissions = {}, {}
+            self._guarded_replace_locked(panel, {}, {}, True)
+        else:
+            self._replace_locked(panel, {key: value for key, value in projected.items() if value is not None},
+                                 permissions, True)
 
     def sync_users(self, panel, incoming):
         # PasarGuard uses SyncUsers for incremental updates as well as a full
@@ -77,6 +82,15 @@ class PasarGuardBackend(MarzyarBackend):
             if not self.active[panel]:
                 raise RuntimeError('native panel has not started')
             users, permissions = self._current(panel)
+            if panel in self.guard:
+                before = set(users)
+                changed = {key for key, (value, sources) in projected.items()
+                           if value is None or users.get(key) != value or
+                           sorted(permissions.get(key, [])) != sorted(sources)}
+                self._invalidate(panel, changed, users, permissions)
+                if set(users) != before:
+                    self._guarded_replace_locked(panel, users, permissions, True)
+                return
             before, previous_permissions = dict(users), dict(permissions)
             for key, (value, sources) in projected.items():
                 if value is None:

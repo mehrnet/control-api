@@ -22,7 +22,8 @@ class CanaryNode(server.Node):
         super().__init__(config_dir, state_dir)
         config = json.loads((config_dir / 'native-canary.json').read_text())
         backend = MarzyarBackend(self, config['mappings'],
-                                 identity_prefixes=config.get('identity_prefixes'))
+                                 identity_prefixes=config.get('identity_prefixes'),
+                                 authoritative_ttl=config.get('authoritative_ttl'))
         self.native_backends = {panel: backend for panel in config['mappings']}
         adapter = MarzyarREST(NativeIdentity(config['certificates']), backend)
         native = create_server(('0.0.0.0', 62052), adapter=adapter,
@@ -53,7 +54,8 @@ class CanaryNode(server.Node):
             service = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(service)
             pasar_backend = PasarGuardBackend(self, pasar_options['mappings'],
-                                             identity_prefixes=pasar_options.get('identity_prefixes'))
+                                             identity_prefixes=pasar_options.get('identity_prefixes'),
+                                             authoritative_ttl=pasar_options.get('authoritative_ttl'))
             if set(self.native_backends) & set(pasar_options['mappings']):
                 raise ValueError('native panel has multiple adapter owners')
             self.native_backends.update({panel: pasar_backend for panel in pasar_options['mappings']})
@@ -75,6 +77,30 @@ class CanaryNode(server.Node):
                 )
                 pasar_grpc.start()
                 self.pasar_grpc = pasar_grpc
+        if any(value.guard for value in set(self.native_backends.values())):
+            threading.Thread(target=self._expire_native_leases, daemon=True).start()
+
+    def _expire_native_leases(self):
+        import time
+        while True:
+            try:
+                for backend in set(self.native_backends.values()):
+                    backend.expire_leases()
+            except Exception:
+                # If we cannot enforce a lease, terminate the shared data plane
+                # and let the existing process monitor restart the container.
+                if self.core.process.poll() is None:
+                    self.core.process.terminate()
+                return
+            time.sleep(1)
+
+    def stats(self):
+        result = super().stats()
+        for panel, backend in self.native_backends.items():
+            observation = backend.observation(panel)
+            if observation is not None:
+                result['panels'][panel]['native_observation'] = observation
+        return result
 
     def repair_native(self, panel, payload):
         if not isinstance(payload, dict) or set(payload) != {'revision', 'users', 'sources'}:
