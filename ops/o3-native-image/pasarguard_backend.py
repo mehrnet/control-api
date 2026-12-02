@@ -43,6 +43,11 @@ class PasarGuardBackend(MarzyarBackend):
                          'inbounds': self._target_tags(panel, sources)}, sources
 
     def start_users(self, panel, config, users, excluded=()):
+        # Serialize snapshot projection with incremental SyncUsers calls.
+        with self.locks[panel]:
+            self._start_users_locked(panel, config, users, excluded)
+
+    def _start_users_locked(self, panel, config, users, excluded):
         if not isinstance(config, dict) or not isinstance(config.get('inbounds'), list):
             raise ValueError('invalid node config')
         source_tags = {item.get('tag') for item in config['inbounds'] if isinstance(item, dict)}
@@ -56,8 +61,8 @@ class PasarGuardBackend(MarzyarBackend):
             projected[user_id] = value
             if value is not None:
                 permissions[user_id] = sources
-        self._replace(panel, {key: value for key, value in projected.items() if value is not None},
-                      permissions, True)
+        self._replace_locked(panel, {key: value for key, value in projected.items() if value is not None},
+                             permissions, True)
 
     def sync_users(self, panel, incoming):
         # PasarGuard uses SyncUsers for incremental updates as well as a full

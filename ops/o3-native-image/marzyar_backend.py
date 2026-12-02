@@ -166,6 +166,12 @@ class MarzyarBackend:
                 self._replace_locked(panel, users, sources, True)
 
     def start(self, panel, config):
+        # A concurrent incremental update must not be acknowledged while an
+        # older start snapshot is being parsed and later replaces it.
+        with self.locks[panel]:
+            self._start_locked(panel, config)
+
+    def _start_locked(self, panel, config):
         mapping = self.mappings[panel]
         entries = config.get('inbounds')
         if not isinstance(entries, list):
@@ -198,7 +204,7 @@ class MarzyarBackend:
                     tags.append(source)
                 users[user_id] = {'user_id': user_id, 'uuid': credential,
                                   'inbounds': self._target_tags(panel, tags)}
-        self._replace(panel, users, sources, True)
+        self._replace_locked(panel, users, sources, True)
 
     def stop(self, panel):
         self._replace(panel, {}, {}, False)
