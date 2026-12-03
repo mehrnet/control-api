@@ -1,0 +1,237 @@
+"""Opt-in native panel adapters for a shared Xray node.
+
+Deployment and quota handoff require the safeguards documented in README.md.
+"""
+import importlib.util
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, '/app')
+import server
+from identity import NativeIdentity
+from marzyar_backend import MarzyarBackend, StaleSnapshot
+from marzyar_http import create_server
+from marzyar_rest import MarzyarREST
+from native_usage import NativeUsage
+
+
+class CanaryNode(server.Node):
+    def __init__(self, config_dir, state_dir):
+        super().__init__(config_dir, state_dir)
+        config = json.loads((config_dir / 'native-canary.json').read_text())
+        backend = MarzyarBackend(self, config['mappings'],
+                                 identity_prefixes=config.get('identity_prefixes'),
+                                 authoritative_ttl=config.get('authoritative_ttl'))
+        native_panels = config.get('native_usage_panels', [])
+        if (not isinstance(native_panels, list) or len(native_panels) != len(set(native_panels))):
+            raise ValueError('invalid native usage panels')
+        if native_panels:
+            raise ValueError('native usage must be activated through the durable quota boundary')
+        excluded = config.get('controller_quota_excluded_panels', [])
+        if (not isinstance(excluded, list) or len(excluded) != len(set(excluded)) or
+                set(native_panels) != set(excluded)):
+            raise ValueError('native usage requires explicit controller quota exclusions')
+        native_usage = NativeUsage(state_dir / 'native-usage.db', backend)
+        backend.native_usage = native_usage
+        self.native_usage = {panel: native_usage for panel in config['mappings']}
+        marzyar_panels = set(native_panels) & set(config['mappings'])
+        self.native_backends = {panel: backend for panel in config['mappings']}
+        adapter = MarzyarREST(NativeIdentity(config['certificates']), backend)
+        native = create_server(('0.0.0.0', 62052), adapter=adapter,
+                               certificate=str(config_dir / 'marz-server.crt'),
+                               private_key=str(config_dir / 'marz-server.key'),
+                               client_ca=str(config_dir / 'native-ca.crt'))
+        self.native_server = native
+        threading.Thread(target=native.serve_forever, daemon=True).start()
+        grpc_options = config.get('grpc')
+        if grpc_options:
+            from marzyar_grpc import create_server as create_grpc_server
+            grpc_server = create_grpc_server(
+                '0.0.0.0:62053', identity=adapter.identity, backend=backend,
+                certificate=(config_dir / 'marz-server.crt').read_bytes(),
+                private_key=(config_dir / 'marz-server.key').read_bytes(),
+                client_ca=(config_dir / 'native-ca.crt').read_bytes(),
+                controller_quota_enabled=grpc_options.get('controller_quota_enabled') is True,
+                usage=native_usage, native_panels=marzyar_panels,
+            )
+            grpc_server.start()
+            self.grpc_server = grpc_server
+        self.isolated_servers = []
+        isolated = config.get('isolated_marzyar_endpoints') or {}
+        if not isinstance(isolated, dict) or not set(isolated) <= set(config['mappings']):
+            raise ValueError('invalid isolated Marzyar endpoints')
+        for panel, endpoint in isolated.items():
+            from marzyar_grpc import create_server as create_grpc_server
+            filename = endpoint['certificate_file']
+            if Path(filename).name != filename:
+                raise ValueError('invalid isolated certificate filename')
+            ca = config_dir / filename
+            http_server = create_server(('0.0.0.0', endpoint['http_port']), adapter=adapter,
+                                        certificate=str(config_dir / 'marz-server.crt'),
+                                        private_key=str(config_dir / 'marz-server.key'), client_ca=str(ca))
+            threading.Thread(target=http_server.serve_forever, daemon=True).start()
+            grpc_server = create_grpc_server(
+                f"0.0.0.0:{endpoint['grpc_port']}", identity=adapter.identity, backend=backend,
+                certificate=(config_dir / 'marz-server.crt').read_bytes(),
+                private_key=(config_dir / 'marz-server.key').read_bytes(),
+                client_ca=ca.read_bytes(), controller_quota_enabled=True,
+                usage=native_usage, native_panels=marzyar_panels)
+            grpc_server.start()
+            self.isolated_servers.extend((http_server, grpc_server))
+        pasar_options = config.get('pasarguard')
+        if pasar_options:
+            from identity import APIKeyIdentity
+            from pasarguard_backend import PasarGuardBackend
+            from pasarguard_http import create_server as create_pasar_server
+            from pasarguard_rest import PasarGuardREST
+            spec = importlib.util.spec_from_file_location('pasar_service', '/native/pasar_service_pb2.py')
+            service = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(service)
+            pasar_backend = PasarGuardBackend(self, pasar_options['mappings'],
+                                             identity_prefixes=pasar_options.get('identity_prefixes'),
+                                             authoritative_ttl=pasar_options.get('authoritative_ttl'))
+            pasar_panels = set(native_panels) & set(pasar_options['mappings'])
+            pasar_usage = NativeUsage(state_dir / 'native-usage.db', pasar_backend)
+            pasar_backend.native_usage = pasar_usage
+            self.native_usage.update({panel: pasar_usage for panel in pasar_options['mappings']})
+            if set(self.native_backends) & set(pasar_options['mappings']):
+                raise ValueError('native panel has multiple adapter owners')
+            self.native_backends.update({panel: pasar_backend for panel in pasar_options['mappings']})
+            pasar_adapter = PasarGuardREST(APIKeyIdentity(pasar_options['api_keys']),
+                                           pasar_backend, service,
+                                           controller_quota_enabled=pasar_options.get('controller_quota_enabled') is True,
+                                           usage=pasar_usage, native_panels=pasar_panels)
+            pasar_server = create_pasar_server(('0.0.0.0', 62054), adapter=pasar_adapter,
+                                               certificate=str(config_dir / 'native-server.crt'),
+                                               private_key=str(config_dir / 'native-server.key'))
+            self.pasar_server = pasar_server
+            threading.Thread(target=pasar_server.serve_forever, daemon=True).start()
+            if pasar_options.get('grpc'):
+                from pasarguard_grpc import create_server as create_pasar_grpc
+                pasar_grpc = create_pasar_grpc(
+                    '0.0.0.0:62055', identity=pasar_adapter.identity, backend=pasar_backend,
+                    service=service, certificate=(config_dir / 'native-server.crt').read_bytes(),
+                    private_key=(config_dir / 'native-server.key').read_bytes(),
+                    controller_quota_enabled=pasar_options.get('controller_quota_enabled') is True,
+                    usage=pasar_usage, native_panels=pasar_panels,
+                )
+                pasar_grpc.start()
+                self.pasar_grpc = pasar_grpc
+        known_panels = set(self.native_backends)
+        if set(native_panels) - known_panels:
+            raise ValueError('unknown native usage panel')
+        native_collectors = [(usage, panel, panel in native_panels)
+                             for panel, usage in self.native_usage.items()]
+        if native_collectors:
+            threading.Thread(target=self._collect_native_usage, args=(native_collectors,), daemon=True).start()
+        if any(value.guard for value in set(self.native_backends.values())):
+            threading.Thread(target=self._expire_native_leases, daemon=True).start()
+
+    def _collect_native_usage(self, collectors):
+        while True:
+            self._collect_native_cycle(collectors)
+            time.sleep(5)
+
+    def _collect_native_cycle(self, collectors):
+        # All panel adapters use the same Xray. Sample its counters once per
+        # cycle, rather than starting an Xray CLI process for every panel.
+        eligible = []
+        for collector, panel, always in collectors:
+            try:
+                if collector.backend.started(panel) and (always or collector.boundary_status(panel) is not None):
+                    eligible.append((collector, panel))
+            except Exception as error:
+                print(f'native usage eligibility failed for {panel}: {type(error).__name__}',
+                      file=sys.stderr, flush=True)
+        if not eligible:
+            return
+        core = self.core
+        try:
+            epoch = core.epoch
+            observed_at = time.time_ns() // 1_000_000
+            counters = core.user_counters()
+            if core.epoch != epoch:
+                raise RuntimeError('shared Xray epoch changed while sampling')
+            snapshot = (epoch, observed_at, counters)
+        except Exception as error:
+            print(f'native usage fleet sample failed: {type(error).__name__}', file=sys.stderr, flush=True)
+            return
+        for collector, panel in eligible:
+            try:
+                collector.collect(panel, snapshot)
+            except Exception as error:
+                print(f'native usage collection failed for {panel}: {type(error).__name__}',
+                      file=sys.stderr, flush=True)
+
+    def prepare_native_quota(self, panel, payload):
+        if (not isinstance(payload, dict) or not {'cutover_id', 'epoch', 'baseline'} <= set(payload)
+                or set(payload) - {'cutover_id', 'epoch', 'baseline', 'delivery_mode', 'observed_at_ms'}):
+            raise ValueError('invalid native quota preparation')
+        if panel not in self.native_usage:
+            raise ValueError('native panel is not configured')
+        self.native_usage[panel].prepare_boundary(
+            panel, payload['cutover_id'], payload['epoch'], payload['baseline'],
+            payload.get('delivery_mode', 'native'), payload.get('observed_at_ms'))
+        return self.native_usage[panel].boundary_status(panel)
+
+    def activate_native_quota(self, panel, payload):
+        if not isinstance(payload, dict) or set(payload) != {'cutover_id'}:
+            raise ValueError('invalid native quota activation')
+        if panel not in self.native_usage:
+            raise ValueError('native panel is not configured')
+        self.native_usage[panel].activate_boundary(panel, payload['cutover_id'])
+        return self.native_usage[panel].boundary_status(panel)
+
+    def cancel_native_quota(self, panel, payload):
+        if not isinstance(payload, dict) or set(payload) != {'cutover_id'}:
+            raise ValueError('invalid native quota cancellation')
+        if panel not in self.native_usage:
+            raise ValueError('native panel is not configured')
+        self.native_usage[panel].cancel_boundary(panel, payload['cutover_id'])
+        return {'cancelled': True}
+
+    def native_quota_status(self, panel):
+        if panel not in self.native_usage:
+            raise ValueError('native panel is not configured')
+        return {'boundary': self.native_usage[panel].boundary_status(panel)}
+
+    def _expire_native_leases(self):
+        import time
+        while True:
+            try:
+                for backend in set(self.native_backends.values()):
+                    backend.expire_leases()
+            except Exception:
+                # If we cannot enforce a lease, terminate the shared data plane
+                # and let the existing process monitor restart the container.
+                if self.core.process.poll() is None:
+                    self.core.process.terminate()
+                return
+            time.sleep(1)
+
+    def stats(self):
+        result = super().stats()
+        for panel, backend in self.native_backends.items():
+            observation = backend.observation(panel)
+            if observation is not None:
+                result['panels'][panel]['native_observation'] = observation
+        return result
+
+    def repair_native(self, panel, payload):
+        if not isinstance(payload, dict) or set(payload) != {'revision', 'users', 'sources'}:
+            raise ValueError('invalid native repair payload')
+        backend = self.native_backends.get(panel)
+        if backend is None:
+            raise ValueError('native adapter is not configured for this panel')
+        try:
+            backend.repair(panel, payload['revision'], payload['users'], payload['sources'])
+        except StaleSnapshot as exc:
+            raise server.Conflict(str(exc)) from exc
+
+
+if __name__ == '__main__':
+    server.Node = CanaryNode
+    server.main()
