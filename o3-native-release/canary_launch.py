@@ -218,6 +218,9 @@ class CanaryNode(server.Node):
             observation = backend.observation(panel)
             if observation is not None:
                 result['panels'][panel]['native_observation'] = observation
+            direct = backend.direct_status(panel)
+            if direct is not None:
+                result['panels'][panel]['native_direct'] = direct
         return result
 
     def repair_native(self, panel, payload):

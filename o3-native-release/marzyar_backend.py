@@ -39,6 +39,7 @@ class MarzyarBackend:
         self.guard = {panel: {'boot': uuid.uuid4().hex, 'sequence': 0, 'lifecycle': 0,
                               'observations': {}, 'mutations': {}, 'applied': 0,
                               'deadline': 0.0, 'ack': None} for panel in self.ttl}
+        self.direct_reconciled = {}
         self.prefixes = identity_prefixes or {}
         if set(self.prefixes) - set(panel_mappings) or set(panel_mappings) - set(node.panels):
             raise ValueError('unknown native panel')
@@ -164,7 +165,7 @@ class MarzyarBackend:
                      for key, value in current.items()},
                     {key: list(value) for key, value in sources.items()})
 
-    def repair(self, panel, observed_revision, users, sources):
+    def repair(self, panel, observed_revision, users, sources, *, direct=False):
         """Apply an authoritative projection only if no native event raced it.
 
         The reader must obtain observed_revision before reading panel state and
@@ -172,6 +173,8 @@ class MarzyarBackend:
         this method alone does not grant another writer access.
         """
         guarded = panel in self.guard
+        if direct and not guarded:
+            raise ValueError('direct panel reconciliation requires an authoritative lease')
         if not guarded and (type(observed_revision) is not int or observed_revision <= 0):
             raise ValueError('invalid observed revision')
         if guarded and (not isinstance(observed_revision, dict) or
@@ -198,6 +201,9 @@ class MarzyarBackend:
                 raise RuntimeError('native panel has not started')
             if guarded:
                 self._guarded_repair_locked(panel, observed_revision, requested, normalized_sources)
+                if direct:
+                    guard = self.guard[panel]
+                    self.direct_reconciled[panel] = (self.clock(), guard['lifecycle'], guard['applied'])
                 return
             with self.node.lock:
                 revision = self.node.snapshots.get(panel, {}).get('revision')
@@ -207,6 +213,23 @@ class MarzyarBackend:
             desired = {key: {'user_id': key, **value} for key, value in requested.items()}
             if current != desired or current_sources != normalized_sources:
                 self._replace_locked(panel, desired, normalized_sources, True)
+
+    def direct_status(self, panel):
+        if panel not in self.guard or not self.locks[panel].acquire(blocking=False):
+            return None
+        try:
+            item = self.direct_reconciled.get(panel)
+            if item is None:
+                return None
+            observed, lifecycle, applied = item
+            guard = self.guard[panel]
+            age = self.clock() - observed
+            current = (0 <= age < self.ttl[panel] and guard['lifecycle'] == lifecycle and
+                       guard['applied'] == applied and self.clock() < guard['deadline'] and
+                       not any(sequence > applied for sequence in guard['mutations'].values()))
+            return {'age_ms': max(0, int(age * 1000)), 'current': bool(current)}
+        finally:
+            self.locks[panel].release()
 
     def _guarded_repair_locked(self, panel, observation, requested, requested_sources):
         guard = self.guard[panel]

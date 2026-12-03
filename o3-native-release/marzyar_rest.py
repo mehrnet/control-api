@@ -47,7 +47,7 @@ class MarzyarREST:
                     return 503, {'detail': 'Panel state is not available; retry'}
                 return 200, {'observation': observation}
             if path == '/reconcile':
-                self.backend.repair(panel, payload['observation'], payload['users'], payload['sources'])
+                self.backend.repair(panel, payload['observation'], payload['users'], payload['sources'], direct=True)
                 return 200, {'reconciled': True}
             if path == '/':
                 return 200, {'started': self.backend.started(panel),

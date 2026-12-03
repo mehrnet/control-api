@@ -82,7 +82,7 @@ class PasarGuardREST:
                 return 200, json.dumps({'observation': observation}).encode(), 'application/json'
             if method == 'POST' and path == '/o3/reconcile':
                 payload = json.loads(body)
-                self.backend.repair(panel, payload['observation'], payload['users'], payload['sources'])
+                self.backend.repair(panel, payload['observation'], payload['users'], payload['sources'], direct=True)
                 return 200, b'{"reconciled":true}', 'application/json'
             if method == 'GET' and path == '/':
                 return 200, b'{}', 'application/json'
