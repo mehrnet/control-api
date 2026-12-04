@@ -55,7 +55,7 @@ class PasarGuardBackend(MarzyarBackend):
 
     def start_users(self, panel, config, users, excluded=()):
         # Serialize snapshot projection with incremental SyncUsers calls.
-        with self.locks[panel]:
+        with self.locks[panel], self._native_panel_mutation(panel):
             self._start_users_locked(panel, config, users, excluded)
 
     def _start_users_locked(self, panel, config, users, excluded):
@@ -89,7 +89,7 @@ class PasarGuardBackend(MarzyarBackend):
             if user_id in projected:
                 raise ValueError('duplicate user in update batch')
             projected[user_id] = (value, sources)
-        with self.locks[panel]:
+        with self.locks[panel], self._native_panel_mutation(panel):
             if not self.active[panel]:
                 raise RuntimeError('native panel has not started')
             users, permissions = self._current(panel)

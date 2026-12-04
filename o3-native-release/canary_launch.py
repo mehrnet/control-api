@@ -16,15 +16,37 @@ from marzyar_backend import MarzyarBackend, StaleSnapshot
 from marzyar_http import create_server
 from marzyar_rest import MarzyarREST
 from native_usage import NativeUsage
+from writer_fence import Fence, StaleWriter
+
+
+def validate_legacy_source_scope(panel_ids, panel, sources):
+    # A source IP cannot authenticate one panel when another tenant can share
+    # the same NAT or host. The unmodified gRPC compatibility mode is limited
+    # to a single tenant; multi-panel nodes require certificate authentication.
+    if sources is not None and set(panel_ids) != {panel}:
+        raise ValueError('source-only native gRPC is unsafe on a multi-panel node')
 
 
 class CanaryNode(server.Node):
     def __init__(self, config_dir, state_dir):
         super().__init__(config_dir, state_dir)
         config = json.loads((config_dir / 'native-canary.json').read_text())
+        if type(config.get('writer_fence_enabled', False)) is not bool:
+            raise ValueError('writer_fence_enabled must be boolean')
+        strict = config.get('native_panel_writer_ids', [])
+        panel_ids = set(config['mappings']) | set((config.get('pasarguard') or {}).get('mappings', {}))
+        if (not isinstance(strict, list) or len(strict) != len(set(strict)) or not set(strict) <= panel_ids or
+                (strict and config.get('writer_fence_enabled') is not True)):
+            raise ValueError('invalid fenced native panel writers')
+        strict = set(strict)
+        fence = Fence(state_dir / 'native-writer-fence.db') if config.get('writer_fence_enabled') is True else None
+        if fence is not None:
+            for panel in sorted(panel_ids):
+                fence.ensure(panel, 'panel' if panel in strict else 'controller')
         backend = MarzyarBackend(self, config['mappings'],
                                  identity_prefixes=config.get('identity_prefixes'),
-                                 authoritative_ttl=config.get('authoritative_ttl'))
+                                 authoritative_ttl=config.get('authoritative_ttl'), writer_fence=fence,
+                                 native_panel_writers=strict & set(config['mappings']))
         native_panels = config.get('native_usage_panels', [])
         if (not isinstance(native_panels, list) or len(native_panels) != len(set(native_panels))):
             raise ValueError('invalid native usage panels')
@@ -34,7 +56,7 @@ class CanaryNode(server.Node):
         if (not isinstance(excluded, list) or len(excluded) != len(set(excluded)) or
                 set(native_panels) != set(excluded)):
             raise ValueError('native usage requires explicit controller quota exclusions')
-        native_usage = NativeUsage(state_dir / 'native-usage.db', backend)
+        native_usage = NativeUsage(state_dir / 'native-usage.db', backend, cached_reads=True)
         backend.native_usage = native_usage
         self.native_usage = {panel: native_usage for panel in config['mappings']}
         marzyar_panels = set(native_panels) & set(config['mappings'])
@@ -63,22 +85,39 @@ class CanaryNode(server.Node):
         isolated = config.get('isolated_marzyar_endpoints') or {}
         if not isinstance(isolated, dict) or not set(isolated) <= set(config['mappings']):
             raise ValueError('invalid isolated Marzyar endpoints')
+        legacy_sources = set()
         for panel, endpoint in isolated.items():
             from marzyar_grpc import create_server as create_grpc_server
             filename = endpoint['certificate_file']
             if Path(filename).name != filename:
                 raise ValueError('invalid isolated certificate filename')
             ca = config_dir / filename
-            http_server = create_server(('0.0.0.0', endpoint['http_port']), adapter=adapter,
+            identities = {digest: value for digest, value in config['certificates'].items() if value == panel}
+            if len(identities) != 1:
+                raise ValueError('isolated Marzyar endpoint needs one panel certificate')
+            scoped_adapter = MarzyarREST(NativeIdentity(identities), backend)
+            http_server = create_server(('0.0.0.0', endpoint['http_port']), adapter=scoped_adapter,
                                         certificate=str(config_dir / 'marz-server.crt'),
                                         private_key=str(config_dir / 'marz-server.key'), client_ca=str(ca))
             threading.Thread(target=http_server.serve_forever, daemon=True).start()
+            sources = endpoint.get('native_client_source_ips')
+            validate_legacy_source_scope(panel_ids, panel, sources)
+            if sources is not None:
+                import ipaddress
+                if not isinstance(sources, list) or not sources:
+                    raise ValueError('native client source IPs must not be empty')
+                normalized = {str(ipaddress.ip_address(source)) for source in sources}
+                if len(normalized) != len(sources) or legacy_sources.intersection(normalized):
+                    raise ValueError('unmodified gRPC source IP must be unique to one panel')
+                legacy_sources.update(normalized)
             grpc_server = create_grpc_server(
-                f"0.0.0.0:{endpoint['grpc_port']}", identity=adapter.identity, backend=backend,
+                f"0.0.0.0:{endpoint['grpc_port']}", identity=scoped_adapter.identity, backend=backend,
                 certificate=(config_dir / 'marz-server.crt').read_bytes(),
                 private_key=(config_dir / 'marz-server.key').read_bytes(),
                 client_ca=ca.read_bytes(), controller_quota_enabled=True,
-                usage=native_usage, native_panels=marzyar_panels)
+                usage=native_usage, native_panels=marzyar_panels,
+                fixed_panel=panel if sources is not None else None,
+                allowed_sources=sources or ())
             grpc_server.start()
             self.isolated_servers.extend((http_server, grpc_server))
         pasar_options = config.get('pasarguard')
@@ -92,9 +131,10 @@ class CanaryNode(server.Node):
             spec.loader.exec_module(service)
             pasar_backend = PasarGuardBackend(self, pasar_options['mappings'],
                                              identity_prefixes=pasar_options.get('identity_prefixes'),
-                                             authoritative_ttl=pasar_options.get('authoritative_ttl'))
+                                             authoritative_ttl=pasar_options.get('authoritative_ttl'), writer_fence=fence,
+                                             native_panel_writers=strict & set(pasar_options['mappings']))
             pasar_panels = set(native_panels) & set(pasar_options['mappings'])
-            pasar_usage = NativeUsage(state_dir / 'native-usage.db', pasar_backend)
+            pasar_usage = NativeUsage(state_dir / 'native-usage.db', pasar_backend, cached_reads=True)
             pasar_backend.native_usage = pasar_usage
             self.native_usage.update({panel: pasar_usage for panel in pasar_options['mappings']})
             if set(self.native_backends) & set(pasar_options['mappings']):
@@ -104,6 +144,23 @@ class CanaryNode(server.Node):
                                            pasar_backend, service,
                                            controller_quota_enabled=pasar_options.get('controller_quota_enabled') is True,
                                            usage=pasar_usage, native_panels=pasar_panels)
+            isolated_pasar = pasar_options.get('isolated_endpoints') or {}
+            if not isinstance(isolated_pasar, dict) or not set(isolated_pasar) <= set(pasar_options['mappings']):
+                raise ValueError('invalid isolated PasarGuard endpoints')
+            for panel, endpoint in isolated_pasar.items():
+                if not isinstance(endpoint, dict) or set(endpoint) != {'http_port'} or type(endpoint['http_port']) is not int or not 1 <= endpoint['http_port'] <= 65535:
+                    raise ValueError('invalid PasarGuard endpoint port')
+                identities = {digest: value for digest, value in pasar_options['api_keys'].items() if value == panel}
+                if len(identities) != 1:
+                    raise ValueError('isolated PasarGuard endpoint needs one panel key')
+                scoped = PasarGuardREST(APIKeyIdentity(identities), pasar_backend, service,
+                                         controller_quota_enabled=pasar_options.get('controller_quota_enabled') is True,
+                                         usage=pasar_usage, native_panels=pasar_panels)
+                isolated_server = create_pasar_server(('0.0.0.0', endpoint['http_port']), adapter=scoped,
+                                    certificate=str(config_dir / 'native-server.crt'),
+                                    private_key=str(config_dir / 'native-server.key'))
+                threading.Thread(target=isolated_server.serve_forever, daemon=True).start()
+                self.isolated_servers.append(isolated_server)
             pasar_server = create_pasar_server(('0.0.0.0', 62054), adapter=pasar_adapter,
                                                certificate=str(config_dir / 'native-server.crt'),
                                                private_key=str(config_dir / 'native-server.key'))
@@ -126,9 +183,25 @@ class CanaryNode(server.Node):
         native_collectors = [(usage, panel, panel in native_panels)
                              for panel, usage in self.native_usage.items()]
         if native_collectors:
+            retention = config.get('native_replay_retention_days', 30)
+            if type(retention) is not int or not 1 <= retention <= 3650:
+                raise ValueError('invalid native replay retention')
             threading.Thread(target=self._collect_native_usage, args=(native_collectors,), daemon=True).start()
+            threading.Thread(target=self._prune_native_replay, args=(native_collectors, retention), daemon=True).start()
         if any(value.guard for value in set(self.native_backends.values())):
             threading.Thread(target=self._expire_native_leases, daemon=True).start()
+
+    def _prune_native_replay(self, collectors, retention_days):
+        # The pruning path cannot discard unconfirmed data. Bounded transactions
+        # keep it from competing with the 5-second collector on busy nodes.
+        while True:
+            time.sleep(60)
+            for collector, panel, _ in collectors:
+                try:
+                    collector.prune_replay(panel, retention_days=retention_days, limit=1000)
+                except Exception as error:
+                    print(f'native replay retention failed for {panel}: {type(error).__name__}',
+                          file=sys.stderr, flush=True)
 
     def _collect_native_usage(self, collectors):
         while True:
@@ -151,10 +224,13 @@ class CanaryNode(server.Node):
         core = self.core
         try:
             epoch = core.epoch
-            observed_at = time.time_ns() // 1_000_000
+            started_at = time.time_ns() // 1_000_000
             counters = core.user_counters()
+            observed_at = time.time_ns() // 1_000_000
             if core.epoch != epoch:
                 raise RuntimeError('shared Xray epoch changed while sampling')
+            if observed_at < started_at:
+                raise RuntimeError('node clock moved backwards while sampling')
             snapshot = (epoch, observed_at, counters)
         except Exception as error:
             print(f'native usage fleet sample failed: {type(error).__name__}', file=sys.stderr, flush=True)
@@ -193,10 +269,73 @@ class CanaryNode(server.Node):
         self.native_usage[panel].cancel_boundary(panel, payload['cutover_id'])
         return {'cancelled': True}
 
+    def native_reset_receipts(self, panel, *, after=0, limit=100):
+        if panel not in self.native_usage:
+            raise ValueError('native panel is not configured')
+        return self.native_usage[panel].reset_receipts(panel, after=after, limit=limit)
+
+    def native_reset_receipt_chunk(self, panel, receipt_id, index):
+        if panel not in self.native_usage:
+            raise ValueError('native panel is not configured')
+        return self.native_usage[panel].reset_receipt_chunk(panel, receipt_id, index)
+
+    def native_usage_replay_status(self, panel):
+        if panel not in self.native_usage:
+            raise ValueError('native panel is not configured')
+        return self.native_usage[panel].replay_status(panel)
+
+    def native_usage_replay(self, panel, start_ms, end_ms, *, limit=500, cursor=None):
+        if panel not in self.native_usage:
+            raise ValueError('native panel is not configured')
+        return self.native_usage[panel].replay_page(panel, start_ms, end_ms, limit=limit, cursor=cursor)
+
+    def confirm_native_usage_replay(self, panel, payload):
+        if panel not in self.native_usage:
+            raise ValueError('native panel is not configured')
+        if not isinstance(payload, dict) or set(payload) != {'consumer', 'before_ms', 'proof'}:
+            raise ValueError('invalid native replay confirmation')
+        return self.native_usage[panel].acknowledge_replay(panel, payload['consumer'], payload['before_ms'], payload['proof'])
+
+    def native_usage_totals(self, panel):
+        if panel not in self.native_usage:
+            raise ValueError('native panel is not configured')
+        return self.native_usage[panel].cumulative_snapshot(panel)
+
+    def native_usage_summary(self, panel):
+        if panel not in self.native_usage:
+            raise ValueError('native panel is not configured')
+        return self.native_usage[panel].cumulative_summary(panel)
+
     def native_quota_status(self, panel):
         if panel not in self.native_usage:
             raise ValueError('native panel is not configured')
-        return {'boundary': self.native_usage[panel].boundary_status(panel)}
+        return {'boundary': self.native_usage[panel].boundary_status(panel), 'replay_version': 2}
+
+    def native_writer_status(self, panel):
+        backend = self.native_backends.get(panel)
+        if backend is None or backend.writer_fence is None:
+            raise ValueError('native writer fencing is unavailable')
+        return backend.writer_fence.current(panel)
+
+    def native_projection(self, panel):
+        backend = self.native_backends.get(panel)
+        if backend is None:
+            raise ValueError('native panel is not configured')
+        return backend.projection_status(panel)
+
+    def transfer_native_writer(self, panel, payload):
+        backend = self.native_backends.get(panel)
+        if backend is None or backend.writer_fence is None:
+            raise ValueError('native writer fencing is unavailable')
+        if not isinstance(payload, dict) or set(payload) != {'owner', 'generation', 'new_owner'}:
+            raise ValueError('invalid native writer transfer')
+        if payload['owner'] not in ('controller', 'panel') or payload['new_owner'] not in ('controller', 'panel'):
+            raise ValueError('invalid native writer owner')
+        try:
+            generation = backend.writer_fence.transfer(panel, payload['owner'], payload['generation'], payload['new_owner'])
+        except StaleWriter as error:
+            raise server.Conflict('native writer ownership changed') from error
+        return {'owner': payload['new_owner'], 'generation': generation}
 
     def _expire_native_leases(self):
         import time

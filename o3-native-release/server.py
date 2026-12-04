@@ -9,6 +9,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from core import Core, CoreError
 from state import NAME, atomic_json, clients, normalize
@@ -199,10 +200,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self, method):
         node = self.server.node
-        if self.path == "/healthz" and method == "GET":
+        try:
+            target = urlsplit(self.path)
+        except ValueError:
+            return self.reply(400, {"error": "invalid request target"})
+        if target.scheme or target.netloc or target.fragment:
+            return self.reply(400, {"error": "invalid request target"})
+        path = target.path
+        if path == "/healthz" and not target.query and method == "GET":
             ready = node.ready()
             return self.reply(200 if ready else 503, {"ready": ready})
-        if self.path == "/v1/node/stats" and method == "GET":
+        if path == "/v1/node/stats" and not target.query and method == "GET":
             header = self.headers.get("Authorization", "")
             if not node.stats_token or not header.isascii() or not hmac.compare_digest(
                 header, "Bearer " + node.stats_token
@@ -212,13 +220,58 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, node.stats())
             except (CoreError, OSError):
                 return self.reply(503, {"ready": False})
-        parts = self.path.strip("/").split("/")
+        parts = path.strip("/").split("/")
         if len(parts) != 4 or parts[:2] != ["v1", "panels"]:
             return self.reply(404, {"error": "unknown endpoint"})
         panel, resource = parts[2:]
         if not node.authorized(panel, self.headers.get("Authorization", "")):
             return self.reply(401, {"error": "unauthorized"})
         try:
+            if method == "GET" and resource == "native-usage-replay":
+                values = parse_qs(target.query, keep_blank_values=True, strict_parsing=True, max_num_fields=4)
+                if (set(values) - {"start_ms", "end_ms", "limit", "cursor"} or
+                        not {"start_ms", "end_ms"} <= set(values) or any(len(v) != 1 for v in values.values())):
+                    raise ValueError("invalid replay query")
+                def number(name, default=None):
+                    value = values.get(name, [default])[0]
+                    if not isinstance(value, str) or not value.isascii() or not value.isdecimal() or len(value) > 19:
+                        raise ValueError("invalid replay number")
+                    return int(value)
+                operation = getattr(node, "native_usage_replay", None)
+                if operation is None:
+                    return self.reply(404, {"error": "native usage replay is unavailable"})
+                return self.reply(200, operation(panel, number("start_ms"), number("end_ms"),
+                                                  limit=number("limit", "500"),
+                                                  cursor=values.get("cursor", [None])[0]))
+            if method == "GET" and resource in ("native-reset-receipts", "native-reset-receipt-chunk"):
+                values = parse_qs(target.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+                allowed = {"after", "limit"} if resource == "native-reset-receipts" else {"receipt_id", "chunk"}
+                required = set() if resource == "native-reset-receipts" else allowed
+                if set(values) - allowed or not required <= set(values) or any(len(v) != 1 for v in values.values()):
+                    raise ValueError("invalid reset receipt query")
+                def receipt_number(name, default=None):
+                    value = values.get(name, [default])[0]
+                    if not isinstance(value, str) or not value.isascii() or not value.isdecimal() or len(value) > 19:
+                        raise ValueError("invalid reset receipt number")
+                    return int(value)
+                operation = getattr(node, "native_reset_receipts" if resource == "native-reset-receipts"
+                                    else "native_reset_receipt_chunk", None)
+                if operation is None:
+                    return self.reply(404, {"error": "native reset receipts are unavailable"})
+                if resource == "native-reset-receipts":
+                    return self.reply(200, operation(panel, after=receipt_number("after", "0"),
+                                                     limit=receipt_number("limit", "100")))
+                return self.reply(200, operation(panel, receipt_number("receipt_id"), receipt_number("chunk")))
+            if target.query:
+                return self.reply(404, {"error": "unknown endpoint"})
+            if method == "PUT" and resource == "native-usage-replay-confirm":
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 4096:
+                    return self.reply(413, {"error": "invalid request size"})
+                operation = getattr(node, "confirm_native_usage_replay", None)
+                if operation is None:
+                    return self.reply(404, {"error": "native usage replay is unavailable"})
+                return self.reply(200, operation(panel, json.loads(self.rfile.read(size))))
             if method == "PUT" and resource == "users":
                 size = int(self.headers.get("Content-Length", "0"))
                 if not 0 < size <= MAX_BODY:
@@ -231,11 +284,44 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(413, {"error": "invalid request size"})
                 node.repair_native(panel, json.loads(self.rfile.read(size)))
                 return self.reply(200, {"reconciled": True})
+            if method == "GET" and resource == "native-usage-replay-status":
+                operation = getattr(node, "native_usage_replay_status", None)
+                if operation is None:
+                    return self.reply(404, {"error": "native usage replay is unavailable"})
+                return self.reply(200, operation(panel))
+            if method == "GET" and resource == "native-usage-totals":
+                operation = getattr(node, "native_usage_totals", None)
+                if operation is None:
+                    return self.reply(404, {"error": "native usage totals are unavailable"})
+                return self.reply(200, operation(panel))
+            if method == "GET" and resource == "native-usage-summary":
+                operation = getattr(node, "native_usage_summary", None)
+                if operation is None:
+                    return self.reply(404, {"error": "native usage summary is unavailable"})
+                return self.reply(200, operation(panel))
             if method == "GET" and resource == "native-quota-status":
                 operation = getattr(node, "native_quota_status", None)
                 if operation is None:
                     return self.reply(404, {"error": "native quota is unavailable"})
                 return self.reply(200, operation(panel))
+            if method == "GET" and resource == "native-writer-status":
+                operation = getattr(node, "native_writer_status", None)
+                if operation is None:
+                    return self.reply(404, {"error": "native writer fencing is unavailable"})
+                return self.reply(200, operation(panel))
+            if method == "GET" and resource == "native-projection":
+                operation = getattr(node, "native_projection", None)
+                if operation is None:
+                    return self.reply(404, {"error": "native projection is unavailable"})
+                return self.reply(200, operation(panel))
+            if method == "PUT" and resource == "native-writer-transfer":
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= MAX_BODY:
+                    return self.reply(413, {"error": "invalid request size"})
+                operation = getattr(node, "transfer_native_writer", None)
+                if operation is None:
+                    return self.reply(404, {"error": "native writer fencing is unavailable"})
+                return self.reply(200, operation(panel, json.loads(self.rfile.read(size))))
             if method == "PUT" and resource in ("native-quota-prepare", "native-quota-activate", "native-quota-cancel"):
                 size = int(self.headers.get("Content-Length", "0"))
                 if not 0 < size <= MAX_BODY:

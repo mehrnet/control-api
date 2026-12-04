@@ -10,7 +10,10 @@ import json
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from state import NAME, normalize
+from writer_fence import StaleWriter
+from projection_digest import digest as projection_digest
 
 
 class StaleSnapshot(RuntimeError):
@@ -19,8 +22,10 @@ class StaleSnapshot(RuntimeError):
 
 class MarzyarBackend:
     def __init__(self, node, panel_mappings, *, identity_prefixes=None, timeout=8, interval=0.05,
-                 authoritative_ttl=None, clock=time.monotonic):
+                 authoritative_ttl=None, clock=time.monotonic, writer_fence=None, native_panel_writers=()):
         self.node = node
+        self.boot_id = uuid.uuid4().hex
+        self.writer_fence = writer_fence
         self.mappings = {}
         self.timeout, self.interval = timeout, interval
         self.locks = {panel: threading.Lock() for panel in panel_mappings}
@@ -36,6 +41,16 @@ class MarzyarBackend:
         if (not isinstance(self.ttl, dict) or set(self.ttl) - set(panel_mappings) or
                 any(type(value) is not int or not 30 <= value <= 900 for value in self.ttl.values())):
             raise ValueError('invalid native authoritative lease')
+        if (not isinstance(native_panel_writers, (list, tuple, set, frozenset)) or
+                any(not isinstance(panel, str) for panel in native_panel_writers) or
+                len(native_panel_writers) != len(set(native_panel_writers))):
+            raise ValueError('invalid native panel writer scopes')
+        self.native_panel_writers = frozenset(native_panel_writers)
+        if (self.native_panel_writers - set(panel_mappings) or self.native_panel_writers & set(self.ttl) or
+                (self.native_panel_writers and writer_fence is None)):
+            raise ValueError('native panel writers require distinct fenced scopes')
+        if writer_fence is not None and set(self.ttl) | self.native_panel_writers != set(panel_mappings):
+            raise ValueError('writer fencing requires guarded or native panel scopes')
         self.guard = {panel: {'boot': uuid.uuid4().hex, 'sequence': 0, 'lifecycle': 0,
                               'observations': {}, 'mutations': {}, 'applied': 0,
                               'deadline': 0.0, 'ack': None} for panel in self.ttl}
@@ -61,6 +76,15 @@ class MarzyarBackend:
             prefix = self.prefixes.get(panel, '')
             if not isinstance(prefix, str) or (prefix and not NAME.fullmatch(prefix)):
                 raise ValueError('invalid native identity prefix')
+
+    def _native_panel_mutation(self, panel):
+        """Fence stock native writes against controller writer ownership."""
+        if panel not in self.native_panel_writers:
+            return nullcontext()
+        authority = self.writer_fence.current(panel)
+        if authority['owner'] != 'panel':
+            raise StaleWriter('native panel does not own this user scope')
+        return self.writer_fence.mutation(panel, 'panel', authority['generation'])
 
     def _identity(self, panel, user_id):
         result = self.prefixes.get(panel, '') + user_id
@@ -103,7 +127,10 @@ class MarzyarBackend:
                 guard['observations'].pop(next(iter(guard['observations'])))
             sequence = self._next_guard_sequence(panel)
             guard['observations'][sequence] = now
-            return {'boot': guard['boot'], 'lifecycle': guard['lifecycle'], 'sequence': sequence}
+            result = {'boot': guard['boot'], 'lifecycle': guard['lifecycle'], 'sequence': sequence}
+            if self.writer_fence is not None:
+                result['authority'] = self.writer_fence.current(panel)
+            return result
         finally:
             self.locks[panel].release()
 
@@ -165,6 +192,21 @@ class MarzyarBackend:
                      for key, value in current.items()},
                     {key: list(value) for key, value in sources.items()})
 
+    def projection_status(self, panel):
+        """Describe a converged stock-panel snapshot without exposing users."""
+        if panel not in self.native_panel_writers:
+            raise ValueError('stock native panel scope required')
+        with self.locks[panel], self._native_panel_mutation(panel):
+            if not self.started(panel):
+                raise RuntimeError('native panel has not converged')
+            authority = self.writer_fence.current(panel)
+            users, sources = self._current(panel)
+            with self.node.lock:
+                revision = self.node.snapshots[panel]['revision']
+            result = projection_digest(list(users.values()), sources)
+            return {'boot_id': self.boot_id, 'generation': authority['generation'],
+                    'revision': revision, **result}
+
     def repair(self, panel, observed_revision, users, sources, *, direct=False):
         """Apply an authoritative projection only if no native event raced it.
 
@@ -172,14 +214,22 @@ class MarzyarBackend:
         retry on StaleSnapshot. The endpoint must be separately authenticated;
         this method alone does not grant another writer access.
         """
+        if panel in self.native_panel_writers:
+            raise ValueError('stock native panel owns this user scope')
         guarded = panel in self.guard
         if direct and not guarded:
             raise ValueError('direct panel reconciliation requires an authoritative lease')
         if not guarded and (type(observed_revision) is not int or observed_revision <= 0):
             raise ValueError('invalid observed revision')
-        if guarded and (not isinstance(observed_revision, dict) or
-                        set(observed_revision) != {'boot', 'lifecycle', 'sequence'}):
+        expected = {'boot', 'lifecycle', 'sequence'} | ({'authority'} if self.writer_fence else set())
+        if guarded and (not isinstance(observed_revision, dict) or set(observed_revision) != expected):
             raise ValueError('invalid authoritative observation')
+        if self.writer_fence:
+            authority = observed_revision.get('authority')
+            if (not guarded or not isinstance(authority, dict) or set(authority) != {'owner', 'generation'}
+                    or authority['owner'] not in ('controller', 'panel')
+                    or type(authority['generation']) is not int or authority['generation'] <= 0):
+                raise ValueError('invalid writer authority')
         requested = normalize({'revision': 1 if guarded else observed_revision, 'users': users},
                               self.node.allowed_tags(panel))['users']
         if not isinstance(sources, dict) or set(sources) != set(requested):
@@ -199,12 +249,20 @@ class MarzyarBackend:
         with self.locks[panel]:
             if not self.active[panel]:
                 raise RuntimeError('native panel has not started')
-            if guarded:
-                self._guarded_repair_locked(panel, observed_revision, requested, normalized_sources)
-                if direct:
-                    guard = self.guard[panel]
-                    self.direct_reconciled[panel] = (self.clock(), guard['lifecycle'], guard['applied'])
-                return
+            owner = 'panel' if direct else 'controller'
+            scope = (self.writer_fence.mutation(panel, owner, authority['generation'])
+                     if self.writer_fence else nullcontext())
+            try:
+                with scope:
+                    if guarded:
+                        self._guarded_repair_locked(panel, observed_revision, requested, normalized_sources)
+                        if direct:
+                            guard = self.guard[panel]
+                            generation = authority['generation'] if self.writer_fence else None
+                            self.direct_reconciled[panel] = (self.clock(), guard['lifecycle'], guard['applied'], generation)
+                        return
+            except StaleWriter as error:
+                raise StaleSnapshot('native writer ownership changed') from error
             with self.node.lock:
                 revision = self.node.snapshots.get(panel, {}).get('revision')
             if revision != observed_revision:
@@ -215,18 +273,29 @@ class MarzyarBackend:
                 self._replace_locked(panel, desired, normalized_sources, True)
 
     def direct_status(self, panel):
+        if panel in self.native_panel_writers:
+            if not self.locks[panel].acquire(blocking=False):
+                return None
+            try:
+                authority = self.writer_fence.current(panel)
+                return {'mode':'stock-native', 'current':bool(authority['owner'] == 'panel' and self.started(panel)),
+                        'writer_generation':authority['generation']}
+            finally:
+                self.locks[panel].release()
         if panel not in self.guard or not self.locks[panel].acquire(blocking=False):
             return None
         try:
             item = self.direct_reconciled.get(panel)
             if item is None:
                 return None
-            observed, lifecycle, applied = item
+            observed, lifecycle, applied, generation = item
             guard = self.guard[panel]
             age = self.clock() - observed
             current = (0 <= age < self.ttl[panel] and guard['lifecycle'] == lifecycle and
                        guard['applied'] == applied and self.clock() < guard['deadline'] and
                        not any(sequence > applied for sequence in guard['mutations'].values()))
+            if self.writer_fence:
+                current = current and self.writer_fence.current(panel) == {'owner': 'panel', 'generation': generation}
             return {'age_ms': max(0, int(age * 1000)), 'current': bool(current)}
         finally:
             self.locks[panel].release()
@@ -326,7 +395,7 @@ class MarzyarBackend:
                     return
 
     def _apply_batch(self, panel, batch):
-        with self.locks[panel]:
+        with self.locks[panel], self._native_panel_mutation(panel):
             if not self.active[panel]:
                 raise RuntimeError('native panel has not started')
             users, sources = self._current(panel)
@@ -372,7 +441,7 @@ class MarzyarBackend:
     def start(self, panel, config):
         # A concurrent incremental update must not be acknowledged while an
         # older start snapshot is being parsed and later replaces it.
-        with self.locks[panel]:
+        with self.locks[panel], self._native_panel_mutation(panel):
             self._start_locked(panel, config)
 
     def _start_locked(self, panel, config):
@@ -418,7 +487,7 @@ class MarzyarBackend:
             self._replace_locked(panel, users, sources, True)
 
     def stop(self, panel):
-        with self.locks[panel]:
+        with self.locks[panel], self._native_panel_mutation(panel):
             self._guard_lifecycle(panel)
             if panel in self.guard:
                 self._guarded_replace_locked(panel, {}, {}, False)

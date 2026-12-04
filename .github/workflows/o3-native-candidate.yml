@@ -1,7 +1,7 @@
 name: Build native shared-node candidate
 on:
   push:
-    branches: ["codex/o3-native-image-20261203"]
+    branches: ["codex/o3-native-image-20261205"]
 permissions:
   contents: read
   packages: write
