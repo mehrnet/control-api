@@ -43,10 +43,11 @@ class CanaryNode(server.Node):
         if fence is not None:
             for panel in sorted(panel_ids):
                 fence.ensure(panel, 'panel' if panel in strict else 'controller')
-        backend = MarzyarBackend(self, config['mappings'],
-                                 identity_prefixes=config.get('identity_prefixes'),
-                                 authoritative_ttl=config.get('authoritative_ttl'), writer_fence=fence,
-                                 native_panel_writers=strict & set(config['mappings']))
+        self.native_server = None
+        self.grpc_server = None
+        self.isolated_servers = []
+        self.native_usage = {}
+        self.native_backends = {}
         native_panels = config.get('native_usage_panels', [])
         if (not isinstance(native_panels, list) or len(native_panels) != len(set(native_panels))):
             raise ValueError('invalid native usage panels')
@@ -56,70 +57,75 @@ class CanaryNode(server.Node):
         if (not isinstance(excluded, list) or len(excluded) != len(set(excluded)) or
                 set(native_panels) != set(excluded)):
             raise ValueError('native usage requires explicit controller quota exclusions')
-        native_usage = NativeUsage(state_dir / 'native-usage.db', backend, cached_reads=True)
-        backend.native_usage = native_usage
-        self.native_usage = {panel: native_usage for panel in config['mappings']}
-        marzyar_panels = set(native_panels) & set(config['mappings'])
-        self.native_backends = {panel: backend for panel in config['mappings']}
-        adapter = MarzyarREST(NativeIdentity(config['certificates']), backend)
-        native = create_server(('0.0.0.0', 62052), adapter=adapter,
-                               certificate=str(config_dir / 'marz-server.crt'),
-                               private_key=str(config_dir / 'marz-server.key'),
-                               client_ca=str(config_dir / 'native-ca.crt'))
-        self.native_server = native
-        threading.Thread(target=native.serve_forever, daemon=True).start()
-        grpc_options = config.get('grpc')
-        if grpc_options:
-            from marzyar_grpc import create_server as create_grpc_server
-            grpc_server = create_grpc_server(
-                '0.0.0.0:62053', identity=adapter.identity, backend=backend,
-                certificate=(config_dir / 'marz-server.crt').read_bytes(),
-                private_key=(config_dir / 'marz-server.key').read_bytes(),
-                client_ca=(config_dir / 'native-ca.crt').read_bytes(),
-                controller_quota_enabled=grpc_options.get('controller_quota_enabled') is True,
-                usage=native_usage, native_panels=marzyar_panels,
-            )
-            grpc_server.start()
-            self.grpc_server = grpc_server
-        self.isolated_servers = []
-        isolated = config.get('isolated_marzyar_endpoints') or {}
-        if not isinstance(isolated, dict) or not set(isolated) <= set(config['mappings']):
-            raise ValueError('invalid isolated Marzyar endpoints')
-        legacy_sources = set()
-        for panel, endpoint in isolated.items():
-            from marzyar_grpc import create_server as create_grpc_server
-            filename = endpoint['certificate_file']
-            if Path(filename).name != filename:
-                raise ValueError('invalid isolated certificate filename')
-            ca = config_dir / filename
-            identities = {digest: value for digest, value in config['certificates'].items() if value == panel}
-            if len(identities) != 1:
-                raise ValueError('isolated Marzyar endpoint needs one panel certificate')
-            scoped_adapter = MarzyarREST(NativeIdentity(identities), backend)
-            http_server = create_server(('0.0.0.0', endpoint['http_port']), adapter=scoped_adapter,
-                                        certificate=str(config_dir / 'marz-server.crt'),
-                                        private_key=str(config_dir / 'marz-server.key'), client_ca=str(ca))
-            threading.Thread(target=http_server.serve_forever, daemon=True).start()
-            sources = endpoint.get('native_client_source_ips')
-            validate_legacy_source_scope(panel_ids, panel, sources)
-            if sources is not None:
-                import ipaddress
-                if not isinstance(sources, list) or not sources:
-                    raise ValueError('native client source IPs must not be empty')
-                normalized = {str(ipaddress.ip_address(source)) for source in sources}
-                if len(normalized) != len(sources) or legacy_sources.intersection(normalized):
-                    raise ValueError('unmodified gRPC source IP must be unique to one panel')
-                legacy_sources.update(normalized)
-            grpc_server = create_grpc_server(
-                f"0.0.0.0:{endpoint['grpc_port']}", identity=scoped_adapter.identity, backend=backend,
-                certificate=(config_dir / 'marz-server.crt').read_bytes(),
-                private_key=(config_dir / 'marz-server.key').read_bytes(),
-                client_ca=ca.read_bytes(), controller_quota_enabled=True,
-                usage=native_usage, native_panels=marzyar_panels,
-                fixed_panel=panel if sources is not None else None,
-                allowed_sources=sources or ())
-            grpc_server.start()
-            self.isolated_servers.extend((http_server, grpc_server))
+        if config['mappings']:
+            backend = MarzyarBackend(self, config['mappings'],
+                                     identity_prefixes=config.get('identity_prefixes'),
+                                     authoritative_ttl=config.get('authoritative_ttl'), writer_fence=fence,
+                                     native_panel_writers=strict & set(config['mappings']))
+            native_usage = NativeUsage(state_dir / 'native-usage.db', backend, cached_reads=True)
+            backend.native_usage = native_usage
+            self.native_usage = {panel: native_usage for panel in config['mappings']}
+            marzyar_panels = set(native_panels) & set(config['mappings'])
+            self.native_backends = {panel: backend for panel in config['mappings']}
+            adapter = MarzyarREST(NativeIdentity(config['certificates']), backend)
+            native = create_server(('0.0.0.0', 62052), adapter=adapter,
+                                   certificate=str(config_dir / 'marz-server.crt'),
+                                   private_key=str(config_dir / 'marz-server.key'),
+                                   client_ca=str(config_dir / 'native-ca.crt'))
+            self.native_server = native
+            threading.Thread(target=native.serve_forever, daemon=True).start()
+            grpc_options = config.get('grpc')
+            if grpc_options:
+                from marzyar_grpc import create_server as create_grpc_server
+                grpc_server = create_grpc_server(
+                    '0.0.0.0:62053', identity=adapter.identity, backend=backend,
+                    certificate=(config_dir / 'marz-server.crt').read_bytes(),
+                    private_key=(config_dir / 'marz-server.key').read_bytes(),
+                    client_ca=(config_dir / 'native-ca.crt').read_bytes(),
+                    controller_quota_enabled=grpc_options.get('controller_quota_enabled') is True,
+                    usage=native_usage, native_panels=marzyar_panels,
+                )
+                grpc_server.start()
+                self.grpc_server = grpc_server
+            self.isolated_servers = []
+            isolated = config.get('isolated_marzyar_endpoints') or {}
+            if not isinstance(isolated, dict) or not set(isolated) <= set(config['mappings']):
+                raise ValueError('invalid isolated Marzyar endpoints')
+            legacy_sources = set()
+            for panel, endpoint in isolated.items():
+                from marzyar_grpc import create_server as create_grpc_server
+                filename = endpoint['certificate_file']
+                if Path(filename).name != filename:
+                    raise ValueError('invalid isolated certificate filename')
+                ca = config_dir / filename
+                identities = {digest: value for digest, value in config['certificates'].items() if value == panel}
+                if len(identities) != 1:
+                    raise ValueError('isolated Marzyar endpoint needs one panel certificate')
+                scoped_adapter = MarzyarREST(NativeIdentity(identities), backend)
+                http_server = create_server(('0.0.0.0', endpoint['http_port']), adapter=scoped_adapter,
+                                            certificate=str(config_dir / 'marz-server.crt'),
+                                            private_key=str(config_dir / 'marz-server.key'), client_ca=str(ca))
+                threading.Thread(target=http_server.serve_forever, daemon=True).start()
+                sources = endpoint.get('native_client_source_ips')
+                validate_legacy_source_scope(panel_ids, panel, sources)
+                if sources is not None:
+                    import ipaddress
+                    if not isinstance(sources, list) or not sources:
+                        raise ValueError('native client source IPs must not be empty')
+                    normalized = {str(ipaddress.ip_address(source)) for source in sources}
+                    if len(normalized) != len(sources) or legacy_sources.intersection(normalized):
+                        raise ValueError('unmodified gRPC source IP must be unique to one panel')
+                    legacy_sources.update(normalized)
+                grpc_server = create_grpc_server(
+                    f"0.0.0.0:{endpoint['grpc_port']}", identity=scoped_adapter.identity, backend=backend,
+                    certificate=(config_dir / 'marz-server.crt').read_bytes(),
+                    private_key=(config_dir / 'marz-server.key').read_bytes(),
+                    client_ca=ca.read_bytes(), controller_quota_enabled=True,
+                    usage=native_usage, native_panels=marzyar_panels,
+                    fixed_panel=panel if sources is not None else None,
+                    allowed_sources=sources or ())
+                grpc_server.start()
+                self.isolated_servers.extend((http_server, grpc_server))
         pasar_options = config.get('pasarguard')
         if pasar_options:
             from identity import APIKeyIdentity
