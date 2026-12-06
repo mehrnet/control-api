@@ -68,25 +68,26 @@ class CanaryNode(server.Node):
             marzyar_panels = set(native_panels) & set(config['mappings'])
             self.native_backends = {panel: backend for panel in config['mappings']}
             adapter = MarzyarREST(NativeIdentity(config['certificates']), backend)
-            native = create_server(('0.0.0.0', 62052), adapter=adapter,
-                                   certificate=str(config_dir / 'marz-server.crt'),
-                                   private_key=str(config_dir / 'marz-server.key'),
-                                   client_ca=str(config_dir / 'native-ca.crt'))
-            self.native_server = native
-            threading.Thread(target=native.serve_forever, daemon=True).start()
-            grpc_options = config.get('grpc')
-            if grpc_options:
-                from marzyar_grpc import create_server as create_grpc_server
-                grpc_server = create_grpc_server(
-                    '0.0.0.0:62053', identity=adapter.identity, backend=backend,
-                    certificate=(config_dir / 'marz-server.crt').read_bytes(),
-                    private_key=(config_dir / 'marz-server.key').read_bytes(),
-                    client_ca=(config_dir / 'native-ca.crt').read_bytes(),
-                    controller_quota_enabled=grpc_options.get('controller_quota_enabled') is True,
-                    usage=native_usage, native_panels=marzyar_panels,
-                )
-                grpc_server.start()
-                self.grpc_server = grpc_server
+            if config.get('shared_marzyar_server', True):
+                native = create_server(('0.0.0.0', 62052), adapter=adapter,
+                                       certificate=str(config_dir / 'marz-server.crt'),
+                                       private_key=str(config_dir / 'marz-server.key'),
+                                       client_ca=str(config_dir / 'native-ca.crt'))
+                self.native_server = native
+                threading.Thread(target=native.serve_forever, daemon=True).start()
+                grpc_options = config.get('grpc')
+                if grpc_options:
+                    from marzyar_grpc import create_server as create_grpc_server
+                    grpc_server = create_grpc_server(
+                        '0.0.0.0:62053', identity=adapter.identity, backend=backend,
+                        certificate=(config_dir / 'marz-server.crt').read_bytes(),
+                        private_key=(config_dir / 'marz-server.key').read_bytes(),
+                        client_ca=(config_dir / 'native-ca.crt').read_bytes(),
+                        controller_quota_enabled=grpc_options.get('controller_quota_enabled') is True,
+                        usage=native_usage, native_panels=marzyar_panels,
+                    )
+                    grpc_server.start()
+                    self.grpc_server = grpc_server
             self.isolated_servers = []
             isolated = config.get('isolated_marzyar_endpoints') or {}
             if not isinstance(isolated, dict) or not set(isolated) <= set(config['mappings']):
@@ -184,22 +185,23 @@ class CanaryNode(server.Node):
                         usage=pasar_usage, native_panels=pasar_panels)
                     isolated_grpc.start()
                     self.isolated_servers.append(isolated_grpc)
-            pasar_server = create_pasar_server(('0.0.0.0', 62054), adapter=pasar_adapter,
-                                               certificate=str(config_dir / 'native-server.crt'),
-                                               private_key=str(config_dir / 'native-server.key'))
-            self.pasar_server = pasar_server
-            threading.Thread(target=pasar_server.serve_forever, daemon=True).start()
-            if pasar_options.get('grpc'):
-                from pasarguard_grpc import create_server as create_pasar_grpc
-                pasar_grpc = create_pasar_grpc(
-                    '0.0.0.0:62055', identity=pasar_adapter.identity, backend=pasar_backend,
-                    service=service, certificate=(config_dir / 'native-server.crt').read_bytes(),
-                    private_key=(config_dir / 'native-server.key').read_bytes(),
-                    controller_quota_enabled=pasar_options.get('controller_quota_enabled') is True,
-                    usage=pasar_usage, native_panels=pasar_panels,
-                )
-                pasar_grpc.start()
-                self.pasar_grpc = pasar_grpc
+            if pasar_options.get('shared_server', True):
+                pasar_server = create_pasar_server(('0.0.0.0', 62054), adapter=pasar_adapter,
+                                                   certificate=str(config_dir / 'native-server.crt'),
+                                                   private_key=str(config_dir / 'native-server.key'))
+                self.pasar_server = pasar_server
+                threading.Thread(target=pasar_server.serve_forever, daemon=True).start()
+                if pasar_options.get('grpc'):
+                    from pasarguard_grpc import create_server as create_pasar_grpc
+                    pasar_grpc = create_pasar_grpc(
+                        '0.0.0.0:62055', identity=pasar_adapter.identity, backend=pasar_backend,
+                        service=service, certificate=(config_dir / 'native-server.crt').read_bytes(),
+                        private_key=(config_dir / 'native-server.key').read_bytes(),
+                        controller_quota_enabled=pasar_options.get('controller_quota_enabled') is True,
+                        usage=pasar_usage, native_panels=pasar_panels,
+                    )
+                    pasar_grpc.start()
+                    self.pasar_grpc = pasar_grpc
         known_panels = set(self.native_backends)
         if set(native_panels) - known_panels:
             raise ValueError('unknown native usage panel')
@@ -328,6 +330,14 @@ class CanaryNode(server.Node):
         if panel not in self.native_usage:
             raise ValueError('native panel is not configured')
         return self.native_usage[panel].cumulative_summary(panel)
+
+    def billing_usage_summary(self, panel):
+        value = self.native_usage_summary(panel)
+        return {**value, 'resettable': False, 'counter_scope': 'billing'}
+
+    def billing_usage_totals(self, panel):
+        value = self.native_usage_totals(panel)
+        return {**value, 'resettable': False, 'counter_scope': 'billing'}
 
     def native_quota_status(self, panel):
         if panel not in self.native_usage:
