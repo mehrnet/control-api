@@ -20,9 +20,9 @@ from writer_fence import Fence, StaleWriter
 
 
 def validate_legacy_source_scope(panel_ids, panel, sources):
-    # A source IP cannot authenticate one panel when another tenant can share
-    # the same NAT or host. The unmodified gRPC compatibility mode is limited
-    # to a single tenant; multi-panel nodes require certificate authentication.
+    # A dedicated per-panel port is the identity in trusted-port mode (sources
+    # is None). If source IPs are supplied, they must uniquely identify the
+    # panel because a shared host/NAT cannot isolate panels by address alone.
     if sources is not None and set(panel_ids) != {panel}:
         raise ValueError('source-only native gRPC is unsafe on a multi-panel node')
 
@@ -107,6 +107,9 @@ class CanaryNode(server.Node):
                                             private_key=str(config_dir / 'marz-server.key'), client_ca=str(ca))
                 threading.Thread(target=http_server.serve_forever, daemon=True).start()
                 sources = endpoint.get('native_client_source_ips')
+                trusted_port = endpoint.get('trusted_port') is True
+                if trusted_port and sources is not None:
+                    raise ValueError('trusted_port and native_client_source_ips are mutually exclusive')
                 validate_legacy_source_scope(panel_ids, panel, sources)
                 if sources is not None:
                     import ipaddress
@@ -122,7 +125,7 @@ class CanaryNode(server.Node):
                     private_key=(config_dir / 'marz-server.key').read_bytes(),
                     client_ca=ca.read_bytes(), controller_quota_enabled=True,
                     usage=native_usage, native_panels=marzyar_panels,
-                    fixed_panel=panel if sources is not None else None,
+                    fixed_panel=panel if (sources is not None or trusted_port) else None,
                     allowed_sources=sources or ())
                 grpc_server.start()
                 self.isolated_servers.extend((http_server, grpc_server))

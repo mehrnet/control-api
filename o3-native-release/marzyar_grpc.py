@@ -1,8 +1,15 @@
-"""Experimental authenticated panel-scoped subset of the Xray gRPC API.
+"""Experimental panel-scoped subset of the Xray gRPC API.
 
-Requires the Marzyar Xray protocol modules and a gRPC client configured with
-its panel's certificate. Native usage is opt-in per panel; all other panels
-continue to use the controller quota writer.
+Two authentication modes are supported:
+
+* client-certificate mode (shared port) for clients that present the panel
+  certificate;
+* dedicated-port mode for stock Marzyar clients that do not present a client
+  certificate. The per-panel port selects the panel; an optional source-IP
+  allowlist can be supplied for operators that want it.
+
+Native usage is opt-in per panel; all other panels continue to use the
+controller quota writer.
 """
 
 import ssl
@@ -22,7 +29,10 @@ def panel_identity(context, identity, fixed_panel=None, allowed_sources=()):
         pem = context.auth_context().get('x509_pem_cert', [b''])[0]
         return identity.identify(ssl.PEM_cert_to_DER_cert(pem.decode('ascii')))
     # Stock Marzyar gRPC does not present its client certificate. A dedicated
-    # per-panel port may therefore only be used with a strict source-IP gate.
+    # per-panel port is the panel identity in that mode; an optional source-IP
+    # allowlist can add a network gate for operators that need one.
+    if not allowed_sources:
+        return fixed_panel
     peer = context.peer()
     if not peer.startswith('ipv4:'):
         raise PermissionError('native gRPC peer is not IPv4')
@@ -130,13 +140,15 @@ def create_server(address, *, identity, backend, certificate, private_key, clien
     if native_panels and (usage is None or not native_panels <= set(backend.mappings)):
         raise ValueError('native usage requires configured panel checkpoints')
     if fixed_panel is not None:
-        if fixed_panel not in backend.mappings or not isinstance(allowed_sources, (list, tuple)) or not allowed_sources:
-            raise ValueError('fixed panel requires explicit authorized source networks')
+        if fixed_panel not in backend.mappings:
+            raise ValueError('fixed panel is not configured')
+        if not isinstance(allowed_sources, (list, tuple)):
+            raise ValueError('authorized source networks must be a list')
         try:
             allowed_sources = tuple(ipaddress.ip_network(value, strict=True) for value in allowed_sources)
         except ValueError as exc:
             raise ValueError('invalid authorized native gRPC source') from exc
-        if any(network.version != 4 or network.prefixlen != 32 for network in allowed_sources):
+        if allowed_sources and any(network.version != 4 or network.prefixlen != 32 for network in allowed_sources):
             raise ValueError('native gRPC requires explicit IPv4 host addresses')
     elif allowed_sources:
         raise ValueError('source restrictions require a dedicated panel')
