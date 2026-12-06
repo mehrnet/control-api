@@ -157,7 +157,10 @@ class CanaryNode(server.Node):
             if not isinstance(isolated_pasar, dict) or not set(isolated_pasar) <= set(pasar_options['mappings']):
                 raise ValueError('invalid isolated PasarGuard endpoints')
             for panel, endpoint in isolated_pasar.items():
-                if not isinstance(endpoint, dict) or set(endpoint) != {'http_port'} or type(endpoint['http_port']) is not int or not 1 <= endpoint['http_port'] <= 65535:
+                if (not isinstance(endpoint, dict) or set(endpoint) not in ({'http_port'}, {'http_port', 'grpc_port'})
+                        or type(endpoint['http_port']) is not int or not 1 <= endpoint['http_port'] <= 65535
+                        or ('grpc_port' in endpoint and (type(endpoint['grpc_port']) is not int
+                                                        or not 1 <= endpoint['grpc_port'] <= 65535))):
                     raise ValueError('invalid PasarGuard endpoint port')
                 identities = {digest: value for digest, value in pasar_options['api_keys'].items() if value == panel}
                 if len(identities) != 1:
@@ -170,6 +173,17 @@ class CanaryNode(server.Node):
                                     private_key=str(config_dir / 'native-server.key'))
                 threading.Thread(target=isolated_server.serve_forever, daemon=True).start()
                 self.isolated_servers.append(isolated_server)
+                if 'grpc_port' in endpoint:
+                    from pasarguard_grpc import create_server as create_pasar_grpc
+                    isolated_grpc = create_pasar_grpc(
+                        f"0.0.0.0:{endpoint['grpc_port']}", identity=APIKeyIdentity(identities),
+                        backend=pasar_backend, service=service,
+                        certificate=(config_dir / 'native-server.crt').read_bytes(),
+                        private_key=(config_dir / 'native-server.key').read_bytes(),
+                        controller_quota_enabled=pasar_options.get('controller_quota_enabled') is True,
+                        usage=pasar_usage, native_panels=pasar_panels)
+                    isolated_grpc.start()
+                    self.isolated_servers.append(isolated_grpc)
             pasar_server = create_pasar_server(('0.0.0.0', 62054), adapter=pasar_adapter,
                                                certificate=str(config_dir / 'native-server.crt'),
                                                private_key=str(config_dir / 'native-server.key'))
