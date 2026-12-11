@@ -1,0 +1,31 @@
+# PadidVPN HTTPS origin behind the vpn-api.padid.net Worker.
+#
+# DNS: origin-vpn-api.padid.net A 85.17.146.101 (DNS-only)
+# The Worker forwards /api/* and /hooks/* to this site.
+# Requests must carry the origin key or they get 404.
+#
+# The key below is the value stored in /etc/padidvpn/secrets/origin-key and in
+# the Worker secret binding PADID_VPN_ORIGIN_KEY.
+
+https://origin-vpn-api.padid.net {
+	@origin header X-Padid-VPN-Origin-Key __ORIGIN_KEY__
+	handle @origin {
+		@api path /api/*
+		handle @api {
+			reverse_proxy 127.0.0.1:4176
+		}
+		@hooks path /hooks/mehrgateway/panelowners /hooks/autobank/panelowners/*
+		handle @hooks {
+			request_body {
+				max_size 64KB
+			}
+			reverse_proxy 127.0.0.1:48903
+		}
+		handle {
+			respond 404
+		}
+	}
+	handle {
+		respond 404
+	}
+}

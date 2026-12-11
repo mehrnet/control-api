@@ -1,0 +1,15 @@
+[Unit]
+Description=PadidVPN PostgreSQL
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sh -c "/usr/bin/docker inspect padidvpn-postgres >/dev/null 2>&1 || /usr/bin/docker run -d --name padidvpn-postgres --restart unless-stopped --env-file /etc/padidvpn/postgres.env -v /var/lib/padidvpn/postgres:/var/lib/postgresql/data -p 127.0.0.1:5433:5432 postgres:17-bookworm"
+ExecStart=/usr/bin/docker start padidvpn-postgres
+ExecStop=/usr/bin/docker stop padidvpn-postgres
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target

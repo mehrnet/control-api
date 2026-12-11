@@ -51,7 +51,6 @@ def render(routes: list[dict]) -> str:
              '    location = /_health { return 200 "ok\\n"; }',
              '    location / { return 404; }']
     seen = set()
-    upstreams = {}
     for route in sorted(routes, key=lambda row: row['path']):
         path = route['path']; validate_path(path)
         if path in seen:
@@ -63,22 +62,13 @@ def render(routes: list[dict]) -> str:
         port = int(route['port'])
         if not 1024 <= port <= 65535:
             raise ValueError('invalid backend port')
-        name = 'o3_' + str(address).replace('.', '_') + '_' + str(port)
-        upstreams[name] = f'{address}:{port}'
-        lines += [f'    location ^~ {path} {{', f'      proxy_pass http://{name};',
+        lines += [f'    location ^~ {path} {{', f'      proxy_pass http://{address}:{port};',
                   '      proxy_http_version 1.1;', '      proxy_set_header Connection "";',
                   '      proxy_set_header Host $host;',
                   '      proxy_request_buffering off;', '      proxy_buffering off;',
                   '      proxy_cache off;', '      proxy_next_upstream off;',
                   '      proxy_connect_timeout 5s;', '      proxy_read_timeout 3600s;',
                   '      proxy_send_timeout 3600s;', '    }']
-    groups = []
-    for name, address in sorted(upstreams.items()):
-        groups += [f'  upstream {name} {{', f'    server {address};',
-                   '    keepalive 16;', '    keepalive_requests 1000;',
-                   '    keepalive_timeout 60s;', '  }']
-    server_index = lines.index('  server {')
-    lines[server_index:server_index] = groups
     return '\n'.join(lines + ['  }', '}', ''])
 
 

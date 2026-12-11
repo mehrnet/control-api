@@ -21,7 +21,7 @@ from .egress import normalize_egress, resolve_bindings
 from .topology import DEFAULT_CELL_ID, DEFAULT_CLUSTER_ID
 from .postgres_compat import PostgresConnection, create_pool
 from .zone_policy import edge_eligible
-from . import access_evidence
+from . import access_evidence, host_inventory
 
 
 RECONCILIATION_LANES = ("edge", "node", "recovery", "panel", "maintenance")
@@ -368,7 +368,8 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if initialize_schema:
             self.init()
-            self.init_hop()
+            if not self.is_postgres:
+                self.init_hop()
             # Capture route payloads already rendered on disk before a future
             # reconciliation can replace them. Blue/green replicas may start at
             # once; content hashes and the unique constraint make this idempotent.
@@ -630,7 +631,6 @@ class Store:
         if self.is_postgres:
             with self.connect() as db:
                 self._serialize_schema_init(db)
-                access_evidence.initialize(db)
                 from .zone_dns_schema import migrate_record_identity
                 migrate_record_identity(db, postgres=True)
                 missing = [table for table in ("scans", "panel_registry", "o3_zones") if not db.execute(
@@ -641,6 +641,7 @@ class Store:
                     raise RuntimeError(
                         "PostgreSQL O3 schema is incomplete: " + ", ".join(missing)
                     )
+                host_inventory.initialize(db, postgres=True)
                 ensure_public_ids(db, "panel_registry", "panel_id")
                 # Introspect before DDL. PostgreSQL takes ACCESS EXCLUSIVE even
                 # for ALTER ... IF NOT EXISTS; repeatedly issuing no-op ALTERs
@@ -793,7 +794,6 @@ class Store:
                            updated_at TEXT NOT NULL
                        )"""
                 )
-                self._ensure_access_dest_partitions(db)
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS panel_inventory_heads (
                            panel_id TEXT PRIMARY KEY,
@@ -2918,6 +2918,7 @@ class Store:
                     ON traffic_meter_totals(panel_id,zone_id,backend_id);
                 """
             )
+            host_inventory.initialize(db, postgres=False)
             from .zone_dns_schema import migrate_record_identity
             migrate_record_identity(db, postgres=self.is_postgres)
             if not self.is_postgres:
@@ -3482,7 +3483,12 @@ class Store:
         accepted = 0
         db = connection
         if db is not None:
-            for item in payload.get("counters") or []:
+            counters = payload.get("counters") or []
+            if counters and self.is_postgres:
+                # Agent pushes and the CDN receiver share panel totals. Take
+                # the same transaction lock before updating any meter rows.
+                db.execute("SELECT pg_advisory_xact_lock(hashtext('cdn-metering-panel-totals'))")
+            for item in counters:
                 meter_id = str(item.get("meter_id") or "")
                 panel_id = str(item.get("panel_id") or "")
                 if not meter_id or not panel_id:
@@ -4044,6 +4050,8 @@ class Store:
             ("nodes", None),
             ("inbounds", None),
             ("hosts", None),
+            ("host_inventory_refs", None),
+            ("host_inventory_revisions", None),
             ("changes", "created_at"),
             ("zone_telemetry_samples", "collected_at_ms"),
             ("traffic_meter_raw", "collected_at_ms"),
@@ -4076,6 +4084,10 @@ class Store:
         measured_at = utc_now()
         measurements: list[tuple[str, str, int, int, str | None, str | None]] = []
         for database_name, specs in self._STORAGE_TABLES.items():
+            if self.is_postgres:
+                specs = tuple(spec for spec in specs if not spec[0].startswith("access_log_"))
+                if not specs:
+                    continue
             connector = self.connect_hop if database_name == "hop" else self.connect
             path = self.hop_path if database_name == "hop" else self.path
             with connector() as source:
@@ -4100,11 +4112,11 @@ class Store:
                     except sqlite3.OperationalError:
                         pass
                 for table_name, time_column in specs:
-                    source_table = (
-                        "access_log_hourly_dest_v2"
-                        if self.is_postgres and table_name == "access_log_hourly_dest"
-                        else table_name
-                    )
+                    if self.is_postgres and table_name not in statistics:
+                        # The control product has dropped legacy VPN tables;
+                        # pg_stat_user_tables only lists tables that exist.
+                        continue
+                    source_table = table_name
                     if time_column:
                         # SQLite's MIN/MAX endpoint optimization applies to
                         # one aggregate at a time. Combining both can scan the
@@ -4227,15 +4239,21 @@ class Store:
                    )""",
                 (certificate_cutoff, keep, limit),
             ).rowcount
-            panel_evidence = db.execute(
-                """DELETE FROM panel_evidence_events WHERE id IN (
-                     SELECT id FROM panel_evidence_events
-                     WHERE created_at<? AND id NOT IN (
-                       SELECT id FROM panel_evidence_events ORDER BY id DESC LIMIT ?
-                     ) ORDER BY created_at,id LIMIT ?
-                   )""",
-                (panel_evidence_cutoff, max(keep, 5000), limit),
-            ).rowcount
+            if db.execute(
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema=current_schema() AND table_name='panel_evidence_events'"
+            ).fetchone():
+                panel_evidence = db.execute(
+                    """DELETE FROM panel_evidence_events WHERE id IN (
+                         SELECT id FROM panel_evidence_events
+                         WHERE created_at<? AND id NOT IN (
+                           SELECT id FROM panel_evidence_events ORDER BY id DESC LIMIT ?
+                         ) ORDER BY created_at,id LIMIT ?
+                       )""",
+                    (panel_evidence_cutoff, max(keep, 5000), limit),
+                ).rowcount
+            else:
+                panel_evidence = 0
         return {
             "notification_delivery_logs": int(notifications),
             "certificate_events": int(certificates),
@@ -4248,6 +4266,18 @@ class Store:
         detailed_cutoff = datetime.now(timezone.utc) - timedelta(hours=max(24, detailed_hours))
         archive_cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, archive_days))
         with self.connect() as db:
+            if not db.execute(
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema=current_schema() AND table_name='scans'"
+            ).fetchone():
+                return {"scans": 0, "inventory_rows": 0}
+            host_inventory.serialize_writes(db, postgres=self.is_postgres)
+            if self.is_postgres and db.execute(
+                "SELECT 1 FROM controller_settings WHERE setting_key='inventory_host_reclaim'"
+            ).fetchone():
+                # The conversion verifies each source generation before the
+                # shared legacy table can be reclaimed.
+                return {"scans": 0, "inventory_rows": 0}
             rows = db.execute(
                 """SELECT s.id FROM scans s
                    WHERE s.finished_at IS NOT NULL AND s.started_at < ?
@@ -4263,6 +4293,7 @@ class Store:
                      AND s.id NOT IN (SELECT coalesce(source_scan_id,-1) FROM zone_plan_state)
                      AND s.id NOT IN (SELECT coalesce(trigger_scan_id,-1) FROM panel_version_state)
                      AND s.id NOT IN (SELECT coalesce(last_acknowledged_scan_id,-1) FROM panel_version_state)
+                     AND s.id NOT IN (SELECT coalesce(source_scan_id,-1) FROM panel_inventory_heads)
                    ORDER BY s.id LIMIT ?""",
                 (detailed_cutoff.isoformat(), archive_cutoff.isoformat(),
                  archive_cutoff.isoformat(), max(1, int(batch_size))),
@@ -4271,7 +4302,7 @@ class Store:
             if not ids:
                 return {"scans": 0, "inventory_rows": 0}
             placeholders = ",".join("?" for _ in ids)
-            removed = 0
+            removed = host_inventory.prune(db, ids)
             for table in (
                 "panel_snapshots", "nodes", "inbounds", "hosts", "egress_outbounds",
                 "egress_targets", "inbound_egress_bindings", "changes",
@@ -4443,10 +4474,52 @@ class Store:
         """Deduplicate one ordered agent batch and atomically add minute counters."""
         if (not events and not allow_empty) or first_sequence <= 0 or last_sequence < first_sequence:
             raise ValueError("invalid or empty access-log batch")
-        evidence_settings = self.access_log_settings()
+        for attempt in range(3):
+            try:
+                return self._ingest_access_log_batch(
+                    zone_id, instance_id, boot_id, events, first_sequence, last_sequence, received_at_ms
+                )
+            except Exception as exc:
+                # PostgreSQL has rolled back the cursor and all aggregates.
+                # Re-enter the transaction so retries still pass deduplication.
+                if not self.is_postgres or getattr(exc, "sqlstate", None) != "40P01" or attempt == 2:
+                    raise
+                logging.getLogger(__name__).warning(
+                    "retrying access log transaction after deadlock zone_id=%s sequence=%s",
+                    zone_id, last_sequence,
+                )
+                time.sleep(0.05 * (2 ** attempt))
+
+    def ingest_access_log_group(self, batches: list[tuple]) -> None:
+        """Commit up to two ordered batches from one stream together."""
+        if self.is_postgres:
+            raise RuntimeError("PostgreSQL access replay is retired")
+        if not 1 <= len(batches) <= 2 or any(b[:3] != batches[0][:3] for b in batches):
+            raise ValueError("invalid access log write group")
+        if len(batches) == 2 and batches[0][5] >= batches[1][4]:
+            raise ValueError("overlapping access log write group")
+
+        settings = self.access_log_settings()
+        hops = []
+        reservations = []
+        with self.connect() as db:
+            for batch in batches:
+                self._ingest_access_log_batch(*batch, connection=db, settings=settings,
+                                              deferred_hops=hops, reservations=reservations)
+            access_evidence.reserve(db, sum(reservations), int(settings["evidence_max_rows"]))
+        for args in hops:
+            self._write_access_hops(*args)
+
+    def _ingest_access_log_batch(self, zone_id: str, instance_id: str, boot_id: str,
+                                 events: list[dict[str, Any]], first_sequence: int,
+                                 last_sequence: int, received_at_ms: int, *, connection=None,
+                                 settings=None, deferred_hops=None, reservations=None) -> dict[str, Any]:
+        if self.is_postgres:
+            raise RuntimeError("PostgreSQL access replay is retired")
+        evidence_settings = self.access_log_settings() if settings is None else settings
         evidence_enabled = evidence_settings["evidence_enabled"]
         evidence_inserted = 0
-        with self.connect() as db:
+        with (self.connect() if connection is None else nullcontext(connection)) as db:
             if self.is_postgres:
                 # Blue/green replicas can briefly receive retries at the same
                 # time. Serialize only this node's cursor across processes;
@@ -4554,8 +4627,6 @@ class Store:
                     hop_value[0] += max(1, int(event.get("count") or 1))
                     hop_value[1] = min(hop_value[1], observed)
                     hop_value[2] = max(hop_value[2], observed)
-            access_evidence.reserve(db, evidence_inserted,
-                                    int(evidence_settings["evidence_max_rows"]))
             destination_table = self._access_dest_table()
             db.executemany(
                 f"""INSERT INTO {destination_table}
@@ -4600,17 +4671,17 @@ class Store:
                      edge_attempts=access_log_panel_hourly.edge_attempts+excluded.edge_attempts,
                      first_seen_ms=min(access_log_panel_hourly.first_seen_ms,excluded.first_seen_ms),
                      last_seen_ms=max(access_log_panel_hourly.last_seen_ms,excluded.last_seen_ms)""",
-                [key + tuple(value) for key, value in panel_counters.items()],
+                [key + tuple(panel_counters[key]) for key in sorted(panel_counters)],
             )
             db.executemany(
                 """INSERT OR IGNORE INTO access_log_panel_user_hourly
                    (hour_ms,panel_id,user_key) VALUES (?,?,?)""",
-                panel_users,
+                sorted(panel_users),
             )
             db.executemany(
                 """INSERT OR IGNORE INTO access_log_panel_source_hourly
                    (hour_ms,panel_id,source_ip) VALUES (?,?,?)""",
-                panel_sources,
+                sorted(panel_sources),
             )
             db.execute(
                 """INSERT INTO access_log_ingest_cursors
@@ -4620,41 +4691,56 @@ class Store:
                    last_received_at_ms=excluded.last_received_at_ms""",
                 (zone_id, instance_id, boot_id, last_sequence, received_at_ms),
             )
+            if reservations is None:
+                access_evidence.reserve(db, evidence_inserted,
+                                        int(evidence_settings["evidence_max_rows"]))
+            else:
+                reservations.append(evidence_inserted)
+        if hop_counters:
+            args = (hop_counters, zone_id, instance_id, boot_id, first_sequence, last_sequence)
+            if deferred_hops is None:
+                self._write_access_hops(*args)
+            else:
+                deferred_hops.append(args)
+        return {"accepted": accepted, "duplicate": False,
+                "ack_sequence": last_sequence, "gap": gap}
+
+    def _write_access_hops(self, hop_counters, zone_id, instance_id, boot_id,
+                           first_sequence, last_sequence) -> None:
         # Correlation samples are explicitly best-effort and short-lived. They
         # use a separate writer so a slow tuple index can never delay the
         # durable aggregate/cursor transaction above or cause agent retries.
-        if hop_counters:
-            try:
-                with self.connect_hop() as hop:
-                    hop.executemany(
-                        """INSERT INTO access_log_hop_5s
-                           (bucket_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
-                            source_ip,source_port,public_port,translated_source_port,
-                            destination,destination_port,network,outcome,
-                            connection_count,first_seen_ms,last_seen_ms)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                           ON CONFLICT(
-                             bucket_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
-                             source_ip,source_port,public_port,translated_source_port,
-                             destination,destination_port,network,outcome
-                           ) DO UPDATE SET
-                             connection_count=access_log_hop_5s.connection_count+excluded.connection_count,
-                             first_seen_ms=min(access_log_hop_5s.first_seen_ms,excluded.first_seen_ms),
-                             last_seen_ms=max(access_log_hop_5s.last_seen_ms,excluded.last_seen_ms)""",
-                        [key + tuple(value) for key, value in hop_counters.items()],
-                    )
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "access hop evidence write failed zone_id=%s instance_id=%s "
-                    "boot_id=%s first_sequence=%s last_sequence=%s",
-                    zone_id, instance_id, boot_id, first_sequence, last_sequence)
-        return {"accepted": accepted, "duplicate": False,
-                "ack_sequence": last_sequence, "gap": gap}
+        try:
+            with self.connect_hop() as hop:
+                hop.executemany(
+                    """INSERT INTO access_log_hop_5s
+                       (bucket_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                        source_ip,source_port,public_port,translated_source_port,
+                        destination,destination_port,network,outcome,
+                        connection_count,first_seen_ms,last_seen_ms)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(
+                         bucket_ms,zone_id,panel_id,container_name,user_key,inbound_tag,
+                         source_ip,source_port,public_port,translated_source_port,
+                         destination,destination_port,network,outcome
+                       ) DO UPDATE SET
+                         connection_count=access_log_hop_5s.connection_count+excluded.connection_count,
+                         first_seen_ms=min(access_log_hop_5s.first_seen_ms,excluded.first_seen_ms),
+                         last_seen_ms=max(access_log_hop_5s.last_seen_ms,excluded.last_seen_ms)""",
+                    [key + tuple(value) for key, value in hop_counters.items()],
+                )
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "access hop evidence write failed zone_id=%s instance_id=%s "
+                "boot_id=%s first_sequence=%s last_sequence=%s",
+                zone_id, instance_id, boot_id, first_sequence, last_sequence)
 
     def compile_access_logs(self, now_ms: int | None = None,
                             retention_hours: int | None = None,
                             check_quota: bool = True) -> dict[str, int | bool]:
         """Fold closed minute buckets into hourly/daily rows and enforce retention."""
+        if self.is_postgres:
+            raise RuntimeError("PostgreSQL access log compilation is retired")
         now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
         settings = self.access_log_settings()
         retention_hours = int(retention_hours or settings["retention_hours"])
@@ -5046,53 +5132,8 @@ class Store:
         )
         with self.connect() as db:
             if self.is_postgres:
-                estimates = {
-                    str(row[0]): max(0, int(row[1] or 0))
-                    for row in db.execute(
-                        """SELECT CASE
-                                 WHEN relname LIKE 'access_log_hourly_dest_v2_p%'
-                                   THEN 'access_log_hourly_dest_v2'
-                                 ELSE relname END AS logical_name,
-                               sum(n_live_tup)::bigint
-                           FROM pg_stat_user_tables
-                           WHERE relname LIKE 'access_log_%'
-                           GROUP BY logical_name"""
-                    ).fetchall()
-                }
-                sizes = {
-                    str(row[0]): int(row[1] or 0)
-                    for row in db.execute(
-                        """SELECT CASE
-                                 WHEN child.relname LIKE 'access_log_hourly_dest_v2_p%'
-                                   THEN 'access_log_hourly_dest_v2'
-                                 ELSE child.relname END AS logical_name,
-                               sum(pg_total_relation_size(child.oid))::bigint
-                           FROM pg_class child
-                           JOIN pg_namespace namespace ON namespace.oid=child.relnamespace
-                           WHERE namespace.nspname=current_schema()
-                             AND child.relname LIKE 'access_log_%'
-                             AND child.relkind IN ('r','p')
-                           GROUP BY logical_name"""
-                    ).fetchall()
-                }
-                estimates["access_log_hourly_dest"] = estimates.get(
-                    "access_log_hourly_dest_v2", 0
-                )
-                sizes["access_log_hourly_dest"] = sizes.get(
-                    "access_log_hourly_dest_v2", 0
-                )
-                partition_names = [str(row[0]) for row in db.execute(
-                    """SELECT child.relname FROM pg_inherits inheritance
-                       JOIN pg_class parent ON parent.oid=inheritance.inhparent
-                       JOIN pg_class child ON child.oid=inheritance.inhrelid
-                       WHERE parent.relname='access_log_hourly_dest_v2'
-                       ORDER BY child.relname"""
-                ).fetchall()]
-                legacy_exists = bool(db.execute(
-                    """SELECT 1 FROM information_schema.tables
-                       WHERE table_schema=current_schema()
-                         AND table_name='access_log_hourly_dest'"""
-                ).fetchone())
+                value = {**self.access_archive().coverage(), "rows": {}, "bytes": {},
+                         "exact": False, "measured_at": measured_at}
             else:
                 estimates = {}
                 try:
@@ -5107,20 +5148,20 @@ class Store:
                 sizes = {}
                 partition_names = []
                 legacy_exists = False
-            latest = db.execute(
-                "SELECT max(last_received_at_ms) FROM access_log_ingest_cursors"
-            ).fetchone()[0]
-            value = {
-                "rows": {table: estimates.get(table) for table in tables},
-                "bytes": {table: sizes.get(table) for table in tables},
-                "last_received_at_ms": int(latest) if latest is not None else None,
-                "partition_count": len(partition_names),
-                "oldest_partition": partition_names[0] if partition_names else None,
-                "newest_partition": partition_names[-1] if partition_names else None,
-                "legacy_table_present": legacy_exists,
-                "exact": False,
-                "measured_at": measured_at,
-            }
+                latest = db.execute(
+                    "SELECT max(last_received_at_ms) FROM access_log_ingest_cursors"
+                ).fetchone()[0]
+                value = {
+                    "rows": {table: estimates.get(table) for table in tables},
+                    "bytes": {table: sizes.get(table) for table in tables},
+                    "last_received_at_ms": int(latest) if latest is not None else None,
+                    "partition_count": len(partition_names),
+                    "oldest_partition": partition_names[0] if partition_names else None,
+                    "newest_partition": partition_names[-1] if partition_names else None,
+                    "legacy_table_present": legacy_exists,
+                    "exact": False,
+                    "measured_at": measured_at,
+                }
             queue_rows = db.execute(
                 """SELECT lane,status,count(*) AS total,
                           min(CASE WHEN status='pending' THEN available_at_ms END)
@@ -5201,7 +5242,7 @@ class Store:
             if latest_scan:
                 scan_id = int(latest_scan["id"])
                 for table, key in (("panel_snapshots", "panels"), ("nodes", "nodes"),
-                                   ("inbounds", "inbounds"), ("hosts", "hosts")):
+                                   ("inbounds", "inbounds"), ("inventory_hosts", "hosts")):
                     inventory_rows[key] = int(db.execute(
                         f"SELECT count(*) FROM {table} WHERE scan_id=?", (scan_id,)
                     ).fetchone()[0] or 0)
@@ -5358,8 +5399,16 @@ class Store:
             return None
         return value if isinstance(value, dict) else None
 
+    def access_archive(self):
+        from .access_archive import archive_at
+        return archive_at(self.path.parent / "access-raw")
+
     def access_log_status(self) -> dict[str, Any]:
         settings = self.access_log_settings()
+        if self.is_postgres:
+            archive = self.access_archive().coverage()
+            return {**archive, "settings": settings, "rows": {}, "row_counts_exact": False,
+                    "counter_measured_at": None, "table_bytes": {}, "hop_storage_bytes": 0}
         retained = self.operational_counter("access_logs")
         with self.connect() as db:
             # The destination table is intentionally high-cardinality and
@@ -5408,6 +5457,8 @@ class Store:
                               limit: int = 200) -> dict[str, Any]:
         """Return compact destination counters for one panel without raw events."""
         limit = max(1, min(int(limit), 500))
+        if self.is_postgres:
+            return self.access_archive().panel_activity(self, panel_id, since_ms=since_ms, limit=limit)
         hour_ms = 3_600_000
         hourly_since = (int(since_ms) // hour_ms) * hour_ms
         fetch_limit = min(2000, max(400, limit * 4))
@@ -5448,6 +5499,27 @@ class Store:
                    ORDER BY hour_ms DESC,first_seen_ms DESC LIMIT ?""",
                 (panel_id, hourly_since, int(since_ms), fetch_limit),
             ).fetchall()]
+        with self.connect_hop() as db:
+            # The raw tuple buffer is bounded by both retention and this query.
+            # Correlation happens in memory: an SQL self-join/window over even
+            # 8k tuples produced millions of candidates and blocked the panel
+            # modal for 10–25 seconds.
+            hop_rows = [dict(row) for row in db.execute(
+                """SELECT bucket_ms,zone_id,user_key,inbound_tag,source_ip,
+                          source_port,public_port,translated_source_port,
+                          destination,destination_port,network,outcome,
+                          connection_count,first_seen_ms,last_seen_ms
+                   FROM access_log_hop_5s
+                   WHERE panel_id=? AND bucket_ms>=?
+                   ORDER BY bucket_ms DESC LIMIT 30000""",
+                (panel_id, int(since_ms)),
+            ).fetchall()]
+        return self._render_panel_access_activity(
+            panel_id, since_ms, limit, zone_rows, panel_summary, users, sources, recent_rows, hop_rows,
+        )
+
+    def _render_panel_access_activity(self, panel_id, since_ms, limit, zone_rows,
+                                      panel_summary, users, sources, recent_rows, hop_rows):
         grouped_rows: dict[tuple[Any, ...], dict[str, Any]] = {}
         for row in recent_rows:
             key = (row["identity_key"], row["inbound_tag"], row["source_ip"],
@@ -5471,21 +5543,6 @@ class Store:
             **dict(panel_summary), "users": int(users or 0),
             "source_ips": int(sources or 0), "destinations": destination_count,
         }
-        with self.connect_hop() as db:
-            # The raw tuple buffer is bounded by both retention and this query.
-            # Correlation happens in memory: an SQL self-join/window over even
-            # 8k tuples produced millions of candidates and blocked the panel
-            # modal for 10–25 seconds.
-            hop_rows = [dict(row) for row in db.execute(
-                """SELECT bucket_ms,zone_id,user_key,inbound_tag,source_ip,
-                          source_port,public_port,translated_source_port,
-                          destination,destination_port,network,outcome,
-                          connection_count,first_seen_ms,last_seen_ms
-                   FROM access_log_hop_5s
-                   WHERE panel_id=? AND bucket_ms>=?
-                   ORDER BY bucket_ms DESC LIMIT 30000""",
-                (panel_id, int(since_ms)),
-            ).fetchall()]
         observations = sum(int(row["connection_count"] or 0) for row in hop_rows)
         edge_tuples = sum(int(row["connection_count"] or 0) for row in hop_rows
                           if row["outcome"] == "nat_mapping")
@@ -5955,6 +6012,8 @@ class Store:
         return [dict(row) for row in rows]
 
     def routing_inventory(self) -> dict[str, Any]:
+        if not self._has_table("scans"):
+            return {"scan_id": None, "hosts": [], "inbounds": []}
         with self.connect() as db:
             scan = db.execute(
                 "SELECT id FROM scans WHERE status IN ('ok','degraded') ORDER BY id DESC LIMIT 1"
@@ -5963,7 +6022,7 @@ class Store:
                 raise ValueError("no completed inventory scan")
             scan_id = int(scan[0])
             hosts = [dict(row) for row in db.execute(
-                "SELECT * FROM hosts WHERE scan_id=? ORDER BY panel_id,host_id", (scan_id,)
+                "SELECT * FROM inventory_hosts WHERE scan_id=? ORDER BY panel_id,host_id", (scan_id,)
             )]
             inbounds = [dict(row) for row in db.execute(
                 """SELECT i.*,r.inbound_number,p.panel_number,
@@ -7589,7 +7648,7 @@ class Store:
                 "disabled": Store._inventory_entity_disabled(value),
             }
         for row in db.execute(
-            "SELECT * FROM hosts WHERE scan_id=? AND panel_id=?", (scan_id, panel_id),
+            "SELECT * FROM inventory_hosts WHERE scan_id=? AND panel_id=?", (scan_id, panel_id),
         ):
             value = _decoded_payload(row["payload"])
             identity = str(row["host_id"])
@@ -7707,7 +7766,8 @@ class Store:
                 "evidence": redact(evidence),
                 "state": state, "confirmed": confirmed,
                 "consecutive_observations": consecutive,
-                "required_observations": required, "summary": summary}
+                "required_observations": required, "summary": summary,
+                "repair_evidence": f"{first_ms}:{candidate_hash}"}
 
     def _resolve_panel_incident_db(self, db: Any, row: Any, *,
                                    summary: str, evidence: dict[str, Any]) -> None:
@@ -8017,6 +8077,7 @@ class Store:
         """
         panel_id = str(panel["id"])
         with self.connect() as db:
+            host_inventory.serialize_writes(db, postgres=self.is_postgres)
             previous = db.execute(
                 "SELECT * FROM panel_inventory_heads WHERE panel_id=?",
                 (panel_id,),
@@ -9369,6 +9430,15 @@ class Store:
     def probe_observability(self, *, range_ms: int = 3_600_000,
                             compact: bool = False) -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
+        try:
+            with self.connect() as db:
+                if not db.execute(
+                    "SELECT 1 FROM information_schema.tables "
+                    "WHERE table_schema=current_schema() AND table_name='panel_registry'"
+                ).fetchone():
+                    return {}
+        except Exception:
+            return {}
         reports = self.recent_probe_vantage_reports(now_ms - max(60_000, range_ms))
         latest: dict[str, dict[str, Any]] = {}
         for report in reports:
@@ -10255,6 +10325,21 @@ class Store:
                                   hourly_retention_days: int = 90,
                                   daily_retention_days: int = 730) -> dict[str, int]:
         now_ms = int(time.time() * 1000)
+        empty = {
+            "reports": 0, "subscription_results": 0, "subscription_latest": 0,
+            "hourly_rollups": 0, "daily_rollups": 0,
+            "hourly_pruned": 0, "daily_pruned": 0,
+        }
+        try:
+            with self.connect() as db:
+                if not db.execute(
+                    "SELECT 1 FROM information_schema.tables "
+                    "WHERE table_schema=current_schema() "
+                    "AND table_name='probe_subscription_results'"
+                ).fetchone():
+                    return empty
+        except Exception:
+            return empty
         rollups = self.rollup_probe_observability(now_ms)
         cutoff = now_ms - max(1, retention_hours) * 3_600_000
         with self.connect() as db:
@@ -10619,19 +10704,13 @@ class Store:
         """
         with self.connect() as db:
             if account_id is None:
-                rows = db.execute(
-                    """SELECT p.panel_id,p.name,p.panel_type,p.enabled,p.deleted,
-                              'admin' AS access_level,NULL AS assigned_at
-                       FROM panel_registry p
-                       WHERE p.enabled=1 AND p.deleted=0
-                       ORDER BY p.panel_number,p.panel_id"""
-                ).fetchall()
+                rows = []
             else:
                 rows = db.execute(
-                    """SELECT a.panel_id,a.access_level,a.created_at AS assigned_at,
-                              p.name,p.panel_type,p.enabled,p.deleted
+                    """SELECT a.panel_id,a.panel_id AS name,'panel' AS panel_type,
+                              1 AS enabled,0 AS deleted,a.access_level,
+                              a.created_at AS assigned_at
                        FROM control_account_panels a
-                       LEFT JOIN panel_registry p ON p.panel_id=a.panel_id
                        WHERE a.account_id=?
                        ORDER BY a.panel_id""",
                     (account_id,),
@@ -11339,8 +11418,27 @@ class Store:
                 db.execute(f"DELETE FROM {table} WHERE zone_id=?", (zone_id,))
             db.execute("DELETE FROM o3_zones WHERE zone_id=?", (zone_id,))
 
+    def _has_table(self, name: str) -> bool:
+        """Whether a table still exists in this database."""
+        try:
+            with self.connect() as db:
+                if self.is_postgres:
+                    return bool(db.execute(
+                        "SELECT 1 FROM information_schema.tables "
+                        "WHERE table_schema=current_schema() AND table_name=?",
+                        (name,),
+                    ).fetchone())
+                return bool(db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (name,),
+                ).fetchone())
+        except Exception:
+            return False
+
     def desired_panel_node_ids(self) -> dict[str, set[str]]:
         """Remote node IDs that belong to currently enabled O3 zones."""
+        if not self._has_table("panel_registry"):
+            return {}
         with self.connect() as db:
             rows = db.execute(
                 """SELECT r.panel_id,r.remote_node_id
@@ -11500,6 +11598,8 @@ class Store:
                 )
 
     def panel_configs(self) -> tuple[PanelConfig, ...]:
+        if not self._has_table("panel_registry"):
+            return ()
         with self.connect() as db:
             rows = db.execute("SELECT * FROM panel_registry WHERE enabled=1 AND deleted=0 ORDER BY panel_number").fetchall()
         return tuple(
@@ -11549,6 +11649,8 @@ class Store:
         return result
 
     def panel_config(self, panel_id: str) -> PanelConfig | None:
+        if not self._has_table("panel_registry"):
+            return None
         with self.connect() as db:
             row = db.execute(
                 "SELECT * FROM panel_registry WHERE panel_id=? AND enabled=1 AND deleted=0",
@@ -11630,6 +11732,8 @@ class Store:
 
     def native_xui_registered_zones(self) -> dict[str, set[str]]:
         """Return usable worker registrations grouped by native 3x-ui panel."""
+        if not self._has_table("panel_registry"):
+            return {}
         with self.connect() as db:
             rows = db.execute(
                 """SELECT DISTINCT r.panel_id,r.zone_id
@@ -11672,7 +11776,7 @@ class Store:
         with self.connect() as db:
             row = db.execute(
                 """SELECT h.*,head.source_scan_id FROM panel_inventory_heads head
-                   JOIN hosts h ON h.scan_id=head.source_scan_id
+                   JOIN inventory_hosts h ON h.scan_id=head.source_scan_id
                      AND h.panel_id=head.panel_id
                    WHERE head.panel_id=? AND h.host_id=?""",
                 (str(panel_id), str(host_id)),
@@ -11765,10 +11869,12 @@ class Store:
     def version_target_exists(self, panel_id: str, target_id: str) -> bool:
         """Return whether a target exists, or cannot yet be disproved."""
         with self.connect() as db:
-            table = "inbounds" if str(target_id).startswith("xui-inbound:") else "hosts"
-            latest_scan = db.execute(
-                f"SELECT max(scan_id) FROM {table} WHERE panel_id=?", (str(panel_id),)
-            ).fetchone()[0]
+            if str(target_id).startswith("xui-inbound:"):
+                latest_scan = db.execute(
+                    "SELECT max(scan_id) FROM inbounds WHERE panel_id=?", (str(panel_id),)
+                ).fetchone()[0]
+            else:
+                latest_scan = host_inventory.latest_scan(db, str(panel_id))
             if latest_scan is None:
                 # A missing inventory is not evidence that the configured live
                 # target disappeared. Let the panel API remain authoritative.
@@ -11778,14 +11884,12 @@ class Store:
     def version_host_candidates(self, panel_id: str) -> list[dict[str, Any]]:
         """Return latest concrete hosts that can replace a stale revision target."""
         with self.connect() as db:
-            latest_scan = db.execute(
-                "SELECT max(scan_id) FROM hosts WHERE panel_id=?", (str(panel_id),)
-            ).fetchone()[0]
+            latest_scan = host_inventory.latest_scan(db, str(panel_id))
             if latest_scan is None:
                 return []
             return [dict(row) for row in db.execute(
                 """SELECT host_id,remark,address,port,inbound_tag
-                   FROM hosts WHERE scan_id=? AND panel_id=? ORDER BY host_id""",
+                   FROM inventory_hosts WHERE scan_id=? AND panel_id=? ORDER BY host_id""",
                 (latest_scan, str(panel_id)),
             )]
 
@@ -11803,6 +11907,8 @@ class Store:
 
     def complete_version_sync(self, panel_id: str, version: str) -> None:
         """Record the version observed after activating a revision target."""
+        if not self._has_table("scans"):
+            return
         with self.connect() as db:
             latest_scan = db.execute(
                 "SELECT max(id) FROM scans WHERE status IN ('ok','degraded')"
@@ -11856,11 +11962,9 @@ class Store:
                 if str(payload.get("source_inbound_id")) == raw_id:
                     return True
             return False
-        latest_scan = db.execute(
-            "SELECT max(scan_id) FROM hosts WHERE panel_id=?", (panel_id,)
-        ).fetchone()[0]
+        latest_scan = host_inventory.latest_scan(db, panel_id)
         return bool(latest_scan is not None and db.execute(
-            "SELECT 1 FROM hosts WHERE scan_id=? AND panel_id=? AND host_id=?",
+            "SELECT 1 FROM inventory_hosts WHERE scan_id=? AND panel_id=? AND host_id=?",
             (latest_scan, panel_id, target_id),
         ).fetchone())
 
@@ -12431,6 +12535,8 @@ class Store:
         return result
 
     def latest_inventory_scan_id(self) -> int | None:
+        if not self._has_table("scans"):
+            return None
         with self.connect() as db:
             row = db.execute(
                 """SELECT id FROM scans WHERE status IN ('ok','degraded','partial')
@@ -12440,6 +12546,8 @@ class Store:
 
     def zone_reconcile_inputs_current(self, zone_id: str, plan_id: int) -> bool:
         """Whether controller inputs are unchanged since this zone's ack."""
+        if not self._has_table("scans"):
+            return False
         with self.connect() as db:
             state = db.execute(
                 "SELECT plan_id,source_scan_id FROM zone_plan_state WHERE zone_id=?",
@@ -12499,6 +12607,8 @@ class Store:
             )
 
     def panel_registry(self) -> list[dict[str, Any]]:
+        if not self._has_table("panel_registry"):
+            return []
         registration_health = self.panel_node_registration_health()
         with self.connect() as db:
             rows = db.execute("SELECT * FROM panel_registry ORDER BY panel_number").fetchall()
@@ -13393,6 +13503,8 @@ class Store:
         managed = self.managed_hosts()
         if not managed:
             return []
+        if not self._has_table("scans"):
+            return []
         with self.connect() as db:
             scan = db.execute(
                 "SELECT id FROM scans WHERE status IN ('ok','degraded') ORDER BY id DESC LIMIT 1"
@@ -13400,7 +13512,7 @@ class Store:
             if not scan:
                 return []
             sql = (
-                "SELECT DISTINCT h.host_id FROM hosts h JOIN inbounds i "
+                "SELECT DISTINCT h.host_id FROM inventory_hosts h JOIN inbounds i "
                 "ON i.scan_id=h.scan_id AND i.panel_id=h.panel_id AND i.tag=h.inbound_tag "
                 "WHERE h.scan_id=? AND h.panel_id=?"
             )
@@ -13708,6 +13820,11 @@ class Store:
     def recover_interrupted_scans(self) -> int:
         """Close scan rows whose owning controller process no longer exists."""
         with self.connect() as db:
+            if not db.execute(
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema=current_schema() AND table_name='scans'"
+            ).fetchone():
+                return 0
             return int(db.execute(
                 """UPDATE scans SET finished_at=?,status='failed',
                    error=coalesce(error,'controller restarted during inventory scan')
@@ -13715,7 +13832,7 @@ class Store:
                 (utc_now(),),
             ).rowcount)
 
-    def seed_scan_from_latest(self, scan_id: int, *, exclude_panel_id: str,
+    def seed_scan_from_latest(self, scan_id: int, *, exclude_panel_id: str | None,
                               _db: Any = None) -> int | None:
         """Copy unaffected inventory into a targeted scan generation.
 
@@ -13725,20 +13842,28 @@ class Store:
         not mistake an intentionally narrow scan for mass inventory removal.
         """
         tables = (
-            "panel_snapshots", "nodes", "inbounds", "hosts",
+            "panel_snapshots", "nodes", "inbounds",
             "egress_outbounds", "egress_targets", "inbound_egress_bindings",
         )
         with (nullcontext(_db) if _db is not None else self.connect()) as db:
-            previous = db.execute(
-                """SELECT id FROM scans
-                   WHERE id < ? AND finished_at IS NOT NULL
-                     AND status IN ('ok','degraded','partial')
-                   ORDER BY id DESC LIMIT 1""",
-                (int(scan_id),),
-            ).fetchone()
-            if not previous:
+            if _db is None:
+                host_inventory.serialize_writes(db, postgres=self.is_postgres)
+            previous_id = host_inventory.previous_scan(db, scan_id)
+            if previous_id is None:
                 return None
-            previous_id = int(previous[0])
+            if host_inventory.writes_deltas(db, postgres=self.is_postgres):
+                host_inventory.carry(db, scan_id, previous_id, exclude_panel_id)
+            else:
+                statement = """
+                    INSERT INTO hosts(scan_id,panel_id,host_id,remark,address,port,inbound_tag,payload)
+                    SELECT ?,panel_id,host_id,remark,address,port,inbound_tag,payload
+                    FROM inventory_hosts WHERE scan_id=?
+                """
+                if exclude_panel_id is None:
+                    db.execute(statement, (scan_id, previous_id))
+                else:
+                    db.execute(statement + " AND panel_id<>?",
+                               (scan_id, previous_id, exclude_panel_id))
             for table in tables:
                 columns = [str(row["name"]) for row in db.execute(
                     f"PRAGMA table_info({table})"
@@ -13748,12 +13873,12 @@ class Store:
                 projection = ",".join(
                     "?" if column == "scan_id" else column for column in columns
                 )
-                db.execute(
-                    f"INSERT INTO {table} ({','.join(columns)}) "
-                    f"SELECT {projection} FROM {table} "
-                    "WHERE scan_id=? AND panel_id<>?",
-                    (int(scan_id), previous_id, str(exclude_panel_id)),
-                )
+                statement = (f"INSERT INTO {table} ({','.join(columns)}) "
+                             f"SELECT {projection} FROM {table} WHERE scan_id=?")
+                if exclude_panel_id is None:
+                    db.execute(statement, (scan_id, previous_id))
+                else:
+                    db.execute(statement + " AND panel_id<>?", (scan_id, previous_id, exclude_panel_id))
             return previous_id
 
     @staticmethod
@@ -14067,10 +14192,22 @@ class Store:
             raise ValueError("reconciliation exclusion_key is required")
         now, now_ms = utc_now(), int(time.time() * 1000)
         with self.connect() as db:
+            automatic_repair = kind == "panel.node-repair" and trigger == "panel.node-health"
+            if automatic_repair:
+                if self.is_postgres:
+                    db.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (key,))
+                else:
+                    db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
                 "SELECT * FROM reconciliation_jobs WHERE work_key=?", (key,)
             ).fetchone()
             merged_payload = dict(payload or {})
+            if automatic_repair and existing:
+                previous = json.loads(existing["payload_json"] or "{}")
+                evidence = merged_payload.get("repair_evidence")
+                if (existing["status"] in {"pending", "running"} or not evidence
+                        or previous.get("repair_evidence") == evidence):
+                    return self._reconciliation_job(existing)
             reasons: list[str] = []
             active_existing = bool(
                 existing and str(existing["status"]) in {"pending", "running"}
@@ -14211,11 +14348,16 @@ class Store:
                 (now_ms, lane, now_ms - 300_000) if lane is not None
                 else (now_ms, now_ms - 300_000)
             )
+            repair_capacity = """ AND (pending.kind<>'panel.node-repair'
+                OR pending.trigger<>'panel.node-health' OR (
+                    SELECT count(*) FROM reconciliation_jobs
+                    WHERE kind='panel.node-repair' AND trigger='panel.node-health'
+                      AND status='running') < 2) """
             candidates = db.execute(
                 """SELECT pending.work_key,pending.depends_on_json
                    FROM reconciliation_jobs AS pending
                    WHERE pending.status='pending' AND pending.available_at_ms<=?"""
-                + lane_sql + """
+                + lane_sql + repair_capacity + """
                    AND NOT EXISTS (
                      SELECT 1 FROM reconciliation_jobs AS active
                      WHERE active.status='running'
@@ -14267,6 +14409,15 @@ class Store:
             if row is None:
                 db.commit()
                 return None
+            if row["kind"] == "panel.node-repair" and row["trigger"] == "panel.node-health":
+                if self.is_postgres:
+                    db.execute("SELECT pg_advisory_xact_lock(hashtext('automatic-panel-repair-claims'))")
+                running = db.execute("""SELECT count(*) AS n FROM reconciliation_jobs
+                    WHERE kind='panel.node-repair' AND trigger='panel.node-health'
+                      AND status='running'""").fetchone()
+                if running["n"] >= 2:
+                    db.commit()
+                    return None
             generation = int(row["generation"])
             claim_token = secrets.token_urlsafe(24)
             claim_owner = str(owner or f"pid:{os.getpid()}")[:200]
@@ -14434,11 +14585,16 @@ class Store:
                 raise KeyError(work_key)
             if str(row["status"]) == "running":
                 raise ValueError("running jobs cannot be retried")
+            payload = json.loads(row["payload_json"] or "{}")
+            if row["kind"] == "panel.node-repair":
+                payload["deadline_at_ms"] = now_ms + 10 * 60_000
             db.execute(
                 """UPDATE reconciliation_jobs SET status='pending',attempts=0,
+                   trigger=CASE WHEN kind='panel.node-repair' THEN 'operator.retry' ELSE trigger END,
+                   payload_json=?,
                    available_at_ms=?,updated_at=?,finished_at=NULL,cancelled_at=NULL,
                    error=NULL,lease_expires_at_ms=NULL WHERE work_key=?""",
-                (now_ms, now, str(work_key)),
+                (json.dumps(payload, ensure_ascii=False), now_ms, now, str(work_key)),
             )
             # A repaired prerequisite makes directly dependent jobs eligible
             # again without requiring the operator to discover and retry each.
@@ -15590,12 +15746,10 @@ class Store:
         """Return current and preserved original DNS names for a panel."""
         names: set[str] = set()
         with self.connect() as db:
-            latest = db.execute(
-                "SELECT max(scan_id) FROM hosts WHERE panel_id=?", (panel_id,)
-            ).fetchone()[0]
+            latest = host_inventory.latest_scan(db, panel_id)
             if latest is not None:
                 for row in db.execute(
-                    "SELECT address,payload FROM hosts WHERE scan_id=? AND panel_id=?",
+                    "SELECT address,payload FROM inventory_hosts WHERE scan_id=? AND panel_id=?",
                     (latest, panel_id),
                 ):
                     values: list[Any] = [row["address"]]
@@ -15624,6 +15778,8 @@ class Store:
         errors = result.get("errors") or []
         status = "ok" if not errors else "degraded"
         with (nullcontext(_db) if _db is not None else self.connect()) as db:
+            if _db is None:
+                host_inventory.serialize_writes(db, postgres=self.is_postgres)
             db.execute(
                 "INSERT OR REPLACE INTO panel_snapshots VALUES (?,?,?,?,?,?)",
                 (scan_id, panel_id, panel["name"], status, json.dumps(compact_panel_snapshot(result, panel_number)), "\n".join(errors) or None),
@@ -15686,6 +15842,7 @@ class Store:
                         "INSERT OR REPLACE INTO inbounds VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (scan_id, panel_id, core_id, core.get("name"), inbound.get("tag"), inbound.get("listen"), inbound.get("port"), inbound.get("protocol"), network, stream.get("security"), json.dumps(redact(inbound))),
                     )
+            hosts = {}
             for host in result.get("hosts") or []:
                 if not isinstance(host, dict):
                     continue
@@ -15693,9 +15850,20 @@ class Store:
                 address = host.get("address")
                 if isinstance(address, list):
                     address = ",".join(map(str, address))
-                db.execute(
-                    "INSERT OR REPLACE INTO hosts VALUES (?,?,?,?,?,?,?,?)",
-                    (scan_id, panel_id, host_id, host.get("remark"), address, host.get("port"), host.get("inbound_tag"), json.dumps(redact(host))),
+                hosts[host_id] = (host.get("remark"), address, host.get("port"),
+                                  host.get("inbound_tag"), json.dumps(redact(host)))
+            if host_inventory.writes_deltas(db, postgres=self.is_postgres):
+                parent = host_inventory.previous_scan(db, scan_id)
+                if parent is not None:
+                    host_inventory.ensure_legacy_refs(db, parent)
+                host_inventory.save(db, scan_id, panel_id, hosts, parent)
+            elif hosts:
+                db.executemany(
+                    "INSERT INTO hosts VALUES (?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(scan_id,panel_id,host_id) DO UPDATE SET "
+                    "remark=excluded.remark,address=excluded.address,port=excluded.port,"
+                    "inbound_tag=excluded.inbound_tag,payload=excluded.payload",
+                    [(scan_id, panel_id, key, *values) for key, values in hosts.items()],
                 )
 
     def finish_scan(self, scan_id: int, status: str, error: str | None = None,
@@ -15727,7 +15895,7 @@ class Store:
                     panel_id for panel_id, panel_status in current_health.items()
                     if panel_status == "ok" and previous_health.get(panel_id) == "ok"
                 }
-                for kind, table, keys in (("panel", "panel_snapshots", ("panel_id",)), ("node", "nodes", ("panel_id", "node_id")), ("inbound", "inbounds", ("panel_id", "core_id", "tag")), ("host", "hosts", ("panel_id", "host_id"))):
+                for kind, table, keys in (("panel", "panel_snapshots", ("panel_id",)), ("node", "nodes", ("panel_id", "node_id")), ("inbound", "inbounds", ("panel_id", "core_id", "tag")), ("host", "inventory_hosts", ("panel_id", "host_id"))):
                     current_rows = db.execute(f"SELECT * FROM {table} WHERE scan_id=?", (scan_id,)).fetchall()
                     old_rows = db.execute(f"SELECT * FROM {table} WHERE scan_id=?", (previous_id,)).fetchall()
                     current = {tuple(row[key] for key in keys): row for row in current_rows}
@@ -15813,6 +15981,33 @@ class Store:
     def history(self, limit: int = 50) -> list[dict[str, Any]]:
         with self.connect() as db:
             return [dict(row) for row in db.execute("SELECT * FROM scans ORDER BY id DESC LIMIT ?", (limit,))]
+
+    def inventory_snapshot(self, scan_id: int) -> dict[str, Any]:
+        """Reconstruct a retained scan using the inventory recorded at that version."""
+        with self.connect() as db:
+            if self.is_postgres:
+                db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            else:
+                db.execute("BEGIN")
+            scan = db.execute(
+                "SELECT * FROM scans WHERE id=? AND finished_at IS NOT NULL", (scan_id,),
+            ).fetchone()
+            if scan is None:
+                raise KeyError(scan_id)
+            result: dict[str, Any] = {"scan": dict(scan)}
+            for name, table, keys in (
+                ("panels", "panel_snapshots", "panel_id"),
+                ("nodes", "nodes", "panel_id,node_id"),
+                ("inbounds", "inbounds", "panel_id,core_id,tag"),
+                ("hosts", "inventory_hosts", "panel_id,host_id"),
+                ("egress_outbounds", "egress_outbounds", "panel_id,core_id,outbound_tag"),
+                ("egress_targets", "egress_targets", "panel_id,core_id,outbound_tag,target_index"),
+                ("inbound_egress_bindings", "inbound_egress_bindings", "panel_id,core_id,inbound_tag"),
+            ):
+                result[name] = [dict(row) for row in db.execute(
+                    f"SELECT * FROM {table} WHERE scan_id=? ORDER BY {keys}", (scan_id,),
+                )]
+            return result
 
     def panel_scan_status(self, scan_id: int, panel_id: str) -> dict[str, Any] | None:
         with self.connect() as db:
@@ -16080,7 +16275,7 @@ class Store:
             )
         }
         hosts = []
-        for row in db.execute("SELECT * FROM hosts WHERE scan_id=?", (scan_id,)):
+        for row in db.execute("SELECT * FROM inventory_hosts WHERE scan_id=?", (scan_id,)):
             item = dict(row)
             try:
                 inventory_payload = json.loads(item.get("payload") or "{}")

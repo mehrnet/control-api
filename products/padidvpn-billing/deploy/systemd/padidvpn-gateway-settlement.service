@@ -1,0 +1,13 @@
+[Unit]
+Description=Settle confirmed MehrGateway payments into PadidVPN wallets
+Requires=docker.service
+After=docker.service network-online.target padidvpn-wallet-bridge.service
+Wants=network-online.target padidvpn-wallet-bridge.service
+
+[Service]
+EnvironmentFile=/etc/padidvpn/app.env
+Type=oneshot
+ExecStart=/opt/padidvpn/venv/bin/python3 /opt/padidvpn/bot/wallet.py --poll-gateway
+TimeoutStartSec=90
+UMask=0077
+NoNewPrivileges=true

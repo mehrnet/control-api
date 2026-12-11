@@ -1,0 +1,14 @@
+[Unit]
+Description=PadidVPN local Telegram Bot API
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/docker compose -f /opt/padidvpn/telegram-api/compose.yml up -d --no-recreate
+ExecStop=/usr/bin/docker compose -f /opt/padidvpn/telegram-api/compose.yml stop
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=PadidVPN billing API
+After=padidvpn-wallet-bridge.service
+Wants=padidvpn-wallet-bridge.service
+
+[Service]
+EnvironmentFile=/etc/padidvpn/app.env
+ExecStart=/opt/padidvpn/venv/bin/python3 /opt/padidvpn/api/padidvpn_web/api.py
+RuntimeDirectory=padidvpn
+RuntimeDirectoryPreserve=restart
+UMask=0077
+Restart=on-failure
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

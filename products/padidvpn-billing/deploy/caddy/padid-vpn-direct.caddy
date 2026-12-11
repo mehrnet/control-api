@@ -1,0 +1,35 @@
+# PadidVPN direct origin for the edge Worker.
+#
+# The Worker fetches http://85-17-146-101.sslip.io, which resolves to
+# 85.17.146.101. Requests must carry the origin key or they get 404.
+#
+# Permanent replacement for the sslip.io hostname:
+#   1. create an A record  origin-vpn-api.padid.net -> 85.17.146.101
+#   2. update the Worker originBase to that hostname
+#   3. add the hostname to the site addresses below and reload Caddy
+#
+# The key below is the value stored in /etc/padidvpn/secrets/origin-key and in
+# the Worker secret binding PADID_VPN_ORIGIN_KEY.
+
+http://85.17.146.101, http://vpn-api.padid.net, http://85-17-146-101.sslip.io {
+	@origin header X-Padid-VPN-Origin-Key __ORIGIN_KEY__
+	handle @origin {
+		@api path /api/*
+		handle @api {
+			reverse_proxy 127.0.0.1:4176
+		}
+		@hooks path /hooks/mehrgateway/panelowners /hooks/autobank/panelowners/*
+		handle @hooks {
+			request_body {
+				max_size 64KB
+			}
+			reverse_proxy 127.0.0.1:48903
+		}
+		handle {
+			respond 404
+		}
+	}
+	handle {
+		respond 404
+	}
+}

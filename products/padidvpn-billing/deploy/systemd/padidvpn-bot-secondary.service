@@ -1,0 +1,26 @@
+[Unit]
+Description=PadidVPN Telegram bot (second identity)
+Wants=network-online.target padidvpn-renderer.service
+After=network-online.target padidvpn-telegram-api.service padidvpn-bot.service
+Requires=docker.service
+
+[Service]
+EnvironmentFile=/etc/padidvpn/app.env
+Type=simple
+EnvironmentFile=/etc/padidvpn/bot.env
+EnvironmentFile=/etc/padidvpn/bot-secondary.env
+EnvironmentFile=/etc/padidvpn/emojipacker.env
+Environment=PANEL_BOT_API_BASE=http://127.0.0.1:48801
+Environment=PANEL_BOT_WEBHOOK_HOST=127.0.0.1
+Environment=PANEL_BOT_WEBHOOK_PORT=48910
+Environment=PANEL_BOT_WEBHOOK_PUBLIC_URL=http://127.0.0.1:48910/telegram/webhook
+Environment=PANEL_BOT_DB=/var/lib/padidvpn/bot/bot.sqlite3
+ExecStart=/opt/padidvpn/venv/bin/python3 /opt/padidvpn/bot/panelowners_webhook.py
+UMask=0077
+Restart=always
+RestartSec=5
+TimeoutStopSec=45
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

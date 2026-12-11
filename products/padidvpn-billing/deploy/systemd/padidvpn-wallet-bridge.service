@@ -1,0 +1,23 @@
+[Unit]
+Description=PadidVPN wallet bridge
+After=docker.service network-online.target padidvpn-postgres.service
+Requires=docker.service
+Wants=padidvpn-postgres.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/bin/docker rm -f padidvpn-wallet-bridge
+ExecStart=/usr/bin/docker run -d --name padidvpn-wallet-bridge --restart unless-stopped --network host \
+  --env-file /etc/padidvpn/app.env \
+  -v /opt/padidvpn/config/o3.yaml:/opt/padidvpn/config/o3.yaml:ro \
+  -v /etc/padidvpn/secrets:/app/secrets:ro \
+  -v /opt/padidvpn/ipc:/app/panel-wallet-ipc \
+  --entrypoint python padidvpn-runtime:0.2 \
+  /app/panel-billing-runtime/wallet_bridge.py
+ExecStop=/usr/bin/docker rm -f padidvpn-wallet-bridge
+TimeoutStartSec=60
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

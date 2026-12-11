@@ -789,13 +789,24 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
     zone = store.zone_connection(zone_id)
     if zone is None:
         raise KeyError("zone not found")
+    shared_only = False
+    if zone["role"] == "physical" and zone.get("node_number") is None:
+        settings_value = store.controller_setting("shared_o3_node", {})
+        if not isinstance(settings_value, dict):
+            raise ValueError("invalid shared O3 node settings")
+        ids = settings_value.get("shared_only_node_ids", [])
+        if not isinstance(ids, list) or any(not isinstance(item, str) for item in ids):
+            raise ValueError("invalid shared-only O3 node list")
+        shared_only = bool(settings_value.get("enabled") and zone_id in ids)
+        if shared_only:
+            register_nodes = False
     if material_containers is not None and (register_nodes or zone['role'] != 'physical'):
         raise ValueError('material-only updates require a physical server and no registrations')
     ensure_native_membership = getattr(
         store, "ensure_native_xui_zone_membership", lambda _zone_id: [],
     )
     native_panels_added = (
-        ensure_native_membership(zone_id) if zone["role"] == "physical" and material_containers is None else []
+        ensure_native_membership(zone_id) if zone["role"] == "physical" and not shared_only and material_containers is None else []
     )
     tools = Path(os.getenv("O3_AGENT_TOOLS", "/app/agent_tools"))
     state_dir = settings.database_path.parent / "desired" / zone_id
@@ -816,6 +827,10 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
             "--db", str(settings.database_path), "--output", str(state_dir),
             "--node-id", zone_id,
         ]
+    elif shared_only:
+        command = [sys.executable, str(tools / "build_shared_only_state.py"),
+                   "--db", str(settings.database_path), "--output", str(state_dir),
+                   "--node-id", zone_id]
     elif zone["role"] == "physical":
         command = _physical_build_command(settings, store, zone, state_dir)
     else:
@@ -841,6 +856,11 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
     persisted = store.zone_reconciliation_state(zone_id) or {}
     status = _agent_request(zone, "/v1/status?verify_runtime=1")
     capabilities = {str(value) for value in status.get("capabilities") or []}
+    shared = desired.get("shared_node") or {}
+    if shared.get("native_management_ports") and "shared-node-native-api-v1" not in capabilities:
+        raise RuntimeError("agent does not support native shared-node management ports")
+    if len(shared.get("native_management_ports") or []) > 4 and "shared-node-native-isolated-v1" not in capabilities:
+        raise RuntimeError("agent does not support isolated native panel ports")
     # Rolling compatibility: old agents reject unknown desired-state fields.
     # They are upgraded independently, then the next heartbeat/reconcile
     # begins enforcing route-plan acknowledgement.
@@ -932,7 +952,7 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
                 )
             )
         registration_action = "updated"
-    if zone["role"] == "physical" and material_containers is None:
+    if zone["role"] == "physical" and not shared_only and material_containers is None:
         store.release_container_allocations(
             zone_id, [str(name) for name in desired.get("retire_containers") or []]
         )
@@ -966,7 +986,7 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
         )
 
     plan_id = (desired.get('plan_id') if material_containers is not None else store.latest_route_plan_id())
-    if plan_id is not None:
+    if plan_id is not None and not shared_only:
         archive_config = getattr(store, "save_route_plan_config_snapshot", None)
         if archive_config is not None:
             archive_config(plan_id, zone_id, desired)
@@ -980,7 +1000,16 @@ def reconcile_zone(settings: Settings, store: Store, zone_id: str, *,
             verified=True,
         )
 
-    if zone['role'] == 'physical' and not verified_unchanged and material_containers is None:
+    if shared_only:
+        # Record the no-op fingerprint without claiming that a shared-only
+        # node has installed the legacy fleet route plan.
+        store.mark_zone_plan_current(
+            zone_id, 0, int(status.get("generation") or desired["generation"]),
+            desired_hash=desired_hash,
+            agent_hash=str(status.get("state_hash") or persisted.get("agent_hash") or "") or None,
+            source_scan_id=store.latest_inventory_scan_id(), verified=True,
+        )
+    if zone['role'] == 'physical' and not shared_only and not verified_unchanged and material_containers is None:
         from .relay_dependencies import dependent_relays
         for relay_id in dependent_relays(store, [zone_id]):
             store.enqueue_reconciliation(f'zone:{relay_id}', 'zone.reconcile',

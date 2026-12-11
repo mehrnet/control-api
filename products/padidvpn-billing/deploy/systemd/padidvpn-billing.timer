@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll shared-node usage for PadidVPN every minute
+
+[Timer]
+OnBootSec=30
+OnUnitInactiveSec=60
+AccuracySec=1
+
+[Install]
+WantedBy=timers.target

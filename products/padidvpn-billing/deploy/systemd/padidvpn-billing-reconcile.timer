@@ -1,0 +1,10 @@
+[Unit]
+Description=Reconcile PadidVPN usage every minute
+
+[Timer]
+OnBootSec=45
+OnUnitInactiveSec=60
+AccuracySec=2
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,9 @@
+{
+  "name": "@padid-vpn/api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/main.ts",
+    "typecheck": "tsc --noEmit"
+  }
+}

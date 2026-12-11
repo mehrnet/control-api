@@ -503,7 +503,10 @@ class TelemetryCollector:
                 (str(zone.get("zone_id") or zone.get("id") or ""), zone["metering"])
                 for zone in zones if isinstance(zone.get("metering"), dict)
             ]
-            ingest = self.store.ingest_traffic_batch(metering, collected_at_ms)
+            if getattr(self, "control_only", False):
+                ingest = {"failures": []}
+            else:
+                ingest = self.store.ingest_traffic_batch(metering, collected_at_ms)
             for failure in ingest["failures"]:
                 for zone in zones:
                     if str(zone.get("zone_id") or zone.get("id")) == failure["zone_id"]:
@@ -514,15 +517,21 @@ class TelemetryCollector:
             if collected_at_ms - self._last_prune_ms >= 60 * 60 * 1000:
                 cutoff = collected_at_ms - self.retention_days * 24 * 60 * 60 * 1000
                 telemetry_removed = self.store.prune_zone_telemetry(cutoff)
-                raw_removed, rollup_removed = self.store.prune_traffic(
-                    collected_at_ms - 24 * 60 * 60 * 1000,
-                    collected_at_ms - 30 * 24 * 60 * 60 * 1000,
-                )
-                inventory_removed = self.store.prune_inventory(
-                    detailed_hours=self.inventory_detailed_hours,
-                    archive_days=self.inventory_archive_days,
-                    batch_size=20,
-                )
+                if getattr(self, "control_only", False):
+                    raw_removed, rollup_removed = 0, 0
+                else:
+                    raw_removed, rollup_removed = self.store.prune_traffic(
+                        collected_at_ms - 24 * 60 * 60 * 1000,
+                        collected_at_ms - 30 * 24 * 60 * 60 * 1000,
+                    )
+                if getattr(self, "control_only", False):
+                    inventory_removed = {"scans": 0, "inventory_rows": 0}
+                else:
+                    inventory_removed = self.store.prune_inventory(
+                        detailed_hours=self.inventory_detailed_hours,
+                        archive_days=self.inventory_archive_days,
+                        batch_size=20,
+                    )
                 self.store.record_storage_retention({
                     "main.zone_telemetry_samples": telemetry_removed,
                     "main.traffic_meter_raw": raw_removed,

@@ -1,0 +1,10 @@
+[Unit]
+Description=PadidVPN shared-node usage poller
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker run --rm --network host --env-file /etc/padidvpn/poller.env -v /etc/padidvpn:/etc/padidvpn:ro padidvpn-billing:0.2 --once
+TimeoutStartSec=120
+UMask=0077

@@ -1,0 +1,21 @@
+name: padidvpn-web
+services:
+  api:
+    image: node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
+    container_name: padidvpn-web-api
+    command: ["node", "api/src/main.ts"]
+    working_dir: /app
+    user: "65532:65532"
+    network_mode: host
+    read_only: true
+    init: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    env_file: /etc/padidvpn/web.env
+    environment:
+      PADID_VPN_WORKSPACE_SOCKET: /run/padidvpn/workspace.sock
+    volumes:
+      - /opt/padidvpn/web:/app:ro
+      - /var/lib/padidvpn/web:/data
+      - /run/padidvpn:/run/padidvpn:ro

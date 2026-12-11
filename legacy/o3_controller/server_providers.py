@@ -445,12 +445,14 @@ class OpenStackAdapter:
             raise ServerProviderError("OpenStack authentication failed at all candidate endpoints: "
                                       + "; ".join(errors))
 
+        scoped_error: ServerProviderError | None = None
         try:
             token, token_data, _ = authenticate(auth)
             return token, token_data
-        except ServerProviderError as scoped_error:
+        except ServerProviderError as exc:
             if auth_type != "password":
                 raise
+            scoped_error = exc
 
         # Password credentials may be valid while the supplied project name is
         # stale or mistaken (for example an account/user identifier). Discover

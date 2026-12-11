@@ -1,0 +1,21 @@
+services:
+  renderer:
+    image: padidvpn-summary-renderer:1.0.5
+    build: .
+    container_name: padidvpn-summary-renderer
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:48902:48902"
+    volumes:
+      - /opt/padidvpn/renderer/Vazirmatn-Regular.ttf:/assets/Vazirmatn-Regular.ttf:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    cpus: 1
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: '2'

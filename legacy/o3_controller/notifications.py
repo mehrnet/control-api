@@ -51,6 +51,13 @@ class TelegramError(NotificationError):
     pass
 
 
+class TelegramDeliveredWarning(TelegramError):
+    def __init__(self, message: str, chat_id: str, message_id: str):
+        super().__init__(message)
+        self.chat_id = chat_id
+        self.message_id = message_id
+
+
 def validate_destination(data: dict[str, Any], *, require_token: bool = True) -> dict[str, Any]:
     provider = str(data.get("provider") or "telegram").strip().lower()
     if provider != "telegram":
@@ -398,10 +405,12 @@ class TelegramClient:
                 if entity.get("type") == "custom_emoji" and entity.get("custom_emoji_id")
             }
             if not requested_custom.issubset(delivered_custom):
-                raise TelegramError(
+                raise TelegramDeliveredWarning(
                     "Telegram sent the message with fallback emoji but stripped its custom "
                     "emoji entities; channel posts require the bot to own an additional "
-                    "username purchased on Fragment"
+                    "username purchased on Fragment",
+                    str((message.get("chat") or {}).get("id") or recipient),
+                    str(message["message_id"]),
                 )
         chat = message.get("chat") or {}
         return str(chat.get("id") or recipient), str(message["message_id"])
@@ -489,6 +498,15 @@ class NotificationService:
                     payload, "notification.sent", "Telegram announcement delivered",
                     details={**context, "provider_message_id": message_id},
                 )
+            except TelegramDeliveredWarning as exc:
+                log = self.store.record_notification_delivery(
+                    destination, event_type, "success", payload,
+                    error=str(exc), provider_message_id=exc.message_id,
+                )
+                self._operation_event(
+                    payload, "notification.sent", "Telegram announcement delivered with a formatting warning",
+                    level="warning", details={**context, "provider_message_id": exc.message_id, "warning": str(exc)},
+                )
             except Exception as exc:
                 log = self.store.record_notification_delivery(
                     destination, event_type, "failed", payload, error=str(exc)
@@ -541,6 +559,11 @@ class NotificationService:
                 log = self.store.record_notification_delivery(
                     destination, event_type, "success", enriched,
                     provider_message_id=message_id,
+                )
+            except TelegramDeliveredWarning as exc:
+                log = self.store.record_notification_delivery(
+                    destination, event_type, "success", enriched,
+                    error=str(exc), provider_message_id=exc.message_id,
                 )
             except Exception as exc:
                 log = self.store.record_notification_delivery(
@@ -648,6 +671,11 @@ class NotificationService:
             return self.store.record_notification_delivery(
                 destination, source["event_type"], "success", payload,
                 provider_message_id=message_id,
+            )
+        except TelegramDeliveredWarning as exc:
+            return self.store.record_notification_delivery(
+                destination, source["event_type"], "success", payload,
+                error=str(exc), provider_message_id=exc.message_id,
             )
         except Exception as exc:
             self.store.record_notification_delivery(

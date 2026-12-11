@@ -1,0 +1,28 @@
+{
+  "name": "padid-vpn",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "api",
+    "web"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "npm run build -w web",
+    "check": "prettier --check . && node scripts/check-quality.mjs && npm run typecheck --workspaces",
+    "test": "node --test api/test/*.test.ts",
+    "start": "npm start -w api",
+    "accounts": "node api/src/accounts.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "prettier": "^3.5.0",
+    "typescript": "^5.8.2"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  }
+}

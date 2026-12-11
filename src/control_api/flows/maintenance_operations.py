@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import time
 from dataclasses import dataclass
@@ -8,6 +9,13 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .executor import OperationContext, OperationRegistry
+
+
+def _control_product_only() -> bool:
+    """Whether legacy VPN/panel product surfaces are disabled."""
+    return os.getenv("O3_LEGACY_PRODUCT_SURFACE", "").strip().lower() not in {
+        "1", "true", "yes",
+    }
 
 
 def enqueue_radar_monitoring_sync(
@@ -235,13 +243,16 @@ def register_maintenance_operations(
         started = time.monotonic()
         context.mark("maintenance-audit", {"status": "planning"})
         try:
-            route_job = services.store.enqueue_reconciliation(
-                "routing:plan", "routing.plan", scope_type="routing",
-                scope_id="global", trigger="maintenance.audit", priority=35,
-                payload={"panel_ids": [], "scan_ids": []},
-                reason="scheduled route-plan consistency audit",
-                lane="edge", exclusion_key="routing:global",
-            )
+            control_only = _control_product_only()
+            route_job = None
+            if not control_only:
+                route_job = services.store.enqueue_reconciliation(
+                    "routing:plan", "routing.plan", scope_type="routing",
+                    scope_id="global", trigger="maintenance.audit", priority=35,
+                    payload={"panel_ids": [], "scan_ids": []},
+                    reason="scheduled route-plan consistency audit",
+                    lane="edge", exclusion_key="routing:global",
+                )
             dns_job = services.enqueue_infrastructure_dns(
                 zone_ids=[
                     str(server["zone_id"])
@@ -253,15 +264,18 @@ def register_maintenance_operations(
                 ],
                 trigger="maintenance.audit",
                 reason="scheduled infrastructure DNS drift audit",
-                depends_on=[str(route_job["work_key"])],
+                depends_on=(
+                    [str(route_job["work_key"])] if route_job else []
+                ),
             )
             result = {
                 "status": "queued",
-                "routing_job": str(route_job["work_key"]),
                 "dns_job": str(dns_job["work_key"]),
                 "finished_at": datetime.now(timezone.utc).isoformat(),
                 "duration_ms": round((time.monotonic() - started) * 1000),
             }
+            if route_job is not None:
+                result["routing_job"] = str(route_job["work_key"])
             services.store.save_controller_setting(
                 "last_deep_audit_ms", int(time.time() * 1000),
             )
@@ -503,6 +517,11 @@ def register_maintenance_operations(
 
     def schedule_route_rollback_drill(context: OperationContext,
                                       payload: dict[str, Any]) -> dict[str, Any]:
+        if _control_product_only():
+            return {
+                "status": "deferred",
+                "reason": "routing rollback drills are disabled in control-only mode",
+            }
         context.mark("route-rollback-drill", {"status": "evaluating"})
         now_ms = int(time.time() * 1000)
         last_drill_ms = int(services.store.controller_setting(

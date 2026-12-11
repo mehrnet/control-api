@@ -1,0 +1,14 @@
+services:
+  api:
+    image: aiogram/telegram-bot-api@sha256:d2b776c1cb503fc889f49d43311a567b615cf6ed3698ca4f810057e3c3c50fc8
+    container_name: padidvpn-telegram-api
+    network_mode: host
+    restart: unless-stopped
+    env_file: /etc/padidvpn/telegram-api.env
+    volumes:
+      - /var/lib/padidvpn/telegram-api:/var/lib/telegram-bot-api
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'

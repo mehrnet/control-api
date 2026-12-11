@@ -1,0 +1,15 @@
+name: padidvpn-emojipacker
+services:
+  emojipacker:
+    build: .
+    image: padidvpn-emojipacker:latest
+    container_name: padidvpn-emojipacker
+    restart: unless-stopped
+    env_file: /etc/padidvpn/emojipacker-server.env
+    ports:
+      - "127.0.0.1:48905:8080"
+    volumes:
+      - padidvpn-emojipacker-data:/data
+volumes:
+  padidvpn-emojipacker-data:
+    name: padidvpn-emojipacker-data

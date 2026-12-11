@@ -31,6 +31,12 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
+# Control product boundary: domains, compute and infrastructure only.
+# Set O3_LEGACY_PRODUCT_SURFACE=1 only for a temporary rollback.
+CONTROL_PRODUCT_ONLY = os.getenv(
+    "O3_LEGACY_PRODUCT_SURFACE", ""
+).strip().lower() not in {"1", "true", "yes"}
+
 from .client import PanelError, panel_client
 from .config import Settings, load_settings
 from .dns import CloudflareError, DNSPreviewService
@@ -82,7 +88,8 @@ from .host_management_workflow import HostManagementWorkflow
 from .job_runner import execute_claimed_job
 from .operation_api import job_filters, operation_filters
 from .public_api import public_health, public_panels, public_plans
-from .customer_balance_api import register_customer_balance_api
+if not CONTROL_PRODUCT_ONLY:
+    from .customer_balance_api import register_customer_balance_api
 from .admin_read_models import build_intent_divergence
 from .drill_monitor import monitor_recovery_drills
 from .admin_system import build_admin_system
@@ -187,7 +194,12 @@ def evaluate_worker_freshness(
     for row in worker_rows:
         worker = str(row.get("worker") or "")
         observed_workers.add(worker)
-        stamp = row.get("last_started_at") or row.get("last_success_at")
+        stamps = [
+            value for value in (
+                row.get("last_started_at"), row.get("last_success_at"),
+            ) if value
+        ]
+        stamp = max(stamps) if stamps else None
         try:
             age = max(0.0, (now - datetime.fromisoformat(str(stamp))).total_seconds())
         except (TypeError, ValueError):
@@ -233,7 +245,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         traffic_max_bytes_per_second=settings.traffic_max_bytes_per_second,
         traffic_max_packets_per_second=settings.traffic_max_packets_per_second,
         database_url=settings.database_url,
-        initialize_schema=os.getenv("O3_INITIALIZE_SCHEMA", "1").strip().lower() not in {"0", "false", "no"},
+        initialize_schema=(os.getenv("O3_INITIALIZE_SCHEMA", "1").strip().lower() not in {"0", "false", "no"}) and not CONTROL_PRODUCT_ONLY,
     )
     flow_blob_spool = FileBlobSpool(
         Path(os.getenv(
@@ -264,6 +276,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         inventory_archive_days=settings.inventory_archive_days,
         read_only=settings.process_role == "web",
     )
+    telemetry.control_only = CONTROL_PRODUCT_ONLY
     def prepare_host_routes(assignments: list[dict[str, Any]]) -> dict[str, float]:
         plan_id = store.latest_route_plan_id()
         physical = sorted({
@@ -351,7 +364,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     reality = RealityMutationService(
         store, settings.database_path.parent / "core-backups" / "reality-mutations"
     )
-    store.sync_panels(settings.panels)
+    if not CONTROL_PRODUCT_ONLY:
+        store.sync_panels(settings.panels)
     lock = threading.Lock()
     routing_lock = threading.Lock()
     host_management_lock = threading.Lock()
@@ -379,6 +393,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     background_workers: list[threading.Thread] = []
     worker_supervisor: threading.Thread | None = None
     app = FastAPI(title="O3 Controller", version="0.1.0", docs_url=None, redoc_url=None)
+    if CONTROL_PRODUCT_ONLY:
+        root_prefix = f"/{settings.root_uuid}"
+        blocked_prefixes = tuple(root_prefix + path for path in (
+            "/api/v1/billing",
+            "/api/v1/panels",
+            "/api/v1/admin/panels",
+            "/api/v1/admin/shared-panels",
+            "/api/v1/settings/access-logs",
+            "/api/v1/admin/access-",
+            "/api/v1/access-",
+            "/api/v1/routing",
+            "/api/v1/traffic",
+            "/api/v1/inventory",
+            "/api/v1/operational-inventory",
+            "/api/v1/admin/radar-monitoring",
+            "/api/v1/admin/routing",
+        )) + (
+            "/public/plans",
+            "/public/panels",
+        )
+
+        @app.middleware("http")
+        async def control_product_boundary(request: Request, call_next):
+            if request.url.path.startswith(blocked_prefixes):
+                return JSONResponse({"detail": "not found"}, status_code=404)
+            return await call_next(request)
     process_started_at = time.time()
     leadership = WorkerLeadership(
         settings.database_path.parent,
@@ -1449,6 +1489,44 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         for row in store.due_certificates(10):
             enqueue_certificate(str(row["panel_id"]), str(row["domain"]))
 
+    access_replay_pause = store.path.parent / "access-replay.paused"
+
+    def access_archive_maintenance_loop() -> None:
+        from .access_archive import ArchiveUnavailable
+
+        archive = store.access_archive()
+        next_counters = next_retention = 0.0
+        while not stop_event.wait(15):
+            started = time.monotonic()
+            now_ms = int(time.time() * 1000)
+            settings = store.access_log_settings()
+            report = archive.coverage()
+            if started >= next_counters:
+                store.refresh_operational_counters()
+                next_counters = started + 120
+            enabled = not access_replay_pause.exists()
+            if enabled and started >= next_retention:
+                hours = max(settings["retention_hours"], settings["evidence_retention_hours"])
+                report["retention"] = archive.retain(now_ms, hours, report["storage_bytes"])
+                next_retention = started + 60
+            if enabled and settings["evidence_enabled"]:
+                try:
+                    candidates = archive.peer_patterns(now_ms)
+                except ArchiveUnavailable as exc:
+                    candidates = None
+                    report["abuse_scan_error"] = str(exc)
+                if candidates is not None:
+                    report["abuse_alerts_queued"] = archive.alerts.queue(candidates, now_ms)
+                report["abuse_alerts_delivered"] = archive.alerts.deliver(
+                    store, notification_service, now_ms,
+                )
+            store.record_worker_health(
+                "access-log-compiler", success=True, details=report,
+                duration_ms=round((time.monotonic() - started) * 1000),
+            )
+            if stop_event.wait(45):
+                return
+
     def access_log_compiler_loop() -> None:
         # Minute rows are intentionally short-lived. The compiler is isolated
         # from request ingestion so a slow rollup never delays agent ACKs.
@@ -1459,6 +1537,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
         # keep ordinary one-minute rollup/retention passes O(closed buckets).
         next_quota_check = time.monotonic() + 60
         while True:
+            if access_replay_pause.exists():
+                store.record_worker_health("access-log-compiler", success=True, details={"paused": True})
+                if stop_event.wait(15):
+                    return
+                continue
             started = time.monotonic()
             store.record_worker_health(
                 "access-log-compiler", started_at=datetime.now(timezone.utc).isoformat()
@@ -1531,20 +1614,38 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             return worker
 
         def raw_access_loop():
+            if store.is_postgres:
+                archive = store.access_archive()
+                while not stop_event.is_set():
+                    count = archive.index()
+                    if stop_event.wait(0.15 if count else 2):
+                        return
+                return
             from .raw_access import RawArchive
             archive = RawArchive(store.path.parent / "access-raw")
             while not stop_event.is_set():
-                count = archive.process(store, limit=64, per_stream=8)
+                if access_replay_pause.exists():
+                    if stop_event.wait(2):
+                        return
+                    continue
+                count = archive.process(store, limit=64, per_stream=8, write_batch_limit=1)
                 if stop_event.wait(0.1 if count else 2):
                     return
 
-        start_worker("raw-access-parser", raw_access_loop)
-        worker = start_worker("access-log-compiler", access_log_compiler_loop)
-        app.state.o3_access_log_compiler = worker
+        if not CONTROL_PRODUCT_ONLY:
+            start_worker("raw-access-parser", raw_access_loop)
+            worker = start_worker(
+                "access-log-compiler", access_archive_maintenance_loop if store.is_postgres else access_log_compiler_loop,
+            )
+            app.state.o3_access_log_compiler = worker
+        else:
+            app.state.o3_access_log_compiler = None
         reconciliation_workers = {}
         active_lanes = (
             ("panel",) if settings.observation_only else RECONCILIATION_LANES
         )
+        if CONTROL_PRODUCT_ONLY:
+            active_lanes = tuple(lane for lane in active_lanes if lane != "panel")
         for lane in active_lanes:
             count = 4 if lane == "recovery" else 3 if lane == "panel" else 1
             workers = []
@@ -1557,12 +1658,13 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             reconciliation_workers[lane] = tuple(workers)
         app.state.o3_reconciliation = reconciliation_workers
         if settings.observation_only:
-            worker = start_worker("scanner", panel_schedules.inventory_audit)
-            app.state.o3_scanner = worker
-            worker = start_worker(
-                "panel-freshness", panel_schedules.inventory_freshness,
-            )
-            app.state.o3_panel_freshness = worker
+            if not CONTROL_PRODUCT_ONLY:
+                worker = start_worker("scanner", panel_schedules.inventory_audit)
+                app.state.o3_scanner = worker
+                worker = start_worker(
+                    "panel-freshness", panel_schedules.inventory_freshness,
+                )
+                app.state.o3_panel_freshness = worker
             store.record_worker_health(
                 "observation-only", success=True,
                 details={
@@ -1573,8 +1675,9 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 },
             )
             return
-        worker = start_worker("versioning-scheduler", panel_schedules.versioning)
-        app.state.o3_versioning = worker
+        if not CONTROL_PRODUCT_ONLY:
+            worker = start_worker("versioning-scheduler", panel_schedules.versioning)
+            app.state.o3_versioning = worker
         worker = start_worker(
             "certificates", maintenance_schedules.certificates,
         )
@@ -1587,16 +1690,17 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "probe-availability-scheduler", maintenance_schedules.probe_availability,
         )
         app.state.o3_probe_availability = worker
-        worker = start_worker(
-            "radar-monitoring-import-scheduler",
-            maintenance_schedules.radar_monitoring,
-        )
-        app.state.o3_radar_monitoring_import = worker
+        if not CONTROL_PRODUCT_ONLY:
+            worker = start_worker(
+                "radar-monitoring-import-scheduler",
+                maintenance_schedules.radar_monitoring,
+            )
+            app.state.o3_radar_monitoring_import = worker
         worker = start_worker(
             "recovery-drill-monitor-scheduler", maintenance_schedules.recovery_drills,
         )
         app.state.o3_recovery_drill_monitor = worker
-        if settings.scan_interval_seconds > 0:
+        if settings.scan_interval_seconds > 0 and not CONTROL_PRODUCT_ONLY:
             worker = start_worker("scanner", panel_schedules.inventory_audit)
             app.state.o3_scanner = worker
             worker = start_worker(
@@ -1845,6 +1949,23 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
                 required_workers.add("maintenance-audit-scheduler")
                 required_workers.add("orphan-cleanup-scheduler")
                 required_workers.add("route-rollback-drill-scheduler")
+        if CONTROL_PRODUCT_ONLY:
+            required_workers.discard("access-log-compiler")
+            required_workers.discard("reconciliation-panel")
+            required_workers.discard("panel-freshness")
+            required_workers.discard("panel-fingerprints")
+            required_workers.discard("observation-only")
+            required_workers.discard("versioning-scheduler")
+            required_workers.discard("radar-monitoring-import")
+            required_workers.discard("radar-monitoring-import-scheduler")
+            # control-only mode does not start the housekeeping job and never
+            # records a health row for it.
+            required_workers.discard("maintenance-housekeeping")
+            # Provider refreshes depend on external cloud APIs; keep the
+            # scheduler readiness-critical but do not fail the worker when a
+            # provider is temporarily unreachable. Failures remain visible in
+            # the server-provider-cache health row and details.
+            required_workers.discard("server-provider-cache")
         worker_fresh, missing_workers = evaluate_worker_freshness(
             worker_rows, required_workers=required_workers,
             cadence=cadence, now=now,
@@ -2077,6 +2198,21 @@ exec sudo "$tmp"
 
     @app.get(prefix + "/api/v1/overview")
     def overview(request: Request, detail: bool = False) -> dict[str, Any]:
+        if CONTROL_PRODUCT_ONLY:
+            zones = telemetry.public_zones(detail=detail)
+            return {
+                "last_scan": None,
+                "panels": [],
+                "nodes": [],
+                "inbounds": [],
+                "hosts": [],
+                "changes": [],
+                "probe_health": {},
+                "zones": zones,
+                "servers": zones,
+                "domains": providers.list(),
+                "compute": server_providers.list(),
+            }
         value = store.overview()
         value["probe_health"] = store.probe_observability(compact=True)
         value["zones"] = telemetry.public_zones(detail=detail)
@@ -3613,9 +3749,10 @@ exec sudo "$tmp"
             raise HTTPException(status_code=403, detail="root account required")
         return principal
 
-    register_customer_balance_api(
-        app, prefix, store, require_account_session, require_root_session, settings.account_id,
-    )
+    if not CONTROL_PRODUCT_ONLY:
+        register_customer_balance_api(
+            app, prefix, store, require_account_session, require_root_session, settings.account_id,
+        )
 
     def flow_connections(principal: dict[str, Any]) -> list[dict[str, Any]]:
         """Project only resources the principal can bind into a flow.
@@ -3626,6 +3763,52 @@ exec sudo "$tmp"
         root-owned until explicit ownership exists for those resources.
         """
         is_root = principal.get("role") == "root"
+        if CONTROL_PRODUCT_ONLY:
+            if not is_root:
+                return []
+            connections: list[dict[str, Any]] = []
+            for provider in providers.list():
+                connections.append({
+                    "id": f"domain:{provider['id']}", "module": "domains",
+                    "name": str(provider.get("name") or provider["id"]),
+                    "kind": str(provider.get("type") or "dns"), "enabled": True,
+                    "metadata": {
+                        "provider_id": str(provider["id"]),
+                        "panel_ids": list(provider.get("panel_ids") or []),
+                    },
+                })
+            for provider in server_providers.list():
+                provider_type = str(provider.get("type") or "compute")
+                try:
+                    provider_contract = server_providers.contracts.get(provider_type)
+                except Exception:
+                    provider_contract = {}
+                connections.append({
+                    "id": f"compute:{provider['id']}", "module": "compute",
+                    "name": str(provider.get("name") or provider["id"]),
+                    "kind": provider_type,
+                    "enabled": bool(provider.get("enabled", True)),
+                    "metadata": {
+                        "provider_id": str(provider["id"]),
+                        "contract_version": provider_contract.get("version"),
+                        "actions": [
+                            str(action.get("id"))
+                            for action in provider_contract.get("actions") or []
+                            if action.get("id") and action.get("enabled", True)
+                        ],
+                    },
+                })
+            for server in telemetry.public_zones(detail=False):
+                server_id = str(server.get("zone_id") or server.get("id") or "")
+                if server_id:
+                    connections.append({
+                        "id": f"server:{server_id}", "module": "servers",
+                        "name": str(server.get("name") or server_id),
+                        "kind": str(server.get("role") or "server"),
+                        "enabled": bool(server.get("enabled", True)),
+                        "metadata": {"server_id": server_id},
+                    })
+            return connections
         connections: list[dict[str, Any]] = []
         with store.connect() as db:
             if is_root:
@@ -3979,13 +4162,16 @@ exec sudo "$tmp"
         principal_for=require_account_session,
     ))
 
-    from .access_evidence_api import create_evidence_router
-    app.include_router(create_evidence_router(
-        prefix=prefix, store=store, require_root_session=require_root_session))
+    if not CONTROL_PRODUCT_ONLY:
+        from .access_evidence_api import create_evidence_router
+        app.include_router(create_evidence_router(
+            prefix=prefix, store=store, require_root_session=require_root_session))
 
     @app.get(prefix + "/api/v1/admin/access-raw/status")
     def raw_access_status(request: Request) -> dict[str, Any]:
         require_root_session(request)
+        if store.is_postgres:
+            return store.access_archive().status()
         from .raw_access import RawArchive
         return RawArchive(store.path.parent / "access-raw").status()
 
@@ -4109,7 +4295,8 @@ exec sudo "$tmp"
             saved = store.save_access_log_settings(await request.json())
             # Apply a shorter retention period immediately. Agents learn the
             # new spool limits through their next heartbeat response.
-            report = store.compile_access_logs(retention_hours=saved["retention_hours"])
+            report = ({"backend": "compressed_archive"} if store.is_postgres else
+                      store.compile_access_logs(retention_hours=saved["retention_hours"]))
             return {"settings": saved, "compiler": report}
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -5492,7 +5679,7 @@ exec sudo "$tmp"
         if not isinstance(events, list) or not 1 <= len(events) <= 2000:
             raise HTTPException(status_code=400, detail="batch must contain 1–2000 events")
         from .raw_access import RawArchive
-        archive = RawArchive(store.path.parent / "access-raw")
+        archive = store.access_archive() if store.is_postgres else RawArchive(store.path.parent / "access-raw")
         if request.headers.get("content-encoding", "").lower() != "gzip":
             compressed_body = gzip.compress(body, mtime=0)
         try:
@@ -6298,9 +6485,13 @@ exec sudo "$tmp"
         if limit < 1 or limit > 500:
             raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
         generated_at_ms = int(time.time() * 1000)
-        value = store.panel_access_activity(
-            panel_id, since_ms=generated_at_ms - hours * 3_600_000, limit=limit,
-        )
+        from .access_archive import ArchiveUnavailable
+        try:
+            value = store.panel_access_activity(
+                panel_id, since_ms=generated_at_ms - hours * 3_600_000, limit=limit,
+            )
+        except ArchiveUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         value.update({
             "generated_at_ms": generated_at_ms,
             "hours": hours,
@@ -6862,6 +7053,19 @@ exec sudo "$tmp"
         expose_headers=["X-Migrated-Token", "Content-Disposition"],
         max_age=86400,
     )
+    if CONTROL_PRODUCT_ONLY:
+        blocked_fragments = (
+            "/api/v1/billing", "/api/v1/panels", "/api/v1/admin/panels",
+            "/api/v1/admin/shared-panels", "/api/v1/settings/access-logs",
+            "/api/v1/admin/access-", "/api/v1/access-",
+            "/public/plans", "/public/panels",
+            "/panels/", "/hosts/", "/api/v1/admin/radar-monitoring",
+            "/api/v1/traffic/live", "/api/v1/domain-providers/migrate-legacy",
+        )
+        app.router.routes[:] = [
+            route for route in app.router.routes
+            if not any(fragment in getattr(route, "path", "") for fragment in blocked_fragments)
+        ]
     return app
 
 

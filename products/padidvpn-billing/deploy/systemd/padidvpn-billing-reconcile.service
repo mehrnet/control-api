@@ -1,0 +1,10 @@
+[Unit]
+Description=PadidVPN customer usage reconciliation
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/padidvpn/bin/reconcile.py
+TimeoutStartSec=130
+UMask=0077
