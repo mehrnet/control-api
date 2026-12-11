@@ -10651,12 +10651,13 @@ class Store:
                 (account_id, name, role, secret_hash,
                  json.dumps(normalized_capabilities, separators=(",", ":")), now, now),
             )
-            db.executemany(
-                """INSERT INTO control_account_panels
-                   (account_id,panel_id,access_level,created_at)
-                   VALUES (?,?,?,?)""",
-                [(account_id, panel_id, "write", now) for panel_id in normalized_panels],
-            )
+            if self._has_table("control_account_panels"):
+                db.executemany(
+                    """INSERT INTO control_account_panels
+                       (account_id,panel_id,access_level,created_at)
+                       VALUES (?,?,?,?)""",
+                    [(account_id, panel_id, "write", now) for panel_id in normalized_panels],
+                )
         return self.control_account(account_id) or {}
 
     def control_account(self, account_id: str, *, include_secret_hash: bool = False,
@@ -10673,14 +10674,16 @@ class Store:
                     "UPDATE control_accounts SET last_login_at=?,updated_at=? WHERE account_id=?",
                     (utc_now(), utc_now(), account_id),
                 )
-            panels = [
-                str(item["panel_id"])
-                for item in db.execute(
-                    """SELECT panel_id FROM control_account_panels
-                       WHERE account_id=? ORDER BY panel_id""",
-                    (account_id,),
-                )
-            ]
+            panels = []
+            if self._has_table("control_account_panels"):
+                panels = [
+                    str(item["panel_id"])
+                    for item in db.execute(
+                        """SELECT panel_id FROM control_account_panels
+                           WHERE account_id=? ORDER BY panel_id""",
+                        (account_id,),
+                    )
+                ]
         result = dict(row)
         result["enabled"] = bool(result["enabled"])
         result["panel_ids"] = panels
@@ -10704,6 +10707,8 @@ class Store:
         assignments to disabled or deleted panels in the result so the UI can
         explain why an assigned resource is currently unavailable.
         """
+        if not self._has_table("control_account_panels"):
+            return []
         with self.connect() as db:
             if account_id is None:
                 rows = []

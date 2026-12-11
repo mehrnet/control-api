@@ -335,6 +335,8 @@ def _commit_registration_gate(
     results: list[dict[str, Any]], *, operation_id: str | None = None,
 ) -> None:
     """Commit registrations only after panel and agent stability both passed."""
+    if not store._has_table("o3_panel_node_registrations"):
+        return
     desired = json.loads(registrations_path.read_text())
     by_key = {
         (str(item["panel_id"]), str(item["container"])): item for item in desired

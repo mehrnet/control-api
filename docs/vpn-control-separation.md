@@ -1130,3 +1130,40 @@ flow modules        core, operations, domains, compute, servers, notifications
 /compute-providers  200
 worker              ok / ready / leader
 ```
+
+
+### Final panel/O3 tables removed (2026-12-11, twenty-third pass)
+
+Added guards for the last panel link/scope/inventory paths, then dropped:
+
+```text
+panel_domain_providers
+control_account_panels
+inbound_registry
+o3_panel_node_registrations
+o3_core_settings
+o3_inbound_settings
+o3_management_port_allocations
+```
+
+Backup:
+
+```text
+/root/padidvpn-cutover-backup-20261210/control-last-panel-tables-20261211.sql
+```
+
+Result:
+
+```text
+control DB tables   68 -> 61
+control DB size     2.76 GB
+/overview           200
+/admin/system       200
+/flows              200
+/flow-modules       200
+/domain-providers   200
+/compute-providers  200
+/account            200
+worker              ok / ready / leader
+no missing-table errors
+```

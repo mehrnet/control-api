@@ -83,7 +83,8 @@ class ProviderRegistry:
         with self.store.connect() as db:
             rows = db.execute('''SELECT id,short_id,name,type,account_id,proxy_url,created_at,updated_at,last_synced_at
                                  FROM domain_providers ORDER BY name,id''').fetchall()
-            links = db.execute('SELECT panel_id,provider_id FROM panel_domain_providers ORDER BY panel_id').fetchall()
+            links = (db.execute('SELECT panel_id,provider_id FROM panel_domain_providers ORDER BY panel_id').fetchall()
+                     if self.store._has_table('panel_domain_providers') else [])
         result = []
         for row in rows:
             value = dict(row)
@@ -149,7 +150,8 @@ class ProviderRegistry:
         with self.store.connect() as db:
             if not db.execute('SELECT 1 FROM domain_providers WHERE id=?', (provider_id,)).fetchone():
                 raise ValueError('Provider not found')
-            db.execute('DELETE FROM panel_domain_providers WHERE provider_id=?', (provider_id,))
+            if self.store._has_table('panel_domain_providers'):
+                db.execute('DELETE FROM panel_domain_providers WHERE provider_id=?', (provider_id,))
             db.execute('DELETE FROM provider_domains WHERE provider_id=?', (provider_id,))
             db.execute('DELETE FROM provider_legacy_imports WHERE provider_id=?', (provider_id,))
             db.execute('DELETE FROM domain_providers WHERE id=?', (provider_id,))
@@ -246,7 +248,8 @@ class ProviderRegistry:
                         (id,short_id,name,type,account_id,api_token,proxy_url,credential_digest,created_at,updated_at)
                         VALUES (?,?,?,?,?,?,?,?,?,?)''', (pid, allocate_public_id(db, 'domain_providers'), 'Cloudflare · '+row['panel_id'], 'cloudflare',
                         row['dns_account_id'], row['dns_api_token'],'',digest,now,now))
-                    db.execute('INSERT OR IGNORE INTO panel_domain_providers VALUES (?,?)', (row['panel_id'],pid))
+                    if self.store._has_table('panel_domain_providers'):
+                        db.execute('INSERT OR IGNORE INTO panel_domain_providers VALUES (?,?)', (row['panel_id'],pid))
                     db.execute('INSERT OR IGNORE INTO provider_legacy_imports VALUES (?,?,?)', (row['panel_id'],pid,now))
         return {'applied':apply, 'panels': [r['panel_id'] for r in rows],
                 'unique_credentials':len(identities), 'routing_changed':False, 'dns_changed':False}
