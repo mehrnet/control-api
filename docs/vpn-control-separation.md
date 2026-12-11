@@ -793,3 +793,29 @@ Verified after restart:
 
 The control product no longer exposes routing, traffic, inventory, radar,
 billing, or panel HTTP surfaces.
+
+
+### Control image tag made cleanup-safe (2026-12-11, twelfth pass)
+
+The host cleanup timer prunes unreferenced `o3-controller:*` images. The
+earlier `o3-controller:control-only-20261211c` snapshot was therefore removed.
+
+The running worker container was snapshotted again under a repository name the
+cleanup filter does not prune:
+
+```text
+ghcr.io/mehrnet/control-api:control-only-20261211
+sha256:f76ce5f95d3e15def24ab2ecdcde176ced12ab2b90bc2d54f4c5067e5c8fe752
+```
+
+Verified the image bakes the container-layer control-only fixes:
+
+```text
+telemetry.py control_only markers        3
+server_providers.py scoped_error fix     1
+maintenance_operations.py control flag   3
+```
+
+Production compose now defaults to that image. Running containers already
+carry the same fixes through bind mounts and container-layer patches; the
+snapshot guarantees the next recreation uses them.
