@@ -1054,3 +1054,31 @@ failed units           0
 recent errors          none
 control DB             82 tables / 11 GB
 ```
+
+
+### Control operation history pruned to 14 days (2026-12-11, twentieth pass)
+
+The control DB was 11 GB and almost entirely diagnostic operation history.
+
+- retention changed from 30 to 14 days in `maintenance_operations.py`
+- old operations/events deleted in 50k-row batches
+- `VACUUM FULL` run on `controller_operation_events` and
+  `controller_operations`
+- running image re-tagged:
+  `ghcr.io/mehrnet/control-api:control-only-20261211`
+
+Result:
+
+```text
+control DB          11 GB -> 2.77 GB
+operation events    8.76M -> 3.40M rows (1.91 GB)
+operations          1.01M -> 337k rows (376 MB)
+worker              ok / ready / leader
+web                 healthy
+control UI / API    200 / 200
+VPN API             200
+failed units        0
+```
+
+The 30-day operation schema backup is kept at
+`/root/padidvpn-cutover-backup-20261210/control-operation-tables-schema-20261211.sql`.

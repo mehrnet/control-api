@@ -161,7 +161,7 @@ def register_maintenance_operations(
         try:
             result: dict[str, Any] = {
                 "operations": services.store.prune_operations(
-                    retention_days=30, keep_latest=2000,
+                    retention_days=14, keep_latest=2000,
                 ),
                 "reconciliation_jobs": services.store.prune_reconciliation_jobs(
                     retention_days=7, keep_latest=500,
