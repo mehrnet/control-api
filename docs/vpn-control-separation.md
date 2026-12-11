@@ -930,3 +930,33 @@ live bundle        no Boot ownership, Probe incidents, Promotion policy,
                    Edge incidents, Managed route, Fleet history, IP recovery,
                    Retire edge
 ```
+
+
+### Overview control map (2026-12-11, sixteenth pass)
+
+The Overview page is now a minimal three-panel control map:
+
+- **Compute accounts & servers**: provider pills select an account; the panel
+  lists that account's servers with status, location, CPU/RAM/disk and IP.
+- **DNS providers & records**: provider pills select a DNS account; zones are
+  listed inline and expand to lazily loaded records with type/name/content.
+- **Flows**: cards show status, version, description and a
+  trigger -> step path derived from the flow definition.
+
+Data comes from compute provider inventory, domain providers plus provider
+zones, and flow definitions (up to six flows). DNS records are fetched only
+for the expanded zone.
+
+Verification:
+
+```text
+bun test           106 pass / 0 fail
+css:check          145,244 bytes
+typecheck          clean
+build              green
+deployed version   2689288d-2163-41e7-b253-489fb82c9f6e
+live bundle        CONTROL MAP, Accounts & servers, Providers & records,
+                   flow-node and control-map present
+live bundle        no Boot ownership, Probe incidents, Promotion policy,
+                   Fleet history or IP recovery strings
+```
