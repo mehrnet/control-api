@@ -861,3 +861,30 @@ app.py routing-block markers            13
 The running stack and the compose default now agree, so the next restart or
 recreation keeps the control-only behavior without relying on container-layer
 `docker cp` patches.
+
+
+### Control UI endpoint alignment (2026-12-11, fourteenth pass)
+
+Blocking `/routing` and `/traffic` on the control API exposed a stale UI call:
+Overview still fetched `/app/api/v1/routing` and polled `/app/api/v1/traffic/live`.
+
+Fixed in the control UI:
+
+- `fetchO3Overview` no longer requests `/routing`; it normalizes with empty
+  routing data.
+- Overview no longer polls live panel traffic.
+- The obsolete 55-host routing test was removed.
+
+Verification:
+
+```text
+bun test          106 pass / 0 fail
+typecheck         clean
+build             green
+live bundle       no /routing, /traffic, /inventory,
+                  /operational-inventory or /admin/radar paths
+live bundle       no Panels / Billing / Radar / Pricing / Invoice strings
+deployed version  3d5b7d07-02f7-41c6-9a1b-c058b4c59a5e
+control UI        200
+control API       200
+```
