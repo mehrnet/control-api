@@ -1016,3 +1016,41 @@ control API      200
 VPN API / web    200
 failed units     0
 ```
+
+
+### Live production storage cleanup (2026-12-11, nineteenth pass)
+
+Removed dead/old production data and artifacts:
+
+- control `data/access-raw`: 5.1 GB / 763,793 files, last write 2026-12-10
+  before control-only raw parsing stopped
+- four old `o3-controller-*` bundles: 1.8 GB
+- old release directories: kept current + previous only (freed ~165 MB)
+- 50 old agent builds: 694 MB (kept the queued hash and five newest)
+- stale `probe-builds`, `raw-date-purge`, raw buffer/lock temp dirs: ~310 MB
+- old untouched images: PadidVPN runtime 0.1/0.2/0.3, billing 0.1,
+  shared-node candidates, bunny browser, old loopback controller image
+- stopped blue/bunny containers and Docker build cache
+- old `/tmp` controller/agent artifacts and 80 MB of archived journal
+- control DB backup retention reduced from 14 days to 3:
+  kept 2026-12-09/10/11 dumps, freed 15.4 GB
+
+Disk result:
+
+```text
+before: 79 GB used / 20 GB free
+after:  52 GB used / 47 GB free
+```
+
+Final runtime verification:
+
+```text
+control UI / API       200 / 200
+VPN API / web          200 / 200
+control worker         ok / ready / leader
+PadidVPN services      active
+billing one-shots      success
+failed units           0
+recent errors          none
+control DB             82 tables / 11 GB
+```
