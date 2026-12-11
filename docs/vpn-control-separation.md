@@ -992,3 +992,27 @@ billing poller             success
 failed units               0
 no new reminder errors
 ```
+
+
+### Control UI dead modules removed (2026-12-11, eighteenth pass)
+
+Removed the last UI modules that were only reachable from their own tests:
+
+- `src/domain/topology.ts`
+- `src/domain/topology-viewport.ts`
+- `src/domain/panels.ts`
+- the topology layout/model/viewport tests and fixture
+
+Verification:
+
+```text
+bun test          78 pass / 0 fail
+typecheck         clean
+build             green
+deployed version  8e05569f-40ef-4398-801c-4afbaeadafb2
+dist chunks      app, compute, domains, flows
+control UI       200
+control API      200
+VPN API / web    200
+failed units     0
+```
