@@ -1082,3 +1082,26 @@ failed units        0
 
 The 30-day operation schema backup is kept at
 `/root/padidvpn-cutover-backup-20261210/control-operation-tables-schema-20261211.sql`.
+
+
+### Subscription probe feature removed (2026-12-11, twenty-first pass)
+
+- probe HTTP routes are blocked in control-only mode
+- probe-availability scheduler and flow operation removed
+- probe/panel/edge fields removed from the Admin system read model
+- seven probe tables dropped after schema backup:
+  `probe_vantages`, `probe_vantage_reports`, `probe_vantage_incidents`,
+  `probe_vantage_incident_events`, `probe_subscription_latest`,
+  `probe_results`, `probe_runs`
+- primary probe lookup now falls back cleanly when `probe_vantages` is absent
+
+Result:
+
+```text
+control DB tables   82 -> 75
+control DB size     2.77 GB
+/overview           200
+/admin/system       200
+probe routes        404
+worker              ok / ready / leader
+```

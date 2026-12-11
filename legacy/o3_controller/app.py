@@ -409,6 +409,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "/api/v1/operational-inventory",
             "/api/v1/admin/radar-monitoring",
             "/api/v1/admin/routing",
+            "/api/v1/probe-vantages",
+            "/api/v1/probe/config",
+            "/api/v1/probe-release",
+            "/api/v1/probe-observability",
+            "/api/v1/admin/probe-incidents",
         )) + (
             "/public/plans",
             "/public/panels",
@@ -1689,10 +1694,11 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             "server-provider-cache-scheduler", maintenance_schedules.provider_cache,
         )
         app.state.o3_server_provider_cache = worker
-        worker = start_worker(
-            "probe-availability-scheduler", maintenance_schedules.probe_availability,
-        )
-        app.state.o3_probe_availability = worker
+        if not CONTROL_PRODUCT_ONLY:
+            worker = start_worker(
+                "probe-availability-scheduler", maintenance_schedules.probe_availability,
+            )
+            app.state.o3_probe_availability = worker
         if not CONTROL_PRODUCT_ONLY:
             worker = start_worker(
                 "radar-monitoring-import-scheduler",
@@ -1961,6 +1967,8 @@ O3_TARGET_LISTEN=0.0.0.0:{AGENT_API_PORT} \
             required_workers.discard("versioning-scheduler")
             required_workers.discard("radar-monitoring-import")
             required_workers.discard("radar-monitoring-import-scheduler")
+            required_workers.discard("probe-availability")
+            required_workers.discard("probe-availability-scheduler")
             # control-only mode does not start the housekeeping job and never
             # records a health row for it.
             required_workers.discard("maintenance-housekeeping")

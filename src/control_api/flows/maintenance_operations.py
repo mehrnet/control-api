@@ -376,99 +376,6 @@ def register_maintenance_operations(
             )
             raise
 
-    def process_probe_availability(context: OperationContext,
-                                   payload: dict[str, Any]) -> dict[str, Any]:
-        context.mark("probe-availability", {"status": "processing"})
-        started = time.monotonic()
-        failures: list[dict[str, str]] = []
-        actions: list[dict[str, Any]] = []
-        try:
-            actions = services.store.claim_probe_vantage_notifications()
-            for action in actions:
-                elapsed = human_elapsed(
-                    int(time.time() * 1000)
-                    - int(action["outage_started_at_ms"])
-                )
-                name = str(action["vantage_name"])
-                if action["action"] == "recovered":
-                    title = "Probe reporting restored"
-                    status = "healthy"
-                    icon = "🟢"
-                    details = (
-                        f"{name} is reporting again after {elapsed}.\n"
-                        "Its new evidence will be evaluated normally; no route change "
-                        "is implied by recovery alone."
-                    )
-                    event_type = "system.probe.reporting.recovered"
-                elif action["action"] == "offline":
-                    title = "Probe stopped reporting"
-                    status = "offline"
-                    icon = "🔴"
-                    details = (
-                        f"No report has arrived from {name} for {elapsed}.\n"
-                        "Evidence from this vantage is unavailable. Active routes remain "
-                        "unchanged and this probe cannot authorize remediation while offline."
-                    )
-                    event_type = "system.probe.reporting.missing"
-                else:
-                    title = "Probe is still offline"
-                    status = "offline"
-                    icon = "🟠"
-                    details = (
-                        f"{name} has shown no signs of life for {elapsed}.\n"
-                        "Evidence remains suppressed; active routes remain unchanged."
-                    )
-                    event_type = "system.probe.reporting.reminder"
-                try:
-                    report = services.publish_system_step(
-                        event_type, title=title, step="probe availability",
-                        status=status, details=details, icon=icon,
-                    )
-                    deliveries = report.get("deliveries") or []
-                    delivered = any(
-                        row.get("status") == "success" for row in deliveries
-                    )
-                    error = None if delivered else str(
-                        (deliveries[0] if deliveries else {}).get("error")
-                        or "no enabled system notification destination"
-                    )
-                    services.store.acknowledge_probe_vantage_notification(
-                        str(action["incident_id"]), str(action["action"]),
-                        delivered=delivered, error=error,
-                    )
-                    if not delivered:
-                        failures.append({
-                            "vantage_id": str(action["vantage_id"]),
-                            "error": error,
-                        })
-                except Exception as exc:
-                    services.store.acknowledge_probe_vantage_notification(
-                        str(action["incident_id"]), str(action["action"]),
-                        delivered=False, error=str(exc),
-                    )
-                    failures.append({
-                        "vantage_id": str(action["vantage_id"]),
-                        "error": str(exc),
-                    })
-            result = {"actions": len(actions), "failures": failures}
-            services.store.record_worker_health(
-                "probe-availability", success=not failures,
-                duration_ms=round((time.monotonic() - started) * 1000),
-                error=failures[0]["error"] if failures else None,
-                details=result,
-            )
-            context.mark("probe-availability", {
-                "status": "degraded" if failures else "ok", **result,
-            })
-            return result
-        except Exception as exc:
-            services.store.record_worker_health(
-                "probe-availability", success=False,
-                duration_ms=round((time.monotonic() - started) * 1000),
-                error=str(exc),
-            )
-            raise
-
     def import_radar_monitoring(context: OperationContext,
                                 payload: dict[str, Any]) -> dict[str, Any]:
         context.mark("radar-monitoring-import", {"status": "importing"})
@@ -571,9 +478,6 @@ def register_maintenance_operations(
     registry.register("maintenance", "provider-cache.refresh", refresh_provider_cache)
     registry.register("maintenance", "recovery-drills.monitor", monitor_recovery_drills)
     registry.register(
-        "maintenance", "probe-availability.process", process_probe_availability,
-    )
-    registry.register(
         "maintenance", "radar-monitoring.import", import_radar_monitoring,
     )
     registry.register(
@@ -601,9 +505,6 @@ def register_maintenance_operations(
     )
     registry.bind_job_kind(
         "recovery-drills.monitor", "maintenance", "recovery-drills.monitor",
-    )
-    registry.bind_job_kind(
-        "probe-availability.process", "maintenance", "probe-availability.process",
     )
     registry.bind_job_kind(
         "radar-monitoring.import", "maintenance", "radar-monitoring.import",

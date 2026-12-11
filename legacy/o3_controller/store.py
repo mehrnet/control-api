@@ -8973,6 +8973,8 @@ class Store:
         return int(row["count"] or 0)
 
     def primary_probe_vantage_id(self) -> str:
+        if not self._has_table("probe_vantages"):
+            return "cellular-primary"
         with self.connect() as db:
             row = db.execute(
                 """SELECT vantage_id FROM probe_vantages
