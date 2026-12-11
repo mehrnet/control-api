@@ -339,6 +339,9 @@ def build_module_catalog(
     modules = []
     allowed_ids: set[str] = set()
     for descriptor in CORE_MODULES:
+        # Control-only product: legacy panel and radar modules are not flows.
+        if descriptor["id"] in {"panels", "radar"}:
+            continue
         if descriptor["id"] != "core" and not _allowed(descriptor, role, scopes):
             continue
         operations = [

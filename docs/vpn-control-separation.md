@@ -1105,3 +1105,28 @@ control DB size     2.77 GB
 probe routes        404
 worker              ok / ready / leader
 ```
+
+
+### Panel/radar flow operations removed (2026-12-11, twenty-second pass)
+
+- panel, routing and radar flow operations are no longer registered
+- `panels` and `radar` modules are filtered from the flow catalog
+- seven panel-only tables dropped after a full data/schema backup:
+  `panel_traffic_history`, `panel_traffic_totals`, `panel_node_mutations`,
+  `panel_inventory_incidents`, `panel_inventory_heads`,
+  `panel_backend_version_state`, `panel_version_state`
+- backup: `/root/padidvpn-cutover-backup-20261210/control-panel-tables-20261211.sql`
+
+Result:
+
+```text
+control DB tables   75 -> 68
+control DB size     2.76 GB
+flow modules        core, operations, domains, compute, servers, notifications
+/overview           200
+/admin/system       200
+/flows              200
+/domain-providers   200
+/compute-providers  200
+worker              ok / ready / leader
+```
