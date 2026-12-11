@@ -416,7 +416,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         @app.middleware("http")
         async def control_product_boundary(request: Request, call_next):
-            if request.url.path.startswith(blocked_prefixes):
+            path = request.url.path
+            if path.startswith(blocked_prefixes) or (
+                "/api/v1/domain-providers/" in path and "/panels/" in path
+            ):
                 return JSONResponse({"detail": "not found"}, status_code=404)
             return await call_next(request)
     process_started_at = time.time()
