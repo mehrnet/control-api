@@ -960,3 +960,35 @@ live bundle        CONTROL MAP, Accounts & servers, Providers & records,
 live bundle        no Boot ownership, Probe incidents, Promotion policy,
                    Fleet history or IP recovery strings
 ```
+
+
+### Unused PadidVPN legacy files removed (2026-12-11, seventeenth pass)
+
+Archived to `/root/padidvpn-cutover-backup-20261210/removed-unused-20261211/`:
+
+- `/opt/padidvpn/billing/o3_controller` (82 files, 45,013 lines)
+- `/opt/padidvpn/billing/export.py`
+- `/opt/padidvpn/billing/panel-billing-runtime`
+- `/opt/padidvpn/workspace`
+- `/opt/padidvpn/poller`
+- old SQLite billing/web/bot databases
+- disabled `padidvpn-workspace.service`
+
+The active billing runtime is `padidvpn_billing` (6,190 lines); the API,
+bot and web use Postgres. The billing snapshot, reconciliation and poller
+one-shots all completed successfully after removal.
+
+Also fixed a Postgres ambiguity in the renewal-outcome upsert by qualifying
+`dashboard_renewal_outcome_deliveries.sent` / `retry_at`.
+
+Verified after restart:
+
+```text
+padidvpn-api / bot / web   active
+VPN API / web              200
+billing snapshot           success
+billing reconcile          success
+billing poller             success
+failed units               0
+no new reminder errors
+```

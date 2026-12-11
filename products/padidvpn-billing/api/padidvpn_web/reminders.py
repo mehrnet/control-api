@@ -481,7 +481,8 @@ def notify_renewal_outcomes(bot, snapshot):
                 claimed = db.execute("""INSERT INTO dashboard_renewal_outcome_deliveries
                     (invoice_id,outcome,telegram_id,retry_at) VALUES (?,?,?,?)
                     ON CONFLICT(invoice_id,outcome,telegram_id) DO UPDATE SET retry_at=excluded.retry_at
-                    WHERE sent=0 AND retry_at<=?""", (*key, lease, now)).rowcount
+                    WHERE dashboard_renewal_outcome_deliveries.sent=0
+                      AND dashboard_renewal_outcome_deliveries.retry_at<=?""", (*key, lease, now)).rowcount
             if claimed and send_reminder(bot, uid, text, parse_mode='HTML', customer_id=customer['id']):
                 with connect() as db:
                     db.execute("""UPDATE dashboard_renewal_outcome_deliveries SET sent=1
