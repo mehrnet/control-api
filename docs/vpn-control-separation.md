@@ -819,3 +819,45 @@ maintenance_operations.py control flag   3
 Production compose now defaults to that image. Running containers already
 carry the same fixes through bind mounts and container-layer patches; the
 snapshot guarantees the next recreation uses them.
+
+
+### Production recreated on the control-only image (2026-12-11, thirteenth pass)
+
+The missing compose env file was reconstructed from the live container
+environment (key names only were inspected) and stored as
+`/opt/o3-deploy/raw-retention-rollout/.env.o3` with mode `600`.
+
+Both replicas were recreated under the original compose project
+`o3-controller`:
+
+```text
+o3-web-green      ghcr.io/mehrnet/control-api:control-only-20261211
+o3-worker-green   ghcr.io/mehrnet/control-api:control-only-20261211
+```
+
+Verified after recreation:
+
+```text
+control UI        200
+control API       200
+VPN API           200
+VPN frontend      200
+failed units      0
+worker readyz     ok / ready / leader
+control DB        82 tables / 11 GB
+no recent traceback or missing-table errors
+```
+
+Baked control-only markers in the running worker:
+
+```text
+telemetry.py control_only markers       3
+server_providers.py scoped_error fix    1
+maintenance_operations.py control flag  3
+store.py _has_table guards              11
+app.py routing-block markers            13
+```
+
+The running stack and the compose default now agree, so the next restart or
+recreation keeps the control-only behavior without relying on container-layer
+`docker cp` patches.
