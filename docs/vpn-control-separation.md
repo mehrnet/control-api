@@ -888,3 +888,45 @@ deployed version  3d5b7d07-02f7-41c6-9a1b-c058b4c59a5e
 control UI        200
 control API       200
 ```
+
+
+### Control Overview and Admin rebuilt (2026-12-11, fifteenth pass)
+
+Both pages were rebuilt as control-product dashboards instead of O3 edge
+topology screens.
+
+Overview now shows:
+
+- domain provider count
+- compute provider count
+- server count and a server table
+- domain and compute provider tables
+- flow status
+- recent operations
+- queue pending count
+
+Admin sections are now:
+
+```text
+System, Workers, Queue, Providers, Agents, Audit, Telemetry
+```
+
+Removed from the UI: edge topology, route detail, promotion/retire edge,
+boot ownership, probe/vantage panels, fleet history, IP recovery, intent
+divergence, edge incidents and probe incidents.
+
+Verification:
+
+```text
+bun test           106 pass / 0 fail
+css:check          139,791 bytes (from 158,344)
+typecheck          clean
+build              green
+deployed version   a91574b2-f32b-47ec-b01f-75060ef0d1e5
+live bundle        contains CONTROL PLANE, Control workers, Queue lanes,
+                   Domain providers, Compute providers, Recent operations,
+                   Telemetry, Agents
+live bundle        no Boot ownership, Probe incidents, Promotion policy,
+                   Edge incidents, Managed route, Fleet history, IP recovery,
+                   Retire edge
+```
